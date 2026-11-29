@@ -1418,7 +1418,8 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                 return
             if self.path == '/internal/training/status':
                 try:
-                    self._send(200, coordinator.training_status())
+                    self._send(200, {**coordinator.training_status(),
+                                     'owner_configured': training_owner is not None})
                 except AdmissionError as error:
                     self._send(error.status, {'error': {'code': error.code}})
                 except (OSError, subprocess.TimeoutExpired):
@@ -1798,6 +1799,18 @@ def run_servers(coordinator, token, state_dir, *, training_owner=None, teacher_p
                     remote_caller = read_caller_token(token_file)
                 except (OSError, ValueError) as error:
                     raise AdmissionError(503, 'REMOTE_GATE_CALLER_NOT_READY') from error
+                if teacher_paid_owner is None:
+                    if __package__:
+                        from .teacher_accounting import connect_teacher_paid_owner,AccountingError
+                    else:
+                        from teacher_accounting import connect_teacher_paid_owner,AccountingError
+                    try:
+                        teacher_paid_owner=connect_teacher_paid_owner(
+                            folder,os.environ.get("AI_CORE_TEACHER_AUTHORITY_SHA256"))
+                    except (AccountingError,AdmissionError,OSError,ValueError):
+                        # Missing/corrupt owner or migration blocks paid calls,
+                        # not unrelated local inference or health endpoints.
+                        print("AI_CORE_PAID_OWNER=UNAVAILABLE",file=sys.stderr)
                 remote = ThreadingHTTPServer(('127.0.0.1', REMOTE_PORT),
                                              make_remote_handler(token, remote_caller,paid_owner=teacher_paid_owner))
                 remote.daemon_threads = True

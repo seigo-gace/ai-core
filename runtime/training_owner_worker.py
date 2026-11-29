@@ -47,14 +47,17 @@ def authority_source(path,expected):
     except (OSError,SyntaxError,ValueError) as exc:
         raise AdmissionError(503,"TRAINING_FORMAL_AUTHORITY_SOURCE_UNAVAILABLE") from exc
 
-def configured_authority(path,expected):
-    # Execute the exact bytes read through the private file descriptor, not a
-    # later path lookup. This is administrator-provisioned trusted code, never
-    # a caller message, candidate label or untrusted user dataset.
+def load_pinned_authority_module(path,expected):
+    # Reuse the same owner-provisioned, private and hash-pinned source boundary
+    # for training and the existing paid-teacher authority.
     p,code=authority_source(path,expected)
     module=types.ModuleType("_ai_core_formal_authority")
     module.__file__=str(p)
     exec(code,module.__dict__)
+    return module
+
+def configured_authority(path,expected):
+    module=load_pinned_authority_module(path,expected)
     readers={key:getattr(module,key,None) for key in CALLBACKS}
     require(all(callable(v) for v in readers.values()),
             "TRAINING_FORMAL_OWNER_NOT_CONNECTED",503)

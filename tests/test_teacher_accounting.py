@@ -256,3 +256,65 @@ class DispatchFenceTests(unittest.TestCase):
             self.ledger.settle("e1",generation="guess",charge="0",provider="fixture-provider",
                                model=self.body["model"],receipt_digest="d"*64)
         self.assertEqual(self.ledger.status()["held_units"],money("0.05")[0])
+
+
+class ConfiguredPaidOwnerTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile,hashlib
+        from pathlib import Path
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name)
+        self.ledger=TeacherLedger(self.root)
+        self.authority=self.root/"teacher-owner";self.authority.mkdir(mode=0o700)
+        self.file=self.authority/"authority.py"
+        self.raw=b"""import time
+from hashlib import sha256
+import json
+def authorize_paid_teacher(effect_id,body):
+    h=sha256(json.dumps(body,sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode()).hexdigest()
+    return dict(effect_id=effect_id,request_digest=h,route_digest="b"*64,rights_digest="c"*64,model=body["model"],provider="fixture-provider",max_charge="0.01",expires_at=2000000000,execution_id="exec-"+effect_id,origin="teacher")
+"""
+        self.file.write_bytes(self.raw);self.file.chmod(0o600)
+        self.pin=hashlib.sha256(self.raw).hexdigest()
+        self.body={"model":"fixture-model"}
+    def init_ledger(self):
+        self.ledger.initialize(lifetime_usage="9.90",key_limit="10",limit_reset=None,
+            migration_evidence_digest="a"*64,prior_unsettled=[])
+    def test_missing_configuration_and_migration_never_create_ledger(self):
+        from runtime.teacher_accounting import connect_teacher_paid_owner
+        self.assertIsNone(connect_teacher_paid_owner(self.root,None))
+        with self.assertRaisesRegex(AccountingError,"NOT_INITIALIZED"):
+            connect_teacher_paid_owner(self.root,self.pin)
+        self.assertFalse(self.ledger.path.exists())
+    def test_bound_owner_uses_existing_ledger_and_denies_duplicate(self):
+        from runtime.teacher_accounting import connect_teacher_paid_owner
+        self.init_ledger()
+        owner=connect_teacher_paid_owner(self.root,self.pin)
+        calls=[]
+        def upstream():
+            calls.append(1)
+            return {"id":"fixture-gen","provider":"fixture-provider","model":"fixture-model","usage":{"cost":"0.001"}}
+        owner.execute("one",self.body,upstream)
+        self.assertEqual(self.ledger.status()["settled_units"],1000000000)
+        self.assertEqual(self.ledger.status()["historical_units"],9900000000000)
+        with self.assertRaisesRegex(AccountingError,"ALREADY_RECORDED"):
+            owner.execute("one",self.body,upstream)
+        self.assertEqual(calls,[1])
+    def test_changed_authority_denies_before_reservation_and_transport(self):
+        from runtime.teacher_accounting import connect_teacher_paid_owner
+        self.init_ledger()
+        owner=connect_teacher_paid_owner(self.root,self.pin)
+        self.file.write_bytes(self.raw+b"# changed")
+        with self.assertRaisesRegex(AccountingError,"AUTHORITY_CHANGED"):
+            owner.execute("one",self.body,lambda:self.fail("provider called"))
+        self.assertEqual(self.ledger.status()["held_units"],0)
+    def test_direct_gate_import_uses_same_owner_class(self):
+        import subprocess,sys
+        from pathlib import Path
+        self.init_ledger()
+        code=("import sys;from teacher_accounting import connect_teacher_paid_owner,TeacherPaidOwner;"
+              "assert isinstance(connect_teacher_paid_owner(sys.argv[1],sys.argv[2]),TeacherPaidOwner)")
+        r=subprocess.run([sys.executable,"-B","-c",code,str(self.root),self.pin],
+                         cwd=str(Path(__file__).resolve().parents[1]/"runtime"),
+                         capture_output=True,text=True,timeout=10)
+        self.assertEqual(r.returncode,0,r.stderr)

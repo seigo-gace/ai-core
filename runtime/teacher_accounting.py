@@ -453,3 +453,44 @@ class TeacherPaidOwner:
                 self.ledger.unknown(effect_id,generation=generation,receipt_digest=proof)
             raise
         return value
+
+
+def connect_teacher_paid_owner(state_dir,authority_sha256):
+    """Compose the existing paid Gate with an actual, pre-provisioned owner.
+
+    No automatic ledger creation, balance reset, inferred rights, new credential
+    or provider request. The fixed private module must read current owner
+    authorization on every call; its result is not HTTP caller JSON.
+    """
+    if authority_sha256 is None or authority_sha256=="":
+        return None
+    require(sha(authority_sha256),"TEACHER_AUTHORITY_HASH_REQUIRED")
+    if __package__:
+        from .training_owner_worker import authority_source,load_pinned_authority_module
+        from .model_gate import AdmissionError
+    else:
+        from training_owner_worker import authority_source,load_pinned_authority_module
+        from model_gate import AdmissionError
+    ledger=TeacherLedger(state_dir)
+    ledger.status() # require the existing verified historical migration
+    path=Path(state_dir)/"teacher-owner"/"authority.py"
+    module=load_pinned_authority_module(path,authority_sha256)
+    reader=getattr(module,"authorize_paid_teacher",None)
+    require(callable(reader),"TEACHER_PAID_OWNER_NOT_CONNECTED")
+    fields={"effect_id","request_digest","route_digest","rights_digest","model",
+            "provider","max_charge","expires_at","execution_id","origin"}
+    def authorize(effect_id,body):
+        try:
+            authority_source(path,authority_sha256)
+            result=reader(effect_id,body)
+            authority_source(path,authority_sha256)
+        except AdmissionError as exc:
+            raise AccountingError("TEACHER_AUTHORITY_CHANGED") from exc
+        # Cross-module owner adapters may return an exact mapping; all fields
+        # still undergo the existing reserve/dispatch and equality checks.
+        if isinstance(result,dict):
+            require(set(result)==fields,"TEACHER_ADMISSION_INVALID")
+            result=PaidAdmission(**result)
+        require(isinstance(result,PaidAdmission),"TEACHER_ADMISSION_INVALID")
+        return result
+    return TeacherPaidOwner(ledger,authorize)

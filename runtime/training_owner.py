@@ -330,6 +330,43 @@ def execute_formal_worker(folder,generation,*,read_job,read_authorized_verified_
         owner_gate_state_dir=folder)
 
 
+def preflight_formal_owner(folder,gate_uid):
+    """Verify actual Gate identity and reuse existing model/training environment.
+    No lease grant, model load, optimizer or authority creation.
+    """
+    import sys
+    if __package__:
+        from . import model_gate,run_teacher_sft_v1 as trainer
+        from .training_writer import resource_snapshot,live_status
+    else:
+        import model_gate,run_teacher_sft_v1 as trainer
+        from training_writer import resource_snapshot,live_status
+    require(gate_uid==os.geteuid(),"TRAINING_SHARED_STATE_UID_MISMATCH",503)
+    private_directory(folder,gate_uid)
+    resource_snapshot()
+    key=os.environ.get("AI_CORE_API_KEY","")
+    with model_gate.model_resource_lock(folder) as fd:
+        observed=live_status(model_gate.load_policy(model_gate.DEFAULT_POLICY)["models"]["qwen35"]["gate_port"],key)
+        st=os.fstat(fd)
+        require(observed.get("owner_configured") is True and observed.get("schema")==1 and
+                observed.get("source_sha256")==hashlib.sha256(Path(model_gate.__file__).read_bytes()).hexdigest() and
+                (observed.get("lock_device"),observed.get("lock_inode"))==(st.st_dev,st.st_ino),
+                "TRAINING_GATE_IDENTITY_MISMATCH",503)
+    require(trainer.RUNS.is_dir() and not trainer.RUNS.is_symlink() and
+            os.access(trainer.RUNS,os.W_OK|os.X_OK),"TRAINING_OUTPUT_ROOT_UNAVAILABLE",503)
+    try:
+        shards=sorted(trainer.BASE.glob("*.safetensors"))
+        require(bool(shards),"TRAINING_MODEL_CHECKPOINT_UNAVAILABLE",503)
+        for p in [trainer.BASE/"config.json",trainer.BASE.with_name(trainer.BASE.name+".manifest.json"),*shards]:
+            require(p.is_file() and not p.is_symlink(),"TRAINING_MODEL_CHECKPOINT_UNAVAILABLE",503)
+            with p.open("rb") as stream:
+                require(bool(stream.read(1)),"TRAINING_MODEL_CHECKPOINT_UNAVAILABLE",503)
+        subprocess.run([sys.executable,"-B","-c","import torch,transformers,peft"],
+                       check=True,timeout=30,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    except (OSError,subprocess.SubprocessError) as exc:
+        raise AdmissionError(503,"TRAINING_MODEL_OR_VENV_UNAVAILABLE") from exc
+
+
 def main(argv=None):
     import argparse,sys
     parser=argparse.ArgumentParser(description="AI Core existing host training owner")
@@ -357,6 +394,7 @@ def main(argv=None):
         else:
             from training_owner_worker import authority_source
         authority_source(args.authority_module,args.authority_sha256)
+        preflight_formal_owner(folder,args.gate_uid)
         worker_env.update(AI_CORE_TRAINING_AUTHORITY_MODULE=args.authority_module,
                           AI_CORE_TRAINING_AUTHORITY_SHA256=args.authority_sha256)
     else:

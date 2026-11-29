@@ -1,4 +1,4 @@
-# AI Core Gate only. Model backends are NOT recreated by this file.
+# AI Core Gate and its optional formal training owner. Model backends are NOT recreated.
 # Supply the already provisioned API key in the deploying environment.
 services:
   gate:
@@ -34,6 +34,79 @@ services:
       timeout: 10s
       retries: 3
       start_period: 15s
+  training-owner:
+    # Existing Gate image/source and existing trained-model environment.
+    # Explicit profile; no owner/worker is started during ordinary Gate deploy.
+    profiles: ["formal-training"]
+    image: ai-core-model-gate:local
+    container_name: ai-core-training-owner
+    user: "0:0"
+    group_add: ["1000"]
+    network_mode: host
+    cgroup_parent: ai-core.slice
+    cgroup: host
+    depends_on:
+      gate:
+        condition: service_healthy
+    entrypoint: ["python3", "-B", "/app/runtime/training_owner.py"]
+    command:
+      - "--state-dir"
+      - "/run/ai-core"
+      - "--approvals-dir"
+      - "/run/ai-core/training-owner/approvals"
+      - "--gate-uid"
+      - "0"
+      - "--worker-script"
+      - "/app/runtime/training_owner_worker.py"
+      - "--worker-sha256"
+      - "${AI_CORE_TRAINING_WORKER_SHA256:-}"
+      - "--authority-module"
+      - "/run/ai-core/training-owner/authority.py"
+      - "--authority-sha256"
+      - "${AI_CORE_TRAINING_AUTHORITY_SHA256:-}"
+    environment:
+      AI_CORE_API_KEY: ${AI_CORE_API_KEY:?existing_AI_CORE_API_KEY_required}
+      PYTHONPATH: /opt/ai-core-training-packages:/app
+      PYTHONDONTWRITEBYTECODE: "1"
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      HOME: /tmp
+      XDG_CACHE_HOME: /tmp/cache
+      TORCHINDUCTOR_CACHE_DIR: /tmp/torchinductor
+    volumes:
+      - /sys/fs/cgroup:/sys/fs/cgroup:ro
+      - gate_state:/run/ai-core
+      - type: bind
+        source: /home/admin1/projects/ai-core/.ai-core/distillation-venv/lib/python3.12/site-packages
+        target: /opt/ai-core-training-packages
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /home/admin1/projects/ai-core/models/Qwen3.5-4B-hf-851bf6e8
+        target: /home/admin1/projects/ai-core/models/Qwen3.5-4B-hf-851bf6e8
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /home/admin1/projects/ai-core/models/Qwen3.5-4B-hf-851bf6e8.manifest.json
+        target: /home/admin1/projects/ai-core/models/Qwen3.5-4B-hf-851bf6e8.manifest.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /home/admin1/projects/ai-core/.ai-core/runs
+        target: /home/admin1/projects/ai-core/.ai-core/runs
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=256m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
 volumes:
   gate_state:
   ai-core-backend-bus:
