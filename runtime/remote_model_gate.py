@@ -2,6 +2,8 @@
 No provider API key leaves Vault. No external model owns local residency.
 """
 import http.client
+from decimal import Decimal
+from urllib.parse import quote
 import hmac
 import json
 import math
@@ -9,6 +11,10 @@ import os
 import stat
 import threading
 from http.server import BaseHTTPRequestHandler
+if __package__:
+    from .teacher_accounting import AccountingError, ProviderReceipt, digest, ident, money
+else:
+    from teacher_accounting import AccountingError, ProviderReceipt, digest, ident, money
 
 REMOTE_PORT = 18186
 MODEL_ID = "deepseek/deepseek-v4.1-flash-1017"
@@ -75,8 +81,9 @@ def validate_completion(body):
         raise RemoteGateError(422, "REMOTE_MESSAGES_INVALID")
     # OpenRouter routes only to distillation-compatible providers; do not
     # silently widen provider or price policy or retry ambiguous paid calls.
-    # Require the visible answer, not an exhausted hidden-reasoning budget.
-    # The fixed DeepSeek configuration was verified by the real teacher run.
+    # This teacher is a reasoning model. Hidden reasoning spends the output
+    # budget and comes back with an empty observable answer, which the Gate
+    # must reject. Ask for no reasoning so the JSON answer is the completion.
     return {**body, "reasoning": {"effort": "none"}, "provider": {
         "enforce_distillable_text": True, "data_collection": "deny",
         "require_parameters": True, "allow_fallbacks": False,
@@ -91,6 +98,10 @@ def vault_completion(caller_token, body):
         "secret_header": "authorization", "secret_prefix": "Bearer ",
         "headers": {"content-type": "application/json"}, "body": body,
     }
+    return _vault_request(caller_token,payload)
+
+
+def _vault_request(caller_token,payload,*,pending_statuses=()):
     conn = http.client.HTTPConnection("127.0.0.1", 8791, timeout=25)
     try:
         conn.request("POST", "/internal/v1/actions/http",
@@ -109,15 +120,55 @@ def vault_completion(caller_token, body):
             raise RemoteGateError(502, "REMOTE_VAULT_RESPONSE_INVALID")
         provider = envelope["provider"]
         status = provider.get("status")
+        if status in pending_statuses:
+            return None
         if status != 200 or provider.get("ok") is not True:
             raise RemoteGateError(429 if status == 429 else 502, "REMOTE_PROVIDER_REQUEST_FAILED")
-        return json.loads(provider["body"])
+        return json.loads(provider["body"], parse_float=Decimal)
     except (TimeoutError,):
         raise RemoteGateError(504, "REMOTE_PROVIDER_OUTCOME_UNKNOWN") from None
     except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
         raise RemoteGateError(502, "REMOTE_TRANSPORT_OUTCOME_UNKNOWN") from None
     finally:
         conn.close()
+
+
+def vault_generation_metadata(caller_token,generation):
+    # Official OpenRouter GET generation metadata only; no prompt/content
+    # endpoint and never retry a paid completion to recover a receipt.
+    if not ident(generation):
+        raise RemoteGateError(422,"REMOTE_GENERATION_ID_REQUIRED")
+    payload={"secret_id":"openrouter-api-key","consumer":"ai-core",
+             "url":"https://openrouter.ai/api/v1/generation?id="+quote(generation,safe=""),
+             "method":"GET","secret_header":"authorization","secret_prefix":"Bearer ",
+             "headers":{"content-type":"application/json"}}
+    return _vault_request(caller_token,payload,pending_statuses=(404,429))
+
+
+def reconcile_known_generation(ledger,effect_id,caller_token,transport=vault_generation_metadata):
+    # Owner-side only; the public inference handler exposes no reconciliation
+    # mutation. A missing generation ID cannot be fabricated from balances.
+    c=ledger.reconciliation_context(effect_id)
+    if c["state"]=="SETTLED":
+        return ledger.receipt_status(effect_id)
+    if c["origin"]=="legacy":
+        raise AccountingError("TEACHER_RECONCILE_LEGACY_EVIDENCE_REQUIRED")
+    if not ident(c["generation"]):
+        raise AccountingError("TEACHER_RECONCILE_GENERATION_UNKNOWN")
+    def reader(e,g):
+        value=transport(caller_token,g)
+        if value is None:return None
+        data=value.get("data") if isinstance(value,dict) else None
+        if not isinstance(data,dict) or data.get("id")!=g:
+            raise AccountingError("TEACHER_RECONCILE_BINDING_INVALID")
+        provider,model=data.get("provider_name"),data.get("model")
+        if not ident(provider) or not isinstance(model,str) or not model or (provider,model)!=(c["provider"],c["model"]):
+            raise AccountingError("TEACHER_RECONCILE_BINDING_INVALID")
+        _,charge=money(data.get("total_cost"))
+        proof=digest({"generation":g,"provider":provider,"model":model,"charge":charge})
+        return ProviderReceipt(e,c["request_digest"],c["route_digest"],g,provider,model,charge,proof)
+    ledger.reconcile(effect_id,reader)
+    return ledger.receipt_status(effect_id)
 
 
 def normalize_completion(value):
@@ -141,8 +192,8 @@ def normalize_completion(value):
         if key != "cost":
             if type(v) is int and v >= 0:
                 safe_usage[key] = v
-        elif type(v) in (int, float) and math.isfinite(v) and v >= 0:
-            safe_usage[key] = v
+        elif type(v) in (int, float, Decimal) and math.isfinite(v) and v >= 0:
+            safe_usage[key] = float(v)
     # Keep real candidate and accounting only. Never relay raw reasoning,
     # provider metadata, error text, credentials, or tool execution.
     return {"model": MODEL_ID, "choices": [{"index": 0, "finish_reason": "stop",
@@ -150,7 +201,7 @@ def normalize_completion(value):
             "usage": safe_usage}
 
 
-def make_remote_handler(api_key, caller_token, transport=vault_completion):
+def make_remote_handler(api_key, caller_token, transport=vault_completion, *, paid_owner=None):
     # No additional scheduling authority: one bounded outbound call at a time,
     # fail fast while busy, and let the existing caller own scheduling.
     busy = threading.BoundedSemaphore(1)
@@ -204,7 +255,16 @@ def make_remote_handler(api_key, caller_token, transport=vault_completion):
                 if not busy.acquire(blocking=False):
                     raise RemoteGateError(429, "REMOTE_BUSY")
                 try:
-                    result = normalize_completion(transport(caller_token, body))
+                    if paid_owner is None:
+                        raise RemoteGateError(503,"REMOTE_PAID_OWNER_NOT_CONNECTED")
+                    effect_id=self.headers.get("X-AI-Core-Effect-Id","")
+                    try:
+                        value=paid_owner.execute(effect_id,body,lambda: transport(caller_token,body))
+                    except AccountingError as error:
+                        raise RemoteGateError(409,str(error)) from None
+                    result=normalize_completion(value)
+                    # Only an accounting-verified generation ID reaches callers.
+                    result["id"]=value["id"]
                 finally:
                     busy.release()
                 self.send_json(200, result)

@@ -1,0 +1,216 @@
+"""Existing AI Core owner control interface. Never grants rights or starts a
+trainer itself. Owner-composed admission and worker dispatch are mandatory.
+Durable intents fence duplicate effects; they are NOT training receipts.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import time
+if __package__:
+    from .training_writer import read_record, write_record, require, HASH, IDENT
+    from .model_gate import model_resource_lock, AdmissionError
+else:
+    from training_writer import read_record, write_record, require, HASH, IDENT
+    from model_gate import model_resource_lock, AdmissionError
+
+def identifier(v):
+    return isinstance(v,str) and bool(IDENT.fullmatch(v))
+
+def sha(v):
+    return isinstance(v,str) and bool(HASH.fullmatch(v))
+
+def read_intent(path):
+    try:
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise AdmissionError(503,"TRAINING_CONTROL_INTENT_UNAVAILABLE") from exc
+    try:
+        with os.fdopen(fd,"rb") as f:
+            st=os.fstat(f.fileno())
+            require(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_nlink==1
+                    and not st.st_mode&0o077,"TRAINING_CONTROL_INTENT_INVALID",503)
+            raw=f.read(16385)
+        require(len(raw)<=16384,"TRAINING_CONTROL_INTENT_INVALID",503)
+        value=json.loads(raw)
+        require(isinstance(value,dict),"TRAINING_CONTROL_INTENT_INVALID",503)
+        return value
+    except (OSError,ValueError,TypeError) as exc:
+        raise AdmissionError(503,"TRAINING_CONTROL_INTENT_INVALID") from exc
+
+def reserve_intent(path,value):
+    """Exclusive publish before an effect. Partial/corrupt files fail closed."""
+    try:
+        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+    except FileExistsError as exc:
+        raise AdmissionError(409,"TRAINING_CONTROL_EFFECT_ALREADY_RECORDED") from exc
+    with os.fdopen(fd,"w") as f:
+        json.dump(value,f,sort_keys=True,separators=(",",":"))
+        f.flush();os.fsync(f.fileno())
+    directory=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
+    try:os.fsync(directory)
+    finally:os.close(directory)
+
+def stop_path(folder,generation):
+    return Path(folder)/("training-stop-%d.json"%generation)
+
+def stop_requested(folder,record):
+    value=read_intent(stop_path(folder,record["epoch"]))
+    if value is None:return False
+    expected={"schema":"gace.ai-core.training-stop/v1","generation":record["epoch"],
+              "writer_id":record["writer_id"],"run_id":record["run_id"],
+              "binding_sha256":record["binding_sha256"]}
+    require(set(value)==set(expected)|{"approval_digest","request_id"} and
+            all(value.get(k)==v for k,v in expected.items()) and
+            sha(value["approval_digest"]) and identifier(value["request_id"]),
+            "TRAINING_STOP_INTENT_INVALID",503)
+    return True
+
+def writer_status(folder):
+    folder=Path(folder)
+    record=read_record(folder/"training-writer-v1.json")
+    try:
+        with model_resource_lock(folder,exclusive=False):lock="SHARED_AVAILABLE"
+    except AdmissionError as exc:
+        if exc.code!="MODEL_RESOURCE_LEASE_BUSY":raise
+        lock="EXCLUSIVE_HELD"
+    state="NO_RECORD" if record is None else record["state"]
+    if state=="ACTIVE" and lock=="SHARED_AVAILABLE":state="RECOVERY_REQUIRED"
+    summary=None if record is None else {k:record.get(k) for k in
+        ("schema","epoch","generation","writer_id","process_id","run_id","model","binding_sha256","gate_instance","state")}
+    generation=0 if record is None else record["epoch"]
+    pending=read_intent(dispatch_path(folder,generation))
+    dispatch=None
+    if pending is not None:
+        validate_dispatch_intent(pending,generation)
+        dispatch={"state":"OUTCOME_UNKNOWN" if pending["state"]=="RESERVED" else "ACKNOWLEDGED_WAITING_WRITER",
+                  "request_id":pending["request_id"],"run_id":pending["run_id"],
+                  "previous_generation":generation,"expires_at":pending["expires_at"]}
+    stopping=False if record is None or record["state"]!="ACTIVE" else stop_requested(folder,record)
+    require(read_record(folder/"training-writer-v1.json")==record,
+            "TRAINING_WRITER_READBACK_CHANGED",503)
+    return {"state":state,"kernel_lock":lock,"record":summary,
+            "stop_requested":stopping,"dispatch":dispatch}
+
+def dispatch_path(folder,generation):
+    return Path(folder)/("training-dispatch-%d.json"%generation)
+
+def validate_dispatch_intent(value,generation):
+    fields={"schema","request_id","run_id","expected_generation","packet_digest",
+            "approval_digest","action","model","binding_sha256","expires_at","state"}
+    ack=value.get("state")=="ACKNOWLEDGED"
+    require(set(value)==fields|({"worker_receipt"} if ack else set()) and
+            value.get("schema")=="gace.ai-core.training-dispatch/v1" and
+            value.get("state") in ("RESERVED","ACKNOWLEDGED") and
+            type(value.get("expected_generation")) is int and value["expected_generation"]==generation and
+            identifier(value.get("request_id")) and identifier(value.get("run_id")) and
+            value.get("action") in ("start","recovery") and value.get("model") in ("qwen35","coder") and
+            all(sha(value.get(k)) for k in ("packet_digest","approval_digest","binding_sha256")) and
+            type(value.get("expires_at")) is int and value["expires_at"]>0,
+            "TRAINING_CONTROL_INTENT_INVALID",503)
+    if ack:
+        r=value["worker_receipt"]
+        require(isinstance(r,dict) and set(r)=={"request_id","worker_id","evidence_sha256"} and
+                r["request_id"]==value["request_id"] and identifier(r["worker_id"]) and
+                sha(r["evidence_sha256"]),"TRAINING_CONTROL_INTENT_INVALID",503)
+
+def verify_dispatch(folder,*,request_id,packet_digest,run_id,model,binding_sha256,previous_generation,recover):
+    require(identifier(request_id) and sha(packet_digest),"TRAINING_CONTROL_APPROVED_DISPATCH_REQUIRED",403)
+    value=read_intent(dispatch_path(folder,previous_generation))
+    if value is not None:validate_dispatch_intent(value,previous_generation)
+    require(isinstance(value,dict) and value.get("schema")=="gace.ai-core.training-dispatch/v1" and
+            value.get("state") in ("RESERVED","ACKNOWLEDGED") and
+            value.get("request_id")==request_id and value.get("packet_digest")==packet_digest and
+            value.get("run_id")==run_id and value.get("model")==model and
+            value.get("binding_sha256")==binding_sha256 and value.get("expected_generation")==previous_generation and
+            value.get("action")==("recovery" if recover else "start") and
+            type(value.get("expires_at")) is int and value["expires_at"]>int(time.time()) and
+            sha(value.get("approval_digest")),"TRAINING_CONTROL_APPROVED_DISPATCH_REQUIRED",403)
+    return value
+
+class TrainingControl:
+    """Composition boundary: owner readback + existing worker dispatcher.
+    The HTTP body is only a request to look up an authorized action.
+    No network call, worker or training state is fabricated on missing owner.
+    """
+    def __init__(self,folder,read_approved_action,dispatch_worker):
+        require(callable(read_approved_action) and callable(dispatch_worker),
+                "TRAINING_CONTROL_OWNER_NOT_CONNECTED",503)
+        self.folder=Path(folder)
+        self.read_approved_action=read_approved_action
+        self.dispatch_worker=dispatch_worker
+
+    def execute(self,action,model,request):
+        fields={"request_id","run_id","expected_generation","packet_digest","approval_digest"}
+        if action=="stop":fields=fields|{"writer_id"}
+        require(action in ("start","stop","recovery") and model in ("qwen35","coder") and
+                isinstance(request,dict) and set(request)==fields and
+                identifier(request.get("request_id")) and identifier(request.get("run_id")) and
+                type(request.get("expected_generation")) is int and request["expected_generation"]>=0 and
+                sha(request.get("packet_digest")) and sha(request.get("approval_digest")) and
+                (action!="stop" or identifier(request.get("writer_id"))),
+                "TRAINING_CONTROL_REQUEST_INVALID",422)
+        approved=self.read_approved_action(action,model,dict(request))
+        require(isinstance(approved,dict) and set(approved)==fields|{"action","model","binding_sha256","expires_at"}
+                and all(approved.get(k)==v for k,v in request.items()) and approved["action"]==action and
+                approved["model"]==model and sha(approved["binding_sha256"]) and
+                type(approved["expires_at"]) is int and approved["expires_at"]>int(time.time()),
+                "TRAINING_CONTROL_ACTION_NOT_AUTHORIZED",403)
+        g=request["expected_generation"]
+        journal=self.folder/"training-writer-v1.json"
+        if action=="stop":
+            r=read_record(journal)
+            observation=writer_status(self.folder)
+            require(observation["state"]=="ACTIVE" and observation["kernel_lock"]=="EXCLUSIVE_HELD",
+                    "TRAINING_CONTROL_NO_ACTIVE_WRITER",409)
+            require(r is not None and r["state"]=="ACTIVE" and
+                    (r["epoch"],r["run_id"],r["model"],r["writer_id"],r["binding_sha256"])==
+                    (g,request["run_id"],model,request["writer_id"],approved["binding_sha256"]),
+                    "TRAINING_CONTROL_STALE_WRITER",409)
+            value={"schema":"gace.ai-core.training-stop/v1","generation":g,"writer_id":r["writer_id"],
+                    "run_id":r["run_id"],"binding_sha256":r["binding_sha256"],
+                    "approval_digest":request["approval_digest"],"request_id":request["request_id"]}
+            path=stop_path(self.folder,g)
+            old=read_intent(path)
+            if old is None:reserve_intent(path,value)
+            else:require(old==value,"TRAINING_CONTROL_STOP_CONFLICT",409)
+            after=read_record(journal)
+            # The same writer may consume our durable stop intent before
+            # this readback. STOPPED is successful acceptance, not a stale
+            # generation; any different writer or other outcome still fails.
+            require(after==r or after=={**r,"state":"STOPPED"},
+                    "TRAINING_CONTROL_STALE_WRITER",409)
+            require(read_intent(path)==value,"TRAINING_CONTROL_STOP_CONFLICT",409)
+            return {"state":"STOP_REQUESTED","request_id":request["request_id"],"generation":g}
+        # A single reservation per current writer generation. The resource
+        # lock is released before worker dispatch, and the worker must acquire
+        # the SAME lock and consume the exact intent at its own entry.
+        with model_resource_lock(self.folder,exclusive=True):
+            r=read_record(journal)
+            require(g==(0 if r is None else r["epoch"]),"TRAINING_PACKET_GENERATION_STALE",409)
+            if action=="start":
+                require(r is None or (r["state"]=="RELEASED" and r["run_id"]!=request["run_id"] and
+                        request["run_id"] not in r.get("completed_runs",{})),
+                        "TRAINING_CONTROL_RECOVERY_REQUIRED",409)
+            else:
+                require(r is not None and r["state"] in ("ACTIVE","FAILED","STOPPED") and
+                        (r["run_id"],r["model"],r["binding_sha256"])==
+                        (request["run_id"],model,approved["binding_sha256"]),
+                        "TRAINING_RECOVERY_BINDING_MISMATCH",409)
+            path=dispatch_path(self.folder,g)
+            value={"schema":"gace.ai-core.training-dispatch/v1",**approved,"state":"RESERVED"}
+            require(approved["expires_at"]>int(time.time()),"TRAINING_CONTROL_ACTION_EXPIRED",403)
+            reserve_intent(path,value)
+        # A lost acknowledgement stays RESERVED; never retry it automatically.
+        # The actual worker readback, not a Boolean or caller JSON, supplies ACK.
+        ack=self.dispatch_worker(dict(approved))
+        require(isinstance(ack,dict) and set(ack)=={"request_id","worker_id","evidence_sha256"} and
+                ack["request_id"]==request["request_id"] and identifier(ack["worker_id"]) and
+                sha(ack["evidence_sha256"]),"TRAINING_CONTROL_DISPATCH_OUTCOME_UNKNOWN",503)
+        require(read_intent(path)==value,"TRAINING_CONTROL_INTENT_CHANGED",503)
+        write_record(path,{**value,"state":"ACKNOWLEDGED","worker_receipt":ack})
+        return {"state":"DISPATCH_ACKNOWLEDGED","request_id":request["request_id"],
+                "previous_generation":g,"worker_id":ack["worker_id"],"evidence_sha256":ack["evidence_sha256"]}

@@ -1,0 +1,289 @@
+"""AI Core owner-side exclusive training writer; no public mutation endpoint.
+
+The existing Gate's shared resource lock, private state volume and authenticated
+readback are mandatory. This does not grant dataset rights or select a memory
+reservation. The owner supplies the verified run binding and reservation.
+"""
+import contextlib
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import tempfile
+
+if __package__:
+    from .model_gate import AdmissionError, DEFAULT_POLICY, load_policy, model_resource_lock
+    from . import model_gate
+else:
+    import model_gate
+    from model_gate import AdmissionError, DEFAULT_POLICY, load_policy, model_resource_lock
+
+GIB = 1024 ** 3
+PARENT = "/ai.slice/ai-core.slice"
+LEGACY_SCHEMA = "gace.ai-core.training-writer/v1"
+SCHEMA = "gace.ai-core.training-writer/v2"
+MAX_JOURNAL_BYTES=4*1024*1024
+HASH = re.compile(r"[0-9a-f]{64}")
+IDENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+
+
+def require(condition, code, status=409):
+    if not condition:
+        raise AdmissionError(status, code)
+
+
+def live_status(port, api_key):
+    require(type(port) is int and 1 <= port <= 65535 and isinstance(api_key,str)
+            and len(api_key) >= 16, "TRAINING_GATE_CREDENTIAL_REQUIRED", 503)
+    conn = http.client.HTTPConnection("127.0.0.1",port,timeout=4)
+    try:
+        conn.request("GET","/internal/training/status",headers={"Authorization":"Bearer "+api_key})
+        resp=conn.getresponse()
+        require(resp.status == 200,"TRAINING_GATE_READBACK_DENIED",503)
+        data=resp.read(16385)
+        require(len(data)<=16384,"TRAINING_GATE_READBACK_TOO_LARGE",503)
+        result=json.loads(data)
+        require(isinstance(result,dict),"TRAINING_GATE_READBACK_INVALID",503)
+        return result
+    except (OSError,ValueError,http.client.HTTPException) as exc:
+        raise AdmissionError(503,"TRAINING_GATE_READBACK_UNAVAILABLE") from exc
+    finally:
+        conn.close()
+
+
+def resource_snapshot():
+    # Host-side trainer must actually belong to the deployed parent, not
+    # merely read a named cgroup from outside that resource boundary.
+    root=Path("/sys/fs/cgroup")
+    folder=root / PARENT.lstrip("/")
+    try:
+        unified=[l.split(":",2)[2] for l in Path("/proc/self/cgroup").read_text().splitlines()
+                 if l.startswith("0::")]
+        require(len(unified)==1 and (unified[0]==PARENT or unified[0].startswith(PARENT+"/")),
+                "TRAINING_PROCESS_OUTSIDE_AI_CORE_CGROUP",503)
+        high=int((folder/"memory.high").read_text())
+        maximum=int((folder/"memory.max").read_text())
+        current=int((folder/"memory.current").read_text())
+        swap=int((folder/"memory.swap.current").read_text())
+        quota,period=map(int,(folder/"cpu.max").read_text().split())
+        events=dict(line.split() for line in (folder/"memory.events").read_text().splitlines())
+        oom,kill=int(events["oom"]),int(events["oom_kill"])
+    except (OSError,ValueError,KeyError,IndexError) as exc:
+        raise AdmissionError(503,"TRAINING_CGROUP_READBACK_UNAVAILABLE") from exc
+    require(high==34*GIB and maximum==36*GIB and period>0 and quota==6*period,
+            "TRAINING_PARENT_POLICY_MISMATCH",503)
+    require(min(current,swap,oom,kill)>=0,"TRAINING_CGROUP_COUNTER_INVALID",503)
+    try:
+        info=dict(line.split(":",1) for line in Path("/proc/meminfo").read_text().splitlines() if ":" in line)
+        fields=info["MemAvailable"].split()
+        require(len(fields)==2 and fields[1]=="kB" and int(fields[0])>0,
+                "TRAINING_HOST_MEMORY_READBACK_INVALID",503)
+        available=int(fields[0])*1024
+    except (OSError,ValueError,KeyError,IndexError) as exc:
+        raise AdmissionError(503,"TRAINING_HOST_MEMORY_READBACK_UNAVAILABLE") from exc
+    return {"high":high,"current":current,"swap":swap,"oom":oom,"oom_kill":kill,
+            "host_available":available}
+
+
+def read_record(path):
+    try:
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise AdmissionError(503,"TRAINING_WRITER_JOURNAL_UNAVAILABLE") from exc
+    try:
+        with os.fdopen(fd,"rb") as f:
+            st=os.fstat(f.fileno())
+            require(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and not st.st_mode&0o077 and st.st_nlink==1,
+                    "TRAINING_WRITER_JOURNAL_INVALID",503)
+            raw=f.read(MAX_JOURNAL_BYTES+1)
+        require(len(raw)<=MAX_JOURNAL_BYTES,"TRAINING_WRITER_JOURNAL_INVALID",503)
+        d=json.loads(raw)
+        fields={"schema","epoch","writer_id","run_id","model",
+                "binding_sha256","gate_instance","state"}
+        require(isinstance(d,dict) and (
+                (set(d)==fields and d.get("schema")==LEGACY_SCHEMA) or
+                (set(d) in (fields|{"generation","process_id","lock_device","lock_inode"},
+                             fields|{"generation","process_id","lock_device","lock_inode","completed_runs"}) and
+                 d.get("schema")==SCHEMA and type(d.get("generation")) is int and
+                 d["generation"]==d.get("epoch") and all(type(d.get(k)) is int and d[k]>0
+                 for k in ("process_id","lock_device","lock_inode")) )) and
+                type(d["epoch"]) is int and d["epoch"]>0 and
+                all(isinstance(d[k],str) and IDENT.fullmatch(d[k])
+                    for k in ("writer_id","run_id","model","gate_instance")) and
+                isinstance(d["binding_sha256"],str) and HASH.fullmatch(d["binding_sha256"]) and
+                d["state"] in ("ACTIVE","RELEASED","FAILED","STOPPED"),
+                "TRAINING_WRITER_JOURNAL_INVALID",503)
+        history=d.get("completed_runs",{})
+        require(isinstance(history,dict),"TRAINING_WRITER_JOURNAL_INVALID",503)
+        for run,record in history.items():
+            require(isinstance(run,str) and IDENT.fullmatch(run) and isinstance(record,dict) and
+                set(record)=={"generation","binding_sha256","model"} and
+                type(record["generation"]) is int and 0<record["generation"]<=d["epoch"] and
+                isinstance(record["binding_sha256"],str) and HASH.fullmatch(record["binding_sha256"]) and
+                isinstance(record["model"],str) and IDENT.fullmatch(record["model"]),
+                "TRAINING_WRITER_JOURNAL_INVALID",503)
+        require(d["state"]=="RELEASED" or d["run_id"] not in history,
+                "TRAINING_WRITER_JOURNAL_INVALID",503)
+        return d
+    except (OSError,ValueError,TypeError,KeyError) as exc:
+        raise AdmissionError(503,"TRAINING_WRITER_JOURNAL_INVALID") from exc
+
+
+def write_record(path, record):
+    fd,name=tempfile.mkstemp(prefix=".training-writer-",dir=path.parent)
+    try:
+        with os.fdopen(fd,"w",encoding="utf-8") as f:
+            raw=json.dumps(record,sort_keys=True,separators=(",",":"))
+            require(len(raw.encode("utf-8"))<=MAX_JOURNAL_BYTES,"TRAINING_WRITER_JOURNAL_CAPACITY",503)
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name,path)
+        directory=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+class TrainingWriter:
+    def __init__(self, folder, fd, model, api_key, reservation_bytes):
+        self.folder=Path(folder)
+        self.fd=fd
+        self.model=model
+        self.api_key=api_key
+        self.reservation=reservation_bytes
+        self.policy=load_policy(DEFAULT_POLICY)["models"]
+        require(model in self.policy and model in ("qwen35","coder"),"TRAINING_MODEL_NOT_ADMITTED")
+        self.port=self.policy[model]["gate_port"]
+        self.source=hashlib.sha256(Path(model_gate.__file__).read_bytes()).hexdigest()
+        self.path=self.folder/"training-writer-v1.json"
+        self.record=None
+        self.process_id=os.getpid()
+        self.initial=None
+        self.open=True
+
+    def check_gate(self, *, admission=False):
+        d=live_status(self.port,self.api_key)
+        st=os.fstat(self.fd)
+        local=os.stat(self.folder/"model-resource-v1.lock",follow_symlinks=False)
+        require((local.st_dev,local.st_ino)==(st.st_dev,st.st_ino),"TRAINING_RESOURCE_LOCK_REPLACED",503)
+        require(d.get("schema")==1 and d.get("source_sha256")==self.source and
+                type(d.get("lock_device")) is int and type(d.get("lock_inode")) is int and
+                (d["lock_device"],d["lock_inode"])==(st.st_dev,st.st_ino) and
+                isinstance(d.get("instance"),str) and IDENT.fullmatch(d["instance"]),
+                "TRAINING_GATE_IDENTITY_MISMATCH",503)
+        counts=d.get("active")
+        require(isinstance(counts,dict) and set(counts)==set(self.policy) and
+                all(type(n) is int and n==0 for n in counts.values()) and
+                d.get("handoff") is False and d.get("pending")==[] and
+                d.get("transitioning")==[] and d.get("resident")==[],
+                "TRAINING_GATE_NOT_DRAINED",429)
+        if admission:
+            require(type(d.get("queued")) is int and d["queued"]==0,
+                    "TRAINING_INFERENCE_WAITERS_PRESENT",429)
+        if self.record is not None:
+            require(d["instance"]==self.record["gate_instance"],"TRAINING_GATE_EPOCH_CHANGED",503)
+        return d
+
+    def assert_current(self, writer_id, epoch):
+        require(self.open and os.getpid()==self.process_id and self.record is not None and
+                self.record.get("generation")==epoch and self.record.get("process_id")==self.process_id and
+                writer_id==self.record["writer_id"] and type(epoch) is int and
+                epoch==self.record["epoch"] and read_record(self.path)==self.record,
+                "TRAINING_STALE_WRITER",503)
+        self.check_gate()
+        if __package__:
+            from .training_control import stop_requested
+        else:
+            from training_control import stop_requested
+        require(not stop_requested(self.folder,self.record),"TRAINING_STOP_REQUESTED",409)
+        s=resource_snapshot()
+        require(s["current"]<=s["high"] and s["swap"]==0 and
+                s["oom"]==self.initial["oom"] and s["oom_kill"]==self.initial["oom_kill"],
+                "TRAINING_RESOURCE_BOUNDARY_CHANGED",503)
+        return True
+
+    def checkpoint_state(self, root):
+        self.assert_current(self.record["writer_id"],self.record["epoch"])
+        return {"root":root,"writer_id":self.record["writer_id"],"epoch":self.record["epoch"],
+                "assert_current":self.assert_current}
+
+
+@contextlib.contextmanager
+def acquire_training_writer(*, gate_state_dir, model, api_key, run_id, binding_sha256,
+                            reservation_bytes, recover=False, expected_previous_generation=None):
+    require(isinstance(run_id,str) and IDENT.fullmatch(run_id) and
+            isinstance(binding_sha256,str) and HASH.fullmatch(binding_sha256) and
+            type(reservation_bytes) is int and 0<reservation_bytes<34*GIB and
+            type(recover) is bool and (expected_previous_generation is None or
+                type(expected_previous_generation) is int and expected_previous_generation>=0),
+            "TRAINING_OWNER_BINDING_INVALID",422)
+    with model_resource_lock(gate_state_dir,exclusive=True) as fd:
+        w=TrainingWriter(gate_state_dir,fd,model,api_key,reservation_bytes)
+        live=w.check_gate(admission=True)
+        w.initial=resource_snapshot()
+        require(w.initial["current"]+reservation_bytes<=w.initial["high"] and
+                w.initial["swap"]==0,"TRAINING_MEMORY_RESERVATION_DENIED",429)
+        require(type(w.initial.get("host_available")) is int and
+                w.initial["host_available"]>=reservation_bytes+4*GIB,
+                "TRAINING_HOST_MEMORY_RESERVATION_DENIED",429)
+        old=read_record(w.path)
+        previous_generation=0 if old is None else old["epoch"]
+        require(expected_previous_generation is None or expected_previous_generation==previous_generation,
+                "TRAINING_PACKET_GENERATION_STALE",409)
+        history={} if old is None else dict(old.get("completed_runs",{}))
+        if old is not None and old["state"]=="RELEASED":
+            history[old["run_id"]]={"generation":old["epoch"],"binding_sha256":old["binding_sha256"],"model":old["model"]}
+        require(run_id not in history,"TRAINING_RUN_ALREADY_COMPLETED",409)
+        if old is not None and old["state"] in ("ACTIVE","FAILED","STOPPED"):
+            require(recover and (old["run_id"],old["model"],old["binding_sha256"])==
+                    (run_id,model,binding_sha256),"TRAINING_ORPHAN_RECOVERY_REQUIRED",503)
+        if old is not None and old["state"]=="RELEASED":
+            require(old["run_id"]!=run_id,"TRAINING_RUN_ALREADY_COMPLETED",409)
+        if old is not None and old.get("schema")==SCHEMA:
+            st=os.fstat(fd)
+            require((old["lock_device"],old["lock_inode"])==(st.st_dev,st.st_ino),
+                    "TRAINING_RESOURCE_LOCK_REPLACED",503)
+        if recover:
+            require(old is not None and old["state"] in ("ACTIVE","FAILED","STOPPED") and
+                    (old["run_id"],old["model"],old["binding_sha256"])==
+                    (run_id,model,binding_sha256),"TRAINING_RECOVERY_BINDING_MISMATCH",503)
+        generation=1 if old is None else old["epoch"]+1
+        st=os.fstat(fd)
+        record={"schema":SCHEMA,"epoch":generation,"generation":generation,
+                "writer_id":secrets.token_hex(16),"run_id":run_id,"model":model,
+                "binding_sha256":binding_sha256,"gate_instance":live["instance"],"state":"ACTIVE",
+                "process_id":os.getpid(),"lock_device":st.st_dev,"lock_inode":st.st_ino,
+                "completed_runs":history}
+        write_record(w.path,record)
+        w.record=record
+        completed=False
+        stopped=False
+        try:
+            w.assert_current(record["writer_id"],record["epoch"])
+            yield w
+            w.assert_current(record["writer_id"],record["epoch"])
+            completed=True
+        except AdmissionError as exc:
+            stopped=exc.code=="TRAINING_STOP_REQUESTED"
+            raise
+        finally:
+            w.open=False
+            # A forked child cannot release or overwrite the parent's lease.
+            require(os.getpid()==w.process_id and read_record(w.path)==record,
+                    "TRAINING_STALE_WRITER",503)
+            final={**record,"state":"RELEASED" if completed else "STOPPED" if stopped else "FAILED"}
+            if completed:
+                final["completed_runs"]={**history,run_id:{"generation":generation,
+                       "binding_sha256":binding_sha256,"model":model}}
+            write_record(w.path,final)

@@ -1,0 +1,373 @@
+"""AI Core's local, authenticated owner transport, not a second scheduler.
+
+The Gate owns reservations and the existing training writer owns execution.
+An explicitly provisioned host owner reads approved actions and launches a
+fixed worker. No HTTP request supplies a command, interpreter, path, rights
+or resource allowance. The existing private state volume is the transport.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import socketserver
+import stat
+import struct
+import subprocess
+import time
+if __package__:
+    from .training_control import TrainingControl, read_intent, reserve_intent, verify_dispatch, identifier, sha, require
+    from .model_gate import AdmissionError
+else:
+    from training_control import TrainingControl, read_intent, reserve_intent, verify_dispatch, identifier, sha, require
+    from model_gate import AdmissionError
+
+LIMIT=32768
+SOCKET_NAME="training-owner.sock"
+REQUEST_FIELDS={"request_id","run_id","expected_generation","packet_digest","approval_digest"}
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
+
+def peer_uid(sock):
+    return struct.unpack("3i",sock.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))[1]
+
+def read_message(stream):
+    raw=stream.readline(LIMIT+1)
+    require(0<len(raw)<=LIMIT and raw.endswith(b"\n"),"TRAINING_OWNER_PROTOCOL_INVALID",503)
+    try:value=json.loads(raw)
+    except (ValueError,UnicodeError) as exc:
+        raise AdmissionError(503,"TRAINING_OWNER_PROTOCOL_INVALID") from exc
+    require(isinstance(value,dict),"TRAINING_OWNER_PROTOCOL_INVALID",503)
+    return value
+
+def write_message(stream,value):
+    raw=json.dumps(value,sort_keys=True,separators=(",",":"),allow_nan=False).encode()+b"\n"
+    require(len(raw)<=LIMIT,"TRAINING_OWNER_PROTOCOL_INVALID",503)
+    stream.write(raw);stream.flush()
+
+def private_directory(path,uid):
+    s=Path(path).lstat()
+    require(stat.S_ISDIR(s.st_mode) and s.st_uid==uid and not s.st_mode&0o077,
+            "TRAINING_OWNER_DIRECTORY_INVALID",503)
+
+class OwnerClient:
+    def __init__(self,folder,uid):
+        self.path=Path(folder)/SOCKET_NAME
+        self.uid=uid
+
+    def call(self,body):
+        try:
+            st=self.path.lstat()
+            require(stat.S_ISSOCK(st.st_mode) and st.st_uid==self.uid and not st.st_mode&0o077,
+                    "TRAINING_OWNER_SOCKET_INVALID",503)
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
+                sock.settimeout(10)
+                sock.connect(str(self.path))
+                require(peer_uid(sock)==self.uid,"TRAINING_OWNER_PEER_INVALID",503)
+                with sock.makefile("rwb") as stream:
+                    write_message(stream,body);result=read_message(stream)
+            if set(result)=={"status","error"}:
+                code=result["error"];status=result["status"]
+                require(isinstance(code,str) and identifier(code) and type(status) is int and 400<=status<=599,
+                        "TRAINING_OWNER_PROTOCOL_INVALID",503)
+                raise AdmissionError(status,code)
+            require(set(result)=={"result"},"TRAINING_OWNER_PROTOCOL_INVALID",503)
+            return result["result"]
+        except (OSError,ValueError,TypeError) as exc:
+            raise AdmissionError(503,"TRAINING_OWNER_UNAVAILABLE") from exc
+
+    def read(self,action,model,request):
+        return self.call({"op":"authorize","action":action,"model":model,"request":request})
+
+    def dispatch(self,approved):
+        return self.call({"op":"dispatch","approved":approved})
+
+def prepare_shared_training_state(folder,uid):
+    """Tighten only the existing dedicated Gate volume, not arbitrary paths.
+
+    Keep the existing inode/lock and private 0600 intent/journal protocol.
+    The Gate, owner and worker must use the same effective UID.
+    No backend socket, model or venv permission is modified.
+    """
+    require(uid==os.geteuid(),"TRAINING_SHARED_STATE_UID_MISMATCH",503)
+    folder=Path(folder)
+    fd=os.open(folder,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    try:
+        st=os.fstat(fd)
+        require(st.st_uid==uid,"TRAINING_OWNER_DIRECTORY_INVALID",503)
+        mode=stat.S_IMODE(st.st_mode)
+        if mode==0o700:
+            return
+        require(mode==0o755 and folder==Path("/run/ai-core") and os.path.ismount(folder),
+                "TRAINING_OWNER_DIRECTORY_INVALID",503)
+        # The prior Gate creates this exact lock. Do not initialize a second one.
+        lockfd=os.open("model-resource-v1.lock",os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=fd)
+        try:
+            lock=os.fstat(lockfd)
+            require(stat.S_ISREG(lock.st_mode) and lock.st_uid==uid and
+                    stat.S_IMODE(lock.st_mode)==0o600 and lock.st_nlink==1,
+                    "MODEL_RESOURCE_LOCK_INVALID",503)
+            os.fchmod(fd,0o700)
+            require(stat.S_IMODE(os.fstat(fd).st_mode)==0o700,
+                    "TRAINING_OWNER_DIRECTORY_INVALID",503)
+        finally:
+            os.close(lockfd)
+    finally:
+        os.close(fd)
+
+
+def connect_training_owner(folder,uid_setting):
+    # Unconfigured Gate still serves ordinary inference, and mutations 503.
+    if uid_setting is None or uid_setting=="":return None
+    require(isinstance(uid_setting,str) and uid_setting.isascii() and uid_setting.isdecimal()
+            and len(uid_setting)<=10 and int(uid_setting)<=2**32-2,
+            "TRAINING_OWNER_UID_INVALID",503)
+    uid=int(uid_setting)
+    # Control intents and writer journals are deliberately owner-only (0600).
+    # A different effective UID cannot share that authority safely.
+    require(uid==os.geteuid(),"TRAINING_SHARED_STATE_UID_MISMATCH",503)
+    prepare_shared_training_state(folder,uid)
+    client=OwnerClient(folder,uid)
+    return TrainingControl(folder,client.read,client.dispatch)
+
+class PrivateApprovalReader:
+    """Read owner-provisioned immutable approval files, never caller JSON.
+    The existing owner must create these after real packet/rights admission.
+    This class does not issue approvals or import a dataset.
+    """
+    def __init__(self,folder):
+        self.folder=Path(folder)
+        private_directory(self.folder,os.geteuid())
+
+    def __call__(self,action,model,request):
+        if not isinstance(request,dict) or not identifier(request.get("request_id")):return None
+        private_directory(self.folder,os.geteuid())
+        approved=read_intent(self.folder/(request["request_id"]+".json"))
+        fields=REQUEST_FIELDS|({"writer_id"} if action=="stop" else set())
+        if (not isinstance(approved,dict) or set(request)!=fields or
+            set(approved)!=fields|{"action","model","binding_sha256","expires_at"} or
+            approved.get("action")!=action or approved.get("model")!=model or
+            any(approved.get(k)!=v for k,v in request.items()) or
+            not sha(approved.get("binding_sha256")) or type(approved.get("expires_at")) is not int or
+            approved["expires_at"]<=int(time.time())):return None
+        return approved
+
+class ProcessDispatcher:
+    """Launch a fixed, locally configured worker, not an HTTP-supplied command.
+    The worker itself consumes the Gate dispatch reservation before lease/model
+    acquisition. ACK is process spawn evidence only, never a training result.
+    """
+    def __init__(self,folder,argv_prefix,*,cwd,env,worker_identity=None):
+        require(isinstance(argv_prefix,(tuple,list)) and len(argv_prefix)>=2 and
+                all(isinstance(x,str) and x for x in argv_prefix) and Path(argv_prefix[0]).is_absolute(),
+                "TRAINING_OWNER_WORKER_CONFIG_INVALID",503)
+        self.folder=Path(folder)
+        self.argv=tuple(argv_prefix)
+        self.cwd=Path(cwd)
+        self.env=dict(env)
+        self.children={}
+        self.worker_identity=worker_identity
+
+    def __call__(self,approved):
+        if self.worker_identity is not None:
+            script,expected=self.worker_identity
+            st=Path(script).lstat()
+            require(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and not st.st_mode&0o022 and
+                    sha(expected) and hashlib.sha256(Path(script).read_bytes()).hexdigest()==expected,
+                    "TRAINING_OWNER_WORKER_HASH_MISMATCH",503)
+        g=approved["expected_generation"]
+        path=self.folder/("training-owner-launch-%d.json"%g)
+        intent={"schema":"gace.ai-core.owner-launch/v1","approved_digest":digest(approved),
+                "request_id":approved["request_id"],"state":"RESERVED"}
+        reserve_intent(path,intent)
+        # No shell. No request-controlled argv other than the already validated
+        # numeric generation identifying the durable Gate intent.
+        argv=[*self.argv,"--generation",str(g)]
+        logfd=os.open(self.folder/("training-owner-worker-%d.log"%g),
+                      os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+        with os.fdopen(logfd,"wb") as log:
+            proc=subprocess.Popen(argv,cwd=self.cwd,env=self.env,stdin=subprocess.DEVNULL,
+                                  stdout=log,stderr=subprocess.STDOUT,close_fds=True)
+        self.children[proc.pid]=proc
+        try:
+            fields=Path("/proc/%d/stat"%proc.pid).read_text().rsplit(")",1)[1].split()
+            start_ticks=int(fields[19])
+            require(proc.poll() is None and start_ticks>0,"TRAINING_OWNER_WORKER_EXITED",503)
+        except (OSError,ValueError,IndexError) as exc:
+            raise AdmissionError(503,"TRAINING_OWNER_DISPATCH_OUTCOME_UNKNOWN") from exc
+        evidence={**intent,"state":"SPAWNED","pid":proc.pid,"start_ticks":start_ticks,
+                  "argv_sha256":digest(argv),"worker_source_sha256":None if self.worker_identity is None else self.worker_identity[1]}
+        # Preserve separate immutable evidence, not a replacement reservation.
+        reserve_intent(self.folder/("training-owner-spawn-%d.json"%g),evidence)
+        return {"request_id":approved["request_id"],"worker_id":"pid-%d-%d"%(proc.pid,start_ticks),
+                "evidence_sha256":digest(evidence)}
+
+    def reap(self):
+        for pid,proc in list(self.children.items()):
+            if proc.poll() is not None:self.children.pop(pid)
+
+def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker):
+    """Owner process entrypoint. Caller must compose a real worker/rights
+    authority, not infer approval from local file names. No implicit launch.
+    """
+    folder=Path(folder)
+    private_directory(folder,os.geteuid())
+    require(type(allowed_gate_uid) is int and callable(read_approved) and callable(dispatch_worker),
+            "TRAINING_CONTROL_OWNER_NOT_CONNECTED",503)
+    path=folder/SOCKET_NAME
+    require(not path.exists() and not path.is_symlink(),"TRAINING_OWNER_SOCKET_ALREADY_EXISTS",409)
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.request.settimeout(10)
+            try:
+                require(peer_uid(self.request)==allowed_gate_uid,"TRAINING_OWNER_PEER_INVALID",403)
+                body=read_message(self.rfile)
+                if body.get("op")=="authorize":
+                    require(set(body)=={"op","action","model","request"},"TRAINING_OWNER_PROTOCOL_INVALID",422)
+                    result=read_approved(body["action"],body["model"],body["request"])
+                elif body.get("op")=="dispatch":
+                    require(set(body)=={"op","approved"} and isinstance(body["approved"],dict),
+                            "TRAINING_OWNER_PROTOCOL_INVALID",422)
+                    a=body["approved"]
+                    require(a.get("action") in ("start","recovery") and a.get("model") in ("qwen35","coder")
+                            and type(a.get("expected_generation")) is int and a["expected_generation"]>=0
+                            and all(k in a for k in REQUEST_FIELDS),"TRAINING_OWNER_PROTOCOL_INVALID",422)
+                    request={k:a[k] for k in REQUEST_FIELDS}
+                    require(read_approved(a["action"],a["model"],request)==a,
+                            "TRAINING_CONTROL_ACTION_NOT_AUTHORIZED",403)
+                    verify_dispatch(folder,request_id=a["request_id"],packet_digest=a["packet_digest"],
+                        run_id=a["run_id"],model=a["model"],binding_sha256=a["binding_sha256"],
+                        previous_generation=a["expected_generation"],recover=a["action"]=="recovery")
+                    result=dispatch_worker(a)
+                else:raise AdmissionError(422,"TRAINING_OWNER_PROTOCOL_INVALID")
+                write_message(self.wfile,{"result":result})
+            except AdmissionError as exc:
+                write_message(self.wfile,{"status":exc.status,"error":exc.code})
+            except (OSError,ValueError,TypeError,KeyError):
+                write_message(self.wfile,{"status":503,"error":"TRAINING_OWNER_OUTCOME_UNKNOWN"})
+    # Private directory + mode 0600 + peer UID. No stale socket unlink.
+    class OwnerUnixServer(socketserver.UnixStreamServer):
+        bound_inode=None
+        def service_actions(self):
+            reap=getattr(dispatch_worker,"reap",None)
+            if callable(reap):reap()
+        def server_close(self):
+            super().server_close()
+            if self.bound_inode is not None:
+                try:
+                    st=path.lstat()
+                    if stat.S_ISSOCK(st.st_mode) and (st.st_dev,st.st_ino)==self.bound_inode:
+                        path.unlink()
+                except FileNotFoundError:pass
+    server=OwnerUnixServer(str(path),Handler,bind_and_activate=False)
+    try:
+        server.server_bind()
+        st=path.lstat();server.bound_inode=(st.st_dev,st.st_ino)
+        os.chmod(path,0o600)
+        server.server_activate()
+        return server
+    except BaseException:
+        server.server_close()
+        raise
+
+def execute_formal_worker(folder,generation,*,read_job,read_authorized_verified_batch,read_dev_holdout):
+    """Actual SFT entry, called ONLY by the already authenticated host owner.
+    All three functions must come from existing trusted owners. No raw JSONL
+    fallback, no acceptance/FINAL holdout supplied to the trainer.
+    """
+    if __package__:
+        from .training_control import dispatch_path
+        from .run_teacher_sft_v1 import main,INITIAL_SFT_PARAMS
+    else:
+        from training_control import dispatch_path
+        from run_teacher_sft_v1 import main,INITIAL_SFT_PARAMS
+    require(all(callable(x) for x in (read_job,read_authorized_verified_batch,read_dev_holdout)),
+            "TRAINING_FORMAL_OWNER_NOT_CONNECTED",503)
+    a=read_intent(dispatch_path(folder,generation))
+    require(isinstance(a,dict) and a.get("model")=="qwen35" and a.get("action") in ("start","recovery"),
+            "TRAINING_CONTROL_APPROVED_DISPATCH_REQUIRED",403)
+    verify_dispatch(folder,request_id=a["request_id"],packet_digest=a["packet_digest"],run_id=a["run_id"],
+        model=a["model"],binding_sha256=a["binding_sha256"],previous_generation=generation,recover=a["action"]=="recovery")
+    job=read_job(a["packet_digest"])
+    fields={"packet_digest","binding_sha256","dataset_version","dataset_digest","dev_holdout_digest",
+            "checkpoint_manifest_sha256","memory_reservation_bytes","params","rights_receipt_sha256"}
+    require(isinstance(job,dict) and set(job)==fields and job["packet_digest"]==a["packet_digest"] and
+            job["binding_sha256"]==a["binding_sha256"] and job["params"]==INITIAL_SFT_PARAMS and
+            all(sha(job[k]) for k in ("dataset_digest","dev_holdout_digest","checkpoint_manifest_sha256","rights_receipt_sha256")) and
+            type(job["memory_reservation_bytes"]) is int and job["memory_reservation_bytes"]>0,
+            "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
+    # The existing owner is authoritative. Bind the *current* grant to the
+    # immutable approved job each time the trainer reads data, including its
+    # second read immediately before optimization. Never trust a bare list or
+    # a caller-provided boolean as evidence of current rights.
+    snapshot=json.loads(json.dumps(job,sort_keys=True,allow_nan=False))
+    def revalidate_job():
+        live=read_job(a["packet_digest"])
+        require(live==snapshot,"TRAINING_FORMAL_PACKET_OR_RIGHTS_CHANGED",403)
+        return json.loads(json.dumps(snapshot,sort_keys=True,allow_nan=False))
+    def bound_batch(version):
+        require(version==snapshot["dataset_version"],"TRAINING_FORMAL_DATASET_VERSION_CHANGED",403)
+        current=revalidate_job()
+        batch=read_authorized_verified_batch(current)
+        require(isinstance(batch,dict) and set(batch)=={
+            "dataset_version","dataset_digest","rights_receipt_sha256","rows"} and
+            batch["dataset_version"]==current["dataset_version"] and
+            batch["dataset_digest"]==current["dataset_digest"] and
+            batch["rights_receipt_sha256"]==current["rights_receipt_sha256"] and
+            isinstance(batch["rows"],list) and bool(batch["rows"]),
+            "TRAINING_FORMAL_BATCH_RIGHTS_BINDING_MISMATCH",403)
+        revalidate_job()
+        return batch["rows"]
+    dev=read_dev_holdout(job["dataset_version"],job["dev_holdout_digest"])
+    require(isinstance(dev,list) and bool(dev),"TRAINING_DEV_HOLDOUT_NOT_ADMITTED",403)
+    revalidate_job()
+    return main(read_authorized_verified_batch=bound_batch,holdout_rows=dev,
+        owner_run_id=a["run_id"],memory_reservation_bytes=job["memory_reservation_bytes"],recover=a["action"]=="recovery",
+        dataset_version=job["dataset_version"],expected_dataset_digest=job["dataset_digest"],
+        expected_holdout_digest=job["dev_holdout_digest"],expected_checkpoint_manifest_sha256=job["checkpoint_manifest_sha256"],
+        expected_previous_generation=generation,dispatch_request_id=a["request_id"],dispatch_packet_digest=a["packet_digest"],
+        owner_gate_state_dir=folder)
+
+
+def main(argv=None):
+    import argparse,sys
+    parser=argparse.ArgumentParser(description="AI Core existing host training owner")
+    parser.add_argument("--state-dir",required=True)
+    parser.add_argument("--approvals-dir",required=True)
+    parser.add_argument("--gate-uid",required=True,type=int)
+    parser.add_argument("--worker-script",required=True)
+    parser.add_argument("--worker-sha256",required=True)
+    parser.add_argument("--authority-module")
+    parser.add_argument("--authority-sha256")
+    args=parser.parse_args(argv)
+    script=Path(args.worker_script)
+    require(script.is_absolute() and not script.is_symlink() and script.is_file() and
+            sha(args.worker_sha256),"TRAINING_OWNER_WORKER_CONFIG_INVALID",503)
+    st=script.stat()
+    require(st.st_uid==os.geteuid() and not st.st_mode&0o022 and
+            hashlib.sha256(script.read_bytes()).hexdigest()==args.worker_sha256,
+            "TRAINING_OWNER_WORKER_HASH_MISMATCH",503)
+    folder=Path(args.state_dir)
+    reader=PrivateApprovalReader(args.approvals_dir)
+    worker_env={**os.environ,"AI_CORE_TRAINING_STATE_DIR":str(folder)}
+    if script.name=="training_owner_worker.py":
+        if __package__:
+            from .training_owner_worker import authority_source
+        else:
+            from training_owner_worker import authority_source
+        authority_source(args.authority_module,args.authority_sha256)
+        worker_env.update(AI_CORE_TRAINING_AUTHORITY_MODULE=args.authority_module,
+                          AI_CORE_TRAINING_AUTHORITY_SHA256=args.authority_sha256)
+    else:
+        require(args.authority_module is None and args.authority_sha256 is None,
+                "TRAINING_FORMAL_WORKER_CONFIG_INVALID",503)
+    dispatcher=ProcessDispatcher(folder,[sys.executable,"-B",str(script)],cwd=script.parent,
+                                 env=worker_env,
+                                 worker_identity=(script,args.worker_sha256))
+    server=owner_server(folder,args.gate_uid,reader,dispatcher)
+    try:server.serve_forever(poll_interval=.2)
+    finally:server.server_close()
+    return 0
+
+if __name__=="__main__":raise SystemExit(main())

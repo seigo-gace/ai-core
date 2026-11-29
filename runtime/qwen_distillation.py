@@ -15,11 +15,13 @@ from pathlib import Path
 import random
 import re
 import shutil
+import stat
 import tempfile
 
 MODEL = "Qwen/Qwen3.5-4B"
 TEACHER = "deepseek/deepseek-v4.1-flash-1017"
 SCHEMA = "debugai.teacher-training-candidate/v1"
+FORMAT_SCHEMA = "debugai.teacher-training-candidate/v2"
 END = "<|im_end|>"
 HASH = re.compile(r"[0-9a-f]{64}\Z")
 REV = re.compile(r"[0-9a-f]{40}\Z")
@@ -44,10 +46,182 @@ def file_digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def validate_text_format(row):
+    """Normalize text formats only; never grant learning or transmission rights."""
+    kind = row.get("record_kind")
+    require(kind in ("NATURAL_DIALOGUE", "MULTI_TURN", "RECOVERY", "CODE_PATCH", "TOOL_TRAJECTORY"),
+            "DISTILLATION_FORMAT_UNSUPPORTED")
+    require(row.get("student_model") == MODEL and row.get("teacher_model") == TEACHER
+            and row.get("dataset_split") == ("recovery" if kind == "RECOVERY" else "sft"),
+            "DISTILLATION_FORMAT_MODEL_SPLIT_INVALID")
+    for name in ("case_id", "scenario_group", "source_asset_id", "dataset_version",
+                 "rights_decision_ref", "provenance"):
+        require(isinstance(row.get(name), str) and row[name].strip(),
+                "DISTILLATION_FORMAT_PROVENANCE_INVALID")
+    for name in ("source_sha256", "tokenizer_sha256", "template_sha256",
+                 "attempt_digest", "candidate_digest", "test_digest",
+                 "evidence_digest", "verifier_digest"):
+        require(isinstance(row.get(name), str) and HASH.fullmatch(row[name]),
+                "DISTILLATION_FORMAT_PROVENANCE_INVALID")
+    require(isinstance(row.get("base_revision"), str) and REV.fullmatch(row["base_revision"])
+            and row.get("purpose") in tuple("G"+str(n) for n in range(1,8))+("cooperation",),
+            "DISTILLATION_FORMAT_PROVENANCE_INVALID")
+    m, targets = row.get("messages"), row.get("assistant_targets")
+    if kind == "TOOL_TRAJECTORY":
+        return validate_tool_trajectory(row)
+    require(isinstance(m,list) and len(m)>=3 and len(m)%2==1 and
+            all(isinstance(v,dict) and set(v)=={"role","content"} and
+                v["role"]==("system" if i==0 else "user" if i%2 else "assistant") and
+                isinstance(v["content"],str) and v["content"].strip()
+                for i,v in enumerate(m)), "DISTILLATION_MESSAGES_INVALID")
+    require(not any(re.search(r"<\|[^\n]*?\|>|</?(?:think|tool_call|tool_response)>",v["content"]) for v in m),
+            "DISTILLATION_TEMPLATE_CONTROL_INVALID")
+    require(isinstance(targets,list) and targets and all(type(i) is int and
+            2<=i<len(m) and i%2==0 for i in targets) and targets==sorted(set(targets))
+            and targets[-1]==len(m)-1, "DISTILLATION_ASSISTANT_TARGET_INVALID")
+    require((kind not in ("NATURAL_DIALOGUE","CODE_PATCH") or len(m)==3) and
+            (kind not in ("MULTI_TURN","RECOVERY") or len(m)>=5) and
+            (kind!="RECOVERY" or targets==[len(m)-1]), "DISTILLATION_FORMAT_TURNS_INVALID")
+    require(row.get("prompt_digest")==digest([v for i,v in enumerate(m) if i not in targets])
+            and row.get("output_digest")==digest([m[i] for i in targets])
+            and row.get("example_digest")==digest({k:v for k,v in row.items() if k!="example_digest"}),
+            "DISTILLATION_FORMAT_HASH_MISMATCH")
+    return (row["case_id"],row["example_digest"],m,
+            {"targets":targets,"base_revision":row["base_revision"],
+             "tokenizer_sha256":row["tokenizer_sha256"],"template_sha256":row["template_sha256"]})
+
+
+TOOL_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}\Z")
+CALL_IDENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
+CONTROL = re.compile(r"<\|[^\n]*?\|>|</?(?:think|tool_call|tool_response|tools|function|parameter)(?:[\s=>]|$)", re.I)
+
+
+def _tool_safe(value):
+    if isinstance(value, str):
+        require(not CONTROL.search(value), "DISTILLATION_TEMPLATE_CONTROL_INVALID")
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            require(isinstance(k, str), "DISTILLATION_TOOL_JSON_INVALID")
+            _tool_safe(k)
+            _tool_safe(v)
+    elif isinstance(value, list):
+        for v in value:
+            _tool_safe(v)
+    else:
+        require(value is None or type(value) in (bool, int) or (type(value) is float and math.isfinite(value)), "DISTILLATION_TOOL_JSON_INVALID")
+
+
+def validate_tool_trajectory(row):
+    # These are structural bindings, NOT an authority grant. The same trusted
+    # KB reader must resolve the actual rights, tool authorization and receipts.
+    from jsonschema import Draft202012Validator, exceptions
+    m, targets, tools, receipts = (row.get(k) for k in
+        ("messages", "assistant_targets", "tools", "tool_receipts"))
+    require(isinstance(m,list) and len(m)>=5 and isinstance(tools,list) and tools
+            and isinstance(receipts,list) and receipts,
+            "DISTILLATION_TOOL_TRAJECTORY_INVALID")
+    _tool_safe([m,tools,receipts])
+    definitions={}
+    for tool in tools:
+        require(isinstance(tool,dict) and set(tool)=={"type","function"} and tool["type"]=="function"
+                and isinstance(tool["function"],dict), "DISTILLATION_TOOL_SCHEMA_INVALID")
+        f=tool["function"]
+        require(set(f)=={"name","description","parameters"} and isinstance(f["name"],str)
+                and TOOL_IDENT.fullmatch(f["name"]) and f["name"] not in definitions
+                and isinstance(f["description"],str) and f["description"].strip()
+                and isinstance(f["parameters"],dict) and f["parameters"].get("type")=="object",
+                "DISTILLATION_TOOL_SCHEMA_INVALID")
+        def no_refs(node):
+            if isinstance(node,dict):
+                require(not any(k in node for k in ("$ref","$dynamicRef","$recursiveRef")),
+                        "DISTILLATION_TOOL_SCHEMA_EXTERNAL_REF_DENIED")
+                for v in node.values(): no_refs(v)
+            elif isinstance(node,list):
+                for v in node: no_refs(v)
+        no_refs(f["parameters"])
+        try: Draft202012Validator.check_schema(f["parameters"])
+        except exceptions.SchemaError as exc:
+            raise DistillationError("DISTILLATION_TOOL_SCHEMA_INVALID") from exc
+        definitions[f["name"]]=f
+    require(isinstance(targets,list) and targets and all(type(i) is int and 2<=i<len(m) for i in targets)
+            and targets==sorted(set(targets)) and targets[-1]==len(m)-1,
+            "DISTILLATION_ASSISTANT_TARGET_INVALID")
+    pending=[]; seen=set(); verified=[]; assistants=[]; state="system"
+    for i, msg in enumerate(m):
+        require(isinstance(msg,dict) and isinstance(msg.get("content"),str),
+                "DISTILLATION_MESSAGES_INVALID")
+        role=msg.get("role")
+        if state=="system" or state=="user":
+            require(role==state and set(msg)=={"role","content"} and msg["content"].strip(),
+                    "DISTILLATION_TOOL_ORDER_INVALID")
+            state="user" if role=="system" else "assistant"
+        elif state=="assistant":
+            require(role=="assistant", "DISTILLATION_TOOL_ORDER_INVALID")
+            assistants.append(i)
+            if "tool_calls" in msg:
+                require(set(msg)=={"role","content","tool_calls"} and msg["content"]==""
+                        and isinstance(msg["tool_calls"],list) and msg["tool_calls"],
+                        "DISTILLATION_TOOL_CALL_INVALID")
+                for c in msg["tool_calls"]:
+                    require(isinstance(c,dict) and set(c)=={"id","type","function"}
+                            and isinstance(c["id"],str) and CALL_IDENT.fullmatch(c["id"])
+                            and c["id"] not in seen and c["type"]=="function"
+                            and isinstance(c["function"],dict) and set(c["function"])=={"name","arguments"},
+                            "DISTILLATION_TOOL_CALL_INVALID")
+                    f=c["function"]
+                    require(isinstance(f["name"],str) and f["name"] in definitions
+                            and isinstance(f["arguments"],dict), "DISTILLATION_TOOL_CALL_INVALID")
+                    require(all(isinstance(k,str) and TOOL_IDENT.fullmatch(k) for k in f["arguments"]),
+                            "DISTILLATION_TOOL_CALL_INVALID")
+                    try: Draft202012Validator(definitions[f["name"]]["parameters"]).validate(f["arguments"])
+                    except exceptions.ValidationError as exc:
+                        raise DistillationError("DISTILLATION_TOOL_ARGUMENTS_INVALID") from exc
+                    seen.add(c["id"]); pending.append(c)
+                state="tool"
+            else:
+                require(set(msg)=={"role","content"} and msg["content"].strip(),
+                        "DISTILLATION_MESSAGES_INVALID")
+                state="user"
+        else:
+            require(role=="tool" and set(msg)=={"role","content","name","tool_call_id"}
+                    and msg["content"].strip() and pending,
+                    "DISTILLATION_TOOL_ORDER_INVALID")
+            c=pending.pop(0)
+            require(msg["tool_call_id"]==c["id"] and msg["name"]==c["function"]["name"],
+                    "DISTILLATION_TOOL_RESULT_BINDING_INVALID")
+            verified.append({"call_id":c["id"],"call_digest":digest(c),
+                "result_digest":digest(msg),"schema_digest":digest(definitions[msg["name"]])})
+            if not pending: state="assistant"
+    require(state=="user" and not pending and verified and set(targets)<=set(assistants)
+            and all("tool_calls" not in m[i] for i in targets if i==len(m)-1),
+            "DISTILLATION_TOOL_ORDER_INVALID")
+    require(len(receipts)==len(verified),"DISTILLATION_TOOL_RECEIPT_INVALID")
+    for actual, expected in zip(receipts,verified):
+        require(isinstance(actual,dict) and set(actual)==set(expected)|{"evidence_ref"}
+                and all(actual[k]==v for k,v in expected.items())
+                and isinstance(actual["evidence_ref"],str) and actual["evidence_ref"].strip(),
+                "DISTILLATION_TOOL_RECEIPT_INVALID")
+    require(row.get("prompt_digest")==digest({"messages":[v for i,v in enumerate(m) if i not in targets],
+                                             "tools":tools,"tool_receipts":receipts})
+            and row.get("output_digest")==digest([m[i] for i in targets])
+            and row.get("example_digest")==digest({k:v for k,v in row.items() if k!="example_digest"}),
+            "DISTILLATION_FORMAT_HASH_MISMATCH")
+    return (row["case_id"],row["example_digest"],m,
+            {"targets":targets,"base_revision":row["base_revision"],
+             "tokenizer_sha256":row["tokenizer_sha256"],"template_sha256":row["template_sha256"],
+             "tools":tools})
+
+
 def validate_examples(rows):
     require(isinstance(rows, list) and rows, "DISTILLATION_EMPTY_BATCH")
     seen, result = set(), []
     for row in rows:
+        if isinstance(row,dict) and row.get("schema")==FORMAT_SCHEMA:
+            normalized=validate_text_format(row)
+            require(normalized[0] not in seen,"DISTILLATION_CASE_INVALID")
+            seen.add(normalized[0])
+            result.append(normalized)
+            continue
         require(isinstance(row, dict) and row.get("schema") == SCHEMA
                 and row.get("teacher_model") == TEACHER
                 and row.get("student_model") == MODEL
@@ -85,7 +259,12 @@ def read_verified_batch(reader, version):
     require(isinstance(version, str) and version.strip(), "DISTILLATION_DATASET_VERSION_INVALID")
     # Owner-composed reader must check actual rights, independent acceptance,
     # split isolation and source/teacher artifact binding. Exceptions propagate.
-    return validate_examples(reader(version))
+    rows=reader(version)
+    require(isinstance(rows,list),"DISTILLATION_EMPTY_BATCH")
+    require(all(not isinstance(row,dict) or row.get("schema")!=FORMAT_SCHEMA or
+                row.get("dataset_version")==version for row in rows),
+            "DISTILLATION_DATASET_VERSION_INVALID")
+    return validate_examples(rows)
 
 
 def completion_tokens(tokenizer, messages, max_length):
@@ -112,6 +291,145 @@ def completion_tokens(tokenizer, messages, max_length):
     return ids, labels
 
 
+def text_format_tokens(tokenizer, messages, targets, max_length):
+    """Use the real chat template, supervising only explicitly selected answers and EOS."""
+    full=tokenizer.apply_chat_template(messages,tokenize=False,add_generation_prompt=False,
+                                       enable_thinking=False)
+    require(isinstance(full,str),"DISTILLATION_CHAT_TEMPLATE_MISMATCH")
+    turns=list(re.finditer(r"<\|im_start\|>(system|user|assistant)\n(.*?)<\|im_end\|>",full,re.S))
+    require(len(turns)==len(messages),"DISTILLATION_CHAT_TEMPLATE_MISMATCH")
+    spans=[]
+    pos=0
+    for i,(turn,message) in enumerate(zip(turns,messages)):
+        require(not full[pos:turn.start()].strip() and turn.group(1)==message["role"],
+                "DISTILLATION_CHAT_TEMPLATE_MISMATCH")
+        pos=turn.end()
+        body=turn.group(2)
+        answer=message["content"].strip()
+        if message["role"]=="assistant":
+            header=body[:-len(answer)] if body.endswith(answer) else None
+            require(header in ("","<think>\n\n</think>\n\n"),
+                    "DISTILLATION_CHAT_TEMPLATE_MISMATCH")
+            if i in targets:
+                spans.append((turn.start(2)+len(header),turn.end()))
+        else:
+            require(body.strip()==answer,"DISTILLATION_CHAT_TEMPLATE_MISMATCH")
+    require(not full[pos:].strip() and len(spans)==len(targets),
+            "DISTILLATION_CHAT_TEMPLATE_MISMATCH")
+    data=tokenizer(full,add_special_tokens=False,return_offsets_mapping=True)
+    ids,offsets=list(data["input_ids"]),list(data["offset_mapping"])
+    require(len(ids)==len(offsets) and 1<len(ids)<=max_length,
+            "DISTILLATION_SEQUENCE_BUDGET_EXCEEDED")
+    labels=[]
+    eos=tokenizer.convert_tokens_to_ids(END)
+    counts=[0]*len(spans); ends=[0]*len(spans)
+    for token,(start,end) in zip(ids,offsets):
+        require(0<=start<=end<=len(full) and not any(start<b<end for span in spans for b in span),
+                "DISTILLATION_TOKEN_BOUNDARY_INVALID")
+        active=next((i for i,(lo,hi) in enumerate(spans) if lo<=start<end<=hi),None)
+        labels.append(token if active is not None else -100)
+        if active is not None:
+            counts[active]+=1
+            if token==eos: ends[active]+=1
+    require(labels[0]==-100 and all(c>1 and e==1 for c,e in zip(counts,ends)),
+            "DISTILLATION_ASSISTANT_MASK_INVALID")
+    return ids,labels
+
+
+def tool_trajectory_tokens(tokenizer, messages, targets, tools, max_length):
+    full=tokenizer.apply_chat_template(messages,tools=tools,tokenize=False,
+                                        add_generation_prompt=False,enable_thinking=False)
+    require(isinstance(full,str),"DISTILLATION_CHAT_TEMPLATE_MISMATCH")
+    turns=list(re.finditer(r"<\|im_start\|>(system|user|assistant)\n(.*?)<\|im_end\|>",full,re.S))
+    groups=[]
+    for i,m in enumerate(messages):
+        if m["role"]=="tool" and groups and messages[groups[-1][0]]["role"]=="tool":
+            groups[-1].append(i)
+        else: groups.append([i])
+    require(len(turns)==len(groups),"DISTILLATION_CHAT_TEMPLATE_MISMATCH")
+    spans=[]; pos=0
+    for turn, indices in zip(turns,groups):
+        i=indices[0]; m=messages[i]; role=m["role"]; body=turn.group(2)
+        require(not full[pos:turn.start()].strip() and turn.group(1)==("user" if role=="tool" else role),
+                "DISTILLATION_CHAT_TEMPLATE_MISMATCH")
+        pos=turn.end()
+        if role=="system":
+            require(body.endswith("\n\n"+m["content"].strip()) and "<tools>" in body,
+                    "DISTILLATION_CHAT_TEMPLATE_MISMATCH")
+        elif role=="tool":
+            expected="\n".join("<tool_response>\n"+messages[j]["content"]+"\n</tool_response>" for j in indices)
+            require(body.strip()==expected,"DISTILLATION_TOOL_RENDER_MISMATCH")
+        elif role=="user":
+            require(body.strip()==m["content"].strip(),"DISTILLATION_CHAT_TEMPLATE_MISMATCH")
+        else:
+            header="<think>\n\n</think>\n\n"
+            prefix=header if body.startswith(header) else ""
+            answer=body[len(prefix):]
+            if "tool_calls" not in m:
+                require(answer==m["content"].strip(),"DISTILLATION_CHAT_TEMPLATE_MISMATCH")
+            else:
+                rendered=list(re.finditer(r"<tool_call>\n<function=([^>]+)>\n(.*?)</function>\n</tool_call>",answer,re.S))
+                require(len(rendered)==len(m["tool_calls"]),"DISTILLATION_TOOL_RENDER_MISMATCH")
+                offset=0
+                for call, match in zip(m["tool_calls"],rendered):
+                    f=call["function"]
+                    require(not answer[offset:match.start()].strip() and match.group(1)==f["name"],
+                            "DISTILLATION_TOOL_RENDER_MISMATCH")
+                    offset=match.end(); args=match.group(2)
+                    params=list(re.finditer(r"<parameter=([^>]+)>\n(.*?)\n</parameter>\n",args,re.S))
+                    require("".join(p.group(0) for p in params)==args
+                            and len(params)==len(f["arguments"]),"DISTILLATION_TOOL_RENDER_MISMATCH")
+                    received={}
+                    for param in params:
+                        name,value=param.groups()
+                        require(name in f["arguments"] and name not in received,
+                                "DISTILLATION_TOOL_RENDER_MISMATCH")
+                        expected=f["arguments"][name]
+                        if isinstance(expected,str):
+                            require(value==expected,"DISTILLATION_TOOL_RENDER_MISMATCH")
+                        else:
+                            try: observed=json.loads(value)
+                            except ValueError as exc:
+                                raise DistillationError("DISTILLATION_TOOL_RENDER_MISMATCH") from exc
+                            require(digest(observed)==digest(expected),"DISTILLATION_TOOL_RENDER_MISMATCH")
+                        received[name]=True
+                require(not answer[offset:].strip(),"DISTILLATION_TOOL_RENDER_MISMATCH")
+            if i in targets:
+                spans.append((turn.start(2)+len(prefix),turn.end()))
+    require(not full[pos:].strip() and len(spans)==len(targets),"DISTILLATION_CHAT_TEMPLATE_MISMATCH")
+    data=tokenizer(full,add_special_tokens=False,return_offsets_mapping=True)
+    ids,offsets=list(data["input_ids"]),list(data["offset_mapping"])
+    require(len(ids)==len(offsets) and 1<len(ids)<=max_length,"DISTILLATION_SEQUENCE_BUDGET_EXCEEDED")
+    labels=[]; eos=tokenizer.convert_tokens_to_ids(END)
+    counts=[0]*len(spans); ends=[0]*len(spans)
+    for token,(start,end) in zip(ids,offsets):
+        require(0<=start<=end<=len(full) and not any(start<b<end for span in spans for b in span),
+                "DISTILLATION_TOKEN_BOUNDARY_INVALID")
+        active=next((i for i,(lo,hi) in enumerate(spans) if lo<=start<end<=hi),None)
+        labels.append(token if active is not None else -100)
+        if active is not None:
+            counts[active]+=1
+            if token==eos: ends[active]+=1
+    require(labels[0]==-100 and all(c>1 and e==1 for c,e in zip(counts,ends)),
+            "DISTILLATION_ASSISTANT_MASK_INVALID")
+    return ids,labels
+
+
+def encode_example(tokenizer,row,max_length,revision,hashes):
+    if len(row)==3:
+        case,sha,m=row
+        return case,sha,*completion_tokens(tokenizer,m,max_length)
+    case,sha,m,metadata=row
+    template=tokenizer.chat_template
+    require(isinstance(template,str) and metadata["base_revision"]==revision and
+            metadata["tokenizer_sha256"]==hashes.get("tokenizer.json") and
+            metadata["template_sha256"]==hashlib.sha256(template.encode("utf-8")).hexdigest(),
+            "DISTILLATION_FORMAT_TOKENIZER_BINDING_MISMATCH")
+    if "tools" in metadata:
+        return case,sha,*tool_trajectory_tokens(tokenizer,m,metadata["targets"],metadata["tools"],max_length)
+    return case,sha,*text_format_tokens(tokenizer,m,metadata["targets"],max_length)
+
+
 def adapter_digest(params):
     import torch
     sha = hashlib.sha256()
@@ -121,18 +439,220 @@ def adapter_digest(params):
     return sha.hexdigest()
 
 
-def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rate):
-    """Actual optimizer steps; only LoRA weights, token-weighted accumulation."""
+def _fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+class OptimizerCheckpoint:
+    """Durable step-boundary state in the existing trainer's private job directory.
+
+    The caller MUST bind assert_current to the existing AI Core writer lease.
+    This is a persistence mechanism, not a lease issuer or dataset authorization.
+    """
+    SCHEMA = "gace.qwen-optimizer-checkpoint/v1"
+
+    def __init__(self, root, *, binding, writer_id, epoch, assert_current):
+        require(isinstance(binding, dict) and binding and isinstance(writer_id, str)
+                and writer_id.strip() and type(epoch) is int and epoch >= 0
+                and callable(assert_current), "DISTILLATION_CHECKPOINT_OWNER_REQUIRED")
+        self.root, self.binding = Path(root), digest(binding)
+        self.writer_id, self.epoch, self.assert_current = writer_id, epoch, assert_current
+        self._fence()
+        require(self.root.parent.is_dir() and not self.root.is_symlink(),
+                "DISTILLATION_RESUME_PATH_INVALID")
+        self.root.mkdir(mode=0o700, exist_ok=True)
+        self._private(self.root, directory=True)
+        _fsync_dir(self.root.parent)
+
+    def _fence(self):
+        require(self.assert_current(self.writer_id, self.epoch) is True,
+                "DISTILLATION_STALE_WRITER")
+
+    @staticmethod
+    def _private(path, *, directory=False):
+        st = path.lstat()
+        require((stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode))
+                and st.st_uid == os.geteuid() and st.st_mode & 0o077 == 0,
+                "DISTILLATION_RESUME_PATH_INVALID")
+
+    def _latest(self):
+        pointer = self.root / "latest.json"
+        if not pointer.exists() and not pointer.is_symlink():
+            return None
+        self._private(pointer)
+        row = json.loads(pointer.read_text(encoding="utf-8"))
+        required = {"schema", "binding", "writer_id", "epoch", "step", "directory", "state_sha256"}
+        require(isinstance(row, dict) and required <= set(row) <= required | {"previous"}
+                and row["schema"] == self.SCHEMA and row["binding"] == self.binding
+                and type(row["step"]) is int and row["step"] > 0
+                and type(row["epoch"]) is int and 0 <= row["epoch"] <= self.epoch
+                and isinstance(row["writer_id"], str) and row["writer_id"]
+                and (row["epoch"] < self.epoch or row["writer_id"] == self.writer_id)
+                and isinstance(row["state_sha256"], str) and HASH.fullmatch(row["state_sha256"])
+                and row["directory"] == f"step-{row['step']:08d}-{row['state_sha256']}",
+                "DISTILLATION_RESUME_BINDING_MISMATCH")
+        prior = row.get("previous")
+        if prior is not None:
+            require(isinstance(prior, dict) and set(prior) == {"step", "directory", "state_sha256"}
+                    and type(prior["step"]) is int and prior["step"] == row["step"] - 1
+                    and isinstance(prior["state_sha256"], str) and HASH.fullmatch(prior["state_sha256"])
+                    and prior["directory"] == f"step-{prior['step']:08d}-{prior['state_sha256']}",
+                    "DISTILLATION_RESUME_PREVIOUS_INVALID")
+        return row
+
+    def _prune_committed_previous(self, prior):
+        if prior is None:
+            return
+        self._fence()
+        folder = self.root / prior["directory"]
+        if not folder.exists() and not folder.is_symlink():
+            return
+        self._private(folder, directory=True)
+        state_file = folder / "state.pt"
+        self._private(state_file)
+        require(set(p.name for p in folder.iterdir()) == {"state.pt"}
+                and file_digest(state_file) == prior["state_sha256"],
+                "DISTILLATION_RESUME_RETENTION_INTEGRITY")
+        self._fence()
+        state_file.unlink()
+        folder.rmdir()
+        _fsync_dir(self.root)
+
+    def load(self, *, resume):
+        import torch
+        self._fence()
+        row = self._latest()
+        require(bool(row) == bool(resume), "DISTILLATION_RESUME_STATE_REQUIRED" if resume else "DISTILLATION_RESUME_ALREADY_EXISTS")
+        if row is None:
+            return None
+        folder = self.root / row["directory"]
+        self._private(folder, directory=True)
+        state_file = folder / "state.pt"
+        self._private(state_file)
+        require(file_digest(state_file) == row["state_sha256"], "DISTILLATION_RESUME_HASH_MISMATCH")
+        state = torch.load(state_file, map_location="cpu", weights_only=True)
+        require(isinstance(state, dict) and state.get("binding") == self.binding
+                and state.get("step") == row["step"] and state.get("epoch") == row["epoch"]
+                and state.get("writer_id") == row["writer_id"], "DISTILLATION_RESUME_STATE_MISMATCH")
+        self._fence()
+        return state
+
+    def save(self, state):
+        import torch
+        self._fence()
+        previous = self._latest()
+        require(state["step"] == (previous["step"] if previous else 0) + 1,
+                "DISTILLATION_RESUME_STEP_CONFLICT")
+        state = {**state, "binding": self.binding, "epoch": self.epoch, "writer_id": self.writer_id}
+        staging = Path(tempfile.mkdtemp(prefix=".step-", dir=self.root))
+        temporary = None
+        try:
+            state_file = staging / "state.pt"
+            with state_file.open("xb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                torch.save(state, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            sha = file_digest(state_file)
+            row = {"schema": self.SCHEMA, "binding": self.binding, "writer_id": self.writer_id,
+                   "epoch": self.epoch, "step": state["step"],
+                   "directory": f"step-{state['step']:08d}-{sha}", "state_sha256": sha}
+            if previous is not None:
+                row["previous"] = {k: previous[k] for k in ("step", "directory", "state_sha256")}
+            _fsync_dir(staging)
+            self._fence()
+            target = self.root / row["directory"]
+            if target.exists():
+                self._private(target, directory=True)
+                self._private(target / "state.pt")
+                require(file_digest(target / "state.pt") == sha, "DISTILLATION_RESUME_HASH_MISMATCH")
+            else:
+                os.rename(staging, target)
+            _fsync_dir(self.root)
+            fd, name = tempfile.mkstemp(prefix=".latest-", dir=self.root)
+            temporary = Path(name)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(row, stream, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            self._fence()
+            os.replace(temporary, self.root / "latest.json")
+            temporary = None
+            _fsync_dir(self.root)
+            self._fence()
+            # The latest and immediately preceding committed states stay intact.
+            # Unreferenced crash remnants and foreign files are not removed.
+            if previous is not None:
+                self._prune_committed_previous(previous.get("previous"))
+        finally:
+            if temporary is not None and temporary.exists():
+                temporary.unlink()
+            if staging.exists():
+                shutil.rmtree(staging)
+
+
+def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rate, on_step=None,
+             checkpoint=None, resume_checkpoint=False):
+    """Actual optimizer steps; durable resume only at committed accumulation boundaries."""
     import torch
     params = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
     require(params and all("lora_" in n for n, _ in params), "DISTILLATION_LORA_TARGET_INVALID")
+    require(encoded and type(epochs) is int and epochs > 0 and type(accumulation) is int and accumulation > 0,
+            "DISTILLATION_OPTIMIZER_CONFIG_INVALID")
+    require(not resume_checkpoint or isinstance(checkpoint, OptimizerCheckpoint), "DISTILLATION_RESUME_STATE_REQUIRED")
     before = adapter_digest(params)
     optimizer = torch.optim.AdamW([p for _, p in params], lr=learning_rate)
     order, rng = list(range(len(encoded))), random.Random(seed)
-    losses, updates, supervised = [], 0, 0
-    for _ in range(epochs):
-        rng.shuffle(order)
-        for start in range(0, len(order), accumulation):
+    loss_sum, updates, supervised, epoch, next_start = 0.0, 0, 0, 0, 0
+    optimizer_binding = digest({"encoded": encoded, "device": device, "epochs": epochs,
+                                "accumulation": accumulation, "seed": seed, "learning_rate": learning_rate,
+                                "parameters": [(name, list(p.shape), str(p.dtype)) for name, p in params],
+                                "initial_adapter": before})
+    if checkpoint is not None:
+        require(isinstance(checkpoint, OptimizerCheckpoint), "DISTILLATION_CHECKPOINT_OWNER_REQUIRED")
+        saved = checkpoint.load(resume=resume_checkpoint)
+        if saved is not None:
+            require(saved.get("optimizer_binding") == optimizer_binding and saved.get("initial_adapter") == before,
+                    "DISTILLATION_RESUME_OPTIMIZER_MISMATCH")
+            epoch, next_start, updates = saved["epoch_index"], saved["next_start"], saved["step"]
+            order, loss_sum, supervised = saved["order"], saved["loss_sum"], saved["supervised_tokens"]
+            groups = (len(encoded) + accumulation - 1) // accumulation
+            require(type(epoch) is int and 0 <= epoch <= epochs and type(next_start) is int
+                    and 0 <= next_start < len(encoded) and next_start % accumulation == 0
+                    and (epoch < epochs or next_start == 0)
+                    and sorted(order) == list(range(len(encoded)))
+                    and updates == epoch * groups + next_start // accumulation
+                    and type(loss_sum) in (int, float) and math.isfinite(loss_sum)
+                    and type(supervised) is int and supervised > 0, "DISTILLATION_RESUME_CURSOR_INVALID")
+            expected_tokens = epoch * sum(sum(v != -100 for v in row[3][1:]) for row in encoded)
+            expected_tokens += sum(sum(v != -100 for v in encoded[i][3][1:]) for i in order[:next_start])
+            require(supervised == expected_tokens and set(saved["adapter"]) == {n for n, _ in params},
+                    "DISTILLATION_RESUME_STATE_MISMATCH")
+            with torch.no_grad():
+                for name, param in params:
+                    value = saved["adapter"][name]
+                    require(isinstance(value, torch.Tensor) and value.shape == param.shape and value.dtype == param.dtype,
+                            "DISTILLATION_RESUME_ADAPTER_INVALID")
+                    param.copy_(value.to(param.device))
+            require(adapter_digest(params) == saved["adapter_sha256"], "DISTILLATION_RESUME_ADAPTER_INVALID")
+            optimizer.load_state_dict(saved["optimizer"])
+            rng.setstate(saved["order_rng"])
+            random.setstate(saved["python_rng"])
+            torch.set_rng_state(saved["torch_rng"])
+            if device == "cuda":
+                require(isinstance(saved["cuda_rng"], list) and len(saved["cuda_rng"]) == torch.cuda.device_count(),
+                        "DISTILLATION_RESUME_CUDA_RNG_INVALID")
+                torch.cuda.set_rng_state_all(saved["cuda_rng"])
+    while epoch < epochs:
+        if next_start == 0:
+            rng.shuffle(order)
+        for start in range(next_start, len(order), accumulation):
+            if checkpoint is not None:
+                checkpoint._fence()
             group = order[start:start + accumulation]
             optimizer.zero_grad(set_to_none=True)
             count = sum(sum(v != -100 for v in encoded[i][3][1:]) for i in group)
@@ -140,6 +660,7 @@ def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rat
             for i in group:
                 _, _, ids, labels = encoded[i]
                 n = sum(v != -100 for v in labels[1:])
+                require(n > 0, "DISTILLATION_NO_SUPERVISION")
                 inputs = torch.tensor([ids], dtype=torch.long, device=device)
                 targets = torch.tensor([labels], dtype=torch.long, device=device)
                 loss = model(input_ids=inputs, attention_mask=torch.ones_like(inputs),
@@ -147,16 +668,33 @@ def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rat
                 value = float(loss.detach().cpu())
                 require(math.isfinite(value), "DISTILLATION_NONFINITE_LOSS")
                 (loss * (n / count)).backward()
-                losses.append(value * n)
+                loss_sum += value * n
                 supervised += n
             norm = torch.nn.utils.clip_grad_norm_([p for _, p in params], 1.0, error_if_nonfinite=True)
             require(torch.isfinite(norm).item(), "DISTILLATION_NONFINITE_GRADIENT")
+            if checkpoint is not None:
+                checkpoint._fence()
             optimizer.step()
             updates += 1
+            next_start = start + accumulation
+            next_epoch = epoch
+            if next_start >= len(order):
+                next_epoch, next_start = epoch + 1, 0
+            if checkpoint is not None:
+                checkpoint.save({"step": updates, "epoch_index": next_epoch, "next_start": next_start,
+                    "order": list(order), "loss_sum": loss_sum, "supervised_tokens": supervised,
+                    "optimizer_binding": optimizer_binding, "initial_adapter": before,
+                    "adapter": {n: p.detach().cpu().clone() for n, p in params},
+                    "adapter_sha256": adapter_digest(params), "optimizer": optimizer.state_dict(),
+                    "order_rng": rng.getstate(), "python_rng": random.getstate(),
+                    "torch_rng": torch.get_rng_state(), "cuda_rng": torch.cuda.get_rng_state_all() if device == "cuda" else None})
+            if on_step is not None:
+                on_step(model, updates)
+        epoch, next_start = epoch + 1, 0
     after = adapter_digest(params)
     require(updates > 0 and before != after and supervised > 0, "DISTILLATION_WEIGHTS_NOT_UPDATED")
     return {"optimizer_steps": updates, "supervised_tokens": supervised,
-            "mean_training_loss": sum(losses) / supervised, "adapter_before_sha256": before,
+            "mean_training_loss": loss_sum / supervised, "adapter_before_sha256": before,
             "adapter_after_sha256": after}
 
 
@@ -182,7 +720,8 @@ def verify_checkpoint(root, revision, hashes):
 def run_sft(*, read_authorized_verified_batch, dataset_version, checkpoint_dir,
             checkpoint_revision, checkpoint_sha256, output_dir, device, dtype,
             epochs=1, max_length=2048, accumulation=4, cpu_threads=6,
-            seed=42, learning_rate=1e-4, previous_adapter=None, previous_adapter_sha256=None):
+            seed=42, learning_rate=1e-4, previous_adapter=None, previous_adapter_sha256=None,
+            holdout_rows=None, on_step=None, checkpoint_state=None, resume_checkpoint=False, receipt_context=None):
     """Offline training only; neither production adoption nor quality approval."""
     rows = read_verified_batch(read_authorized_verified_batch, dataset_version)
     return _run_sft_rows(rows=rows, training_scope="VERIFIED_KB_TEACHER",
@@ -191,7 +730,9 @@ def run_sft(*, read_authorized_verified_batch, dataset_version, checkpoint_dir,
                          output_dir=output_dir, device=device, dtype=dtype, epochs=epochs,
                          max_length=max_length, accumulation=accumulation, cpu_threads=cpu_threads,
                          seed=seed, learning_rate=learning_rate, previous_adapter=previous_adapter,
-                         previous_adapter_sha256=previous_adapter_sha256)
+                         previous_adapter_sha256=previous_adapter_sha256,
+                         holdout_rows=holdout_rows, on_step=on_step,
+                         checkpoint_state=checkpoint_state, resume_checkpoint=resume_checkpoint, receipt_context=receipt_context)
 
 
 def qualify_local_cpu_optimizer(*, checkpoint_dir, checkpoint_revision,
@@ -219,10 +760,30 @@ def qualify_local_cpu_optimizer(*, checkpoint_dir, checkpoint_revision,
                          previous_adapter=None, previous_adapter_sha256=None)
 
 
+def _mean_loss(model, encoded, device):
+    import torch
+    model.eval()
+    total, seen = 0.0, 0
+    with torch.no_grad():
+        for _, _, ids, labels in encoded:
+            n = sum(v != -100 for v in labels[1:])
+            inputs = torch.tensor([ids], dtype=torch.long, device=device)
+            targets = torch.tensor([labels], dtype=torch.long, device=device)
+            value = float(model(input_ids=inputs, attention_mask=torch.ones_like(inputs),
+                                 labels=targets, use_cache=False).loss.detach().cpu())
+            require(math.isfinite(value), "DISTILLATION_NONFINITE_LOSS")
+            total += value * n
+            seen += n
+    model.train()
+    require(seen > 0, "DISTILLATION_NO_SUPERVISION")
+    return total / seen
+
+
 def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
                   checkpoint_revision, checkpoint_sha256, output_dir, device, dtype,
                   epochs, max_length, accumulation, cpu_threads, seed, learning_rate,
-                  previous_adapter, previous_adapter_sha256):
+                  previous_adapter, previous_adapter_sha256, holdout_rows=None, on_step=None,
+                  checkpoint_state=None, resume_checkpoint=False, receipt_context=None):
     require(device in ("cpu", "cuda") and dtype in ("bfloat16", "float32")
             and type(epochs) is int and 1 <= epochs <= 20
             and type(max_length) is int and 16 <= max_length <= 8192
@@ -244,7 +805,15 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
     torch.set_num_threads(cpu_threads)
     torch.manual_seed(seed)
     tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True, trust_remote_code=False)
-    encoded = [(case, sha, *completion_tokens(tokenizer, m, max_length)) for case, sha, m in rows]
+    encoded = [encode_example(tokenizer,row,max_length,checkpoint_revision,checkpoint_sha256) for row in rows]
+    train_ids = {case for case, _, _ in rows}
+    holdout = []
+    if holdout_rows is not None:
+        require(isinstance(holdout_rows, list) and holdout_rows, "DISTILLATION_HOLDOUT_INVALID")
+        for case, sha, messages in holdout_rows:
+            require(case not in train_ids, "DISTILLATION_HOLDOUT_LEAKED")
+            train_ids.add(case)
+            holdout.append((case, sha, *completion_tokens(tokenizer, messages, max_length)))
     model, info = Qwen3_5ForCausalLM.from_pretrained(root, local_files_only=True,
                     use_safetensors=True, dtype=getattr(torch, dtype), output_loading_info=True)
     require(not info.get("missing_keys") and not info.get("mismatched_keys")
@@ -260,7 +829,7 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
                 "DISTILLATION_PRIOR_ADAPTER_HASH_MISMATCH")
         cfg = json.loads((prior / "adapter_config.json").read_text(encoding="utf-8"))
         prior_receipt = json.loads((prior / "training-result.json").read_text(encoding="utf-8"))
-        require(prior_receipt.get("training_scope") == "VERIFIED_KB_TEACHER"
+        require(prior_receipt.get("training_scope") in ("VERIFIED_KB_TEACHER", "INDEPENDENT_SYNTHETIC_TEACHER")
                 and prior_receipt.get("artifact_sha256") == previous_adapter_sha256
                 and prior_receipt.get("checkpoint_revision") == checkpoint_revision,
                 "DISTILLATION_PRIOR_SCOPE_INVALID")
@@ -278,8 +847,26 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
     names = [n for n, p in model.named_parameters() if p.requires_grad]
     require(all(any(part in n for n in names) for part in ("q_proj", "in_proj_qkv", "gate_proj")),
             "DISTILLATION_HYBRID_LORA_TARGET_INVALID")
+    holdout_before = _mean_loss(model, holdout, device) if holdout else None
+    checkpoint = None
+    if checkpoint_state is not None:
+        require(isinstance(checkpoint_state, dict) and set(checkpoint_state) == {"root", "writer_id", "epoch", "assert_current"},
+                "DISTILLATION_CHECKPOINT_OWNER_REQUIRED")
+        checkpoint = OptimizerCheckpoint(**checkpoint_state, binding={"model": MODEL,
+            "checkpoint_revision": checkpoint_revision, "checkpoint_sha256": checkpoint_sha256,
+            "training_scope": training_scope, "dataset_version": dataset_version,
+            "encoded_digest": digest(encoded), "holdout_digest": digest(holdout),
+            "output_dir": str(target.resolve()), "device": device, "dtype": dtype,
+            "max_length": max_length, "epochs": epochs, "accumulation": accumulation,
+            "seed": seed, "learning_rate": learning_rate, "cpu_threads": cpu_threads,
+            "previous_adapter_sha256": previous_adapter_sha256})
     metrics = optimize(model, encoded, device=device, epochs=epochs, accumulation=accumulation,
-                       seed=seed, learning_rate=learning_rate)
+                       seed=seed, learning_rate=learning_rate, on_step=on_step,
+                       checkpoint=checkpoint, resume_checkpoint=resume_checkpoint)
+    holdout_after = _mean_loss(model, holdout, device) if holdout else None
+    if holdout:
+        metrics = {**metrics, "holdout_loss_before": holdout_before, "holdout_loss_after": holdout_after,
+                   "holdout_examples": [{"case_id": case, "example_digest": sha} for case, sha, _, _ in holdout]}
     stage = Path(tempfile.mkdtemp(prefix=".distill-", dir=target.parent))
     try:
         for cfg in model.peft_config.values():
@@ -297,11 +884,24 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
                   "max_length": max_length, "accumulation": accumulation, "learning_rate": learning_rate,
                   **metrics, "artifact_sha256": artifacts,
                   "previous_adapter_sha256": previous_adapter_sha256,
-                  "independent_quality_status": "NOT_EVALUATED", "production_adopted": False}
+                  "independent_quality_status": (
+                      "HOLDOUT_LOSS_REDUCED" if holdout and holdout_after < holdout_before
+                      else "HOLDOUT_LOSS_NOT_REDUCED" if holdout else "NOT_EVALUATED"),
+                  "production_adopted": False}
+        if receipt_context is not None:
+            require(training_scope=="VERIFIED_KB_TEACHER" and checkpoint is not None,
+                    "DISTILLATION_RECEIPT_WRITER_REQUIRED")
+            report["owner_run_binding"]=receipt_context
         (stage / "training-result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        if receipt_context is not None:
+            from .adapter_receipts import publish_trained_receipt
+            publish_trained_receipt(stage,report,receipt_context,checkpoint_state)
         # Owner serializes immutable run IDs. Do not replace an existing run.
         require(not target.exists(), "DISTILLATION_OUTPUT_ALREADY_EXISTS")
+        if checkpoint is not None:
+            checkpoint._fence()
         os.rename(stage, target)
+        _fsync_dir(target.parent)
         return report
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True)

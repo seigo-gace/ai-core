@@ -371,6 +371,41 @@ class ExistingContainerDriver:
             return False
 
 
+@contextlib.contextmanager
+def model_resource_lock(folder, *, exclusive=False, initialize=False):
+    """Kernel exclusion in the existing private Gate state volume.
+
+    A shared holder covers an inference or lifecycle effect. An exclusive
+    holder prevents new model effects while held. This primitive is not
+    training authorization; the owner must also validate rights, durable
+    orphan state, physical resources and the executing trainer.
+    """
+    if exclusive and initialize:
+        raise AdmissionError(422, 'TRAINING_RESOURCE_LOCK_INITIALIZATION_DENIED')
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    if initialize:
+        flags |= os.O_CREAT
+    try:
+        fd = os.open(Path(folder) / 'model-resource-v1.lock', flags, 0o600)
+    except OSError as error:
+        raise AdmissionError(503, 'MODEL_RESOURCE_LOCK_UNAVAILABLE') from error
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or
+                st.st_mode & 0o077 or st.st_nlink != 1):
+            raise AdmissionError(503, 'MODEL_RESOURCE_LOCK_INVALID')
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+                        | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise AdmissionError(429, 'MODEL_RESOURCE_LEASE_BUSY') from error
+        except OSError as error:
+            raise AdmissionError(503, 'MODEL_RESOURCE_LOCK_UNAVAILABLE') from error
+        yield fd
+    finally:
+        os.close(fd)
+
+
 class Coordinator:
     """All model-specific API listeners share one lease/capacity owner."""
     def __init__(self, specs, driver, max_loaded=2, max_active=2, idle_seconds=120,
@@ -394,6 +429,10 @@ class Coordinator:
         self.handoff = None  # bounded, single temporary third-model slot
         self.handoff_budget_check = handoff_budget_check or self._verify_handoff_budget
         self.lease_journal = None
+        self.resource_folder = None
+        self.resource_instance = None
+        self.resource_source = None
+        self.resource_leases = {}
         self.handoff_journal = None
         self.orphaned = set()
         self.orphan_idle_samples = {}
@@ -607,7 +646,51 @@ class Coordinator:
                 raise AdmissionError(503, 'HANDOFF_JOURNAL_CORRUPT') from error
         self.handoff_journal = path
 
+    def _resource_guard(self):
+        if self.resource_folder is None:
+            return contextlib.nullcontext()
+        return model_resource_lock(self.resource_folder)
+
     def configure_recovery(self, folder):
+        # Initialize only from the existing coordinator owner. A trainer
+        # cannot create a substitute lock or start against an old Gate.
+        with model_resource_lock(folder, initialize=True):
+            self._configure_recovery(folder)
+            self.resource_folder = Path(folder)
+            self.resource_instance = secrets.token_hex(16)
+            self.resource_source = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+    def training_status(self):
+        """Readback only. Not a writer lease or an authorization grant."""
+        with self.lock:
+            if self.resource_folder is None or self.resource_instance is None:
+                raise AdmissionError(503, 'TRAINING_RESOURCE_NOT_INITIALIZED')
+            try:
+                st = os.stat(self.resource_folder / 'model-resource-v1.lock', follow_symlinks=False)
+                if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or
+                st.st_mode & 0o077 or st.st_nlink != 1):
+                    raise ValueError('INVALID_LOCK')
+            except (OSError, ValueError) as error:
+                raise AdmissionError(503, 'MODEL_RESOURCE_LOCK_INVALID') from error
+            result = {'schema': 1, 'instance': self.resource_instance,
+                      'source_sha256': self.resource_source,
+                      'lock_device': st.st_dev, 'lock_inode': st.st_ino,
+                      'active': dict(self.active), 'handoff': self.handoff is not None,
+                      'pending': sorted(self.orphaned), 'transitioning': sorted(self.transitioning),
+                      'queued': len(self.waiters)}
+        result['resident'] = sorted(self.running())
+        try:
+            if __package__:
+                from .training_control import writer_status
+            else:
+                from training_control import writer_status
+            result['writer'] = writer_status(self.resource_folder)
+        except Exception as error:
+            # A failed or corrupt writer readback never implies an empty lease.
+            raise AdmissionError(503,'TRAINING_WRITER_READBACK_UNAVAILABLE') from error
+        return result
+
+    def _configure_recovery(self, folder):
         """Journal leases in the existing Gate volume; fail closed on corruption."""
         with self.lock:
             path = Path(folder) / 'active-leases.json'
@@ -647,6 +730,10 @@ class Coordinator:
             return False
 
     def recover_orphans(self):
+        with self._resource_guard():
+            return self._recover_orphans()
+
+    def _recover_orphans(self):
         # Do not infer idle status from /health. Require two independent
         # /slots observations; lack of a supported slots API fails closed.
         with self.lock:
@@ -678,6 +765,10 @@ class Coordinator:
         return {name for name,spec in self.specs.items() if self.driver.running(spec)}
 
     def preflight(self):
+        with self._resource_guard():
+            return self._preflight()
+
+    def _preflight(self):
         """Reject over-capacity inherited residents; never evict them on startup."""
         with self.lock:
             loaded = self.running()
@@ -736,6 +827,18 @@ class Coordinator:
                 raise AdmissionError(503, 'ROLLBACK_RESIDENT_NOT_RUNNING')
 
     def acquire(self, model):
+        guard = self._resource_guard()
+        guard.__enter__()
+        try:
+            acquired = self._acquire(model)
+            with self.lock:
+                self.resource_leases[acquired] = guard
+            return acquired
+        except BaseException:
+            guard.__exit__(None, None, None)
+            raise
+
+    def _acquire(self, model):
         if model not in self.specs:
             raise AdmissionError(404, 'UNKNOWN_MODEL')
         spec = self.specs[model]
@@ -813,6 +916,17 @@ class Coordinator:
                 self.transitioning.discard(model)
 
     def release(self, model):
+        with self.lock:
+            if self.active[model] <= 0:
+                raise RuntimeError('DOUBLE_RELEASE')
+            guard = self.resource_leases.pop(model, None)
+            try:
+                return self._release(model)
+            finally:
+                if guard is not None:
+                    guard.__exit__(None, None, None)
+
+    def _release(self, model):
         # Keep the model lease count and global inference slot in sync.
         # Releasing outside the lock briefly exposed an idle model while the
         # global slot was still unavailable to the next request.
@@ -984,6 +1098,10 @@ class Coordinator:
                 'estimated_clean_cache_allowance': cache_allowance}
 
     def handoff_begin(self, previous, target, owner, ttl=120):
+        with self._resource_guard():
+            return self._handoff_begin(previous, target, owner, ttl)
+
+    def _handoff_begin(self, previous, target, owner, ttl=120):
         """Reserve one temporary third resident; no HTTP/public API implied.
 
         The existing ready model remains usable. A handoff reservation is
@@ -1085,6 +1203,10 @@ class Coordinator:
                     self.transitioning.discard(target)
 
     def handoff_finish(self, owner, *, completed=True, ticket=None):
+        with self._resource_guard():
+            return self._handoff_finish(owner, completed=completed, ticket=ticket)
+
+    def _handoff_finish(self, owner, *, completed=True, ticket=None):
         """Finish or cancel; a busy model is never stopped."""
         with self.lock:
             state = self.handoff
@@ -1165,6 +1287,10 @@ class Coordinator:
         return True
 
     def reap(self):
+        with self._resource_guard():
+            return self._reap()
+
+    def _reap(self):
         """Reclaim any idle backend without automatically restoring a fixed warm pair.
 
         A transition is reserved under the lock, but slow Docker stop/start
@@ -1211,7 +1337,7 @@ class Coordinator:
         raise AdmissionError(503, 'REAPER_TRANSITION_LIMIT')
 
 
-def make_handler(coordinator, model, api_key):
+def make_handler(coordinator, model, api_key, *, training_owner=None):
     class Handler(BaseHTTPRequestHandler):
         server_version = 'AICoreModelGate/1'
         def log_message(self, fmt, *args):
@@ -1242,6 +1368,14 @@ def make_handler(coordinator, model, api_key):
                     return
                 self._send(200, {'source_sha256': digest,
                                  'gate_model': model})
+                return
+            if self.path == '/internal/training/status':
+                try:
+                    self._send(200, coordinator.training_status())
+                except AdmissionError as error:
+                    self._send(error.status, {'error': {'code': error.code}})
+                except (OSError, subprocess.TimeoutExpired):
+                    self._send(503, {'error': {'code': 'TRAINING_STATUS_UNAVAILABLE'}})
                 return
             if self.path == '/internal/handoff/status':
                 with coordinator.lock:
@@ -1322,6 +1456,33 @@ def make_handler(coordinator, model, api_key):
         def do_POST(self):
             if not self._auth():
                 self._send(401,{'error':{'code':'UNAUTHORIZED'}})
+                return
+            if self.path in ('/internal/training/start','/internal/training/stop','/internal/training/recovery'):
+                if training_owner is None:
+                    self._send(503,{'error':{'code':'TRAINING_CONTROL_OWNER_NOT_CONNECTED'}})
+                    return
+                try:
+                    raw_len=self.headers.get('Content-Length','')
+                    if self.headers.get('Transfer-Encoding') or not raw_len.isascii() or not raw_len.isdecimal() or not 1<=int(raw_len)<=4096:
+                        raise AdmissionError(413,'INVALID_REQUEST_SIZE')
+                    self.connection.settimeout(8)
+                    raw=self.rfile.read(int(raw_len))
+                    if len(raw)!=int(raw_len):raise ValueError('SHORT_BODY')
+                    obj=json.loads(raw.decode('utf-8'))
+                    result=training_owner.execute(self.path.rsplit('/',1)[1],model,obj)
+                    self._send(202,result)
+                except AdmissionError as error:
+                    self._send(error.status,{'error':{'code':error.code}})
+                except (ValueError,UnicodeError,TypeError):
+                    self._send(400,{'error':{'code':'BAD_REQUEST'}})
+                except Exception as error:
+                    # A separately imported owner may use the same typed
+                    # AdmissionError from the package. Never expose raw text.
+                    code=getattr(error,'code',None)
+                    status=getattr(error,'status',None)
+                    if type(status) is int and 400<=status<=599 and isinstance(code,str) and re.fullmatch(r'[A-Z0-9_]{1,100}',code):
+                        self._send(status,{'error':{'code':code}})
+                    else:self._send(503,{'error':{'code':'TRAINING_CONTROL_OUTCOME_UNKNOWN'}})
                 return
             if self.path in ('/internal/handoff/begin', '/internal/handoff/complete',
                              '/internal/handoff/abort'):
@@ -1551,7 +1712,7 @@ def make_handler(coordinator, model, api_key):
     return Handler
 
 
-def run_servers(coordinator, token, state_dir):
+def run_servers(coordinator, token, state_dir, *, training_owner=None, teacher_paid_owner=None):
     if not token:
         raise ValueError('EXISTING_API_KEY_REQUIRED')
     if any(spec.get('backend_socket') for spec in coordinator.specs.values()):
@@ -1573,7 +1734,7 @@ def run_servers(coordinator, token, state_dir):
         try:
             for model,spec in coordinator.specs.items():
                 server = ThreadingHTTPServer(('127.0.0.1',spec['gate_port']),
-                                             make_handler(coordinator,model,token))
+                                             make_handler(coordinator,model,token,training_owner=training_owner))
                 server.daemon_threads = True
                 servers.append(server)
             # External inference does not own a Docker lease or resident slot.
@@ -1591,7 +1752,7 @@ def run_servers(coordinator, token, state_dir):
                 except (OSError, ValueError) as error:
                     raise AdmissionError(503, 'REMOTE_GATE_CALLER_NOT_READY') from error
                 remote = ThreadingHTTPServer(('127.0.0.1', REMOTE_PORT),
-                                             make_remote_handler(token, remote_caller))
+                                             make_remote_handler(token, remote_caller,paid_owner=teacher_paid_owner))
                 remote.daemon_threads = True
                 servers.append(remote)
             for server in servers:
@@ -1624,7 +1785,7 @@ def run_servers(coordinator, token, state_dir):
                 server.server_close()
 
 
-def main(argv=None):
+def main(argv=None, *, training_owner=None, teacher_paid_owner=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--compose',default=str(Path(__file__).resolve().parents[1]/'compose.runtime.yml'))
     parser.add_argument('--policy',default=str(DEFAULT_POLICY))
@@ -1654,7 +1815,14 @@ def main(argv=None):
                               max_active=policy['max_active'],
                               idle_seconds=policy['idle_seconds'])
     print('MODEL_GATE_MODE=EXCLUSIVE_RESIDENCY')
-    run_servers(coordinator,key,args.state_dir)
+    if training_owner is None:
+        if __package__:
+            from .training_owner import connect_training_owner
+        else:
+            from training_owner import connect_training_owner
+        training_owner=connect_training_owner(args.state_dir,os.environ.get("AI_CORE_TRAINING_OWNER_UID"))
+    run_servers(coordinator,key,args.state_dir,training_owner=training_owner,
+                teacher_paid_owner=teacher_paid_owner)
     return 0
 
 

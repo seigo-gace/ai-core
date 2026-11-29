@@ -1,0 +1,91 @@
+"""Fixed, owner-provisioned executable for the existing formal SFT path.
+
+This module never creates an approval or infers dataset rights. The existing
+KB/verification owner supplies the three authenticated readbacks as a fixed
+private source module. The owning service pins that module's exact bytes.
+The HTTP client cannot choose code, paths, datasets, or authority.
+"""
+import argparse
+import hashlib
+import os
+import stat
+import types
+from pathlib import Path
+
+if __package__:
+    from .model_gate import AdmissionError
+    from .training_owner import execute_formal_worker, private_directory
+    from .training_control import require, sha, read_intent, dispatch_path, verify_dispatch
+else:
+    from model_gate import AdmissionError
+    from training_owner import execute_formal_worker, private_directory
+    from training_control import require, sha, read_intent, dispatch_path, verify_dispatch
+
+CALLBACKS=("read_job","read_authorized_verified_batch","read_dev_holdout")
+MAX_SOURCE_BYTES=1024*1024
+
+def authority_source(path,expected):
+    require(isinstance(path,(str,Path)) and bool(str(path)) and sha(expected),
+            "TRAINING_FORMAL_AUTHORITY_CONFIG_REQUIRED",503)
+    p=Path(path)
+    require(p.is_absolute() and p.name.endswith(".py"),
+            "TRAINING_FORMAL_AUTHORITY_PATH_INVALID",503)
+    try:
+        private_directory(p.parent,os.geteuid())
+        fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        with os.fdopen(fd,"rb") as f:
+            s=os.fstat(f.fileno())
+            require(stat.S_ISREG(s.st_mode) and s.st_uid==os.geteuid() and
+                    s.st_nlink==1 and not s.st_mode&0o077 and
+                    0<s.st_size<=MAX_SOURCE_BYTES,
+                    "TRAINING_FORMAL_AUTHORITY_SOURCE_INVALID",503)
+            raw=f.read(MAX_SOURCE_BYTES+1)
+        require(0<len(raw)<=MAX_SOURCE_BYTES and
+                hashlib.sha256(raw).hexdigest()==expected,
+                "TRAINING_FORMAL_AUTHORITY_HASH_MISMATCH",503)
+        return p,compile(raw,str(p),"exec",dont_inherit=True)
+    except (OSError,SyntaxError,ValueError) as exc:
+        raise AdmissionError(503,"TRAINING_FORMAL_AUTHORITY_SOURCE_UNAVAILABLE") from exc
+
+def configured_authority(path,expected):
+    # Execute the exact bytes read through the private file descriptor, not a
+    # later path lookup. This is administrator-provisioned trusted code, never
+    # a caller message, candidate label or untrusted user dataset.
+    p,code=authority_source(path,expected)
+    module=types.ModuleType("_ai_core_formal_authority")
+    module.__file__=str(p)
+    exec(code,module.__dict__)
+    readers={key:getattr(module,key,None) for key in CALLBACKS}
+    require(all(callable(v) for v in readers.values()),
+            "TRAINING_FORMAL_OWNER_NOT_CONNECTED",503)
+    return readers
+
+def run_generation(folder,generation,authority_module,authority_sha256):
+    folder=Path(folder)
+    private_directory(folder,os.geteuid())
+    require(type(generation) is int and generation>=0,
+            "TRAINING_PACKET_GENERATION_STALE",409)
+    dispatch=read_intent(dispatch_path(folder,generation))
+    require(isinstance(dispatch,dict) and dispatch.get("model")=="qwen35" and
+            dispatch.get("action") in ("start","recovery"),
+            "TRAINING_CONTROL_APPROVED_DISPATCH_REQUIRED",403)
+    verify_dispatch(folder,request_id=dispatch["request_id"],
+        packet_digest=dispatch["packet_digest"],run_id=dispatch["run_id"],
+        model=dispatch["model"],binding_sha256=dispatch["binding_sha256"],
+        previous_generation=generation,recover=dispatch["action"]=="recovery")
+    # Reject missing/stale dispatch BEFORE importing any authority.
+    readers=configured_authority(authority_module,authority_sha256)
+    return execute_formal_worker(folder,generation,**readers)
+
+def main(argv=None):
+    parser=argparse.ArgumentParser(description="Existing AI Core formal training worker")
+    parser.add_argument("--generation",required=True,type=int)
+    args=parser.parse_args(argv)
+    folder=os.environ.get("AI_CORE_TRAINING_STATE_DIR")
+    require(bool(folder),"TRAINING_FORMAL_STATE_DIR_REQUIRED",503)
+    return run_generation(folder,args.generation,
+        os.environ.get("AI_CORE_TRAINING_AUTHORITY_MODULE"),
+        os.environ.get("AI_CORE_TRAINING_AUTHORITY_SHA256"))
+
+if __name__=="__main__":
+    raise SystemExit(main())

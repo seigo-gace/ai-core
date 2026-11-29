@@ -12,6 +12,9 @@ services:
     environment:
       AI_CORE_API_KEY: ${AI_CORE_API_KEY:?existing_AI_CORE_API_KEY_required}
       AI_CORE_PARENT_CONTROL_GROUP: /ai.slice/ai-core.slice
+      # Optional existing AI Core owner process on the shared private state
+      # volume; absent UID preserves the explicit HTTP 503 owner boundary.
+      AI_CORE_TRAINING_OWNER_UID: ${AI_CORE_TRAINING_OWNER_UID:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - /sys/fs/cgroup:/sys/fs/cgroup:ro
