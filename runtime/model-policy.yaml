@@ -3,6 +3,7 @@ schema: ai-core/model-policy/v1
 max_resident: 2
 max_active: 2
 idle_seconds: 120
+restore_warm: true
 models:
   granite:
     gate_port: 18181
@@ -15,7 +16,7 @@ models:
     warm: false
   coder:
     gate_port: 18184
-    warm: false
+    warm: true
   qwen35:
     gate_port: 18185
-    warm: false
+    warm: true

@@ -45,7 +45,8 @@ class SourceTests(unittest.TestCase):
         policy=load_policy(ROOT/'runtime/model-policy.yaml')
         self.assertEqual((policy['max_resident'],policy['max_active']),(2,2))
         self.assertEqual({m for m,x in policy['models'].items() if x['warm']},
-                         set())
+                         {'coder','qwen35'})
+        self.assertTrue(policy['restore_warm'])
         items=model_specs_from_compose(ROOT/'compose.runtime.yml',policy)
         self.assertEqual(set(items),set(specs()) | {'qwen35'})
         self.assertEqual(items['ministral']['backend_socket'],
@@ -61,7 +62,7 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(candidate['gate_port'], 18185)
         self.assertEqual(candidate['backend_socket'], '/run/ai-core-backend/qwen35.sock')
         self.assertNotIn('backend_port', candidate)
-        self.assertFalse(candidate['warm'])
+        self.assertTrue(candidate['warm'])
         self.assertEqual((policy['max_resident'], policy['max_active'], policy['idle_seconds']),
                          (2, 2, 120))
         driver = FakeDriver(('coder', 'granite'))

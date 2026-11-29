@@ -93,6 +93,10 @@ def load_policy(path):
     idle = policy.get('idle_seconds')
     if type(idle) is not int or not (10 <= idle <= 3600):
         raise ValueError('INVALID_IDLE_SECONDS')
+    if type(policy.get("restore_warm",False)) is not bool:
+        raise ValueError("INVALID_WARM_RESTORE_POLICY")
+    if policy.get("restore_warm") and sum(x["warm"] for x in models.values())>max_loaded:
+        raise ValueError("WARM_RESIDENCY_EXCEEDS_POLICY")
     return policy
 
 
@@ -410,10 +414,11 @@ class Coordinator:
     """All model-specific API listeners share one lease/capacity owner."""
     def __init__(self, specs, driver, max_loaded=2, max_active=2, idle_seconds=120,
                  start_timeout=180, clock=time.monotonic,
-                 handoff_budget_check=None):
+                 handoff_budget_check=None, restore_warm=False):
         if not (1 <= max_loaded <= len(specs) and 1 <= max_active <= max_loaded):
             raise ValueError('INVALID_ADMISSION_LIMITS')
         self.specs, self.driver = specs, driver
+        self.restore_warm = restore_warm
         self.max_loaded, self.max_active = max_loaded, max_active
         self.transitioning = set()  # cold-loading model; prohibit another cold transition
         self.idle_seconds, self.start_timeout, self.clock = idle_seconds, start_timeout, clock
@@ -646,10 +651,35 @@ class Coordinator:
                 raise AdmissionError(503, 'HANDOFF_JOURNAL_CORRUPT') from error
         self.handoff_journal = path
 
+    @contextlib.contextmanager
     def _resource_guard(self):
         if self.resource_folder is None:
-            return contextlib.nullcontext()
-        return model_resource_lock(self.resource_folder)
+            yield
+            return
+        with model_resource_lock(self.resource_folder):
+            if __package__:
+                from .training_control import pending_training_dispatch
+            else:
+                from training_control import pending_training_dispatch
+            if pending_training_dispatch(self.resource_folder):
+                raise AdmissionError(429,"TRAINING_DISPATCH_PENDING")
+            yield
+
+    def prepare_training(self):
+        """Called only by TrainingControl inside its existing exclusive lock.
+        Refuse active, queued, orphaned or transitioning work; driver.stop
+        independently verifies backend slots before any actual Docker effect.
+        """
+        with self.lock:
+            if (any(self.active.values()) or self.waiters or self.orphaned or
+                    self.transitioning or self.handoff is not None):
+                raise AdmissionError(429,"TRAINING_GATE_NOT_DRAINED")
+            for model in sorted(self.running()):
+                self.driver.stop(self.specs[model])
+                if self.driver.running(self.specs[model]):
+                    raise AdmissionError(503,"TRAINING_DRAIN_NOT_CONFIRMED")
+            if self.running():
+                raise AdmissionError(503,"TRAINING_DRAIN_NOT_CONFIRMED")
 
     def configure_recovery(self, folder):
         # Initialize only from the existing coordinator owner. A trainer
@@ -765,7 +795,11 @@ class Coordinator:
         return {name for name,spec in self.specs.items() if self.driver.running(spec)}
 
     def preflight(self):
-        with self._resource_guard():
+        # Startup inspection is not a model effect; a reserved dispatch must
+        # not prevent Gate status from becoming available after a restart.
+        guard = (contextlib.nullcontext() if self.resource_folder is None
+                 else model_resource_lock(self.resource_folder))
+        with guard:
             return self._preflight()
 
     def _preflight(self):
@@ -838,13 +872,16 @@ class Coordinator:
             guard.__exit__(None, None, None)
             raise
 
-    def _acquire(self, model):
+    def _acquire(self, model, *, warm_only=False):
         if model not in self.specs:
             raise AdmissionError(404, 'UNKNOWN_MODEL')
         spec = self.specs[model]
         previous = None
         semaphore_acquired = False
         with self.lock:
+            if warm_only and (self.waiters or self.transitioning or self.handoff
+                    or model in self.running() or len(self.running())>=self.max_loaded):
+                raise AdmissionError(429,"WARM_RESTORE_DEFERRED")
             if model in self.orphaned:
                 raise AdmissionError(503, 'ORPHANED_LEASE_RECOVERY_PENDING')
             if self.active[model]:
@@ -986,11 +1023,14 @@ class Coordinator:
             raise AdmissionError(404, 'UNKNOWN_MODEL')
         deadline = self.clock() + wait_seconds
         ticket = object()
-        with self.wait_condition:
-            if len(self.waiters) >= 64:
-                raise AdmissionError(429, 'ADMISSION_QUEUE_FULL')
-            self.waiters.append(ticket)
-            self.waiter_clients[ticket] = client
+        # Serialize new queue registration with exclusive training admission.
+        # The shared lock is released before waiting, not held for its duration.
+        with self._resource_guard():
+            with self.wait_condition:
+                if len(self.waiters) >= 64:
+                    raise AdmissionError(429, 'ADMISSION_QUEUE_FULL')
+                self.waiters.append(ticket)
+                self.waiter_clients[ticket] = client
         try:
             while True:
                 with self.wait_condition:
@@ -1291,7 +1331,7 @@ class Coordinator:
             return self._reap()
 
     def _reap(self):
-        """Reclaim any idle backend without automatically restoring a fixed warm pair.
+        """Reclaim idle backends and restore explicitly configured warm models.
 
         A transition is reserved under the lock, but slow Docker stop/start
         runs outside it. Acquiring the transitioning model fails closed; an
@@ -1311,26 +1351,33 @@ class Coordinator:
                         choice = ('stop', victim)
                 else:
                     for model in loaded:
-                        if self.active[model] or model in self.orphaned:
+                        if (self.active[model] or model in self.orphaned or
+                                (self.restore_warm and self.specs[model]["warm"])):
                             continue
                         last = self.used[model]
                         if last is not None and self.clock() - last >= self.idle_seconds:
                             choice = ('stop', model)
                             break
                 if choice is None:
-                    return
+                    preferred = sorted(m for m in self.specs if self.specs[m]["warm"]
+                                       and m not in loaded and m not in self.orphaned)
+                    if (not self.restore_warm or not preferred or self.waiters
+                            or len(loaded)>=self.max_loaded):
+                        return
+                    choice = ("start",preferred[0])
                 action, model = choice
-                self.transitioning.add(model)
+                if action == "stop":
+                    self.transitioning.add(model)
+            if action == "start":
+                # Reuse the same ready check, rollback, capacity and lease
+                # accounting as a cold inference; never evict for warm restore.
+                self._acquire(model,warm_only=True)
+                self._release(model)
+                continue
             try:
-                spec = self.specs[model]
-                if action == 'stop':
-                    self.driver.stop(spec)
-                    if self.driver.running(spec):
-                        raise AdmissionError(503, 'IDLE_STOP_NOT_CONFIRMED')
-                else:
-                    self.driver.start(spec)
-                    if not self.driver.running(spec):
-                        raise AdmissionError(503, 'WARM_RESTORE_NOT_CONFIRMED')
+                self.driver.stop(self.specs[model])
+                if self.driver.running(self.specs[model]):
+                    raise AdmissionError(503, 'IDLE_STOP_NOT_CONFIRMED')
             finally:
                 with self.lock:
                     self.transitioning.discard(model)
@@ -1813,14 +1860,16 @@ def main(argv=None, *, training_owner=None, teacher_paid_owner=None):
     driver = ExistingContainerDriver(args.compose)
     coordinator = Coordinator(specs,driver,max_loaded=policy['max_resident'],
                               max_active=policy['max_active'],
-                              idle_seconds=policy['idle_seconds'])
+                              idle_seconds=policy['idle_seconds'],
+                              restore_warm=policy.get('restore_warm',False))
     print('MODEL_GATE_MODE=EXCLUSIVE_RESIDENCY')
     if training_owner is None:
         if __package__:
             from .training_owner import connect_training_owner
         else:
             from training_owner import connect_training_owner
-        training_owner=connect_training_owner(args.state_dir,os.environ.get("AI_CORE_TRAINING_OWNER_UID"))
+        training_owner=connect_training_owner(args.state_dir,os.environ.get("AI_CORE_TRAINING_OWNER_UID"),
+                                              prepare_training=coordinator.prepare_training)
     run_servers(coordinator,key,args.state_dir,training_owner=training_owner,
                 teacher_paid_owner=teacher_paid_owner)
     return 0

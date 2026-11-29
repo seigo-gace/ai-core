@@ -98,6 +98,19 @@ def writer_status(folder):
 def dispatch_path(folder,generation):
     return Path(folder)/("training-dispatch-%d.json"%generation)
 
+def pending_training_dispatch(folder):
+    folder=Path(folder)
+    record=read_record(folder/"training-writer-v1.json")
+    generation=0 if record is None else record["epoch"]
+    intent=read_intent(dispatch_path(folder,generation))
+    if intent is None:
+        return False
+    validate_dispatch_intent(intent,generation)
+    # Expiration permits normal inference again, never a duplicate dispatch.
+    # The worker rechecks the exact intent inside its exclusive writer lease.
+    return intent["expires_at"]>int(time.time())
+
+
 def validate_dispatch_intent(value,generation):
     fields={"schema","request_id","run_id","expected_generation","packet_digest",
             "approval_digest","action","model","binding_sha256","expires_at","state"}
@@ -136,12 +149,15 @@ class TrainingControl:
     The HTTP body is only a request to look up an authorized action.
     No network call, worker or training state is fabricated on missing owner.
     """
-    def __init__(self,folder,read_approved_action,dispatch_worker):
+    def __init__(self,folder,read_approved_action,dispatch_worker,*,prepare_training=None):
         require(callable(read_approved_action) and callable(dispatch_worker),
                 "TRAINING_CONTROL_OWNER_NOT_CONNECTED",503)
         self.folder=Path(folder)
         self.read_approved_action=read_approved_action
         self.dispatch_worker=dispatch_worker
+        require(prepare_training is None or callable(prepare_training),
+                "TRAINING_PREPARE_INVALID",503)
+        self.prepare_training=prepare_training
 
     def execute(self,action,model,request):
         fields={"request_id","run_id","expected_generation","packet_digest","approval_digest"}
@@ -202,6 +218,10 @@ class TrainingControl:
                         "TRAINING_RECOVERY_BINDING_MISMATCH",409)
             path=dispatch_path(self.folder,g)
             value={"schema":"gace.ai-core.training-dispatch/v1",**approved,"state":"RESERVED"}
+            require(read_intent(path) is None,"TRAINING_CONTROL_EFFECT_ALREADY_RECORDED",409)
+            require(approved["expires_at"]>int(time.time()),"TRAINING_CONTROL_ACTION_EXPIRED",403)
+            if self.prepare_training is not None:
+                self.prepare_training()
             require(approved["expires_at"]>int(time.time()),"TRAINING_CONTROL_ACTION_EXPIRED",403)
             reserve_intent(path,value)
         # A lost acknowledgement stays RESERVED; never retry it automatically.

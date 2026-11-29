@@ -430,6 +430,35 @@ def encode_example(tokenizer,row,max_length,revision,hashes):
     return case,sha,*text_format_tokens(tokenizer,m,metadata["targets"],max_length)
 
 
+def encode_training_and_holdout(tokenizer,rows,holdout_rows,max_length,revision,hashes):
+    # V1 rows have three fields; V2 rows also carry verified format metadata.
+    # The encoded contract is uniformly four fields for both versions.
+    encoded=[encode_example(tokenizer,row,max_length,revision,hashes) for row in rows]
+    train_ids={row[0] for row in encoded}
+    require(len(train_ids)==len(encoded),"DISTILLATION_CASE_INVALID")
+    holdout=[]
+    if holdout_rows is not None:
+        require(isinstance(holdout_rows,list) and holdout_rows,"DISTILLATION_HOLDOUT_INVALID")
+        for row in holdout_rows:
+            require(isinstance(row,(tuple,list)) and len(row)==3,"DISTILLATION_HOLDOUT_INVALID")
+            case,sha,messages=row
+            require(case not in train_ids,"DISTILLATION_HOLDOUT_LEAKED")
+            require(isinstance(case,str) and bool(case) and sha==digest(messages),
+                    "DISTILLATION_HOLDOUT_INVALID")
+            train_ids.add(case)
+            holdout.append((case,sha,*completion_tokens(tokenizer,messages,max_length)))
+    return encoded,holdout
+
+
+def publish_training_receipt(stage,report,receipt_context,checkpoint_state):
+    # Direct-script and package workers must use the same installed source.
+    if __package__:
+        from .adapter_receipts import publish_trained_receipt
+    else:
+        from adapter_receipts import publish_trained_receipt
+    return publish_trained_receipt(stage,report,receipt_context,checkpoint_state)
+
+
 def adapter_digest(params):
     import torch
     sha = hashlib.sha256()
@@ -805,15 +834,8 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
     torch.set_num_threads(cpu_threads)
     torch.manual_seed(seed)
     tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True, trust_remote_code=False)
-    encoded = [encode_example(tokenizer,row,max_length,checkpoint_revision,checkpoint_sha256) for row in rows]
-    train_ids = {case for case, _, _ in rows}
-    holdout = []
-    if holdout_rows is not None:
-        require(isinstance(holdout_rows, list) and holdout_rows, "DISTILLATION_HOLDOUT_INVALID")
-        for case, sha, messages in holdout_rows:
-            require(case not in train_ids, "DISTILLATION_HOLDOUT_LEAKED")
-            train_ids.add(case)
-            holdout.append((case, sha, *completion_tokens(tokenizer, messages, max_length)))
+    encoded,holdout = encode_training_and_holdout(tokenizer,rows,holdout_rows,
+                                                   max_length,checkpoint_revision,checkpoint_sha256)
     model, info = Qwen3_5ForCausalLM.from_pretrained(root, local_files_only=True,
                     use_safetensors=True, dtype=getattr(torch, dtype), output_loading_info=True)
     require(not info.get("missing_keys") and not info.get("mismatched_keys")
@@ -894,8 +916,7 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
             report["owner_run_binding"]=receipt_context
         (stage / "training-result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         if receipt_context is not None:
-            from .adapter_receipts import publish_trained_receipt
-            publish_trained_receipt(stage,report,receipt_context,checkpoint_state)
+            publish_training_receipt(stage,report,receipt_context,checkpoint_state)
         # Owner serializes immutable run IDs. Do not replace an existing run.
         require(not target.exists(), "DISTILLATION_OUTPUT_ALREADY_EXISTS")
         if checkpoint is not None:

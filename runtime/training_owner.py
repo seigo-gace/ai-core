@@ -117,7 +117,7 @@ def prepare_shared_training_state(folder,uid):
         os.close(fd)
 
 
-def connect_training_owner(folder,uid_setting):
+def connect_training_owner(folder,uid_setting,*,prepare_training=None):
     # Unconfigured Gate still serves ordinary inference, and mutations 503.
     if uid_setting is None or uid_setting=="":return None
     require(isinstance(uid_setting,str) and uid_setting.isascii() and uid_setting.isdecimal()
@@ -129,7 +129,7 @@ def connect_training_owner(folder,uid_setting):
     require(uid==os.geteuid(),"TRAINING_SHARED_STATE_UID_MISMATCH",503)
     prepare_shared_training_state(folder,uid)
     client=OwnerClient(folder,uid)
-    return TrainingControl(folder,client.read,client.dispatch)
+    return TrainingControl(folder,client.read,client.dispatch,prepare_training=prepare_training)
 
 class PrivateApprovalReader:
     """Read owner-provisioned immutable approval files, never caller JSON.

@@ -80,6 +80,26 @@ class RealTokenizerFormats(unittest.TestCase):
         self.rehash(r)
         self.check_targets(r)
 
+    def test_actual_training_input_encoding_accepts_v2_and_preserves_holdout_isolation(self):
+        from runtime.qwen_distillation import encode_training_and_holdout
+        from test_qwen_distillation import example
+        legacy=example("legacy-01")
+        rows=validate_examples([legacy,self.row("MULTI_TURN",[2,4])])
+        messages=[{"role":"system","content":"独立した評価です。"},
+                  {"role":"user","content":"別の評価問題。"},
+                  {"role":"assistant","content":"評価回答。"}]
+        dev=[("dev-01",digest(messages),messages)]
+        encoded,holdout=encode_training_and_holdout(self.tok,rows,dev,2048,self.revision,self.hashes)
+        self.assertEqual([r[0] for r in encoded],["legacy-01","fixture-01"])
+        self.assertEqual([r[0] for r in holdout],["dev-01"])
+        self.assertTrue(all(len(r)==4 for r in encoded+holdout))
+        with self.assertRaisesRegex(DistillationError,"HOLDOUT_LEAKED"):
+            encode_training_and_holdout(self.tok,rows,[("fixture-01",digest(messages),messages)],
+                                        2048,self.revision,self.hashes)
+        with self.assertRaisesRegex(DistillationError,"HOLDOUT_INVALID"):
+            encode_training_and_holdout(self.tok,rows,[("dev-01","0"*64,messages)],
+                                        2048,self.revision,self.hashes)
+
     def test_no_truncation(self):
         with self.assertRaisesRegex(DistillationError,"SEQUENCE_BUDGET_EXCEEDED"):
             self.encode(self.row("MULTI_TURN",[2,4]),16)
