@@ -172,7 +172,7 @@ class TrainingWriter:
         self.initial=None
         self.open=True
 
-    def check_gate(self, *, admission=False):
+    def check_gate(self, *, admission=False,allow_idle_residents=False):
         d=live_status(self.port,self.api_key)
         st=os.fstat(self.fd)
         local=os.stat(self.folder/"model-resource-v1.lock",follow_symlinks=False)
@@ -183,10 +183,14 @@ class TrainingWriter:
                 isinstance(d.get("instance"),str) and IDENT.fullmatch(d["instance"]),
                 "TRAINING_GATE_IDENTITY_MISMATCH",503)
         counts=d.get("active")
+        residents=d.get("resident")
+        require(isinstance(residents,list) and all(isinstance(m,str) and m in self.policy for m in residents)
+                and len(residents)==len(set(residents)) and (allow_idle_residents or residents==[]),
+                "TRAINING_GATE_NOT_DRAINED",429)
         require(isinstance(counts,dict) and set(counts)==set(self.policy) and
                 all(type(n) is int and n==0 for n in counts.values()) and
                 d.get("handoff") is False and d.get("pending")==[] and
-                d.get("transitioning")==[] and d.get("resident")==[],
+                d.get("transitioning")==[],
                 "TRAINING_GATE_NOT_DRAINED",429)
         if admission:
             require(type(d.get("queued")) is int and d["queued"]==0,

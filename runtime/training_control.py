@@ -2,6 +2,9 @@
 trainer itself. Owner-composed admission and worker dispatch are mandatory.
 Durable intents fence duplicate effects; they are NOT training receipts.
 """
+import ctypes
+import errno
+import tempfile
 import hashlib
 import json
 import os
@@ -42,17 +45,34 @@ def read_intent(path):
         raise AdmissionError(503,"TRAINING_CONTROL_INTENT_INVALID") from exc
 
 def reserve_intent(path,value):
-    """Exclusive publish before an effect. Partial/corrupt files fail closed."""
+    """Publish complete, durable bytes atomically, never replace an intent.
+
+    Linux renameat2 NOREPLACE preserves a single-link inode and prevents a
+    polling worker from observing a zero-length or partial stop request.
+    """
+    raw=json.dumps(value,sort_keys=True,separators=(",",":")).encode("utf-8")
+    require(len(raw)<=16384,"TRAINING_CONTROL_INTENT_INVALID",503)
+    fd,name=tempfile.mkstemp(prefix=".training-intent-",dir=path.parent)
     try:
-        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
-    except FileExistsError as exc:
-        raise AdmissionError(409,"TRAINING_CONTROL_EFFECT_ALREADY_RECORDED") from exc
-    with os.fdopen(fd,"w") as f:
-        json.dump(value,f,sort_keys=True,separators=(",",":"))
-        f.flush();os.fsync(f.fileno())
-    directory=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
-    try:os.fsync(directory)
-    finally:os.close(directory)
+        with os.fdopen(fd,"wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        libc=ctypes.CDLL(None,use_errno=True)
+        rename=getattr(libc,"renameat2",None)
+        require(rename is not None,"TRAINING_CONTROL_ATOMIC_PUBLISH_UNAVAILABLE",503)
+        rename.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
+        rename.restype=ctypes.c_int
+        if rename(-100,os.fsencode(name),-100,os.fsencode(path),1)!=0:
+            code=ctypes.get_errno()
+            if code==errno.EEXIST:
+                raise AdmissionError(409,"TRAINING_CONTROL_EFFECT_ALREADY_RECORDED")
+            raise AdmissionError(503,"TRAINING_CONTROL_ATOMIC_PUBLISH_FAILED")
+        directory=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try:os.fsync(directory)
+        finally:os.close(directory)
+    finally:
+        if os.path.exists(name):os.unlink(name)
 
 def stop_path(folder,generation):
     return Path(folder)/("training-stop-%d.json"%generation)

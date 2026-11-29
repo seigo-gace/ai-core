@@ -21,7 +21,7 @@ from .adapter_receipts import (CandidateBinding,StageReceipt,ReceiptError,check,
                                immutable_receipt,read_published_trained,inspect_acceptance)
 from .training_writer import (TrainingWriter,resource_snapshot,read_record,GIB)
 from .model_gate import model_resource_lock
-from .qwen_distillation import verify_checkpoint,MODEL
+from .qwen_distillation import verify_checkpoint,MODEL,CODER_MODEL
 
 FILES=("adapter_config.json","adapter_model.safetensors")
 
@@ -134,22 +134,28 @@ def independent_resource(folder,api_key,reservation_bytes,run_dir,binding):
           "EVAL_RESOURCE_RESERVATION_INVALID")
     trained=read_published_trained(run_dir,binding,int(time.time()))
     owner=json.loads((Path(run_dir)/"trained-receipt.json").read_bytes())["owner_binding"]
+    check(binding.model in (MODEL,CODER_MODEL),"EVAL_RUNTIME_MODEL_IDENTITY_MISMATCH")
+    model_key="qwen35" if binding.model==MODEL else "coder"
     with model_resource_lock(folder,exclusive=True) as fd:
-        guard=TrainingWriter(folder,fd,"qwen35",api_key,reservation_bytes)
-        live=guard.check_gate(admission=True)
+        # Idle residents need not be evicted just to evaluate if the existing
+        # exclusive lease and measured parent reservation can contain both.
+        guard=TrainingWriter(folder,fd,model_key,api_key,reservation_bytes)
+        live=guard.check_gate(admission=True,allow_idle_residents=True)
+        residents=tuple(sorted(live["resident"]))
         initial=resource_snapshot()
         check(initial["current"]+reservation_bytes<=initial["high"] and initial["swap"]==0 and
               initial["host_available"]>=reservation_bytes+4*GIB,"EVAL_RESOURCE_ADMISSION_DENIED")
         record=read_record(Path(folder)/"training-writer-v1.json")
-        check(record is not None and record["state"]=="RELEASED" and
+        check(record is not None and record["state"]=="RELEASED" and record.get("model")==model_key and
               (record["run_id"],record["epoch"],record["writer_id"],record["binding_sha256"])==
               (binding.run_id,owner["generation"],owner["writer_id"],owner["binding_sha256"]) and
               record.get("process_id")!=os.getpid(),"EVAL_INDEPENDENT_WRITER_BOUNDARY_REQUIRED")
         def fence():
             check(read_record(Path(folder)/"training-writer-v1.json")==record,
                   "EVAL_WRITER_GENERATION_CHANGED")
-            d=guard.check_gate()
-            check(d["instance"]==live["instance"],"EVAL_GATE_INSTANCE_CHANGED")
+            d=guard.check_gate(allow_idle_residents=True)
+            check(d["instance"]==live["instance"] and tuple(sorted(d["resident"]))==residents,
+                  "EVAL_GATE_INSTANCE_CHANGED")
             s=resource_snapshot()
             check(s["current"]<=s["high"] and s["swap"]==0 and
                   s["oom"]==initial["oom"] and s["oom_kill"]==initial["oom_kill"],
@@ -161,20 +167,25 @@ def independent_resource(folder,api_key,reservation_bytes,run_dir,binding):
         yield fence
         fence()
 
-def make_qwen_runtime(*,checkpoint,revision,manifest_sha256,fence,max_prompt_tokens,max_new_tokens,cpu_threads=6):
+def make_qwen_runtime(*,checkpoint,revision,manifest_sha256,fence,max_prompt_tokens,max_new_tokens,cpu_threads=6,model_id=MODEL):
     """Formal base loader: read exact checkpoint, tokenizer and actual tensors.
     Resource admission must precede this function. No real load in tests.
     """
     import torch
     from transformers import AutoTokenizer,Qwen3_5ForCausalLM
+    check(model_id in (MODEL,CODER_MODEL),"EVAL_RUNTIME_MODEL_IDENTITY_MISMATCH")
+    model_class=Qwen3_5ForCausalLM
+    if model_id==CODER_MODEL:
+        from transformers import Qwen2ForCausalLM
+        model_class=Qwen2ForCausalLM
     root=Path(checkpoint);manifest_path=root.with_name(root.name+".manifest.json")
     check(file_hash(manifest_path)==manifest_sha256,"EVAL_BASE_MANIFEST_MISMATCH")
     manifest=json.loads(manifest_path.read_bytes())
     check(manifest.get("revision")==revision and type(cpu_threads) is int and 1<=cpu_threads<=6,
           "EVAL_BASE_REVISION_MISMATCH")
-    fence();verify_checkpoint(root,revision,manifest["sha256"]);fence()
+    fence();verify_checkpoint(root,revision,manifest["sha256"],model_id);fence()
     config=json.loads((root/"config.json").read_bytes())
-    context=config["text_config"].get("max_position_embeddings")
+    context=(config["text_config"] if model_id==MODEL else config).get("max_position_embeddings")
     check(type(context) is int and type(max_prompt_tokens) is int and type(max_new_tokens) is int and
           max_prompt_tokens>0 and max_new_tokens>0 and max_prompt_tokens+max_new_tokens<=context,
           "EVAL_APPROVED_CONTEXT_INVALID")
@@ -183,8 +194,8 @@ def make_qwen_runtime(*,checkpoint,revision,manifest_sha256,fence,max_prompt_tok
     def load_base():
         fence()
         check(file_hash(manifest_path)==manifest_sha256,"EVAL_BASE_MANIFEST_MISMATCH")
-        verify_checkpoint(root,revision,manifest["sha256"])
-        model,info=Qwen3_5ForCausalLM.from_pretrained(root,local_files_only=True,
+        verify_checkpoint(root,revision,manifest["sha256"],model_id)
+        model,info=model_class.from_pretrained(root,local_files_only=True,
             trust_remote_code=False,use_safetensors=True,dtype=torch.float32,output_loading_info=True)
         check(not info.get("missing_keys") and not info.get("mismatched_keys") and not info.get("error_msgs"),
               "EVAL_BASE_WEIGHTS_INCOMPLETE")
@@ -205,7 +216,7 @@ def make_qwen_runtime(*,checkpoint,revision,manifest_sha256,fence,max_prompt_tok
         answer=infer(model,[{"role":"user","content":"Reply with OK."}],min(8,max_new_tokens))
         check(isinstance(answer,str) and bool(answer.strip()),"EVAL_RUNTIME_SMOKE_FAILED")
         return digest({"answer_sha256":hashlib.sha256(answer.encode()).hexdigest()})
-    runtime=AdapterRuntime(model_id=MODEL,revision=revision,base_manifest_sha256=manifest_sha256,
+    runtime=AdapterRuntime(model_id=model_id,revision=revision,base_manifest_sha256=manifest_sha256,
                            load_base=load_base,smoke=smoke,fence=fence)
     return runtime,lambda messages,n:infer(runtime.model,messages,n)
 
@@ -331,7 +342,7 @@ def run_independent_evaluation(*,folder,api_key,reservation_bytes,run_dir,bindin
     train_ids={r["case_id"] for r in manifest["examples"]}
     check(not train_ids.intersection(c["case_id"] for c in cases),"EVAL_TRAIN_CASE_LEAKAGE")
     target=AdapterTarget(root,binding.model,binding.checkpoint_revision,binding.artifact_sha256)
-    check(binding.model==MODEL,"EVAL_RUNTIME_MODEL_IDENTITY_MISMATCH")
+    check(binding.model in (MODEL,CODER_MODEL),"EVAL_RUNTIME_MODEL_IDENTITY_MISMATCH")
     previous=None
     check((reference is None)==(plan["reference_binding_digest"] is None),"EVAL_REFERENCE_NOT_PREREGISTERED")
     if reference is not None:
@@ -347,7 +358,7 @@ def run_independent_evaluation(*,folder,api_key,reservation_bytes,run_dir,bindin
     with independent_resource(folder,api_key,reservation_bytes,root,binding) as fence:
         runtime,infer=make_qwen_runtime(checkpoint=checkpoint,revision=binding.checkpoint_revision,
                               manifest_sha256=owner["checkpoint_manifest_sha256"],fence=fence,
-                              max_prompt_tokens=plan["max_prompt_tokens"],max_new_tokens=plan["max_new_tokens"])
+                              max_prompt_tokens=plan["max_prompt_tokens"],max_new_tokens=plan["max_new_tokens"],model_id=binding.model)
         try:
             base_identity=runtime.load()
             base=score_cases(cases,plan,infer,oracle)
@@ -449,7 +460,7 @@ def load_after_holdout(*,folder,api_key,reservation_bytes,run_dir,binding,checkp
     with independent_resource(folder,api_key,reservation_bytes,root,binding) as fence:
         runtime,_=make_qwen_runtime(checkpoint=checkpoint,revision=binding.checkpoint_revision,
                   manifest_sha256=owner["checkpoint_manifest_sha256"],fence=fence,
-                  max_prompt_tokens=plan["max_prompt_tokens"],max_new_tokens=plan["max_new_tokens"])
+                  max_prompt_tokens=plan["max_prompt_tokens"],max_new_tokens=plan["max_new_tokens"],model_id=binding.model)
         snapshot=runtime.load(previous)
         try:
             candidate=runtime.load(target)

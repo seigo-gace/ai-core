@@ -111,3 +111,44 @@ class ActualPeftLoadTests(unittest.TestCase):
                 with self.assertRaisesRegex(ReceiptError,"ARTIFACT_MISMATCH"):rt.load(targets[1])
                 self.assertEqual(rt.readback(),restored)
             finally:rt.close()
+
+class IndependentModelBoundaryTests(unittest.TestCase):
+    def test_idle_resident_evaluation_guard_never_relaxes_training(self):
+        from unittest.mock import patch
+        from runtime.training_writer import TrainingWriter
+        from runtime.model_gate import model_resource_lock,AdmissionError
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            with model_resource_lock(root,initialize=True) as fd:
+                import os
+                st=os.fstat(fd);guard=TrainingWriter(root,fd,"coder","fixture",1024)
+                live={"schema":1,"source_sha256":guard.source,"lock_device":st.st_dev,
+                      "lock_inode":st.st_ino,"instance":"fixture-1","active":{k:0 for k in guard.policy},
+                      "handoff":False,"pending":[],"transitioning":[],"resident":["qwen35","coder"],"queued":0}
+                with patch("runtime.training_writer.live_status",return_value=live):
+                    self.assertEqual(guard.check_gate(admission=True,allow_idle_residents=True),live)
+                    with self.assertRaisesRegex(AdmissionError,"NOT_DRAINED"):guard.check_gate(admission=True)
+                    live["active"]["coder"]=1
+                    with self.assertRaisesRegex(AdmissionError,"NOT_DRAINED"):
+                        guard.check_gate(admission=True,allow_idle_residents=True)
+                    live["active"]["coder"]=0;live["queued"]=1
+                    with self.assertRaisesRegex(AdmissionError,"WAITERS_PRESENT"):
+                        guard.check_gate(admission=True,allow_idle_residents=True)
+    def test_coder_evaluation_rejects_missing_actual_weights(self):
+        import os
+        from runtime.adapter_evaluation import make_qwen_runtime
+        from runtime.qwen_distillation import CODER_MODEL,CODER_REVISION,DistillationError
+        source=Path(os.environ["GACE_CODER_TOKENIZER"])
+        # A real tokenizer/config, deliberately no model tensors. No actual
+        # checkpoint is manufactured to satisfy the formal evaluation gate.
+        import shutil
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)/"base";root.mkdir()
+            for name in ("config.json","tokenizer.json","tokenizer_config.json"):
+                shutil.copyfile(source/name,root/name)
+            manifest=root.with_name(root.name+".manifest.json")
+            manifest.write_text(json.dumps({"revision":CODER_REVISION,
+                "sha256":{p.name:file_hash(p) for p in root.iterdir()}}))
+            with self.assertRaisesRegex(DistillationError,"CHECKPOINT_FILES_INVALID"):
+                make_qwen_runtime(checkpoint=root,revision=CODER_REVISION,manifest_sha256=file_hash(manifest),
+                    fence=lambda:True,max_prompt_tokens=512,max_new_tokens=16,model_id=CODER_MODEL)

@@ -2,8 +2,8 @@ import hashlib,os,unittest
 from pathlib import Path
 from runtime.qwen_distillation import (MODEL,CODER_MODEL,CODER_REVISION,digest,file_digest,
     validate_examples,read_verified_batch,encode_example,verify_checkpoint,DistillationError)
-from test_qwen_training_formats import RealTokenizerFormats
-from test_qwen_tool_trajectory import ToolTrajectoryTests
+import test_qwen_training_formats as formats
+import test_qwen_tool_trajectory as trajectory
 class CoderFormats(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -16,11 +16,11 @@ class CoderFormats(unittest.TestCase):
         cls.template_sha=hashlib.sha256(cls.tok.chat_template.encode()).hexdigest()
         assert cls.template_sha=="cd8e9439f0570856fd70470bf8889ebd8b5d1107207f67a5efb46e342330527f"
     def row(self,kind,targets=None):
-        r=RealTokenizerFormats.row(self,kind,targets)
+        r=formats.RealTokenizerFormats.row(self,kind,targets)
         r.update(student_model=CODER_MODEL,purpose="C3")
         self.rehash(r)
         return r
-    def rehash(self,r):RealTokenizerFormats.rehash(self,r)
+    def rehash(self,r):formats.RealTokenizerFormats.rehash(self,r)
     def encode(self,r,max_length=2048):
         return encode_example(self.tok,validate_examples([r],CODER_MODEL)[0],max_length,self.revision,self.hashes,CODER_MODEL)
     def test_code_multi_turn_recovery(self):
@@ -47,8 +47,8 @@ class CoderFormats(unittest.TestCase):
     def test_tool_trajectory(self):
         # Existing structural fixture, rebind only the actual target model and tokenizer.
         r=self.row("CODE_PATCH")
-        fixture=ToolTrajectoryTests("test_actual_tool_and_answer_tokens_only")
-        RealTokenizerFormats.setUpClass()
+        fixture=trajectory.ToolTrajectoryTests("test_actual_tool_and_answer_tokens_only")
+        formats.RealTokenizerFormats.setUpClass()
         f=fixture.row()
         f.update(student_model=CODER_MODEL,purpose="C4",base_revision=self.revision,
                  tokenizer_sha256=self.hashes["tokenizer.json"],template_sha256=self.template_sha)

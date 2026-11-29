@@ -118,7 +118,7 @@ class OwnerIntegrationTests(unittest.TestCase):
         self.assertNotEqual(first["record"]["writer_id"],second["record"]["writer_id"])
         self.assertEqual(self.http("stop",stop)[0],409)
         stop2=self.approve("stop",2,"stop-2",second["record"]["writer_id"])
-        self.assertEqual(self.http("stop",stop2)[0],202)
+        code,body=self.http("stop",stop2);self.assertEqual(code,202,body)
         self.wait_state("STOPPED",2)
         self.assertEqual(len(list(self.root.glob("training-owner-spawn-*.json"))),2)
         self.assertFalse(list(self.root.rglob("trained-receipt.json")))

@@ -153,3 +153,27 @@ class LaneEControlReadbackTests(unittest.TestCase):
             self.assertEqual(mg.main(["--serve","--exclusive-traffic"],training_owner=train,teacher_paid_owner=paid),0)
             self.assertIs(serve.call_args.kwargs["training_owner"],train)
             self.assertIs(serve.call_args.kwargs["teacher_paid_owner"],paid)
+
+
+class AtomicIntentPublicationTests(unittest.TestCase):
+    def test_worker_never_sees_partial_stop_intent(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"stop.json"
+            value={"request_id":"stop","generation":2}
+            original=os.fsync
+            observed=[]
+            def observe(fd):
+                if not observed:
+                    observed.append(tc.read_intent(path))
+                return original(fd)
+            with patch.object(tc.os,"fsync",side_effect=observe):
+                tc.reserve_intent(path,value)
+            self.assertEqual(observed,[None])
+            self.assertEqual(tc.read_intent(path),value)
+            self.assertEqual(path.stat().st_nlink,1)
+            with self.assertRaisesRegex(AdmissionError,"EFFECT_ALREADY_RECORDED"):
+                tc.reserve_intent(path,{"request_id":"different"})
+            self.assertEqual(tc.read_intent(path),value)
+            self.assertEqual(list(Path(d).iterdir()),[path])
