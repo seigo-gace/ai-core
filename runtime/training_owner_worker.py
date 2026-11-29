@@ -61,7 +61,16 @@ def configured_authority(path,expected):
     readers={key:getattr(module,key,None) for key in CALLBACKS}
     require(all(callable(v) for v in readers.values()),
             "TRAINING_FORMAL_OWNER_NOT_CONNECTED",503)
-    return readers
+    def pinned_read(reader):
+        def read(*args,**kwargs):
+            # Bind each real owner readback to the configured source, not
+            # merely to the code imported when this process was spawned.
+            authority_source(path,expected)
+            value=reader(*args,**kwargs)
+            authority_source(path,expected)
+            return value
+        return read
+    return {key:pinned_read(reader) for key,reader in readers.items()}
 
 def run_generation(folder,generation,authority_module,authority_sha256):
     folder=Path(folder)

@@ -28,6 +28,29 @@ class FixedWorkerTests(unittest.TestCase):
         with self.assertRaisesRegex(AdmissionError,"HASH_MISMATCH"):
             worker.configured_authority(self.authority,self.hash)
 
+    def test_running_worker_rejects_changed_authority_before_next_read(self):
+        readers=worker.configured_authority(self.authority,self.hash)
+        self.assertEqual(readers["read_job"]("packet"),"packet")
+        self.authority.write_bytes(self.raw+b"# changed")
+        for key,args in (("read_job",("packet",)),
+                         ("read_authorized_verified_batch",("job",)),
+                         ("read_dev_holdout",("version","digest"))):
+            with self.assertRaisesRegex(AdmissionError,"HASH_MISMATCH"):
+                readers[key](*args)
+
+    def test_authority_changed_during_readback_is_not_accepted(self):
+        original=worker.authority_source
+        calls=[]
+        def change_after_callback(path,expected):
+            calls.append(1)
+            if len(calls)==3:self.authority.write_bytes(self.raw+b"# changed")
+            return original(path,expected)
+        with patch.object(worker,"authority_source",side_effect=change_after_callback):
+            readers=worker.configured_authority(self.authority,self.hash)
+            with self.assertRaisesRegex(AdmissionError,"HASH_MISMATCH"):
+                readers["read_job"]("packet")
+        self.assertEqual(len(calls),3)
+
     def test_public_and_symlink_source_refused(self):
         self.authority.chmod(0o644)
         with self.assertRaisesRegex(AdmissionError,"SOURCE_INVALID"):
