@@ -95,6 +95,18 @@ services:
         bind:
           create_host_path: false
       - type: bind
+        source: /home/admin1/projects/ai-core/models/Qwen2.5-Coder-7B-Instruct-hf-c03e6d35
+        target: /home/admin1/projects/ai-core/models/Qwen2.5-Coder-7B-Instruct-hf-c03e6d35
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /home/admin1/projects/ai-core/models/Qwen2.5-Coder-7B-Instruct-hf-c03e6d35.manifest.json
+        target: /home/admin1/projects/ai-core/models/Qwen2.5-Coder-7B-Instruct-hf-c03e6d35.manifest.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
         source: /home/admin1/projects/ai-core/.ai-core/runs
         target: /home/admin1/projects/ai-core/.ai-core/runs
         bind:

@@ -136,9 +136,11 @@ class PrivateApprovalReader:
     The existing owner must create these after real packet/rights admission.
     This class does not issue approvals or import a dataset.
     """
-    def __init__(self,folder):
+    def __init__(self,folder,*,check_model=None):
         self.folder=Path(folder)
         private_directory(self.folder,os.geteuid())
+        require(check_model is None or callable(check_model),"TRAINING_MODEL_CHECK_INVALID",503)
+        self.check_model=check_model
 
     def __call__(self,action,model,request):
         if not isinstance(request,dict) or not identifier(request.get("request_id")):return None
@@ -151,6 +153,8 @@ class PrivateApprovalReader:
             any(approved.get(k)!=v for k,v in request.items()) or
             not sha(approved.get("binding_sha256")) or type(approved.get("expires_at")) is not int or
             approved["expires_at"]<=int(time.time())):return None
+        if self.check_model is not None and action in ("start","recovery"):
+            self.check_model(model)
         return approved
 
 class ProcessDispatcher:
@@ -330,6 +334,29 @@ def execute_formal_worker(folder,generation,*,read_job,read_authorized_verified_
         owner_gate_state_dir=folder,**({"model_key":"coder"} if a["model"]=="coder" else {}))
 
 
+def preflight_model_assets(model):
+    """Read only the selected model's actual mounted checkpoint assets.
+    Called before a formal dispatch can drain inference. Full manifest/hash
+    validation remains in the existing trainer before optimizer allocation.
+    """
+    if __package__:
+        from . import run_teacher_sft_v1 as trainer
+    else:
+        import run_teacher_sft_v1 as trainer
+    require(model in ("qwen35","coder"),"TRAINING_MODEL_INVALID",422)
+    base=trainer.BASE if model=="qwen35" else trainer.CODER_BASE
+    try:
+        shards=sorted(base.glob("*.safetensors"))
+        require(base.is_dir() and not base.is_symlink() and bool(shards),
+                "TRAINING_MODEL_CHECKPOINT_UNAVAILABLE",503)
+        for p in [base/"config.json",base.with_name(base.name+".manifest.json"),*shards]:
+            require(p.is_file() and not p.is_symlink(),"TRAINING_MODEL_CHECKPOINT_UNAVAILABLE",503)
+            with p.open("rb") as stream:
+                require(bool(stream.read(1)),"TRAINING_MODEL_CHECKPOINT_UNAVAILABLE",503)
+    except OSError as exc:
+        raise AdmissionError(503,"TRAINING_MODEL_CHECKPOINT_UNAVAILABLE") from exc
+
+
 def preflight_formal_owner(folder,gate_uid):
     """Verify actual Gate identity and reuse existing model/training environment.
     No lease grant, model load, optimizer or authority creation.
@@ -354,13 +381,8 @@ def preflight_formal_owner(folder,gate_uid):
                 "TRAINING_GATE_IDENTITY_MISMATCH",503)
     require(trainer.RUNS.is_dir() and not trainer.RUNS.is_symlink() and
             os.access(trainer.RUNS,os.W_OK|os.X_OK),"TRAINING_OUTPUT_ROOT_UNAVAILABLE",503)
+    preflight_model_assets("qwen35")
     try:
-        shards=sorted(trainer.BASE.glob("*.safetensors"))
-        require(bool(shards),"TRAINING_MODEL_CHECKPOINT_UNAVAILABLE",503)
-        for p in [trainer.BASE/"config.json",trainer.BASE.with_name(trainer.BASE.name+".manifest.json"),*shards]:
-            require(p.is_file() and not p.is_symlink(),"TRAINING_MODEL_CHECKPOINT_UNAVAILABLE",503)
-            with p.open("rb") as stream:
-                require(bool(stream.read(1)),"TRAINING_MODEL_CHECKPOINT_UNAVAILABLE",503)
         subprocess.run([sys.executable,"-B","-c","import torch,transformers,peft"],
                        check=True,timeout=30,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     except (OSError,subprocess.SubprocessError) as exc:
@@ -386,7 +408,8 @@ def main(argv=None):
             hashlib.sha256(script.read_bytes()).hexdigest()==args.worker_sha256,
             "TRAINING_OWNER_WORKER_HASH_MISMATCH",503)
     folder=Path(args.state_dir)
-    reader=PrivateApprovalReader(args.approvals_dir)
+    reader=PrivateApprovalReader(args.approvals_dir,
+        check_model=preflight_model_assets if script.name=="training_owner_worker.py" else None)
     worker_env={**os.environ,"AI_CORE_TRAINING_STATE_DIR":str(folder)}
     if script.name=="training_owner_worker.py":
         if __package__:

@@ -42,8 +42,14 @@ class CoderFormats(unittest.TestCase):
         r["tokenizer_sha256"]="0"*64;self.rehash(r)
         with self.assertRaisesRegex(DistillationError,"TOKENIZER_BINDING"):self.encode(r)
     def test_tokenizer_only_checkpoint_never_admitted(self):
-        with self.assertRaisesRegex(DistillationError,"CHECKPOINT_FILES_INVALID"):
-            verify_checkpoint(self.root,self.revision,self.hashes,CODER_MODEL)
+        import tempfile,shutil
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            for n in ("config.json","tokenizer.json","tokenizer_config.json"):
+                shutil.copyfile(self.root/n,root/n)
+            hashes={p.name:file_digest(p) for p in root.iterdir()}
+            with self.assertRaisesRegex(DistillationError,"CHECKPOINT_FILES_INVALID"):
+                verify_checkpoint(root,self.revision,hashes,CODER_MODEL)
     def test_tool_trajectory(self):
         # Existing structural fixture, rebind only the actual target model and tokenizer.
         r=self.row("CODE_PATCH")

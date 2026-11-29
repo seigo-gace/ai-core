@@ -38,3 +38,38 @@ class FormalOwnerPreflightTests(unittest.TestCase):
     def test_missing_model_rejected_before_worker(self):
         (self.base/"model.safetensors").unlink()
         with self.assertRaisesRegex(model_gate.AdmissionError,"MODEL_CHECKPOINT_UNAVAILABLE"):self.check()
+
+
+    def test_coder_assets_are_selected_independently(self):
+        coder=self.root/"coder";coder.mkdir()
+        with patch.object(run_teacher_sft_v1,"BASE",self.base),patch.object(run_teacher_sft_v1,"CODER_BASE",coder):
+            training_owner.preflight_model_assets("qwen35")
+            with self.assertRaisesRegex(model_gate.AdmissionError,"MODEL_CHECKPOINT_UNAVAILABLE"):
+                training_owner.preflight_model_assets("coder")
+            (coder/"config.json").write_text("{}")
+            (coder/"model.safetensors").write_bytes(b"fixture")
+            (self.root/"coder.manifest.json").write_text("{}")
+            training_owner.preflight_model_assets("coder")
+
+    def test_model_readback_is_before_dispatch_and_never_blocks_stop(self):
+        import time
+        from runtime.training_control import reserve_intent
+        approvals=self.root/"approvals";approvals.mkdir(mode=0o700)
+        checked=[]
+        def check_model(model):
+            checked.append(model)
+            raise model_gate.AdmissionError(503,"TRAINING_MODEL_CHECKPOINT_UNAVAILABLE")
+        reader=training_owner.PrivateApprovalReader(approvals,check_model=check_model)
+        req={"request_id":"start-coder","run_id":"run1","expected_generation":0,
+             "packet_digest":"a"*64,"approval_digest":"b"*64}
+        reserve_intent(approvals/"start-coder.json",{**req,"action":"start","model":"coder",
+            "binding_sha256":"c"*64,"expires_at":int(time.time())+60})
+        with self.assertRaisesRegex(model_gate.AdmissionError,"MODEL_CHECKPOINT_UNAVAILABLE"):
+            reader("start","coder",req)
+        self.assertEqual(checked,["coder"])
+        self.assertEqual(list(self.root.glob("training-dispatch-*")),[])
+        stop={**req,"request_id":"stop-coder","expected_generation":1,"writer_id":"writer1"}
+        reserve_intent(approvals/"stop-coder.json",{**stop,"action":"stop","model":"coder",
+            "binding_sha256":"c"*64,"expires_at":int(time.time())+60})
+        self.assertEqual(reader("stop","coder",stop)["writer_id"],"writer1")
+        self.assertEqual(checked,["coder"])
