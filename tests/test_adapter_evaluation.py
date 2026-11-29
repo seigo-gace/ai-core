@@ -152,3 +152,31 @@ class IndependentModelBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(DistillationError,"CHECKPOINT_FILES_INVALID"):
                 make_qwen_runtime(checkpoint=root,revision=CODER_REVISION,manifest_sha256=file_hash(manifest),
                     fence=lambda:True,max_prompt_tokens=512,max_new_tokens=16,model_id=CODER_MODEL)
+
+class RuntimeArtifactReceiptTests(unittest.TestCase):
+    def test_runtime_conversion_missing_formal_receipt_is_rejected(self):
+        from runtime.adapter_evaluation import read_runtime_conversion
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            binding=CandidateBinding("fixture","Qwen/Qwen3.5-4B","rev","v","a"*64,"b"*64)
+            with self.assertRaisesRegex(ReceiptError,"TRAINED_RECEIPT_MISSING"):
+                read_runtime_conversion(root,binding,"c"*64,"d"*64,"e"*64)
+            self.assertEqual(list(root.iterdir()),[])
+
+class RuntimeBackendAdapterTests(unittest.TestCase):
+    def test_scale_switch_actual_readback_and_busy_rejection(self):
+        from unittest.mock import patch
+        from runtime.model_gate import ExistingContainerDriver,AdmissionError
+        d=ExistingContainerDriver("/tmp/unused")
+        old=[{"id":0,"path":"/models/old.gguf","scale":1.0},
+             {"id":1,"path":"/models/new.gguf","scale":0.0}]
+        new=[{**old[0],"scale":0.0},{**old[1],"scale":1.0}]
+        with patch.object(d,"adapter_state",side_effect=[old,new]),patch.object(d,"_backend_slots_idle",return_value=True),patch.object(d,"_adapter_request") as send:
+            self.assertEqual(d.apply_adapter_state({},old,{0:0,1:1}),new)
+            send.assert_called_once_with({},"POST","/lora-adapters",[{"id":0,"scale":0.0},{"id":1,"scale":1.0}])
+        with patch.object(d,"adapter_state",return_value=old),patch.object(d,"_backend_slots_idle",return_value=False),patch.object(d,"_adapter_request") as send:
+            with self.assertRaisesRegex(AdmissionError,"BUSY"):d.apply_adapter_state({},old,{0:0,1:1})
+            send.assert_not_called()
+        with patch.object(d,"adapter_state",return_value=old),patch.object(d,"_backend_slots_idle",return_value=True),patch.object(d,"_adapter_request") as send:
+            with self.assertRaisesRegex(AdmissionError,"READBACK_MISMATCH"):d.apply_adapter_state({},old,{0:0,1:1})
+            send.assert_called_once()

@@ -81,5 +81,45 @@ def main():
                 "--outtype", "f32", str(args.adapter)]
     runpy.run_path(str(script), run_name="__main__")
 
+
+def verify_gguf_pairing(tools, candidate, base, peft, architecture):
+    """Validate all low-rank pairs against the actual inference GGUF shapes."""
+    root=verify_converter(tools)
+    sys.path.insert(0,str(root/"gguf-py"))
+    import gguf
+    from safetensors import safe_open
+    if not Path(gguf.__file__).resolve().is_relative_to(root/"gguf-py"):
+        raise ValueError("CONVERTER_GGUF_SOURCE_MISMATCH")
+    adapter=gguf.GGUFReader(candidate)
+    original=gguf.GGUFReader(base)
+    def field(reader,name):
+        f=reader.get_field(name)
+        if f is None:raise ValueError("RUNTIME_GGUF_METADATA_MISSING")
+        return f.contents()
+    if (field(adapter,"general.architecture")!=architecture or field(original,"general.architecture")!=architecture
+        or field(adapter,"general.type")!="adapter" or field(adapter,"adapter.type")!="lora"):
+        raise ValueError("RUNTIME_GGUF_ARCHITECTURE_MISMATCH")
+    alpha=field(adapter,"adapter.lora.alpha")
+    if not isinstance(alpha,(int,float)) or not 0<alpha<100000:raise ValueError("RUNTIME_GGUF_ALPHA_INVALID")
+    shapes={t.name:tuple(int(i) for i in t.shape) for t in original.tensors}
+    pairs={}
+    for tensor in adapter.tensors:
+        if tensor.name.endswith(".lora_a"):name,side=tensor.name[:-7],"a"
+        elif tensor.name.endswith(".lora_b"):name,side=tensor.name[:-7],"b"
+        else:raise ValueError("RUNTIME_GGUF_TENSOR_UNEXPECTED")
+        if side in pairs.setdefault(name,{}):raise ValueError("RUNTIME_GGUF_TENSOR_DUPLICATE")
+        pairs[name][side]=tuple(int(i) for i in tensor.shape)
+    with safe_open(str(peft),framework="pt",device="cpu") as f:
+        count=len(list(f.keys()))
+    if not pairs or len(adapter.tensors)!=count or len(pairs)*2!=count:
+        raise ValueError("RUNTIME_GGUF_TENSOR_COUNT_MISMATCH")
+    for name,pair in pairs.items():
+        if set(pair)!={"a","b"} or name not in shapes:
+            raise ValueError("RUNTIME_GGUF_PAIR_MISSING")
+        a,b,base_shape=pair["a"],pair["b"],shapes[name]
+        if len(a)!=2 or len(b)!=2 or len(base_shape)!=2 or not (a[0]==base_shape[0] and a[1]==b[0] and b[1]==base_shape[1] and a[1]>0):
+            raise ValueError("RUNTIME_GGUF_TENSOR_SHAPE_MISMATCH")
+    return count
+
 if __name__ == "__main__":
     main()

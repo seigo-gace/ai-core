@@ -20,6 +20,12 @@ services:
       - /sys/fs/cgroup:/sys/fs/cgroup:ro
       - gate_state:/run/ai-core
       - ai-core-backend-bus:/run/ai-core-backend
+      - type: bind
+        source: /home/admin1/projects/ai-core/.ai-core/runs
+        target: /home/admin1/projects/ai-core/.ai-core/runs
+        read_only: true
+        bind:
+          create_host_path: false
     read_only: true
     tmpfs:
       - /tmp:mode=1777,size=16m
@@ -103,6 +109,24 @@ services:
       - type: bind
         source: /home/admin1/projects/ai-core/models/Qwen2.5-Coder-7B-Instruct-hf-c03e6d35.manifest.json
         target: /home/admin1/projects/ai-core/models/Qwen2.5-Coder-7B-Instruct-hf-c03e6d35.manifest.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /home/admin1/projects/ai-core/.ai-core/llama-adapter-tools-bd4f514db
+        target: /home/admin1/projects/ai-core/.ai-core/llama-adapter-tools-bd4f514db
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /home/admin1/projects/ai-core/models/Qwen3.5-4B-Q4_K_M.gguf
+        target: /home/admin1/projects/ai-core/models/Qwen3.5-4B-Q4_K_M.gguf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /home/admin1/projects/ai-core/models/qwen2.5-coder-7b-instruct-q4_k_m.gguf
+        target: /home/admin1/projects/ai-core/models/qwen2.5-coder-7b-instruct-q4_k_m.gguf
         read_only: true
         bind:
           create_host_path: false

@@ -486,3 +486,123 @@ def load_after_holdout(*,folder,api_key,reservation_bytes,run_dir,binding,checkp
                           "previous":snapshot,"restored":restored,"scope":"ISOLATED_NOT_ACTIVE"}
                 immutable_receipt(root/("isolated-rollback-"+digest(evidence)+".json"),evidence)
             finally:runtime.close()
+
+def runtime_artifact_paths(run_dir,binding):
+    root=Path(run_dir)
+    check(root.is_dir() and not root.is_symlink() and
+          isinstance(binding,CandidateBinding),"EVAL_RUNTIME_ARTIFACT_DIRECTORY_INVALID")
+    return root/("runtime-"+binding.binding_digest+".gguf"),root/("runtime-conversion-"+binding.binding_digest+".json")
+
+
+def _runtime_base_for(binding):
+    # Fixed model assets already used by the existing inference backends.
+    from .run_teacher_sft_v1 import ROOT,BASE,CODER_BASE
+    if binding.model==MODEL:return BASE,ROOT/"models/Qwen3.5-4B-Q4_K_M.gguf"
+    if binding.model==CODER_MODEL:return CODER_BASE,ROOT/"models/qwen2.5-coder-7b-instruct-q4_k_m.gguf"
+    raise ReceiptError("EVAL_RUNTIME_MODEL_IDENTITY_MISMATCH")
+
+
+def read_runtime_conversion(run_dir,binding,holdout_receipt_digest,expected_plan_digest,
+                            expected_base_gguf_sha256):
+    """Independent readback of the actual converted bytes; never a LOADED receipt."""
+    from .llama_lora_conversion import REVISION,MANIFEST_SHA256
+    root=Path(run_dir)
+    trained=read_published_trained(root,binding,int(time.time()))
+    holdout,_=read_evaluation_evidence(root,binding,holdout_receipt_digest,expected_plan_digest)
+    output,proof=runtime_artifact_paths(root,binding)
+    try:
+        raw=proof.read_bytes()
+        check(len(raw)<=16384 and file_hash(proof)==hashlib.sha256(raw).hexdigest(),
+              "EVAL_RUNTIME_CONVERSION_RECEIPT_INVALID")
+        value=json.loads(raw)
+    except (OSError,ValueError,TypeError) as exc:
+        if isinstance(exc,ReceiptError):raise
+        raise ReceiptError("EVAL_RUNTIME_CONVERSION_RECEIPT_INVALID") from exc
+    owner=json.loads((root/"trained-receipt.json").read_bytes())["owner_binding"]
+    expected={"schema":"gace.ai-core.runtime-conversion/v1","binding_digest":binding.binding_digest,
+              "trained_digest":trained.receipt_digest,"holdout_digest":holdout.receipt_digest,
+              "plan_digest":expected_plan_digest,"checkpoint_manifest_sha256":owner["checkpoint_manifest_sha256"],
+              "peft_artifact_sha256":binding.artifact_sha256,"base_gguf_sha256":expected_base_gguf_sha256,
+              "converter_revision":REVISION,"converter_manifest_sha256":MANIFEST_SHA256,
+              "filename":output.name}
+    check(isinstance(value,dict) and set(value)==set(expected)|{"gguf_sha256","tensor_count","observed_at"}
+          and all(value[k]==v for k,v in expected.items()) and sha(expected_base_gguf_sha256)
+          and sha(value["gguf_sha256"]) and type(value["tensor_count"]) is int and value["tensor_count"]>0
+          and type(value["observed_at"]) is int and holdout.observed_at<=value["observed_at"]<=int(time.time())
+          and file_hash(output)==value["gguf_sha256"],"EVAL_RUNTIME_CONVERSION_BINDING_INVALID")
+    return value
+
+
+def publish_runtime_adapter(*,folder,api_key,reservation_bytes,run_dir,binding,
+                            holdout_receipt_digest,expected_plan_digest,expected_base_gguf_sha256):
+    """Convert a genuinely accepted candidate, not an old qualification adapter.
+
+    Output stays in the existing immutable run. The runtime owner later mounts
+    only this exact GGUF file. No loading, routing or promotion occurs here.
+    """
+    import subprocess,sys,tempfile
+    from .llama_lora_conversion import REVISION,MANIFEST_SHA256,verify_converter,verify_gguf_pairing
+    from .run_teacher_sft_v1 import ROOT,run_paths
+    root=Path(run_dir)
+    key="qwen35" if binding.model==MODEL else "coder" if binding.model==CODER_MODEL else None
+    check(key is not None and root==run_paths(binding.run_id,model_key=key)[0],
+          "EVAL_RUNTIME_RUN_PATH_MISMATCH")
+    checkpoint,base_gguf=_runtime_base_for(binding)
+    tools=ROOT/".ai-core/llama-adapter-tools-bd4f514db"
+    trained=read_published_trained(root,binding,int(time.time()))
+    holdout,_=read_evaluation_evidence(root,binding,holdout_receipt_digest,expected_plan_digest)
+    owner=json.loads((root/"trained-receipt.json").read_bytes())["owner_binding"]
+    manifest=checkpoint.with_name(checkpoint.name+".manifest.json")
+    check(sha(expected_base_gguf_sha256) and file_hash(base_gguf)==expected_base_gguf_sha256,
+          "EVAL_RUNTIME_BASE_GGUF_MISMATCH")
+    output,proof=runtime_artifact_paths(root,binding)
+    if proof.exists():
+        return read_runtime_conversion(root,binding,holdout_receipt_digest,expected_plan_digest,
+                                       expected_base_gguf_sha256)
+    check(not output.is_symlink() and not proof.is_symlink(),
+          "EVAL_RUNTIME_CONVERSION_RECOVERY_REQUIRED")
+    target=AdapterTarget(root,binding.model,binding.checkpoint_revision,binding.artifact_sha256)
+    with independent_resource(folder,api_key,reservation_bytes,root,binding) as fence:
+        check(file_hash(manifest)==owner["checkpoint_manifest_sha256"],"EVAL_CHECKPOINT_MANIFEST_MISMATCH")
+        meta=json.loads(manifest.read_bytes())
+        check(meta["revision"]==binding.checkpoint_revision,"EVAL_CHECKPOINT_MANIFEST_MISMATCH")
+        verify_checkpoint(checkpoint,binding.checkpoint_revision,meta["sha256"],binding.model)
+        before=target.validate()
+        verify_converter(tools)
+        fence()
+        with tempfile.TemporaryDirectory(prefix=".runtime-conversion-",dir=root) as tmp:
+            candidate=Path(tmp)/"candidate.gguf"
+            env={**os.environ,"HF_HUB_OFFLINE":"1","TRANSFORMERS_OFFLINE":"1",
+                 "PYTHONDONTWRITEBYTECODE":"1","OMP_NUM_THREADS":"1","MKL_NUM_THREADS":"1"}
+            subprocess.run([sys.executable,"-B",str(Path(__file__).with_name("llama_lora_conversion.py")),
+                "--tools-dir",str(tools),"--base",str(checkpoint),"--outfile",str(candidate),str(root)],
+                env=env,check=True,timeout=180,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            tensors=verify_gguf_pairing(tools,candidate,base_gguf,root/"adapter_model.safetensors",
+                                        "qwen35" if key=="qwen35" else "qwen2")
+            candidate.chmod(0o600)
+            h=file_hash(candidate)
+            check(target.validate()==before and file_hash(manifest)==owner["checkpoint_manifest_sha256"]
+                  and file_hash(base_gguf)==expected_base_gguf_sha256 and
+                  read_evaluation_receipt(root,binding,holdout_receipt_digest,expected_plan_digest)==holdout,
+                  "EVAL_RUNTIME_CONVERSION_SOURCE_CHANGED")
+            fence()
+            with candidate.open("rb") as stream:os.fsync(stream.fileno())
+            # Never replace an artifact from a previous or interrupted effect.
+            if output.exists():
+                # Recover only an exact deterministic orphan publication.
+                # Different bytes are preserved and denied, never overwritten.
+                check(file_hash(output)==h,"EVAL_RUNTIME_CONVERSION_RECOVERY_REQUIRED")
+            else:os.link(candidate,output,follow_symlinks=False)
+            directory=os.open(root,os.O_RDONLY|os.O_DIRECTORY)
+            try:os.fsync(directory)
+            finally:os.close(directory)
+            value={"schema":"gace.ai-core.runtime-conversion/v1","binding_digest":binding.binding_digest,
+                   "trained_digest":trained.receipt_digest,"holdout_digest":holdout.receipt_digest,
+                   "plan_digest":expected_plan_digest,"checkpoint_manifest_sha256":owner["checkpoint_manifest_sha256"],
+                   "peft_artifact_sha256":binding.artifact_sha256,"base_gguf_sha256":expected_base_gguf_sha256,
+                   "converter_revision":REVISION,"converter_manifest_sha256":MANIFEST_SHA256,
+                   "filename":output.name,"gguf_sha256":h,"tensor_count":tensors,"observed_at":int(time.time())}
+            immutable_receipt(proof,value)
+            fence()
+    return read_runtime_conversion(root,binding,holdout_receipt_digest,expected_plan_digest,
+                                   expected_base_gguf_sha256)

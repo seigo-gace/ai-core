@@ -213,6 +213,72 @@ def verify_parent_budget(specs, policy, *, cgroup_root=Path('/sys/fs/cgroup'),
             'selected_cpu_ceiling':maximum_cpu}
 
 
+
+def read_adapter_route(folder,model):
+    if model not in ("qwen35","coder"):return None
+    if __package__:
+        from .training_control import read_intent
+    else:
+        from training_control import read_intent
+    value=read_intent(Path(folder)/("runtime-adapter-"+model+".json"))
+    if value is None:return None
+    if value.get("schema")!="gace.ai-core.runtime-route/v1" or value.get("model")!=model:
+        raise AdmissionError(503,"ADAPTER_ROUTE_INVALID")
+    if value.get("state")=="SWITCHING":
+        raise AdmissionError(503,"ADAPTER_SWITCH_RECOVERY_REQUIRED")
+    fields={"schema","state","model","binding_digest","conversion_digest","peft_artifact_sha256",
+            "gguf_sha256","base_gguf_sha256","source_path","backend_path","promotion_receipt_digest",
+            "authorization_digest","rollback_digest","runtime_id"}
+    if set(value)!=fields or value["state"]!="PROMOTED" or any(
+            not isinstance(value[k],str) or not re.fullmatch(r"[a-f0-9]{64}",value[k])
+            for k in fields-{"schema","state","model","source_path","backend_path"}):
+        raise AdmissionError(503,"ADAPTER_ROUTE_INVALID")
+    path=Path(value["source_path"])
+    expected_root=Path("/home/admin1/projects/ai-core/.ai-core/runs")
+    if (path.parent.parent!=expected_root or path.name!="runtime-"+value["binding_digest"]+".gguf"
+            or not re.fullmatch(model+r"-formal-[A-Za-z0-9][A-Za-z0-9._-]{0,100}",path.parent.name)
+            or value["backend_path"]!="/runtime-adapter-"+value["binding_digest"]+".gguf"):
+        raise AdmissionError(503,"ADAPTER_ROUTE_PATH_INVALID")
+    # A private route pointer alone is not a promotion proof. Re-read the
+    # separately issued durable stage chain and actual activation evidence.
+    if __package__:
+        from .adapter_receipts import StageReceipt,file_hash,ReceiptError
+    else:
+        from adapter_receipts import StageReceipt,file_hash,ReceiptError
+    def proof(prefix,h):
+        path=Path(folder)/(prefix+h+".json")
+        if file_hash(path)!=h:raise ValueError("proof hash")
+        return read_intent(path)
+    try:
+        h=value["promotion_receipt_digest"]
+        promoted=StageReceipt(**proof("runtime-stage-",h))
+        active=StageReceipt(**proof("runtime-stage-",promoted.previous_digest))
+        loaded=StageReceipt(**proof("runtime-stage-",active.previous_digest))
+        for receipt,stage,owner in ((loaded,"LOADED","model-loader"),(active,"ACTIVE","runtime-owner"),
+                                    (promoted,"PROMOTED","promotion-owner")):
+            if (receipt.stage,receipt.owner,receipt.result,receipt.binding_digest,
+                receipt.runtime_id,receipt.runtime_artifact_sha256)!=(stage,owner,"PASS",value["binding_digest"],
+                    value["runtime_id"],value["peft_artifact_sha256"]):
+                raise ValueError("receipt binding")
+        if (promoted.authorization_digest,promoted.rollback_digest)!=(value["authorization_digest"],value["rollback_digest"]):
+            raise ValueError("promotion binding")
+        load=proof("runtime-activation-",loaded.evidence_digest)
+        act=proof("runtime-active-",active.evidence_digest)
+        rollback=proof("runtime-rollback-",value["rollback_digest"])
+        if (load["binding_digest"]!=value["binding_digest"] or load["conversion_digest"]!=value["conversion_digest"]
+                or load["authorization_digest"]!=value["authorization_digest"]
+                or load["snapshot"]["runtime_id"]!=value["runtime_id"]
+                or load["snapshot"]["adapter_sha256"]!=value["gguf_sha256"]
+                or load["snapshot"]["base_gguf_sha256"]!=value["base_gguf_sha256"]
+                or act["loaded_receipt_digest"]!=loaded.receipt_digest or act["snapshot"]!=load["snapshot"]
+                or rollback["binding_digest"]!=value["binding_digest"]
+                or rollback["previous"]["smoke_sha256"]!=rollback["restored"]["smoke_sha256"]):
+            raise ValueError("runtime evidence binding")
+    except (OSError,ValueError,TypeError,KeyError,ReceiptError) as exc:
+        raise AdmissionError(503,"ADAPTER_PROMOTION_EVIDENCE_INVALID") from exc
+    return value
+
+
 class ExistingContainerDriver:
     """Operate only already provisioned, Compose-owned, admitted containers.
 
@@ -222,6 +288,8 @@ class ExistingContainerDriver:
     def __init__(self, compose_file, timeout=45):
         self.compose_file = str(Path(compose_file).resolve())
         self.timeout = timeout
+        self.adapter_boots={}
+        self.adapter_folder=None
 
     def _run(self, *args):
         result = subprocess.run(['docker', *args], capture_output=True, text=True,
@@ -276,7 +344,19 @@ class ExistingContainerDriver:
         return container
 
     def running(self, spec):
-        return self._inspect(spec).get('State',{}).get('Running') is True
+        try:
+            return self._inspect(spec).get('State',{}).get('Running') is True
+        except AdmissionError:
+            # A crash between Compose stop/create can leave just the target
+            # absent. Only a real SWITCHING marker and a positive Docker
+            # absence observation allow the other models/Gate to recover.
+            if self.adapter_folder is not None and spec["service"] in ("qwen35","coder"):
+                try:read_adapter_route(self.adapter_folder,spec["service"])
+                except AdmissionError as route_error:
+                    if route_error.code=="ADAPTER_SWITCH_RECOVERY_REQUIRED":
+                        existing=self._run("ps","-a","--filter","name=^/ai-"+spec["service"]+"$","--format","{{.ID}}")
+                        if existing=="":return False
+            raise
 
     def _clear_stale_private_socket(self, spec):
         """Remove only an orphan Unix listener left by a stopped backend.
@@ -324,6 +404,8 @@ class ExistingContainerDriver:
             raise AdmissionError(503, 'BACKEND_UNIX_SOCKET_REMOVE_FAILED') from error
 
     def start(self, spec):
+        if self.adapter_folder is not None:
+            read_adapter_route(self.adapter_folder,spec['service'])
         if not self.running(spec):
             self._clear_stale_private_socket(spec)
             self._run('start', 'ai-'+spec['service'])
@@ -353,6 +435,101 @@ class ExistingContainerDriver:
             return False
         finally:
             connection.close()
+
+
+
+    def verify_adapter_route(self,spec,folder):
+        """Called under the existing inference lease, including after restart."""
+        route=read_adapter_route(folder,spec["service"])
+        if spec["service"] not in ("qwen35","coder"):return
+        container=self._inspect(spec)
+        cmd=container["Config"]["Cmd"]
+        flags={"--lora","--lora-scaled","--lora-init-without-apply"}
+        if route is None:
+            if any(v.split("=")[0] in flags for v in cmd):
+                raise AdmissionError(503,"ADAPTER_UNAPPROVED_BACKEND")
+            return
+        if cmd[-2:]!=["--lora",route["backend_path"]] or any(v.split("=")[0] in flags for v in cmd[:-2]):
+            raise AdmissionError(503,"ADAPTER_BACKEND_COMMAND_MISMATCH")
+        matches=[m for m in container.get("Mounts",[]) if m.get("Destination")==route["backend_path"]]
+        if len(matches)!=1 or matches[0].get("Source")!=route["source_path"] or matches[0].get("RW") is not False:
+            raise AdmissionError(503,"ADAPTER_BACKEND_MOUNT_MISMATCH")
+        state=self.adapter_state(spec)
+        if len(state)!=1 or state[0]["path"]!=route["backend_path"] or state[0]["scale"]!=1.0:
+            raise AdmissionError(503,"ADAPTER_RUNTIME_NOT_ACTIVE")
+        try:
+            st=os.stat(route["source_path"],follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode):raise OSError("not regular")
+        except OSError as exc:
+            raise AdmissionError(503,"ADAPTER_RUNTIME_ARTIFACT_UNAVAILABLE") from exc
+        boot=(container["Id"],container["State"]["StartedAt"],st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns,route["gguf_sha256"])
+        if self.adapter_boots.get(spec["service"])!=boot:
+            actual=self._run("exec",container["Id"],"sha256sum",route["backend_path"]).split()
+            if not actual or actual[0]!=route["gguf_sha256"]:
+                raise AdmissionError(503,"ADAPTER_RUNTIME_ARTIFACT_MISMATCH")
+            self.adapter_boots[spec["service"]]=boot
+
+    def adapter_state(self, spec):
+        """Actual loaded paths and scales from the existing private llama-server."""
+        if not self.running(spec):
+            raise AdmissionError(503, "ADAPTER_BACKEND_NOT_RUNNING")
+        result=self._adapter_request(spec,"GET","/lora-adapters")
+        if not isinstance(result,list) or any(not isinstance(v,dict) or
+                type(v.get("id")) is not int or v["id"]<0 or
+                not isinstance(v.get("path"),str) or not v["path"].startswith("/") or
+                type(v.get("scale")) not in (int,float) or not math.isfinite(v["scale"])
+                for v in result):
+            raise AdmissionError(503,"ADAPTER_BACKEND_READBACK_INVALID")
+        state=[{"id":v["id"],"path":v["path"],"scale":float(v["scale"])} for v in result]
+        if len({v["id"] for v in state})!=len(state) or len({v["path"] for v in state})!=len(state):
+            raise AdmissionError(503,"ADAPTER_BACKEND_READBACK_INVALID")
+        return sorted(state,key=lambda v:v["id"])
+
+    def _adapter_request(self,spec,method,path,body=None,timeout=30):
+        connection=backend_http_connection(spec,timeout=timeout)
+        try:
+            connection.request(method,path,body=None if body is None else json.dumps(body).encode(),
+                               headers={"Content-Type":"application/json"})
+            response=connection.getresponse()
+            raw=response.read(MAX_RESPONSE_BYTES+1)
+            if response.status!=200 or len(raw)>MAX_RESPONSE_BYTES:
+                raise AdmissionError(503,"ADAPTER_BACKEND_REQUEST_FAILED")
+            return json.loads(raw)
+        except (OSError,ValueError,TypeError,UpstreamHTTPException) as exc:
+            raise AdmissionError(503,"ADAPTER_BACKEND_OUTCOME_UNKNOWN") from exc
+        finally:connection.close()
+
+    def apply_adapter_state(self,spec,expected,scales):
+        """Apply only already loaded paths, while the existing owner holds the exclusive lock."""
+        before=self.adapter_state(spec)
+        if before!=expected or not self._backend_slots_idle(spec):
+            raise AdmissionError(409,"ADAPTER_BACKEND_CHANGED_OR_BUSY")
+        if not isinstance(scales,dict) or set(scales)!={v["id"] for v in before} or any(
+                type(s) not in (int,float) or s not in (0,1) for s in scales.values()):
+            raise AdmissionError(422,"ADAPTER_SCALE_INVALID")
+        target=[{**v,"scale":float(scales[v["id"]])} for v in before]
+        if target!=before:
+            self._adapter_request(spec,"POST","/lora-adapters",[{"id":v["id"],"scale":v["scale"]} for v in target])
+        if self.adapter_state(spec)!=target:
+            raise AdmissionError(503,"ADAPTER_SCALE_READBACK_MISMATCH")
+        return target
+
+    def adapter_smoke(self,spec):
+        # Existing real inference endpoint, no training data or caller input.
+        request={"model":spec["model_id"],"messages":[{"role":"user","content":"Reply OK."}],
+                 "max_tokens":8,"temperature":0,"stream":False}
+        if spec["service"]=="qwen35":
+            request["max_tokens"]=64
+            request["chat_template_kwargs"]={"enable_thinking":False}
+        result=self._adapter_request(spec,"POST","/v1/chat/completions",request,timeout=60)
+        try:
+            answer=result["choices"][0]["message"]["content"]
+            tokens=result["usage"]["completion_tokens"]
+            if not isinstance(answer,str) or not answer.strip() or type(tokens) is not int or tokens<=0:
+                raise ValueError("invalid smoke")
+        except (KeyError,IndexError,TypeError,ValueError) as exc:
+            raise AdmissionError(503,"ADAPTER_INFERENCE_NOT_VERIFIED") from exc
+        return hashlib.sha256(answer.encode()).hexdigest()
 
     def stop(self, spec):
         if self.running(spec):
@@ -687,6 +864,7 @@ class Coordinator:
         with model_resource_lock(folder, initialize=True):
             self._configure_recovery(folder)
             self.resource_folder = Path(folder)
+            if isinstance(self.driver,ExistingContainerDriver):self.driver.adapter_folder=self.resource_folder
             self.resource_instance = secrets.token_hex(16)
             self.resource_source = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
@@ -875,6 +1053,8 @@ class Coordinator:
     def _acquire(self, model, *, warm_only=False):
         if model not in self.specs:
             raise AdmissionError(404, 'UNKNOWN_MODEL')
+        if self.resource_folder is not None:
+            read_adapter_route(self.resource_folder,model)
         spec = self.specs[model]
         previous = None
         semaphore_acquired = False
@@ -1081,6 +1261,8 @@ class Coordinator:
     def lease(self, model, wait_seconds=0, client='default'):
         self.acquire_wait(model, wait_seconds, client=client)
         try:
+            if self.resource_folder is not None and isinstance(self.driver,ExistingContainerDriver):
+                self.driver.verify_adapter_route(self.specs[model],self.resource_folder)
             yield self.specs[model]
         finally:
             self.release(model)
@@ -1578,6 +1760,8 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                 target_id = coordinator.specs[model]['model_id']
                 if obj.get('model') not in (target_id,model+'/'+target_id):
                     raise AdmissionError(422,'WRONG_MODEL_FOR_ENDPOINT')
+                if model in ('qwen35','coder') and 'lora' in obj:
+                    raise AdmissionError(422,'ADAPTER_OVERRIDE_NOT_AUTHORIZED')
                 obj['model'] = target_id
                 metric_model = model
                 body = json.dumps(obj,ensure_ascii=False).encode('utf-8')
