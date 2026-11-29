@@ -19,6 +19,8 @@ import stat
 import tempfile
 
 MODEL = "Qwen/Qwen3.5-4B"
+CODER_MODEL = "Qwen/Qwen2.5-Coder-7B-Instruct"
+CODER_REVISION = "c03e6d358207e414f1eca0bb1891e29f1db0e242"
 TEACHER = "deepseek/deepseek-v4.1-flash-1017"
 SCHEMA = "debugai.teacher-training-candidate/v1"
 FORMAT_SCHEMA = "debugai.teacher-training-candidate/v2"
@@ -46,12 +48,12 @@ def file_digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def validate_text_format(row):
+def validate_text_format(row,model_id=MODEL):
     """Normalize text formats only; never grant learning or transmission rights."""
     kind = row.get("record_kind")
-    require(kind in ("NATURAL_DIALOGUE", "MULTI_TURN", "RECOVERY", "CODE_PATCH", "TOOL_TRAJECTORY"),
+    require(kind in ("NATURAL_DIALOGUE", "MULTI_TURN", "RECOVERY", "CODE_PATCH", "TOOL_TRAJECTORY", "COOPERATION"),
             "DISTILLATION_FORMAT_UNSUPPORTED")
-    require(row.get("student_model") == MODEL and row.get("teacher_model") == TEACHER
+    require(model_id in (MODEL,CODER_MODEL) and row.get("student_model") == model_id and row.get("teacher_model") == TEACHER
             and row.get("dataset_split") == ("recovery" if kind == "RECOVERY" else "sft"),
             "DISTILLATION_FORMAT_MODEL_SPLIT_INVALID")
     for name in ("case_id", "scenario_group", "source_asset_id", "dataset_version",
@@ -64,11 +66,20 @@ def validate_text_format(row):
         require(isinstance(row.get(name), str) and HASH.fullmatch(row[name]),
                 "DISTILLATION_FORMAT_PROVENANCE_INVALID")
     require(isinstance(row.get("base_revision"), str) and REV.fullmatch(row["base_revision"])
-            and row.get("purpose") in tuple("G"+str(n) for n in range(1,8))+("cooperation",),
+            and row.get("purpose") in (tuple("G"+str(n) for n in range(1,8)) if model_id==MODEL else tuple("C"+str(n) for n in range(1,7)))+("cooperation",),
             "DISTILLATION_FORMAT_PROVENANCE_INVALID")
+    extra={}
+    if model_id==CODER_MODEL:
+        require(row["base_revision"]==CODER_REVISION,"DISTILLATION_CODER_REVISION_INVALID")
+        extra["model_id"]=model_id
+    if kind=="COOPERATION":
+        require(row["purpose"]=="cooperation" and isinstance(row.get("handoff_lineage"),str) and
+                HASH.fullmatch(row["handoff_lineage"]),"DISTILLATION_COOPERATION_LINEAGE_INVALID")
+        extra["handoff_lineage"]=row["handoff_lineage"]
     m, targets = row.get("messages"), row.get("assistant_targets")
     if kind == "TOOL_TRAJECTORY":
-        return validate_tool_trajectory(row)
+        case,sha,messages,meta=validate_tool_trajectory(row)
+        return case,sha,messages,{**meta,**extra}
     require(isinstance(m,list) and len(m)>=3 and len(m)%2==1 and
             all(isinstance(v,dict) and set(v)=={"role","content"} and
                 v["role"]==("system" if i==0 else "user" if i%2 else "assistant") and
@@ -88,7 +99,7 @@ def validate_text_format(row):
             "DISTILLATION_FORMAT_HASH_MISMATCH")
     return (row["case_id"],row["example_digest"],m,
             {"targets":targets,"base_revision":row["base_revision"],
-             "tokenizer_sha256":row["tokenizer_sha256"],"template_sha256":row["template_sha256"]})
+             "tokenizer_sha256":row["tokenizer_sha256"],"template_sha256":row["template_sha256"],**extra})
 
 
 TOOL_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}\Z")
@@ -212,17 +223,18 @@ def validate_tool_trajectory(row):
              "tools":tools})
 
 
-def validate_examples(rows):
+def validate_examples(rows,model_id=MODEL):
+    require(model_id in (MODEL,CODER_MODEL),"DISTILLATION_MODEL_INVALID")
     require(isinstance(rows, list) and rows, "DISTILLATION_EMPTY_BATCH")
     seen, result = set(), []
     for row in rows:
         if isinstance(row,dict) and row.get("schema")==FORMAT_SCHEMA:
-            normalized=validate_text_format(row)
+            normalized=validate_text_format(row,model_id)
             require(normalized[0] not in seen,"DISTILLATION_CASE_INVALID")
             seen.add(normalized[0])
             result.append(normalized)
             continue
-        require(isinstance(row, dict) and row.get("schema") == SCHEMA
+        require(model_id==MODEL and isinstance(row, dict) and row.get("schema") == SCHEMA
                 and row.get("teacher_model") == TEACHER
                 and row.get("student_model") == MODEL
                 and row.get("dataset_split") in ("sft", "recovery")
@@ -254,7 +266,7 @@ def validate_examples(rows):
     return result
 
 
-def read_verified_batch(reader, version):
+def read_verified_batch(reader, version,model_id=MODEL):
     require(callable(reader), "DISTILLATION_TRUSTED_KB_READER_NOT_CONNECTED")
     require(isinstance(version, str) and version.strip(), "DISTILLATION_DATASET_VERSION_INVALID")
     # Owner-composed reader must check actual rights, independent acceptance,
@@ -264,7 +276,7 @@ def read_verified_batch(reader, version):
     require(all(not isinstance(row,dict) or row.get("schema")!=FORMAT_SCHEMA or
                 row.get("dataset_version")==version for row in rows),
             "DISTILLATION_DATASET_VERSION_INVALID")
-    return validate_examples(rows)
+    return validate_examples(rows,model_id)
 
 
 def completion_tokens(tokenizer, messages, max_length):
@@ -291,11 +303,13 @@ def completion_tokens(tokenizer, messages, max_length):
     return ids, labels
 
 
-def text_format_tokens(tokenizer, messages, targets, max_length):
+def text_format_tokens(tokenizer, messages, targets, max_length,model_id=MODEL):
     """Use the real chat template, supervising only explicitly selected answers and EOS."""
     full=tokenizer.apply_chat_template(messages,tokenize=False,add_generation_prompt=False,
                                        enable_thinking=False)
     require(isinstance(full,str),"DISTILLATION_CHAT_TEMPLATE_MISMATCH")
+    if model_id==CODER_MODEL:
+        require(tokenizer.eos_token==END,"DISTILLATION_CODER_EOS_INVALID")
     turns=list(re.finditer(r"<\|im_start\|>(system|user|assistant)\n(.*?)<\|im_end\|>",full,re.S))
     require(len(turns)==len(messages),"DISTILLATION_CHAT_TEMPLATE_MISMATCH")
     spans=[]
@@ -308,7 +322,7 @@ def text_format_tokens(tokenizer, messages, targets, max_length):
         answer=message["content"].strip()
         if message["role"]=="assistant":
             header=body[:-len(answer)] if body.endswith(answer) else None
-            require(header in ("","<think>\n\n</think>\n\n"),
+            require(header in (("",) if model_id==CODER_MODEL else ("","<think>\n\n</think>\n\n")),
                     "DISTILLATION_CHAT_TEMPLATE_MISMATCH")
             if i in targets:
                 spans.append((turn.start(2)+len(header),turn.end()))
@@ -336,7 +350,7 @@ def text_format_tokens(tokenizer, messages, targets, max_length):
     return ids,labels
 
 
-def tool_trajectory_tokens(tokenizer, messages, targets, tools, max_length):
+def tool_trajectory_tokens(tokenizer, messages, targets, tools, max_length,model_id=MODEL):
     full=tokenizer.apply_chat_template(messages,tools=tools,tokenize=False,
                                         add_generation_prompt=False,enable_thinking=False)
     require(isinstance(full,str),"DISTILLATION_CHAT_TEMPLATE_MISMATCH")
@@ -354,7 +368,7 @@ def tool_trajectory_tokens(tokenizer, messages, targets, tools, max_length):
                 "DISTILLATION_CHAT_TEMPLATE_MISMATCH")
         pos=turn.end()
         if role=="system":
-            require(body.endswith("\n\n"+m["content"].strip()) and "<tools>" in body,
+            require((body.startswith(m["content"].strip()+"\n\n") if model_id==CODER_MODEL else body.endswith("\n\n"+m["content"].strip())) and "<tools>" in body,
                     "DISTILLATION_CHAT_TEMPLATE_MISMATCH")
         elif role=="tool":
             expected="\n".join("<tool_response>\n"+messages[j]["content"]+"\n</tool_response>" for j in indices)
@@ -363,10 +377,22 @@ def tool_trajectory_tokens(tokenizer, messages, targets, tools, max_length):
             require(body.strip()==m["content"].strip(),"DISTILLATION_CHAT_TEMPLATE_MISMATCH")
         else:
             header="<think>\n\n</think>\n\n"
-            prefix=header if body.startswith(header) else ""
+            prefix=header if model_id==MODEL and body.startswith(header) else ""
             answer=body[len(prefix):]
             if "tool_calls" not in m:
                 require(answer==m["content"].strip(),"DISTILLATION_CHAT_TEMPLATE_MISMATCH")
+            elif model_id==CODER_MODEL:
+                rendered=list(re.finditer(r"<tool_call>\n(.*?)\n</tool_call>",answer,re.S))
+                require(len(rendered)==len(m["tool_calls"]),"DISTILLATION_TOOL_RENDER_MISMATCH")
+                offset=0
+                for call,match in zip(m["tool_calls"],rendered):
+                    require(not answer[offset:match.start()].strip(),"DISTILLATION_TOOL_RENDER_MISMATCH")
+                    try: value=json.loads(match.group(1))
+                    except ValueError as exc:
+                        raise DistillationError("DISTILLATION_TOOL_RENDER_MISMATCH") from exc
+                    require(digest(value)==digest(call["function"]),"DISTILLATION_TOOL_RENDER_MISMATCH")
+                    offset=match.end()
+                require(not answer[offset:].strip(),"DISTILLATION_TOOL_RENDER_MISMATCH")
             else:
                 rendered=list(re.finditer(r"<tool_call>\n<function=([^>]+)>\n(.*?)</function>\n</tool_call>",answer,re.S))
                 require(len(rendered)==len(m["tool_calls"]),"DISTILLATION_TOOL_RENDER_MISMATCH")
@@ -415,25 +441,27 @@ def tool_trajectory_tokens(tokenizer, messages, targets, tools, max_length):
     return ids,labels
 
 
-def encode_example(tokenizer,row,max_length,revision,hashes):
+def encode_example(tokenizer,row,max_length,revision,hashes,model_id=MODEL):
     if len(row)==3:
+        require(model_id==MODEL,"DISTILLATION_LEGACY_MODEL_INVALID")
         case,sha,m=row
         return case,sha,*completion_tokens(tokenizer,m,max_length)
     case,sha,m,metadata=row
+    require(metadata.get("model_id",MODEL)==model_id,"DISTILLATION_FORMAT_MODEL_SPLIT_INVALID")
     template=tokenizer.chat_template
     require(isinstance(template,str) and metadata["base_revision"]==revision and
             metadata["tokenizer_sha256"]==hashes.get("tokenizer.json") and
             metadata["template_sha256"]==hashlib.sha256(template.encode("utf-8")).hexdigest(),
             "DISTILLATION_FORMAT_TOKENIZER_BINDING_MISMATCH")
     if "tools" in metadata:
-        return case,sha,*tool_trajectory_tokens(tokenizer,m,metadata["targets"],metadata["tools"],max_length)
-    return case,sha,*text_format_tokens(tokenizer,m,metadata["targets"],max_length)
+        return case,sha,*tool_trajectory_tokens(tokenizer,m,metadata["targets"],metadata["tools"],max_length,model_id)
+    return case,sha,*text_format_tokens(tokenizer,m,metadata["targets"],max_length,model_id)
 
 
-def encode_training_and_holdout(tokenizer,rows,holdout_rows,max_length,revision,hashes):
+def encode_training_and_holdout(tokenizer,rows,holdout_rows,max_length,revision,hashes,model_id=MODEL):
     # V1 rows have three fields; V2 rows also carry verified format metadata.
     # The encoded contract is uniformly four fields for both versions.
-    encoded=[encode_example(tokenizer,row,max_length,revision,hashes) for row in rows]
+    encoded=[encode_example(tokenizer,row,max_length,revision,hashes,model_id) for row in rows]
     train_ids={row[0] for row in encoded}
     require(len(train_ids)==len(encoded),"DISTILLATION_CASE_INVALID")
     holdout=[]
@@ -446,7 +474,7 @@ def encode_training_and_holdout(tokenizer,rows,holdout_rows,max_length,revision,
             require(isinstance(case,str) and bool(case) and sha==digest(messages),
                     "DISTILLATION_HOLDOUT_INVALID")
             train_ids.add(case)
-            holdout.append((case,sha,*completion_tokens(tokenizer,messages,max_length)))
+            holdout.append((case,sha,*(completion_tokens(tokenizer,messages,max_length) if model_id==MODEL else text_format_tokens(tokenizer,messages,[len(messages)-1],max_length,model_id))))
     return encoded,holdout
 
 
@@ -727,7 +755,8 @@ def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rat
             "adapter_after_sha256": after}
 
 
-def verify_checkpoint(root, revision, hashes):
+def verify_checkpoint(root, revision, hashes,model_id=MODEL):
+    require(model_id in (MODEL,CODER_MODEL),"DISTILLATION_MODEL_INVALID")
     require(isinstance(revision, str) and REV.fullmatch(revision)
             and isinstance(hashes, dict) and hashes and root.is_dir() and not root.is_symlink(),
             "DISTILLATION_CHECKPOINT_IDENTITY_REQUIRED")
@@ -740,6 +769,12 @@ def verify_checkpoint(root, revision, hashes):
         require(isinstance(expected, str) and HASH.fullmatch(expected)
                 and file_digest(root / name) == expected, "DISTILLATION_CHECKPOINT_HASH_MISMATCH")
     cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
+    if model_id==CODER_MODEL:
+        require(revision==CODER_REVISION and cfg.get("model_type")=="qwen2" and
+                cfg.get("architectures")==["Qwen2ForCausalLM"] and cfg.get("hidden_size")==3584 and
+                cfg.get("num_hidden_layers")==28 and cfg.get("vocab_size")==152064,
+                "DISTILLATION_NOT_CODER_7B")
+        return
     tc = cfg.get("text_config", {})
     require(cfg.get("model_type") == "qwen3_5" and tc.get("hidden_size") == 2560
             and tc.get("num_hidden_layers") == 32 and tc.get("vocab_size") == 248320,
@@ -750,9 +785,9 @@ def run_sft(*, read_authorized_verified_batch, dataset_version, checkpoint_dir,
             checkpoint_revision, checkpoint_sha256, output_dir, device, dtype,
             epochs=1, max_length=2048, accumulation=4, cpu_threads=6,
             seed=42, learning_rate=1e-4, previous_adapter=None, previous_adapter_sha256=None,
-            holdout_rows=None, on_step=None, checkpoint_state=None, resume_checkpoint=False, receipt_context=None):
+            holdout_rows=None, on_step=None, checkpoint_state=None, resume_checkpoint=False, receipt_context=None, model_id=MODEL):
     """Offline training only; neither production adoption nor quality approval."""
-    rows = read_verified_batch(read_authorized_verified_batch, dataset_version)
+    rows = read_verified_batch(read_authorized_verified_batch, dataset_version,model_id)
     return _run_sft_rows(rows=rows, training_scope="VERIFIED_KB_TEACHER",
                          dataset_version=dataset_version, checkpoint_dir=checkpoint_dir,
                          checkpoint_revision=checkpoint_revision, checkpoint_sha256=checkpoint_sha256,
@@ -761,7 +796,7 @@ def run_sft(*, read_authorized_verified_batch, dataset_version, checkpoint_dir,
                          seed=seed, learning_rate=learning_rate, previous_adapter=previous_adapter,
                          previous_adapter_sha256=previous_adapter_sha256,
                          holdout_rows=holdout_rows, on_step=on_step,
-                         checkpoint_state=checkpoint_state, resume_checkpoint=resume_checkpoint, receipt_context=receipt_context)
+                         checkpoint_state=checkpoint_state, resume_checkpoint=resume_checkpoint, receipt_context=receipt_context,model_id=model_id)
 
 
 def qualify_local_cpu_optimizer(*, checkpoint_dir, checkpoint_revision,
@@ -812,7 +847,7 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
                   checkpoint_revision, checkpoint_sha256, output_dir, device, dtype,
                   epochs, max_length, accumulation, cpu_threads, seed, learning_rate,
                   previous_adapter, previous_adapter_sha256, holdout_rows=None, on_step=None,
-                  checkpoint_state=None, resume_checkpoint=False, receipt_context=None):
+                  checkpoint_state=None, resume_checkpoint=False, receipt_context=None,model_id=MODEL):
     require(device in ("cpu", "cuda") and dtype in ("bfloat16", "float32")
             and type(epochs) is int and 1 <= epochs <= 20
             and type(max_length) is int and 16 <= max_length <= 8192
@@ -824,9 +859,13 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
     root, target = Path(checkpoint_dir), Path(output_dir)
     require(target.parent.is_dir() and not target.exists() and not target.is_symlink(),
             "DISTILLATION_OUTPUT_PATH_INVALID")
-    verify_checkpoint(root, checkpoint_revision, checkpoint_sha256)
+    verify_checkpoint(root, checkpoint_revision, checkpoint_sha256,model_id)
     import torch
     from transformers import AutoTokenizer, Qwen3_5ForCausalLM
+    model_class=Qwen3_5ForCausalLM
+    if model_id==CODER_MODEL:
+        from transformers import Qwen2ForCausalLM
+        model_class=Qwen2ForCausalLM
     from peft import LoraConfig, PeftModel, TaskType, get_peft_model
     require(device != "cuda" or torch.cuda.is_available(), "DISTILLATION_GPU_UNAVAILABLE")
     require(device != "cuda" or dtype != "bfloat16" or torch.cuda.is_bf16_supported(),
@@ -835,8 +874,8 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
     torch.manual_seed(seed)
     tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True, trust_remote_code=False)
     encoded,holdout = encode_training_and_holdout(tokenizer,rows,holdout_rows,
-                                                   max_length,checkpoint_revision,checkpoint_sha256)
-    model, info = Qwen3_5ForCausalLM.from_pretrained(root, local_files_only=True,
+                                                   max_length,checkpoint_revision,checkpoint_sha256,model_id)
+    model, info = model_class.from_pretrained(root, local_files_only=True,
                     use_safetensors=True, dtype=getattr(torch, dtype), output_loading_info=True)
     require(not info.get("missing_keys") and not info.get("mismatched_keys")
             and not info.get("error_msgs"), "DISTILLATION_BASE_WEIGHTS_INCOMPLETE")
@@ -853,9 +892,10 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
         prior_receipt = json.loads((prior / "training-result.json").read_text(encoding="utf-8"))
         require(prior_receipt.get("training_scope") in ("VERIFIED_KB_TEACHER", "INDEPENDENT_SYNTHETIC_TEACHER")
                 and prior_receipt.get("artifact_sha256") == previous_adapter_sha256
-                and prior_receipt.get("checkpoint_revision") == checkpoint_revision,
+                and prior_receipt.get("checkpoint_revision") == checkpoint_revision
+                and (model_id==MODEL or prior_receipt.get("model")==model_id),
                 "DISTILLATION_PRIOR_SCOPE_INVALID")
-        require(cfg.get("base_model_name_or_path") == MODEL and cfg.get("revision") == checkpoint_revision,
+        require(cfg.get("base_model_name_or_path") == model_id and cfg.get("revision") == checkpoint_revision,
                 "DISTILLATION_PRIOR_BASE_MISMATCH")
         model = PeftModel.from_pretrained(model, prior, is_trainable=True)
     else:
@@ -867,14 +907,14 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
     model.enable_input_require_grads()
     model.train()
     names = [n for n, p in model.named_parameters() if p.requires_grad]
-    require(all(any(part in n for n in names) for part in ("q_proj", "in_proj_qkv", "gate_proj")),
+    require(all(any(part in n for n in names) for part in (("q_proj","k_proj","v_proj","gate_proj") if model_id==CODER_MODEL else ("q_proj", "in_proj_qkv", "gate_proj"))),
             "DISTILLATION_HYBRID_LORA_TARGET_INVALID")
     holdout_before = _mean_loss(model, holdout, device) if holdout else None
     checkpoint = None
     if checkpoint_state is not None:
         require(isinstance(checkpoint_state, dict) and set(checkpoint_state) == {"root", "writer_id", "epoch", "assert_current"},
                 "DISTILLATION_CHECKPOINT_OWNER_REQUIRED")
-        checkpoint = OptimizerCheckpoint(**checkpoint_state, binding={"model": MODEL,
+        checkpoint = OptimizerCheckpoint(**checkpoint_state, binding={"model": model_id,
             "checkpoint_revision": checkpoint_revision, "checkpoint_sha256": checkpoint_sha256,
             "training_scope": training_scope, "dataset_version": dataset_version,
             "encoded_digest": digest(encoded), "holdout_digest": digest(holdout),
@@ -892,11 +932,11 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
     stage = Path(tempfile.mkdtemp(prefix=".distill-", dir=target.parent))
     try:
         for cfg in model.peft_config.values():
-            cfg.base_model_name_or_path, cfg.revision = MODEL, checkpoint_revision
+            cfg.base_model_name_or_path, cfg.revision = model_id, checkpoint_revision
         model.save_pretrained(stage, safe_serialization=True)
         artifacts = {name: file_digest(stage / name)
                      for name in ("adapter_config.json", "adapter_model.safetensors")}
-        report = {"schema": "gace.qwen-lora-result.v1", "model": MODEL,
+        report = {"schema": "gace.qwen-lora-result.v1", "model": model_id,
                   "training_scope": training_scope,
                   "teacher_model": TEACHER if training_scope == "VERIFIED_KB_TEACHER" else None,
                   "checkpoint_revision": checkpoint_revision, "checkpoint_sha256": checkpoint_sha256,

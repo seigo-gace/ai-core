@@ -285,7 +285,7 @@ def execute_formal_worker(folder,generation,*,read_job,read_authorized_verified_
     require(all(callable(x) for x in (read_job,read_authorized_verified_batch,read_dev_holdout)),
             "TRAINING_FORMAL_OWNER_NOT_CONNECTED",503)
     a=read_intent(dispatch_path(folder,generation))
-    require(isinstance(a,dict) and a.get("model")=="qwen35" and a.get("action") in ("start","recovery"),
+    require(isinstance(a,dict) and a.get("model") in ("qwen35","coder") and a.get("action") in ("start","recovery"),
             "TRAINING_CONTROL_APPROVED_DISPATCH_REQUIRED",403)
     verify_dispatch(folder,request_id=a["request_id"],packet_digest=a["packet_digest"],run_id=a["run_id"],
         model=a["model"],binding_sha256=a["binding_sha256"],previous_generation=generation,recover=a["action"]=="recovery")
@@ -327,7 +327,7 @@ def execute_formal_worker(folder,generation,*,read_job,read_authorized_verified_
         dataset_version=job["dataset_version"],expected_dataset_digest=job["dataset_digest"],
         expected_holdout_digest=job["dev_holdout_digest"],expected_checkpoint_manifest_sha256=job["checkpoint_manifest_sha256"],
         expected_previous_generation=generation,dispatch_request_id=a["request_id"],dispatch_packet_digest=a["packet_digest"],
-        owner_gate_state_dir=folder)
+        owner_gate_state_dir=folder,**({"model_key":"coder"} if a["model"]=="coder" else {}))
 
 
 def preflight_formal_owner(folder,gate_uid):

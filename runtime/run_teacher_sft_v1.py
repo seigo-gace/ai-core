@@ -12,26 +12,29 @@ ROOT = Path("/home/admin1/projects/ai-core")
 # Resolve the same installed Source as the authenticated owner/worker.
 # A direct script must not inject a different mutable Host worktree.
 if __package__:
-    from .qwen_distillation import DistillationError, digest, run_sft, read_verified_batch, validate_examples
+    from .qwen_distillation import DistillationError, digest, run_sft, read_verified_batch, validate_examples, MODEL, CODER_MODEL
     from .training_writer import acquire_training_writer
     from .training_control import verify_dispatch
 else:
-    from qwen_distillation import DistillationError, digest, run_sft, read_verified_batch, validate_examples
+    from qwen_distillation import DistillationError, digest, run_sft, read_verified_batch, validate_examples, MODEL, CODER_MODEL
     from training_writer import acquire_training_writer
     from training_control import verify_dispatch
 
 RUNS = ROOT / ".ai-core/runs"
 BASE = ROOT / "models/Qwen3.5-4B-hf-851bf6e8"
+CODER_BASE = ROOT / "models/Qwen2.5-Coder-7B-Instruct-hf-c03e6d35"
 INITIAL_SFT_PARAMS={"device":"cpu","dtype":"float32","epochs":1,"max_length":2048,
                     "accumulation":4,"cpu_threads":6,"seed":42,"learning_rate":1e-4}
 RUN_ID=re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}\Z")
 SHA=re.compile(r"[0-9a-f]{64}\Z")
 
 
-def run_paths(run_id,root=RUNS):
+def run_paths(run_id,root=RUNS,model_key="qwen35"):
+    if model_key not in ("qwen35","coder"):
+        raise DistillationError("TEACHER_SFT_MODEL_INVALID")
     if not isinstance(run_id,str) or not RUN_ID.fullmatch(run_id):
         raise DistillationError("TEACHER_SFT_OWNER_RUN_BINDING_REQUIRED")
-    output=Path(root)/("qwen35-formal-"+run_id)
+    output=Path(root)/(model_key+"-formal-"+run_id)
     return output,output.with_name(output.name+".lock")
 
 
@@ -68,7 +71,7 @@ def main(*, read_authorized_verified_batch=None, holdout_rows=None,
          owner_run_id=None, memory_reservation_bytes=None, recover=False,
          dataset_version=None, expected_dataset_digest=None, expected_holdout_digest=None,
          expected_checkpoint_manifest_sha256=None, expected_previous_generation=None,
-         dispatch_request_id=None, dispatch_packet_digest=None, owner_gate_state_dir=None):
+         dispatch_request_id=None, dispatch_packet_digest=None, owner_gate_state_dir=None,model_key="qwen35"):
     # Owner-side entrypoint only. Never load the historical raw JSONL or
     # accept a caller-created checkpoint fence. The rights reader and
     # independent holdout must be composed by the existing owners.
@@ -80,7 +83,8 @@ def main(*, read_authorized_verified_batch=None, holdout_rows=None,
             type(memory_reservation_bytes) is not int or memory_reservation_bytes<=0
             or type(recover) is not bool):
         raise DistillationError("TEACHER_SFT_OWNER_RUN_BINDING_REQUIRED")
-    output,lock_path=run_paths(owner_run_id)
+    output,lock_path=run_paths(owner_run_id,model_key=model_key)
+    model_id,base=(MODEL,BASE) if model_key=="qwen35" else (CODER_MODEL,CODER_BASE)
     gate_key = os.environ.get("AI_CORE_API_KEY","")
     if len(gate_key)<16:
         raise DistillationError("TEACHER_SFT_GATE_CREDENTIAL_REQUIRED")
@@ -96,21 +100,21 @@ def main(*, read_authorized_verified_batch=None, holdout_rows=None,
     # This reads the existing owner-validated dataset, not a user-uploaded
     # declaration of permission. Bind the exact validated batch before
     # allocating the model resources, then re-read it immediately at SFT.
-    normalized=read_verified_batch(read_authorized_verified_batch,version)
+    normalized=read_verified_batch(read_authorized_verified_batch,version,model_id)
     dataset_digest=check_input_binding(normalized,holdout_rows,expected_dataset_digest,expected_holdout_digest)
-    manifest_bytes=BASE.with_name(BASE.name+".manifest.json").read_bytes()
+    manifest_bytes=base.with_name(base.name+".manifest.json").read_bytes()
     if hashlib.sha256(manifest_bytes).hexdigest()!=expected_checkpoint_manifest_sha256:
         raise DistillationError("TEACHER_SFT_BASE_MANIFEST_CHANGED")
     manifest=json.loads(manifest_bytes)
     params=dict(INITIAL_SFT_PARAMS)
-    binding=digest({"model":"Qwen3.5-4B","dataset_version":version,
+    binding=digest({"model":model_id.split("/",1)[1],"dataset_version":version,
                     "dataset_digest":dataset_digest,"holdout_digest":digest(holdout_rows),
                     "revision":manifest["revision"],"checkpoint_sha256":manifest["sha256"],
                     "params":params,"output":str(output),"run_id":owner_run_id})
     gate_state_dir=Path("/var/lib/docker/volumes/ai-core-gate_gate_state/_data") if owner_gate_state_dir is None else Path(owner_gate_state_dir)
     def verify_owner_dispatch():
         return verify_dispatch(gate_state_dir,request_id=dispatch_request_id,
-            packet_digest=dispatch_packet_digest,run_id=owner_run_id,model="qwen35",
+            packet_digest=dispatch_packet_digest,run_id=owner_run_id,model=model_key,
             binding_sha256=binding,previous_generation=expected_previous_generation,recover=recover)
     verify_owner_dispatch()
     output.parent.mkdir(mode=0o700,exist_ok=True)
@@ -134,7 +138,7 @@ def main(*, read_authorized_verified_batch=None, holdout_rows=None,
             return 2
         with acquire_training_writer(
             gate_state_dir=gate_state_dir,
-            model="qwen35",api_key=gate_key,run_id=owner_run_id,
+            model=model_key,api_key=gate_key,run_id=owner_run_id,
             binding_sha256=binding,reservation_bytes=memory_reservation_bytes,
             recover=recover,expected_previous_generation=expected_previous_generation,
         ) as writer:
@@ -152,7 +156,7 @@ def main(*, read_authorized_verified_batch=None, holdout_rows=None,
                 if requested_version!=version:
                     raise DistillationError("DISTILLATION_DATASET_VERSION_INVALID")
                 rows=read_authorized_verified_batch(requested_version)
-                if digest(validate_examples(rows))!=dataset_digest:
+                if digest(validate_examples(rows,model_id))!=dataset_digest:
                     raise DistillationError("TEACHER_SFT_DATASET_CHANGED")
                 fence()
                 return rows
@@ -177,10 +181,10 @@ def main(*, read_authorized_verified_batch=None, holdout_rows=None,
                 "checkpoint_manifest_sha256":expected_checkpoint_manifest_sha256}
             report=run_sft(
                 read_authorized_verified_batch=reader,dataset_version=version,
-                checkpoint_dir=BASE,checkpoint_revision=manifest["revision"],
+                checkpoint_dir=base,checkpoint_revision=manifest["revision"],
                 checkpoint_sha256=manifest["sha256"],output_dir=output,
                 holdout_rows=holdout_rows,on_step=on_step,checkpoint_state=state,
-                resume_checkpoint=recover,receipt_context=receipt_context,**params)
+                resume_checkpoint=recover,receipt_context=receipt_context,model_id=model_id,**params)
             fence()
             print(json.dumps({
                 "status":"FINISHED","optimizer_steps":report["optimizer_steps"],

@@ -69,7 +69,7 @@ def run_generation(folder,generation,authority_module,authority_sha256):
     require(type(generation) is int and generation>=0,
             "TRAINING_PACKET_GENERATION_STALE",409)
     dispatch=read_intent(dispatch_path(folder,generation))
-    require(isinstance(dispatch,dict) and dispatch.get("model")=="qwen35" and
+    require(isinstance(dispatch,dict) and dispatch.get("model") in ("qwen35","coder") and
             dispatch.get("action") in ("start","recovery"),
             "TRAINING_CONTROL_APPROVED_DISPATCH_REQUIRED",403)
     verify_dispatch(folder,request_id=dispatch["request_id"],
