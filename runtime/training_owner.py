@@ -340,10 +340,24 @@ def execute_formal_worker(folder,generation,*,read_job,read_authorized_verified_
             "TRAINING_FORMAL_BATCH_RIGHTS_BINDING_MISMATCH",403)
         revalidate_job()
         return batch["rows"]
-    dev=read_dev_holdout(job["dataset_version"],job["dev_holdout_digest"])
+    # KB creates and verifies its immutable formal snapshot when supplying
+    # the batch. The independent DEV reader requires that exact snapshot.
+    # Consume the first validated batch once; keep the fresh pre-optimizer
+    # owner read in the existing trainer unchanged.
+    first_rows=json.loads(json.dumps(bound_batch(snapshot["dataset_version"]),allow_nan=False))
+    dev=read_dev_holdout(snapshot["dataset_version"],snapshot["dev_holdout_digest"])
     require(isinstance(dev,list) and bool(dev),"TRAINING_DEV_HOLDOUT_NOT_ADMITTED",403)
     revalidate_job()
-    return main(read_authorized_verified_batch=bound_batch,holdout_rows=dev,
+    def trainer_batch(version):
+        nonlocal first_rows
+        require(version==snapshot["dataset_version"],"TRAINING_FORMAL_DATASET_VERSION_CHANGED",403)
+        revalidate_job()
+        if first_rows is not None:
+            rows=first_rows
+            first_rows=None
+            return rows
+        return bound_batch(version)
+    return main(read_authorized_verified_batch=trainer_batch,holdout_rows=dev,
         owner_run_id=a["run_id"],memory_reservation_bytes=job["memory_reservation_bytes"],recover=a["action"]=="recovery",
         dataset_version=job["dataset_version"],expected_dataset_digest=job["dataset_digest"],
         expected_holdout_digest=job["dev_holdout_digest"],expected_checkpoint_manifest_sha256=job["checkpoint_manifest_sha256"],
