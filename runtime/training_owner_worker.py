@@ -11,6 +11,8 @@ import json
 import os
 import stat
 import types
+import threading
+import time
 from pathlib import Path
 
 if __package__:
@@ -114,7 +116,7 @@ def read_completed_batch(binding, authority_module, authority_sha256):
     return read_completed_training_batch(folder,binding,readers["read_job"])
 
 
-def reconcile_completed_batch(run_id,model_key,authority_module,authority_sha256):
+def reconcile_completed_batch(run_id,model_key,authority_module,authority_sha256,*,expected_owner=None):
     """Return actual TRAINED evidence to the existing KB owner without rerunning the optimizer."""
     if __package__:
         from .adapter_receipts import CandidateBinding,read_published_trained,file_hash
@@ -140,6 +142,13 @@ def reconcile_completed_batch(run_id,model_key,authority_module,authority_sha256
             "TRAINING_CONSUMPTION_BINDING_REQUIRED",409)
     read_published_trained(root,binding,int(time.time()))
     receipt=read_completed_batch(binding,authority_module,authority_sha256)
+    if expected_owner is not None:
+        require(isinstance(expected_owner,dict) and
+                set(expected_owner)=={"generation","binding_sha256","model"} and
+                expected_owner["model"]==model_key and
+                receipt["owner_binding"]["generation"]==expected_owner["generation"] and
+                receipt["owner_binding"]["binding_sha256"]==expected_owner["binding_sha256"],
+                "TRAINING_KB_COMPLETED_WRITER_MISMATCH",409)
     module=load_pinned_authority_module(authority_module,authority_sha256)
     read_ack=getattr(module,"read_kb_consumption",None)
     record=getattr(module,"record_kb_consumption",None)
@@ -166,6 +175,79 @@ def reconcile_completed_batch(run_id,model_key,authority_module,authority_sha256
             "TRAINING_CONSUMPTION_RECEIPT_CHANGED",409)
     print(json.dumps({"status":"KB_CONSUMPTION_CONFIRMED","consumption_digest":receipt["consumption_digest"]}),flush=True)
     return prior
+
+class CompletedBatchReconciler:
+    """Reuse the existing durable writer history and KB consumption reader.
+    Only the receipt handoff is retried. No optimizer, dispatch, approval,
+    evaluation or adoption is executed from this maintenance callback.
+    """
+    def __init__(self,folder,authority_module,authority_sha256,*,interval=30,clock=time.monotonic):
+        self.folder=Path(folder)
+        self.authority_module=authority_module
+        self.authority_sha256=authority_sha256
+        self.interval=interval
+        self.clock=clock
+        self.next_poll=0
+        self.thread=None
+        self.confirmed=set()
+        self.attempted={}
+
+    def run_once(self):
+        if __package__:
+            from .training_writer import read_record
+        else:
+            from training_writer import read_record
+        journal=read_record(self.folder/"training-writer-v1.json")
+        if journal is None or journal["state"]=="ACTIVE":
+            return False
+        history=dict(journal.get("completed_runs",{}))
+        if journal["state"]=="RELEASED":
+            history[journal["run_id"]]={"generation":journal["epoch"],
+                "binding_sha256":journal["binding_sha256"],"model":journal["model"]}
+        pending=[]
+        for run_id,owner in history.items():
+            if owner["model"] not in ("qwen35","coder"):
+                continue
+            key=(run_id,owner["model"],owner["generation"],owner["binding_sha256"])
+            if key not in self.confirmed:
+                pending.append((self.attempted.get(key,-1),owner["generation"],key,owner))
+        if not pending:
+            return False
+        # Oldest unattempted entry first; a failed historical handoff cannot
+        # starve another completed job. The next call reads authoritative KB
+        # ack before deciding whether an idempotent record is still required.
+        _,_,key,owner=min(pending,key=lambda item:(item[0],item[1],item[2]))
+        self.attempted[key]=self.clock()
+        run_id,model,_,_=key
+        try:
+            reconcile_completed_batch(run_id,model,self.authority_module,
+                                      self.authority_sha256,expected_owner=owner)
+        except Exception as exc:
+            print(json.dumps({"status":"KB_CONSUMPTION_PENDING","run_id":run_id,
+                              "generation":owner["generation"],"error":getattr(exc,"code",type(exc).__name__)}),
+                  flush=True)
+            return False
+        self.confirmed.add(key)
+        self.attempted.pop(key,None)
+        return True
+
+    def _maintain(self):
+        try:
+            self.run_once()
+        except Exception as exc:
+            print(json.dumps({"status":"KB_CONSUMPTION_JOURNAL_PENDING",
+                              "error":getattr(exc,"code",type(exc).__name__)}),flush=True)
+
+    def poll(self):
+        if self.thread is not None and self.thread.is_alive():
+            return
+        now=self.clock()
+        if now<self.next_poll:
+            return
+        self.next_poll=now+self.interval
+        self.thread=threading.Thread(target=self._maintain,daemon=True,name="kb-consumption-reconcile")
+        self.thread.start()
+
 
 def main(argv=None):
     parser=argparse.ArgumentParser(description="Existing AI Core formal training worker")

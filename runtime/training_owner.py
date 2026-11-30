@@ -219,7 +219,7 @@ class ProcessDispatcher:
         for pid,proc in list(self.children.items()):
             if proc.poll() is not None:self.children.pop(pid)
 
-def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_consumption=None,kb_session=None):
+def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_consumption=None,kb_session=None,completed_reconciler=None):
     """Owner process entrypoint. Caller must compose a real worker/rights
     authority, not infer approval from local file names. No implicit launch.
     """
@@ -316,6 +316,10 @@ def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_co
                 try:
                     reap=getattr(dispatch_worker,"reap",None)
                     if callable(reap):reap()
+                    # Never race the live worker's own final receipt handoff.
+                    # The maintenance thread is bounded and does not block RPC.
+                    if completed_reconciler is not None and not getattr(dispatch_worker,"children",{}):
+                        completed_reconciler.poll()
                 finally:operation_lock.release()
         def server_close(self):
             super().server_close()
@@ -495,12 +499,13 @@ def main(argv=None):
     check_model=None
     worker_env={**os.environ,"AI_CORE_TRAINING_STATE_DIR":str(folder)}
     consumption_reader=None
+    completed_reconciler=None
     if formal:
         if __package__:
-            from .training_owner_worker import authority_source,configured_authority,read_completed_batch
+            from .training_owner_worker import authority_source,configured_authority,read_completed_batch,CompletedBatchReconciler
             from .adapter_receipts import CandidateBinding,ReceiptError
         else:
-            from training_owner_worker import authority_source,configured_authority,read_completed_batch
+            from training_owner_worker import authority_source,configured_authority,read_completed_batch,CompletedBatchReconciler
             from adapter_receipts import CandidateBinding,ReceiptError
         # The control socket must be available even before KB authority
         # provisioning. No formal start/recovery can pass without a pinned
@@ -516,6 +521,8 @@ def main(argv=None):
                 return read_completed_batch(CandidateBinding(**binding),args.authority_module,args.authority_sha256)
             except ReceiptError as exc:
                 raise AdmissionError(409,"TRAINING_CONSUMPTION_NOT_VERIFIED") from exc
+        if args.authority_sha256:
+            completed_reconciler=CompletedBatchReconciler(folder,args.authority_module,args.authority_sha256)
         worker_env.update(AI_CORE_TRAINING_AUTHORITY_MODULE=args.authority_module or "",
                           AI_CORE_TRAINING_AUTHORITY_SHA256=args.authority_sha256 or "")
     else:
@@ -532,7 +539,7 @@ def main(argv=None):
         else:
             from training_kb_transport import KBSession
         kb_session=KBSession()
-    server=owner_server(folder,args.gate_uid,reader,dispatcher,read_consumption=consumption_reader,kb_session=kb_session)
+    server=owner_server(folder,args.gate_uid,reader,dispatcher,read_consumption=consumption_reader,kb_session=kb_session,completed_reconciler=completed_reconciler)
     # Compose's ordinary SIGTERM must close the existing Unix socket, so
     # a controlled owner restart does not leave a stale endpoint behind.
     old_term=signal.getsignal(signal.SIGTERM)

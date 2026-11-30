@@ -88,6 +88,36 @@ class FixedWorkerTests(unittest.TestCase):
             worker.configured_authority(self.authority,hashlib.sha256(raw).hexdigest())
 
 
+    def test_completed_reconciliation_resumes_from_writer_history_without_training(self):
+        from runtime import training_writer
+        clock=[0]
+        rec=worker.CompletedBatchReconciler(self.root,self.authority,self.hash,clock=lambda:clock[0])
+        first={"generation":1,"binding_sha256":"a"*64,"model":"qwen35"}
+        second={"generation":2,"binding_sha256":"b"*64,"model":"coder"}
+        journal={"run_id":"run-two","model":"coder","epoch":2,"binding_sha256":"b"*64,
+                 "state":"ACTIVE","completed_runs":{"run-one":first}}
+        with patch.object(training_writer,"read_record",return_value=journal), \
+             patch.object(worker,"reconcile_completed_batch",side_effect=[AdmissionError(503,"KB_LOST"),{},{}]) as reconcile:
+            self.assertFalse(rec.run_once())
+            reconcile.assert_not_called()
+            journal["state"]="RELEASED"
+            self.assertFalse(rec.run_once())
+            clock[0]+=30
+            self.assertTrue(rec.run_once())
+            clock[0]+=30
+            self.assertTrue(rec.run_once())
+            self.assertFalse(rec.run_once())
+            self.assertEqual([c.args[:2] for c in reconcile.call_args_list],
+                             [("run-one","qwen35"),("run-two","coder"),("run-one","qwen35")])
+            self.assertEqual([c.kwargs["expected_owner"] for c in reconcile.call_args_list],
+                             [first,second,first])
+        # A restarted owner does not assume earlier in-memory confirmation.
+        fresh=worker.CompletedBatchReconciler(self.root,self.authority,self.hash)
+        with patch.object(training_writer,"read_record",return_value=journal), \
+             patch.object(worker,"reconcile_completed_batch",return_value={}) as reconcile:
+            self.assertTrue(fresh.run_once())
+            self.assertEqual(reconcile.call_args.args[:2],("run-one","qwen35"))
+
     def test_reconcile_rejects_other_model_receipt_before_owner_read(self):
         import json
         from dataclasses import asdict
