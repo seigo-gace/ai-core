@@ -250,3 +250,46 @@ def inspect_acceptance(run_dir,binding,read_owner_receipt,*,now=None,max_live_ag
         observed_at=r.observed_at
         prev=r.receipt_digest
     return result
+
+
+def read_completed_training_batch(run_dir, binding, read_job, *, now=None):
+    """Return an authenticated owner-side consumption readback, not a grant.
+
+    The caller must bind read_job to the existing private, pinned approval
+    authority. A successful training receipt does not authorize promotion.
+    """
+    check(callable(read_job), "ADAPTER_CONSUMPTION_OWNER_REQUIRED")
+    now=int(time.time()) if now is None else now
+    root=Path(run_dir)
+    trained=read_published_trained(root,binding,now)
+    receipt_path=root/"trained-receipt.json"
+    receipt_sha=file_hash(receipt_path)
+    raw=receipt_path.read_bytes()
+    check(hashlib.sha256(raw).hexdigest()==receipt_sha,
+          "ADAPTER_CONSUMPTION_RECEIPT_CHANGED")
+    owner=json.loads(raw)["owner_binding"]
+    validate_owner_binding(owner)
+    job=read_job(owner["dispatch_packet_digest"])
+    fields={"packet_digest","binding_sha256","dataset_version","dataset_digest",
+            "dev_holdout_digest","checkpoint_manifest_sha256",
+            "memory_reservation_bytes","params","rights_receipt_sha256"}
+    check(isinstance(job,dict) and set(job)==fields and
+          job["packet_digest"]==owner["dispatch_packet_digest"] and
+          job["binding_sha256"]==owner["binding_sha256"] and
+          job["dataset_version"]==binding.dataset_version and
+          job["dataset_digest"]==owner["dataset_digest"] and
+          job["dev_holdout_digest"]==owner["holdout_digest"] and
+          job["checkpoint_manifest_sha256"]==owner["checkpoint_manifest_sha256"] and
+          sha(job["rights_receipt_sha256"]),
+          "ADAPTER_CONSUMPTION_JOB_BINDING_INVALID")
+    pinned=json.loads(json.dumps(job,sort_keys=True,allow_nan=False))
+    check(read_job(owner["dispatch_packet_digest"])==pinned and
+          file_hash(receipt_path)==receipt_sha and
+          read_published_trained(root,binding,now)==trained,
+          "ADAPTER_CONSUMPTION_READBACK_CHANGED")
+    body={"schema":"gace.ai-core.training-consumption/v1",
+          "stage":"TRAINED","binding":asdict(binding),
+          "owner_binding":owner,"trained_receipt_digest":trained.receipt_digest,
+          "trained_receipt_sha256":receipt_sha,
+          "rights_receipt_sha256":pinned["rights_receipt_sha256"]}
+    return {**body,"consumption_digest":digest(body)}
