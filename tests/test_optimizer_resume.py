@@ -70,6 +70,39 @@ class OptimizerResumeTests(unittest.TestCase):
         self.assertEqual(self.cp()._latest()['step'],1)
         self.assertEqual(self.train(checkpoint=self.cp(),resume_checkpoint=True),self.train())
 
+    def test_measured_steps_exclude_prior_checkpoint_work(self):
+        from runtime.qwen_distillation import summarize_step_performance
+        self.interrupt(2)
+        samples=[]
+        expected=self.train()
+        actual=self.train(checkpoint=self.cp(),resume_checkpoint=True,step_observer=samples.append)
+        self.assertEqual(actual,expected)
+        self.assertEqual([s["step"] for s in samples],list(range(3,10)))
+        report=summarize_step_performance(samples,optimizer_steps=actual["optimizer_steps"],
+            supervised_tokens=actual["supervised_tokens"],resumed=True)
+        self.assertEqual((report["measured_steps"],report["prior_steps"]),(7,2))
+        self.assertEqual(report["measured_supervised_tokens"]+report["prior_supervised_tokens"],
+                         actual["supervised_tokens"])
+        self.assertEqual(report["scope"],"CURRENT_INVOCATION")
+        for s in samples:
+            self.assertGreaterEqual(s["input_tokens"],s["supervised_tokens"])
+            self.assertGreaterEqual(s["wall_s"],0)
+            self.assertAlmostEqual(s["wall_s"],s["compute_s"]+s["checkpoint_s"]+s["step_artifact_s"])
+        self.assertGreaterEqual(report["step_p95_s"],report["step_p50_s"])
+
+    def test_performance_fully_completed_resume_has_no_fictitious_steps(self):
+        from runtime.qwen_distillation import summarize_step_performance
+        self.train(checkpoint=self.cp())
+        samples=[]
+        actual=self.train(checkpoint=self.cp(),resume_checkpoint=True,step_observer=samples.append)
+        self.assertEqual(samples,[])
+        report=summarize_step_performance(samples,optimizer_steps=actual["optimizer_steps"],
+            supervised_tokens=actual["supervised_tokens"],resumed=True)
+        self.assertEqual(report["measured_steps"],0)
+        self.assertEqual(report["prior_steps"],actual["optimizer_steps"])
+        self.assertIsNone(report["step_p50_s"])
+        self.assertIsNone(report["supervised_tokens_per_s"])
+
     def test_checkpoint_retention_keeps_latest_and_previous(self):
         expected = self.train()
         self.assertEqual(self.train(checkpoint=self.cp()), expected)

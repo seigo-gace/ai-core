@@ -13,6 +13,8 @@ import math
 import os
 from pathlib import Path
 import random
+import time
+import resource
 import re
 import shutil
 import stat
@@ -653,7 +655,7 @@ class OptimizerCheckpoint:
 
 
 def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rate, on_step=None,
-             checkpoint=None, resume_checkpoint=False):
+             checkpoint=None, resume_checkpoint=False, step_observer=None):
     """Actual optimizer steps; durable resume only at committed accumulation boundaries."""
     import torch
     params = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
@@ -708,6 +710,7 @@ def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rat
         if next_start == 0:
             rng.shuffle(order)
         for start in range(next_start, len(order), accumulation):
+            step_started = time.perf_counter()
             if checkpoint is not None:
                 checkpoint._fence()
             group = order[start:start + accumulation]
@@ -737,6 +740,7 @@ def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rat
             next_epoch = epoch
             if next_start >= len(order):
                 next_epoch, next_start = epoch + 1, 0
+            compute_finished = time.perf_counter()
             if checkpoint is not None:
                 checkpoint.save({"step": updates, "epoch_index": next_epoch, "next_start": next_start,
                     "order": list(order), "loss_sum": loss_sum, "supervised_tokens": supervised,
@@ -745,8 +749,17 @@ def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rat
                     "adapter_sha256": adapter_digest(params), "optimizer": optimizer.state_dict(),
                     "order_rng": rng.getstate(), "python_rng": random.getstate(),
                     "torch_rng": torch.get_rng_state(), "cuda_rng": torch.cuda.get_rng_state_all() if device == "cuda" else None})
+            checkpoint_finished = time.perf_counter()
             if on_step is not None:
                 on_step(model, updates)
+            if step_observer is not None:
+                finished = time.perf_counter()
+                step_observer({"step": updates, "supervised_tokens": count,
+                    "input_tokens": sum(len(encoded[i][2]) for i in group),
+                    "compute_s": compute_finished-step_started,
+                    "checkpoint_s": checkpoint_finished-compute_finished,
+                    "step_artifact_s": finished-checkpoint_finished,
+                    "wall_s": finished-step_started})
         epoch, next_start = epoch + 1, 0
     after = adapter_digest(params)
     require(updates > 0 and before != after and supervised > 0, "DISTILLATION_WEIGHTS_NOT_UPDATED")
@@ -843,6 +856,27 @@ def _mean_loss(model, encoded, device):
     return total / seen
 
 
+def summarize_step_performance(samples, *, optimizer_steps, supervised_tokens, resumed):
+    """Measured work of this invocation only, not historical checkpoint time."""
+    observed = len(samples)
+    def quantile(field, fraction):
+        values = sorted(s[field] for s in samples)
+        return values[max(0, math.ceil(len(values)*fraction)-1)] if values else None
+    wall = sum(s["wall_s"] for s in samples)
+    tokens = sum(s["supervised_tokens"] for s in samples)
+    return {"scope": "CURRENT_INVOCATION", "resumed": resumed,
+            "measured_steps": observed, "prior_steps": optimizer_steps-observed,
+            "measured_supervised_tokens": tokens,
+            "prior_supervised_tokens": supervised_tokens-tokens,
+            "measured_input_tokens": sum(s["input_tokens"] for s in samples),
+            "step_wall_s": wall, "step_p50_s": quantile("wall_s", .50),
+            "step_p95_s": quantile("wall_s", .95),
+            "compute_s": sum(s["compute_s"] for s in samples),
+            "checkpoint_s": sum(s["checkpoint_s"] for s in samples),
+            "step_artifact_s": sum(s["step_artifact_s"] for s in samples),
+            "supervised_tokens_per_s": tokens/wall if wall > 0 else None}
+
+
 def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
                   checkpoint_revision, checkpoint_sha256, output_dir, device, dtype,
                   epochs, max_length, accumulation, cpu_threads, seed, learning_rate,
@@ -856,6 +890,9 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
             and type(seed) is int and 0 <= seed < 2**32
             and type(learning_rate) in (int, float) and 0 < learning_rate <= .001,
             "DISTILLATION_CONFIG_INVALID")
+    started = time.perf_counter()
+    cpu_started = time.process_time()
+    phases = {}
     root, target = Path(checkpoint_dir), Path(output_dir)
     require(target.parent.is_dir() and not target.exists() and not target.is_symlink(),
             "DISTILLATION_OUTPUT_PATH_INVALID")
@@ -872,9 +909,12 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
             "DISTILLATION_BF16_UNAVAILABLE")
     torch.set_num_threads(cpu_threads)
     torch.manual_seed(seed)
+    phase_started = time.perf_counter()
     tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True, trust_remote_code=False)
     encoded,holdout = encode_training_and_holdout(tokenizer,rows,holdout_rows,
                                                    max_length,checkpoint_revision,checkpoint_sha256,model_id)
+    phases["tokenizer_and_encoding_s"] = time.perf_counter()-phase_started
+    phase_started = time.perf_counter()
     model, info = model_class.from_pretrained(root, local_files_only=True,
                     use_safetensors=True, dtype=getattr(torch, dtype), output_loading_info=True)
     require(not info.get("missing_keys") and not info.get("mismatched_keys")
@@ -909,7 +949,10 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
     names = [n for n, p in model.named_parameters() if p.requires_grad]
     require(all(any(part in n for n in names) for part in (("q_proj","k_proj","v_proj","gate_proj") if model_id==CODER_MODEL else ("q_proj", "in_proj_qkv", "gate_proj"))),
             "DISTILLATION_HYBRID_LORA_TARGET_INVALID")
+    phases["model_and_adapter_setup_s"] = time.perf_counter()-phase_started
+    phase_started = time.perf_counter()
     holdout_before = _mean_loss(model, holdout, device) if holdout else None
+    phases["holdout_before_s"] = time.perf_counter()-phase_started if holdout else None
     checkpoint = None
     if checkpoint_state is not None:
         require(isinstance(checkpoint_state, dict) and set(checkpoint_state) == {"root", "writer_id", "epoch", "assert_current"},
@@ -922,13 +965,20 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
             "max_length": max_length, "epochs": epochs, "accumulation": accumulation,
             "seed": seed, "learning_rate": learning_rate, "cpu_threads": cpu_threads,
             "previous_adapter_sha256": previous_adapter_sha256})
+    step_samples = []
+    phase_started = time.perf_counter()
     metrics = optimize(model, encoded, device=device, epochs=epochs, accumulation=accumulation,
                        seed=seed, learning_rate=learning_rate, on_step=on_step,
-                       checkpoint=checkpoint, resume_checkpoint=resume_checkpoint)
+                       checkpoint=checkpoint, resume_checkpoint=resume_checkpoint,
+                       step_observer=step_samples.append)
+    phases["optimizer_invocation_s"] = time.perf_counter()-phase_started
+    phase_started = time.perf_counter()
     holdout_after = _mean_loss(model, holdout, device) if holdout else None
+    phases["holdout_after_s"] = time.perf_counter()-phase_started if holdout else None
     if holdout:
         metrics = {**metrics, "holdout_loss_before": holdout_before, "holdout_loss_after": holdout_after,
                    "holdout_examples": [{"case_id": case, "example_digest": sha} for case, sha, _, _ in holdout]}
+    phase_started = time.perf_counter()
     stage = Path(tempfile.mkdtemp(prefix=".distill-", dir=target.parent))
     try:
         for cfg in model.peft_config.values():
@@ -936,6 +986,18 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
         model.save_pretrained(stage, safe_serialization=True)
         artifacts = {name: file_digest(stage / name)
                      for name in ("adapter_config.json", "adapter_model.safetensors")}
+        phases["final_adapter_save_and_hash_s"] = time.perf_counter()-phase_started
+        lengths = sorted(len(row[2]) for row in encoded)
+        performance = {**summarize_step_performance(step_samples,
+            optimizer_steps=metrics["optimizer_steps"], supervised_tokens=metrics["supervised_tokens"],
+            resumed=resume_checkpoint), "phase_seconds": phases,
+            "elapsed_before_manifest_s": time.perf_counter()-started,
+            "process_cpu_s": time.process_time()-cpu_started,
+            "process_lifetime_peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+            "train_examples": len(lengths), "sequence_tokens_min": lengths[0],
+            "sequence_tokens_p50": lengths[math.ceil(len(lengths)*.50)-1],
+            "sequence_tokens_p95": lengths[math.ceil(len(lengths)*.95)-1],
+            "sequence_tokens_max": lengths[-1]}
         report = {"schema": "gace.qwen-lora-result.v1", "model": model_id,
                   "training_scope": training_scope,
                   "teacher_model": TEACHER if training_scope == "VERIFIED_KB_TEACHER" else None,
@@ -944,7 +1006,7 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
                   "examples": [{"case_id": case, "example_digest": sha} for case, sha, _, _ in encoded],
                   "device": device, "dtype": dtype, "epochs": epochs, "seed": seed,
                   "max_length": max_length, "accumulation": accumulation, "learning_rate": learning_rate,
-                  **metrics, "artifact_sha256": artifacts,
+                  **metrics, "performance": performance, "artifact_sha256": artifacts,
                   "previous_adapter_sha256": previous_adapter_sha256,
                   "independent_quality_status": (
                       "HOLDOUT_LOSS_REDUCED" if holdout and holdout_after < holdout_before
