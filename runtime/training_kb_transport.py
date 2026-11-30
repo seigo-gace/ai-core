@@ -187,6 +187,9 @@ def bridge_stdio(folder=Path("/run/ai-core"), *, stdin=None, stdout=None, probe=
         require(ready == {"schema": SCHEMA, "state": "READY"},
                 "TRAINING_KB_SESSION_UNAVAILABLE", 503)
         write_frame(stdout, ready)
+        # An idle admitted SSH session may wait indefinitely for a real job.
+        # The owner still imposes a timeout on each individual RPC.
+        sock.settimeout(None)
         if probe:
             # The probe traverses the real owner socket, not a simulated response.
             results = []

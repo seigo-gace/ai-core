@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import socket
 import socketserver
+import signal
 import stat
 import struct
 import subprocess
@@ -519,8 +520,16 @@ def main(argv=None):
             from runtime.training_kb_transport import KBSession
         kb_session=KBSession()
     server=owner_server(folder,args.gate_uid,reader,dispatcher,read_consumption=consumption_reader,kb_session=kb_session)
+    # Compose's ordinary SIGTERM must close the existing Unix socket, so
+    # a controlled owner restart does not leave a stale endpoint behind.
+    old_term=signal.getsignal(signal.SIGTERM)
+    def terminate(signum,frame):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM,terminate)
     try:server.serve_forever(poll_interval=.2)
-    finally:server.server_close()
+    finally:
+        server.server_close()
+        signal.signal(signal.SIGTERM,old_term)
     return 0
 
 if __name__=="__main__":raise SystemExit(main())
