@@ -89,6 +89,24 @@ def run_generation(folder,generation,authority_module,authority_sha256):
     readers=configured_authority(authority_module,authority_sha256)
     return execute_formal_worker(folder,generation,**readers)
 
+def read_completed_batch(binding, authority_module, authority_sha256):
+    """Private Core-owner entry for KB result readback, using the same pinned
+    job authority as the actual trainer. No new transport or training effect."""
+    if __package__:
+        from .adapter_receipts import CandidateBinding, read_completed_training_batch
+        from .run_teacher_sft_v1 import run_paths
+        from .qwen_distillation import MODEL, CODER_MODEL
+    else:
+        from adapter_receipts import CandidateBinding, read_completed_training_batch
+        from run_teacher_sft_v1 import run_paths
+        from qwen_distillation import MODEL, CODER_MODEL
+    require(isinstance(binding,CandidateBinding) and binding.model in (MODEL,CODER_MODEL),
+            "TRAINING_CONSUMPTION_BINDING_REQUIRED",400)
+    readers=configured_authority(authority_module,authority_sha256)
+    folder=run_paths(binding.run_id,model_key="qwen35" if binding.model==MODEL else "coder")[0]
+    return read_completed_training_batch(folder,binding,readers["read_job"])
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(description="Existing AI Core formal training worker")
     parser.add_argument("--generation",required=True,type=int)
