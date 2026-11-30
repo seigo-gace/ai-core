@@ -868,6 +868,68 @@ class Coordinator:
             self.resource_instance = secrets.token_hex(16)
             self.resource_source = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
+    def adapter_receipt_status(self, model):
+        """Authenticated, on-demand readback. No training/load/activation effect."""
+        if model not in ("qwen35","coder") or self.resource_folder is None:
+            raise AdmissionError(503,"ADAPTER_READBACK_UNAVAILABLE")
+        folder=self.resource_folder
+        # Use the existing exclusion boundary; never load or evict a model
+        # simply to answer a status query.
+        with model_resource_lock(folder,exclusive=True):
+            route=read_adapter_route(folder,model)
+            result={"schema":"gace.ai-core.adapter-status/v1","gate_model":model,
+                    "model_id":self.specs[model]["model_id"],"observed_at":int(time.time()),
+                    "binding":None,"receipts":[],"live_status":"NOT_VERIFIED","weight_identity":None}
+            if route is None:return result
+            try:
+                from runtime.adapter_receipts import CandidateBinding,StageReceipt,file_hash,read_published_trained,digest
+                from runtime.adapter_evaluation import read_evaluation_receipt
+                root=Path(route["source_path"]).parent
+                raw=json.loads((root/"trained-receipt.json").read_bytes())
+                binding=CandidateBinding(**raw["binding"])
+                if binding.binding_digest!=route["binding_digest"] or binding.artifact_sha256!=route["peft_artifact_sha256"]:
+                    raise ValueError("binding")
+                trained=read_published_trained(root,binding,int(time.time()))
+                def stage(receipt_digest):
+                    p=Path(folder)/("runtime-stage-"+receipt_digest+".json")
+                    if file_hash(p)!=receipt_digest:raise ValueError("stage")
+                    value=StageReceipt(**json.loads(p.read_bytes()))
+                    if value.receipt_digest!=receipt_digest:raise ValueError("stage digest")
+                    return value
+                promoted=stage(route["promotion_receipt_digest"])
+                active=stage(promoted.previous_digest)
+                loaded=stage(active.previous_digest)
+                p=root/("independent-holdout-"+loaded.previous_digest+".json")
+                if file_hash(p)!=loaded.previous_digest:raise ValueError("holdout")
+                holdout=StageReceipt(**json.loads(p.read_bytes()))
+                ep=root/("independent-eval-"+holdout.evidence_digest+".json")
+                if file_hash(ep)!=holdout.evidence_digest:raise ValueError("evaluation")
+                plan_digest=json.loads(ep.read_bytes())["plan_digest"]
+                holdout=read_evaluation_receipt(root,binding,loaded.previous_digest,plan_digest)
+                chain=[trained,holdout,loaded,active,promoted]
+                if any(x.binding_digest!=binding.binding_digest or x.result!="PASS" or
+                       (i and x.previous_digest!=chain[i-1].receipt_digest) or
+                       (i and x.observed_at<chain[i-1].observed_at) or
+                       x.observed_at>int(time.time()) for i,x in enumerate(chain)):
+                    raise ValueError("chain")
+                if read_adapter_route(folder,model)!=route:raise ValueError("route changed")
+                from dataclasses import asdict
+                result["binding"]=asdict(binding)
+                result["receipts"]=[{"receipt":asdict(x),"receipt_digest":x.receipt_digest} for x in chain]
+                if isinstance(self.driver,ExistingContainerDriver) and self.driver.running(self.specs[model]):
+                    self.driver.verify_adapter_route(self.specs[model],folder)
+                    if read_adapter_route(folder,model)!=route:raise ValueError("route changed")
+                    result["live_status"]="LOADED_READBACK_PASS"
+                    result["weight_identity"]={"binding_digest":binding.binding_digest,"gguf_sha256":route["gguf_sha256"],
+                                               "base_gguf_sha256":route["base_gguf_sha256"],
+                                               "promotion_receipt_digest":promoted.receipt_digest}
+                else:result["live_status"]="NOT_RESIDENT"
+                result["observed_at"]=int(time.time())
+                return result
+            except AdmissionError:raise
+            except (OSError,ValueError,TypeError,KeyError,ImportError) as exc:
+                raise AdmissionError(503,"ADAPTER_RECEIPT_READBACK_INVALID") from exc
+
     def training_status(self):
         """Readback only. Not a writer lease or an authorization grant."""
         with self.lock:
@@ -1597,6 +1659,11 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                     return
                 self._send(200, {'source_sha256': digest,
                                  'gate_model': model})
+                return
+            if self.path == '/internal/adapter/status':
+                try:self._send(200,coordinator.adapter_receipt_status(model))
+                except AdmissionError as error:self._send(error.status,{'error':{'code':error.code}})
+                except (OSError,subprocess.TimeoutExpired):self._send(503,{'error':{'code':'ADAPTER_READBACK_UNAVAILABLE'}})
                 return
             if self.path == '/internal/training/status':
                 try:
