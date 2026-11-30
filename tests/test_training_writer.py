@@ -23,6 +23,8 @@ class WriterTests(unittest.TestCase):
         self.addCleanup(patch.stopall)
         patch.object(tw,"live_status",side_effect=lambda *_: self.status.copy()).start()
         patch.object(tw,"resource_snapshot",side_effect=lambda: self.resources.copy()).start()
+        self.reclaim=patch.object(tw,"release_inactive_model_cache").start()
+        patch.object(tw.time,"sleep").start()
     def acquire(self,**changes):
         args={"gate_state_dir":self.folder,"model":"qwen35","api_key":"test-only-not-real",
               "run_id":"run1","binding_sha256":"a"*64,"reservation_bytes":10*tw.GIB}
@@ -59,6 +61,27 @@ class WriterTests(unittest.TestCase):
                 self.resources["oom_kill"]=1
                 w.assert_current(w.record["writer_id"],w.record["epoch"])
         self.assertEqual(tw.read_record(w.path)["state"],"FAILED")
+    def test_cache_reclaim_only_inside_drained_exclusive_writer(self):
+        self.resources["current"]=16*tw.GIB
+        def reclaimed():
+            with self.assertRaisesRegex(AdmissionError,"MODEL_RESOURCE_LEASE_BUSY"):
+                with model_resource_lock(self.folder): pass
+            self.resources["current"]=2*tw.GIB
+        self.reclaim.side_effect=reclaimed
+        with self.acquire(reservation_bytes=30*tw.GIB) as writer:
+            self.assertEqual(writer.initial["current"],2*tw.GIB)
+        self.reclaim.assert_called_once()
+    def test_cache_reclaim_not_called_with_live_model_or_swap(self):
+        self.resources["current"]=16*tw.GIB
+        self.status["resident"]=["coder"]
+        with self.assertRaisesRegex(AdmissionError,"TRAINING_GATE_NOT_DRAINED"):
+            with self.acquire(reservation_bytes=30*tw.GIB):pass
+        self.status["resident"]=[]
+        self.resources["swap"]=1
+        with self.assertRaisesRegex(AdmissionError,"TRAINING_MEMORY_RESERVATION_DENIED"):
+            with self.acquire(reservation_bytes=30*tw.GIB):pass
+        self.reclaim.assert_not_called()
+
     def test_gate_restart_fences_writer(self):
         with self.assertRaisesRegex(AdmissionError,"TRAINING_GATE_EPOCH_CHANGED"):
             with self.acquire() as w:

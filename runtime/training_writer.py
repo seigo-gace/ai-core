@@ -14,6 +14,7 @@ import re
 import secrets
 import stat
 import tempfile
+import time
 
 if __package__:
     from .model_gate import AdmissionError, DEFAULT_POLICY, load_policy, model_resource_lock
@@ -87,6 +88,39 @@ def resource_snapshot():
         raise AdmissionError(503,"TRAINING_HOST_MEMORY_READBACK_UNAVAILABLE") from exc
     return {"high":high,"current":current,"swap":swap,"oom":oom,"oom_kill":kill,
             "host_available":available}
+
+
+def release_inactive_model_cache():
+    """Drop only clean cache for the existing read-only model files.
+    Caller holds the exclusive Gate lock and has confirmed no resident
+    model or active inference. Never change cgroup limits or global cache.
+    """
+    if __package__:
+        from .run_teacher_sft_v1 import BASE,CODER_BASE
+    else:
+        from run_teacher_sft_v1 import BASE,CODER_BASE
+    paths=[]
+    for base in (BASE,CODER_BASE):
+        if not base.is_dir() or base.is_symlink():
+            continue
+        manifest=json.loads(base.with_name(base.name+".manifest.json").read_bytes())
+        for name in manifest["sha256"]:
+            require(isinstance(name,str) and Path(name).name==name,
+                    "TRAINING_CACHE_MANIFEST_INVALID",503)
+            if name.endswith(".safetensors"):
+                paths.append(base/name)
+    paths.extend(BASE.parent/name for name in
+                 ("Qwen3.5-4B-Q4_K_M.gguf","qwen2.5-coder-7b-instruct-q4_k_m.gguf"))
+    for path in paths:
+        if not path.is_file():
+            continue
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        try:
+            require(stat.S_ISREG(os.fstat(fd).st_mode),
+                    "TRAINING_CACHE_FILE_INVALID",503)
+            os.posix_fadvise(fd,0,0,os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
 
 
 def read_record(path):
@@ -236,6 +270,23 @@ def acquire_training_writer(*, gate_state_dir, model, api_key, run_id, binding_s
         w=TrainingWriter(gate_state_dir,fd,model,api_key,reservation_bytes)
         live=w.check_gate(admission=True)
         w.initial=resource_snapshot()
+        if w.initial["swap"]==0 and w.initial["current"]+reservation_bytes>w.initial["high"]:
+            # The Gate has drained resident models while reserving this job.
+            # Reclaim cached model files here, inside the same writer lock,
+            # not before dispatch when inference can legitimately reload.
+            before=w.initial
+            release_inactive_model_cache()
+            for attempt in range(5):
+                w.initial=resource_snapshot()
+                require(w.initial["oom"]==before["oom"] and w.initial["oom_kill"]==before["oom_kill"],
+                        "TRAINING_RESOURCE_BOUNDARY_CHANGED",503)
+                if w.initial["current"]+reservation_bytes<=w.initial["high"]:
+                    break
+                if attempt<4:time.sleep(1)
+            w.check_gate(admission=True)
+            print(json.dumps({"status":"MODEL_CACHE_RECLAIM","before":before["current"],
+                              "after":w.initial["current"],"reservation":reservation_bytes},
+                             sort_keys=True),flush=True)
         require(w.initial["current"]+reservation_bytes<=w.initial["high"] and
                 w.initial["swap"]==0,"TRAINING_MEMORY_RESERVATION_DENIED",429)
         require(type(w.initial.get("host_available")) is int and
