@@ -172,10 +172,32 @@ def main(argv=None):
     group=parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--generation",type=int)
     group.add_argument("--reconcile-run")
+    group.add_argument("--prepare-run")
     parser.add_argument("--model-key",choices=("qwen35","coder"))
+    parser.add_argument("--dataset-version")
+    parser.add_argument("--dev-digest")
+    parser.add_argument("--reservation-bytes",type=int)
+    parser.add_argument("--request-id")
+    parser.add_argument("--expires-at",type=int)
     args=parser.parse_args(argv)
     folder=os.environ.get("AI_CORE_TRAINING_STATE_DIR")
     require(bool(folder),"TRAINING_FORMAL_STATE_DIR_REQUIRED",503)
+    if args.prepare_run is not None:
+        from runtime.training_job import prepare
+        from runtime.training_kb_transport import call
+        # Only the existing configured job authority may prepare this job.
+        path=os.environ.get("AI_CORE_TRAINING_AUTHORITY_MODULE")
+        expected=os.environ.get("AI_CORE_TRAINING_AUTHORITY_SHA256")
+        readers=configured_authority(path,expected)
+        result=prepare(folder,model_key=args.model_key,run_id=args.prepare_run,
+            version=args.dataset_version,dev_digest=args.dev_digest,
+            reservation=args.reservation_bytes,request_id=args.request_id,expires_at=args.expires_at,
+            read_prepared=lambda *a:call(folder,os.geteuid(),"prepare_formal_batch",*a),
+            read_bound_batch=readers["read_authorized_verified_batch"],read_dev=readers["read_dev_holdout"])
+        print(json.dumps(result,sort_keys=True),flush=True)
+        return 0
+    require(all(getattr(args,k) is None for k in ("dataset_version","dev_digest","reservation_bytes","request_id","expires_at")),
+            "TRAINING_FORMAL_WORKER_CONFIG_INVALID",422)
     if args.reconcile_run is not None:
         require(args.model_key is not None,"TRAINING_MODEL_INVALID",422)
         reconcile_completed_batch(args.reconcile_run,args.model_key,os.environ.get("AI_CORE_TRAINING_AUTHORITY_MODULE"),os.environ.get("AI_CORE_TRAINING_AUTHORITY_SHA256"))

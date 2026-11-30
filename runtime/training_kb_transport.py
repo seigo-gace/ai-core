@@ -25,6 +25,7 @@ MAX_FRAME = 16 * 1024 * 1024
 TIMEOUT = 120
 OPS = {
     "probe": 0,
+    "prepare_formal_batch": 3,
     "read_authorized_verified_batch": 1,
     "read_dev_holdout": 2,
     "read_kb_consumption": 1,
