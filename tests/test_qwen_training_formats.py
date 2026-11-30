@@ -100,6 +100,26 @@ class RealTokenizerFormats(unittest.TestCase):
             encode_training_and_holdout(self.tok,rows,[("dev-01","0"*64,messages)],
                                         2048,self.revision,self.hashes)
 
+    def test_independently_verified_local_format_keeps_teacher_identity_empty(self):
+        from runtime.qwen_distillation import LOCAL_VERIFIED_PROVENANCE
+        for kind in ("NATURAL_DIALOGUE","CODE_PATCH","RECOVERY"):
+            row=self.row(kind)
+            row.update(teacher_model=None,provenance=LOCAL_VERIFIED_PROVENANCE)
+            self.rehash(row)
+            self.check_targets(row)
+            self.assertEqual(read_verified_batch(lambda version:[row],"fixture-v2")[0][1],row["example_digest"])
+            for bad in (dict(row,teacher_model=TEACHER),dict(row,provenance="unverified")):
+                self.rehash(bad)
+                with self.assertRaisesRegex(DistillationError,"FORMAT_MODEL_SPLIT_INVALID"):
+                    validate_examples([bad])
+            missing=dict(row)
+            missing.pop("teacher_model")
+            self.rehash(missing)
+            with self.assertRaisesRegex(DistillationError,"FORMAT_MODEL_SPLIT_INVALID"):
+                validate_examples([missing])
+        with self.assertRaisesRegex(DistillationError,"TRUSTED_KB_READER_NOT_CONNECTED"):
+            read_verified_batch(None,"fixture-v2")
+
     def test_no_truncation(self):
         with self.assertRaisesRegex(DistillationError,"SEQUENCE_BUDGET_EXCEEDED"):
             self.encode(self.row("MULTI_TURN",[2,4]),16)

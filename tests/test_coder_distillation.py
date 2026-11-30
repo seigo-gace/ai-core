@@ -29,6 +29,21 @@ class CoderFormats(unittest.TestCase):
             _,_,ids,labels=self.encode(r)
             supervised=self.tok.decode([x for x in labels if x!=-100],skip_special_tokens=False)
             self.assertEqual(supervised,"".join(r["messages"][i]["content"]+"<|im_end|>" for i in r["assistant_targets"]))
+    def test_local_verified_coder_targets(self):
+        from runtime.qwen_distillation import LOCAL_VERIFIED_PROVENANCE
+        r=self.row("RECOVERY",[4])
+        r.update(teacher_model=None,provenance=LOCAL_VERIFIED_PROVENANCE)
+        self.rehash(r)
+        _,_,ids,labels=self.encode(r)
+        self.assertEqual(self.tok.decode([x for x in labels if x!=-100],skip_special_tokens=False),
+                         r["messages"][4]["content"]+"<|im_end|>")
+        with self.assertRaises(DistillationError):
+            validate_examples([r],MODEL)
+        r["provenance"]="unknown"
+        self.rehash(r)
+        with self.assertRaisesRegex(DistillationError,"FORMAT_MODEL_SPLIT_INVALID"):
+            self.encode(r)
+
     def test_cooperation_lineage_retained(self):
         r=self.row("COOPERATION");r.update(purpose="cooperation",handoff_lineage=digest("handoff-fixture"));self.rehash(r)
         norm=validate_examples([r],CODER_MODEL)[0]

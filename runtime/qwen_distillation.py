@@ -24,6 +24,7 @@ MODEL = "Qwen/Qwen3.5-4B"
 CODER_MODEL = "Qwen/Qwen2.5-Coder-7B-Instruct"
 CODER_REVISION = "c03e6d358207e414f1eca0bb1891e29f1db0e242"
 TEACHER = "deepseek/deepseek-v4.1-flash-1017"
+LOCAL_VERIFIED_PROVENANCE = "local_independently_verified"
 SCHEMA = "debugai.teacher-training-candidate/v1"
 FORMAT_SCHEMA = "debugai.teacher-training-candidate/v2"
 END = "<|im_end|>"
@@ -55,7 +56,12 @@ def validate_text_format(row,model_id=MODEL):
     kind = row.get("record_kind")
     require(kind in ("NATURAL_DIALOGUE", "MULTI_TURN", "RECOVERY", "CODE_PATCH", "TOOL_TRAJECTORY", "COOPERATION"),
             "DISTILLATION_FORMAT_UNSUPPORTED")
-    require(model_id in (MODEL,CODER_MODEL) and row.get("student_model") == model_id and row.get("teacher_model") == TEACHER
+    # Independent local verification is not teacher generation. Accept the
+    # explicit local provenance only through the existing authenticated KB
+    # reader; this format check does not itself authenticate the verifier.
+    local = row.get("provenance") == LOCAL_VERIFIED_PROVENANCE
+    origin_ok = ("teacher_model" in row and row["teacher_model"] is None) if local else row.get("teacher_model") == TEACHER
+    require(model_id in (MODEL,CODER_MODEL) and row.get("student_model") == model_id and origin_ok
             and row.get("dataset_split") == ("recovery" if kind == "RECOVERY" else "sft"),
             "DISTILLATION_FORMAT_MODEL_SPLIT_INVALID")
     for name in ("case_id", "scenario_group", "source_asset_id", "dataset_version",
