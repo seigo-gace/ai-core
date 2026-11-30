@@ -49,6 +49,12 @@ class KBTransportTests(unittest.TestCase):
         thread.join(2)
         self.assertIsNone(owner.OwnerClient(self.root,self.uid).read("start","qwen35",{}))
 
+    def test_caller_cannot_supply_training_receipt(self):
+        with self.assertRaisesRegex(AdmissionError,"OPERATION_INVALID"):
+            kb.call(self.root,self.uid,"record_kb_consumption",{},{"stage":"TRAINED"})
+        with self.assertRaisesRegex(AdmissionError,"CONSUMPTION_OWNER_NOT_CONNECTED"):
+            kb.call(self.root,self.uid,"record_kb_consumption",{})
+    
     def test_no_peer_or_unknown_operation_fails_closed(self):
         with self.assertRaisesRegex(AdmissionError,"SESSION_UNAVAILABLE"):
             kb.call(self.root,self.uid,"probe")
@@ -62,7 +68,7 @@ class KBTransportTests(unittest.TestCase):
             kb.write_frame(stream,{"schema":kb.SCHEMA,"id":"wrong","ok":True,"result":{}})
         thread=threading.Thread(target=respond,daemon=True);thread.start()
         with self.assertRaisesRegex(AdmissionError,"OUTCOME_UNKNOWN"):
-            kb.call(self.root,self.uid,"record_kb_consumption",{}, {})
+            kb.call(self.root,self.uid,"read_kb_consumption",{})
         with self.assertRaisesRegex(AdmissionError,"SESSION_UNAVAILABLE"):
             kb.call(self.root,self.uid,"probe")
         thread.join(2)

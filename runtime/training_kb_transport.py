@@ -139,7 +139,11 @@ def _socket(folder, uid):
 
 def call(folder, uid, op, *args):
     from .training_owner import write_message
-    validate_call(op, list(args))
+    if op == "record_kb_consumption":
+        require(len(args) == 1 and isinstance(args[0], dict),
+                "TRAINING_KB_OPERATION_INVALID", 422)
+    else:
+        validate_call(op, list(args))
     with _socket(folder, uid) as sock, sock.makefile("rwb") as stream:
         write_message(stream, {"op": "kb_call", "operation": op, "args": list(args)})
         result = read_frame(stream)
@@ -151,20 +155,17 @@ def call(folder, uid, op, *args):
         return result["result"]
 
 
-def compose_readers(folder, uid, *, read_job, read_completed_consumption):
+def compose_readers(folder, uid, *, read_job):
     """Connect real Core job/receipt readers to the existing KB owner.
 
     The supplied job reader remains the existing pinned approval authority.
     No fallback to caller rows or an unverified packet is allowed.
     """
-    require(callable(read_job) and callable(read_completed_consumption),
-            "TRAINING_FORMAL_OWNER_NOT_CONNECTED", 503)
+    require(callable(read_job), "TRAINING_FORMAL_OWNER_NOT_CONNECTED", 503)
     def record(binding):
-        receipt = read_completed_consumption(binding)
-        require(isinstance(receipt, dict) and receipt.get("stage") == "TRAINED"
-                and receipt.get("binding") == binding,
-                "TRAINING_CONSUMPTION_NOT_VERIFIED", 409)
-        return call(folder, uid, "record_kb_consumption", binding, receipt)
+        # The existing owner server independently derives the actual TRAINED
+        # receipt. A local RPC caller cannot supply a purported receipt.
+        return call(folder, uid, "record_kb_consumption", binding)
     return {
         "read_job": read_job,
         "read_authorized_verified_batch": lambda job: call(folder, uid, "read_authorized_verified_batch", job),

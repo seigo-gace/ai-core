@@ -249,7 +249,18 @@ def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_co
                     require(kb_session is not None and set(body)=={"op","operation","args"},
                             "TRAINING_KB_SESSION_NOT_CONFIGURED",503)
                     self.request.settimeout(130)
-                    value=kb_session.invoke(body["operation"],body["args"])
+                    operation,args=body["operation"],body["args"]
+                    if operation=="record_kb_consumption":
+                        require(isinstance(args,list) and len(args)==1 and isinstance(args[0],dict),
+                                "TRAINING_KB_OPERATION_INVALID",422)
+                        require(read_consumption is not None,
+                                "TRAINING_CONSUMPTION_OWNER_NOT_CONNECTED",503)
+                        receipt=read_consumption(args[0])
+                        require(isinstance(receipt,dict) and receipt.get("stage")=="TRAINED"
+                                and receipt.get("binding")==args[0],
+                                "TRAINING_CONSUMPTION_NOT_VERIFIED",409)
+                        args=[args[0],receipt]
+                    value=kb_session.invoke(operation,args)
                     write_frame(self.wfile,{"result":value})
                     return
                 # Preserve the previous single-threaded authorization/dispatch
