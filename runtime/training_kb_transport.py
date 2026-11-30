@@ -111,6 +111,24 @@ class KBSession:
             try:
                 write_frame(peer[2], {"schema": SCHEMA, "id": ident, "op": op, "args": args})
                 reply = read_frame(peer[1])
+                # The KB owner needs the installed Core normalizer while
+                # composing the snapshot. One nested read-only operation is
+                # bound to this exact in-flight batch, not a public RPC.
+                if reply.get("kind") == "normalize_rows":
+                    require(op in ("prepare_formal_batch", "read_authorized_verified_batch")
+                            and set(reply) == {"schema", "id", "kind", "args"}
+                            and reply["schema"] == SCHEMA and reply["id"] == ident
+                            and isinstance(reply["args"], list) and len(reply["args"]) == 2,
+                            "TRAINING_KB_NORMALIZE_INVALID", 503)
+                    from .qwen_distillation import validate_examples, DistillationError
+                    try:
+                        normalized = validate_examples(*reply["args"])
+                        result = {"ok": True, "result": normalized}
+                    except (DistillationError, TypeError, ValueError):
+                        result = {"ok": False, "error": "NORMALIZATION_DENIED"}
+                    write_frame(peer[2], {"schema": SCHEMA, "id": ident,
+                                          "kind": "normalize_result", **result})
+                    reply = read_frame(peer[1])
                 require(reply.get("schema") == SCHEMA and reply.get("id") == ident,
                         "TRAINING_KB_RESPONSE_MISMATCH", 503)
                 if set(reply) == {"schema", "id", "ok", "result"} and reply["ok"] is True:

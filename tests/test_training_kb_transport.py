@@ -49,6 +49,38 @@ class KBTransportTests(unittest.TestCase):
         thread.join(2)
         self.assertIsNone(owner.OwnerClient(self.root,self.uid).read("start","qwen35",{}))
 
+    def test_batch_calls_installed_normalizer_and_rejects_invalid_rows(self):
+        from runtime import qwen_distillation as d
+        sock,stream=self.connect()
+        # A real format-v2 row, validated by the production normalizer.
+        messages=[{"role":"system","content":"system"},{"role":"user","content":"question"},
+                  {"role":"assistant","content":"answer"}]
+        row={"schema":d.FORMAT_SCHEMA,"record_kind":"NATURAL_DIALOGUE",
+             "student_model":d.MODEL,"teacher_model":None,"dataset_split":"sft",
+             "provenance":d.LOCAL_VERIFIED_PROVENANCE,"base_revision":"a"*40,
+             "purpose":"G1","messages":messages,"assistant_targets":[2]}
+        row.update({key:"x" for key in ("case_id","scenario_group","source_asset_id",
+                                      "dataset_version","rights_decision_ref")})
+        row.update({key:"b"*64 for key in ("source_sha256","tokenizer_sha256","template_sha256",
+                     "attempt_digest","candidate_digest","test_digest","evidence_digest","verifier_digest")})
+        row.update(prompt_digest=d.digest(messages[:2]),output_digest=d.digest(messages[2:]))
+        row["example_digest"]=d.digest(row)
+        replies=[]
+        def respond():
+            for rows in ([row],[{}]):
+                req=kb.read_frame(stream)
+                kb.write_frame(stream,{"schema":kb.SCHEMA,"id":req["id"],"kind":"normalize_rows",
+                                       "args":[rows,d.MODEL]})
+                normalized=kb.read_frame(stream);replies.append(normalized)
+                kb.write_frame(stream,{"schema":kb.SCHEMA,"id":req["id"],"ok":True,
+                                       "result":normalized})
+        thread=threading.Thread(target=respond,daemon=True);thread.start()
+        self.assertTrue(kb.call(self.root,self.uid,"prepare_formal_batch","v",d.MODEL,"a"*64)["ok"])
+        self.assertFalse(kb.call(self.root,self.uid,"prepare_formal_batch","v",d.MODEL,"a"*64)["ok"])
+        thread.join(2)
+        self.assertEqual(replies[0]["result"],[list(x) for x in d.validate_examples([row],d.MODEL)])
+        self.assertEqual(replies[1]["error"],"NORMALIZATION_DENIED")
+
     def test_caller_cannot_supply_training_receipt(self):
         with self.assertRaisesRegex(AdmissionError,"OPERATION_INVALID"):
             kb.call(self.root,self.uid,"record_kb_consumption",{},{"stage":"TRAINED"})
