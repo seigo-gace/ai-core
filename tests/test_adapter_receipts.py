@@ -137,3 +137,29 @@ class FormalReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(ReceiptError,"ARTIFACT_HASH_MISMATCH"):
             inspect_acceptance(self.root,self.binding,tamper)
         self.assertFalse((self.root/"acceptance-receipts").exists())
+
+
+    def test_completed_training_consumption_binds_owner_and_rights(self):
+        from runtime.adapter_receipts import read_completed_training_batch
+        owner=self.publish()
+        job={"packet_digest":owner["dispatch_packet_digest"],"binding_sha256":owner["binding_sha256"],
+             "dataset_version":self.binding.dataset_version,"dataset_digest":owner["dataset_digest"],
+             "dev_holdout_digest":owner["holdout_digest"],"checkpoint_manifest_sha256":owner["checkpoint_manifest_sha256"],
+             "memory_reservation_bytes":1024,"params":{},"rights_receipt_sha256":"6"*64}
+        def read(packet):
+            self.assertEqual(packet,owner["dispatch_packet_digest"])
+            return dict(job)
+        receipt=read_completed_training_batch(self.root,self.binding,read,now=self.now)
+        self.assertEqual(receipt["stage"],"TRAINED")
+        self.assertEqual(receipt["rights_receipt_sha256"],job["rights_receipt_sha256"])
+        self.assertEqual(receipt["consumption_digest"],digest({k:v for k,v in receipt.items() if k!="consumption_digest"}))
+        self.assertEqual(receipt,read_completed_training_batch(self.root,self.binding,read,now=self.now))
+        with self.assertRaisesRegex(ReceiptError,"CONSUMPTION_JOB_BINDING_INVALID"):
+            read_completed_training_batch(self.root,self.binding,lambda _:dict(job,dataset_digest="0"*64),now=self.now)
+        count=0
+        def unstable(_):
+            nonlocal count
+            count+=1
+            return dict(job,rights_receipt_sha256=("6" if count==1 else "7")*64)
+        with self.assertRaisesRegex(ReceiptError,"CONSUMPTION_READBACK_CHANGED"):
+            read_completed_training_batch(self.root,self.binding,unstable,now=self.now)
