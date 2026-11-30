@@ -14,6 +14,7 @@ import socketserver
 import stat
 import struct
 import subprocess
+import threading
 import time
 if __package__:
     from .training_control import TrainingControl, read_intent, reserve_intent, verify_dispatch, identifier, sha, require
@@ -215,7 +216,7 @@ class ProcessDispatcher:
         for pid,proc in list(self.children.items()):
             if proc.poll() is not None:self.children.pop(pid)
 
-def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_consumption=None):
+def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_consumption=None,kb_session=None):
     """Owner process entrypoint. Caller must compose a real worker/rights
     authority, not infer approval from local file names. No implicit launch.
     """
@@ -226,12 +227,34 @@ def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_co
     require(read_consumption is None or callable(read_consumption),"TRAINING_CONSUMPTION_OWNER_INVALID",503)
     path=folder/SOCKET_NAME
     require(not path.exists() and not path.is_symlink(),"TRAINING_OWNER_SOCKET_ALREADY_EXISTS",409)
+    operation_lock=threading.RLock()
+    if __package__:
+        from .training_kb_transport import SCHEMA as KB_SCHEMA,write_frame
+    else:
+        from runtime.training_kb_transport import SCHEMA as KB_SCHEMA,write_frame
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
             self.request.settimeout(10)
+            locked=False
             try:
                 require(peer_uid(self.request)==allowed_gate_uid,"TRAINING_OWNER_PEER_INVALID",403)
                 body=read_message(self.rfile)
+                if body.get("op")=="kb_session":
+                    require(kb_session is not None and body=={"op":"kb_session","schema":KB_SCHEMA},
+                            "TRAINING_KB_SESSION_NOT_CONFIGURED",503)
+                    kb_session.attach(self.request,self.rfile,self.wfile)
+                    return
+                if body.get("op")=="kb_call":
+                    require(kb_session is not None and set(body)=={"op","operation","args"},
+                            "TRAINING_KB_SESSION_NOT_CONFIGURED",503)
+                    self.request.settimeout(130)
+                    value=kb_session.invoke(body["operation"],body["args"])
+                    write_frame(self.wfile,{"result":value})
+                    return
+                # Preserve the previous single-threaded authorization/dispatch
+                # ordering even while a KB SSH session remains connected.
+                operation_lock.acquire()
+                locked=True
                 if body.get("op")=="authorize":
                     require(set(body)=={"op","action","model","request"},"TRAINING_OWNER_PROTOCOL_INVALID",422)
                     result=read_approved(body["action"],body["model"],body["request"])
@@ -267,12 +290,19 @@ def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_co
                 write_message(self.wfile,{"status":exc.status,"error":exc.code})
             except (OSError,ValueError,TypeError,KeyError):
                 write_message(self.wfile,{"status":503,"error":"TRAINING_OWNER_OUTCOME_UNKNOWN"})
+            finally:
+                if locked:operation_lock.release()
     # Private directory + mode 0600 + peer UID. No stale socket unlink.
-    class OwnerUnixServer(socketserver.UnixStreamServer):
+    class OwnerUnixServer(socketserver.ThreadingMixIn,socketserver.UnixStreamServer):
+        daemon_threads=True
+        block_on_close=False
         bound_inode=None
         def service_actions(self):
-            reap=getattr(dispatch_worker,"reap",None)
-            if callable(reap):reap()
+            if operation_lock.acquire(blocking=False):
+                try:
+                    reap=getattr(dispatch_worker,"reap",None)
+                    if callable(reap):reap()
+                finally:operation_lock.release()
         def server_close(self):
             super().server_close()
             if self.bound_inode is not None:
@@ -481,7 +511,14 @@ def main(argv=None):
     dispatcher=ProcessDispatcher(folder,[sys.executable,"-B",str(script)],cwd=script.parent,
                                  env=worker_env,
                                  worker_identity=(script,args.worker_sha256))
-    server=owner_server(folder,args.gate_uid,reader,dispatcher,read_consumption=consumption_reader)
+    kb_session=None
+    if formal:
+        if __package__:
+            from .training_kb_transport import KBSession
+        else:
+            from runtime.training_kb_transport import KBSession
+        kb_session=KBSession()
+    server=owner_server(folder,args.gate_uid,reader,dispatcher,read_consumption=consumption_reader,kb_session=kb_session)
     try:server.serve_forever(poll_interval=.2)
     finally:server.server_close()
     return 0
