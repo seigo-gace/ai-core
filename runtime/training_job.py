@@ -5,21 +5,25 @@ No dataset/receipt may be provided by a CLI caller. The authenticated KB
 reader and the independent DEV reader supply them. The normal Gate remains
 the only dispatcher and the trainer revalidates everything before optimization.
 """
+import base64
 import hashlib
 import json
 import os
+import stat
 from pathlib import Path
 import time
 
 if __package__:
-    from .training_control import require,sha,identifier,read_intent,reserve_intent
-    from .training_owner import private_directory
+    from .training_control import require,sha,identifier,read_intent,reserve_intent,dispatch_path,validate_dispatch_intent
+    from .training_owner import private_directory,digest as owner_digest
+    from .model_gate import model_resource_lock
     from .training_writer import read_record
     from .run_teacher_sft_v1 import BASE,CODER_BASE,INITIAL_SFT_PARAMS,run_paths,check_input_binding
     from .qwen_distillation import MODEL,CODER_MODEL,digest,read_verified_batch
 else:
-    from training_control import require,sha,identifier,read_intent,reserve_intent
-    from training_owner import private_directory
+    from training_control import require,sha,identifier,read_intent,reserve_intent,dispatch_path,validate_dispatch_intent
+    from training_owner import private_directory,digest as owner_digest
+    from model_gate import model_resource_lock
     from training_writer import read_record
     from run_teacher_sft_v1 import BASE,CODER_BASE,INITIAL_SFT_PARAMS,run_paths,check_input_binding
     from qwen_distillation import MODEL,CODER_MODEL,digest,read_verified_batch
@@ -103,6 +107,8 @@ def prepare(folder,*,model_key,run_id,version,dev_digest,reservation,request_id,
     private_directory(jobs,os.geteuid())
     approvals=directory/"approvals"
     private_directory(approvals,os.geteuid())
+    require(read_intent(approvals/(request_id+".prelease-failed.json")) is None,
+            "TRAINING_PRELEASE_REQUEST_RETIRED",409)
     packet=job["packet_digest"]
     approval={"request_id":request_id,"run_id":run_id,"expected_generation":generation,
               "packet_digest":packet,"action":"start","model":model_key,
@@ -120,3 +126,129 @@ def prepare(folder,*,model_key,run_id,version,dev_digest,reservation,request_id,
     exact_publish(approvals/(request_id+".json"),approval)
     # Only the request fields are returned. The existing Gate consumes them.
     return {k:approval[k] for k in ("request_id","run_id","expected_generation","packet_digest","approval_digest")}
+
+
+def _private_raw(path, maximum=8192):
+    """Exact existing private owner evidence, never caller-supplied JSON."""
+    try:
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd,"rb") as f:
+        st=os.fstat(f.fileno())
+        require(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid()
+                and st.st_nlink==1 and not st.st_mode&0o077,
+                "TRAINING_PRELEASE_EVIDENCE_INVALID",503)
+        raw=f.read(maximum+1)
+    require(0<len(raw)<=maximum,"TRAINING_PRELEASE_EVIDENCE_INVALID",503)
+    return raw
+
+
+def retire_failed_prelease(folder, request_id):
+    """Reconcile a *known*, exited pre-lease worker without replaying it.
+
+    The original dispatch, approval, spawn and exact traceback are retained
+    in one immutable receipt. A new request may use the same run and batch
+    only after the existing live slots are retired. Unknown or trained
+    outcomes, living workers and any writer/checkpoint effects are denied.
+    This is an owner-local recovery operation, not a public grant or trainer.
+    """
+    require(identifier(request_id),"TRAINING_PRELEASE_REQUEST_INVALID",422)
+    folder=Path(folder); private_directory(folder,os.geteuid())
+    approvals=folder/"training-owner"/"approvals"
+    private_directory(approvals,os.geteuid())
+    marker=approvals/(request_id+".prelease-failed.json")
+    with model_resource_lock(folder,exclusive=True):
+        approval=read_intent(approvals/(request_id+".json"))
+        require(isinstance(approval,dict) and approval.get("request_id")==request_id
+                and approval.get("action")=="start" and approval.get("model") in ("qwen35","coder")
+                and type(approval.get("expected_generation")) is int
+                and identifier(approval.get("run_id")) and sha(approval.get("packet_digest")),
+                "TRAINING_PRELEASE_APPROVAL_INVALID",409)
+        g=approval["expected_generation"]
+        journal=read_record(folder/"training-writer-v1.json")
+        require((journal is None and g==0) or (journal is not None and
+                journal["state"]=="RELEASED" and journal["epoch"]==g and
+                journal["run_id"]!=approval["run_id"] and
+                approval["run_id"] not in journal.get("completed_runs",{})),
+                "TRAINING_PRELEASE_WRITER_EFFECT_PRESENT",409)
+        job=read_job(folder,approval["packet_digest"])
+        require(job["binding_sha256"]==approval["binding_sha256"],
+                "TRAINING_PRELEASE_JOB_MISMATCH",409)
+        out,_=run_paths(approval["run_id"],model_key=approval["model"])
+        require(not any(os.path.lexists(p) for p in (out,out.with_name(out.name+".partial"),
+                    out.with_name(out.name+".optimizer"))),
+                "TRAINING_PRELEASE_ARTIFACT_PRESENT",409)
+        names={"dispatch":dispatch_path(folder,g),"launch":folder/("training-owner-launch-%d.json"%g),
+               "spawn":folder/("training-owner-spawn-%d.json"%g),
+               "worker_log":folder/("training-owner-worker-%d.log"%g)}
+        prior=read_intent(marker)
+        originals={k:_private_raw(p) for k,p in names.items()}
+        if prior is None:
+            require(all(v is not None for v in originals.values()),
+                    "TRAINING_PRELEASE_EVIDENCE_MISSING",409)
+            raw=originals
+        else:
+            require(prior.get("schema")=="gace.ai-core.prelease-failure/v1"
+                    and prior.get("request_id")==request_id and prior.get("generation")==g
+                    and isinstance(prior.get("originals"),dict)
+                    and set(prior["originals"])==set(names),
+                    "TRAINING_PRELEASE_RECEIPT_INVALID",503)
+            raw={k:base64.b64decode(v["bytes_b64"],validate=True) for k,v in prior["originals"].items()}
+            require(all(hashlib.sha256(v).hexdigest()==prior["originals"][k]["sha256"]
+                        and (originals[k] is None or originals[k]==v) for k,v in raw.items()),
+                    "TRAINING_PRELEASE_EVIDENCE_CHANGED",409)
+        dispatch,launch,spawn=(json.loads(raw[k]) for k in ("dispatch","launch","spawn"))
+        validate_dispatch_intent(dispatch,g)
+        require(dispatch["state"]=="ACKNOWLEDGED" and
+                {k:v for k,v in dispatch.items() if k not in ("schema","state","worker_receipt")}==approval
+                and launch=={"schema":"gace.ai-core.owner-launch/v1","approved_digest":owner_digest(approval),
+                             "request_id":request_id,"state":"RESERVED"}
+                and spawn.get("request_id")==request_id and spawn.get("state")=="SPAWNED"
+                and spawn.get("approved_digest")==owner_digest(approval)
+                and type(spawn.get("pid")) is int and spawn["pid"]>0
+                and type(spawn.get("start_ticks")) is int and spawn["start_ticks"]>0
+                and dispatch["worker_receipt"]=={"request_id":request_id,
+                    "worker_id":"pid-%d-%d"%(spawn["pid"],spawn["start_ticks"]),
+                    "evidence_sha256":owner_digest(spawn)},
+                "TRAINING_PRELEASE_SPAWN_MISMATCH",409)
+        try:
+            fields=(Path("/proc")/str(spawn["pid"])/"stat").read_text().rsplit(")",1)[1].split()
+        except FileNotFoundError:
+            fields=None
+        if fields is not None:
+            require(int(fields[19])!=spawn["start_ticks"] or fields[0]=="Z",
+                    "TRAINING_PRELEASE_WORKER_STILL_ALIVE",409)
+        text=raw["worker_log"].decode("utf-8")
+        lines=text.rstrip().splitlines()
+        allowed=("TRAINING_MEMORY_RESERVATION_DENIED","TRAINING_HOST_MEMORY_RESERVATION_DENIED",
+                 "TRAINING_GATE_NOT_DRAINED","TRAINING_INFERENCE_WAITERS_PRESENT")
+        reason=next((v for v in allowed if lines and lines[-1] in
+                     ("model_gate.AdmissionError: "+v,"runtime.model_gate.AdmissionError: "+v)),None)
+        require(reason is not None and "acquire_training_writer" in text
+                and not any(v in text for v in ("STARTED_OWNER_VALIDATED_ENTRY","STEP_SAVED","FINISHED")),
+                "TRAINING_PRELEASE_OUTCOME_UNKNOWN",409)
+        receipt={"schema":"gace.ai-core.prelease-failure/v1","request_id":request_id,
+                 "generation":g,"run_id":approval["run_id"],"packet_digest":approval["packet_digest"],
+                 "reason":reason,"approval_sha256":hashlib.sha256(_private_raw(approvals/(request_id+".json"))).hexdigest(),
+                 "originals":{k:{"sha256":hashlib.sha256(v).hexdigest(),"bytes_b64":base64.b64encode(v).decode("ascii")} for k,v in raw.items()}}
+        if prior is None:
+            reserve_intent(marker,receipt)
+        else:
+            require(prior==receipt,"TRAINING_PRELEASE_RECEIPT_CHANGED",503)
+        require(read_intent(marker)==receipt,"TRAINING_PRELEASE_RECEIPT_CHANGED",503)
+        # Retire the dispatch slot last. At every crash boundary the old
+        # request is either still reserved or explicitly retired. No source
+        # bytes are lost, and no old approval can launch a new worker.
+        for k in ("launch","spawn","worker_log","dispatch"):
+            path=names[k];live=_private_raw(path)
+            require(live is None or live==raw[k],"TRAINING_PRELEASE_EVIDENCE_CHANGED",409)
+            if live is not None:path.unlink()
+            fd=os.open(folder,os.O_RDONLY|os.O_DIRECTORY)
+            try:os.fsync(fd)
+            finally:os.close(fd)
+        require(read_record(folder/"training-writer-v1.json")==journal and
+                read_intent(dispatch_path(folder,g)) is None,
+                "TRAINING_PRELEASE_RECONCILIATION_CHANGED",503)
+        return {"request_id":request_id,"run_id":approval["run_id"],"generation":g,
+                "reason":reason,"state":"RETIRED_BEFORE_WRITER","receipt_sha256":digest(receipt)}

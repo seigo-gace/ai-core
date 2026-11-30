@@ -151,6 +151,8 @@ class PrivateApprovalReader:
     def __call__(self,action,model,request):
         if not isinstance(request,dict) or not identifier(request.get("request_id")):return None
         private_directory(self.folder,os.geteuid())
+        if read_intent(self.folder/(request["request_id"]+".prelease-failed.json")) is not None:
+            return None
         approved=read_intent(self.folder/(request["request_id"]+".json"))
         fields=REQUEST_FIELDS|({"writer_id"} if action=="stop" else set())
         if (not isinstance(approved,dict) or set(request)!=fields or
