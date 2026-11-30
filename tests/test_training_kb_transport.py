@@ -1,5 +1,7 @@
 """Existing owner socket + private KB session transport regression."""
 import os
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import threading
@@ -80,6 +82,26 @@ class KBTransportTests(unittest.TestCase):
         thread.join(2)
         self.assertEqual(replies[0]["result"],[list(x) for x in d.validate_examples([row],d.MODEL)])
         self.assertEqual(replies[1]["error"],"NORMALIZATION_DENIED")
+
+    def test_direct_script_owner_normalization(self):
+        # The deployed owner uses a direct script, not python -m runtime.
+        # Exercise the same real socket regression with the actual top-level
+        # imports; a package-only test missed this production failure.
+        root=Path(__file__).resolve().parents[1]
+        code="""import importlib.util,sys,unittest
+from pathlib import Path
+root=Path(sys.argv[1])
+sys.path.insert(0,str(root/'runtime'))
+import training_owner,training_kb_transport
+spec=importlib.util.spec_from_file_location('direct_owner_regression',root/'tests'/'test_training_kb_transport.py')
+m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+m.owner=training_owner;m.kb=training_kb_transport;m.AdmissionError=training_owner.AdmissionError
+suite=unittest.TestSuite([m.KBTransportTests('test_batch_calls_installed_normalizer_and_rejects_invalid_rows')])
+assert unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
+"""
+        completed=subprocess.run([sys.executable,"-B","-c",code,str(root)],
+                                 cwd=root,capture_output=True,text=True,timeout=25)
+        self.assertEqual(completed.returncode,0,completed.stderr)
 
     def test_caller_cannot_supply_training_receipt(self):
         with self.assertRaisesRegex(AdmissionError,"OPERATION_INVALID"):

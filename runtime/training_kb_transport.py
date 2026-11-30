@@ -120,7 +120,12 @@ class KBSession:
                             and reply["schema"] == SCHEMA and reply["id"] == ident
                             and isinstance(reply["args"], list) and len(reply["args"]) == 2,
                             "TRAINING_KB_NORMALIZE_INVALID", 503)
-                    from .qwen_distillation import validate_examples, DistillationError
+                    # Production owner is started as runtime/training_owner.py
+                    # (top-level imports), while the worker uses package imports.
+                    if __package__:
+                        from .qwen_distillation import validate_examples, DistillationError
+                    else:
+                        from qwen_distillation import validate_examples, DistillationError
                     try:
                         normalized = validate_examples(*reply["args"])
                         result = {"ok": True, "result": normalized}
