@@ -148,7 +148,10 @@ class KBSession:
 
 
 def _socket(folder, uid):
-    from .training_owner import OwnerClient, peer_uid
+    if __package__:
+        from .training_owner import OwnerClient, peer_uid
+    else:
+        from training_owner import OwnerClient, peer_uid
     import stat
     client = OwnerClient(folder, uid)
     st = client.path.lstat()
@@ -166,7 +169,10 @@ def _socket(folder, uid):
 
 
 def call(folder, uid, op, *args):
-    from .training_owner import write_message
+    if __package__:
+        from .training_owner import write_message
+    else:
+        from training_owner import write_message
     if op == "record_kb_consumption":
         require(len(args) == 1 and isinstance(args[0], dict),
                 "TRAINING_KB_OPERATION_INVALID", 422)
@@ -206,7 +212,10 @@ def compose_readers(folder, uid, *, read_job):
 
 def bridge_stdio(folder=Path("/run/ai-core"), *, stdin=None, stdout=None, probe=False):
     """Fixed SSH remote command, no command execution from the RPC payload."""
-    from .training_owner import write_message
+    if __package__:
+        from .training_owner import write_message
+    else:
+        from training_owner import write_message
     stdin = sys.stdin.buffer if stdin is None else stdin
     stdout = sys.stdout.buffer if stdout is None else stdout
     uid = os.geteuid()
