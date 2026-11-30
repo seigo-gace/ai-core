@@ -315,6 +315,17 @@ class TeacherLedger:
             require(row is not None,"TEACHER_EFFECT_STATE_INVALID")
             return dict(zip(("state","generation","maximum_units","charge_units","receipt_digest"),row))
 
+    def receipt_readback(self,effect_id):
+        """Expose only existing owner accounting evidence; never dispatch."""
+        require(ident(effect_id),"TEACHER_EFFECT_ID_REQUIRED")
+        with self.tx() as db:
+            row=db.execute("""SELECT e.state,e.generation,e.maximum,e.charge,e.receipt_digest,
+                b.execution_id,b.origin FROM effects e JOIN execution_bindings b USING(effect_id)
+                WHERE e.effect_id=?""",(effect_id,)).fetchone()
+            require(row is not None,"TEACHER_EFFECT_STATE_INVALID")
+            return {"schema":"gace.ai-core.teacher-receipt/v1","effect_id":effect_id,
+                    **dict(zip(("state","generation","maximum_units","charge_units","receipt_digest","execution_id","origin"),row))}
+
     def reconcile(self,effect_id,read_provider_receipt):
         """Read-only provider lookup through the authorized owner, never resend.
         A missing/late receipt leaves the hold intact, including after SIGKILL.

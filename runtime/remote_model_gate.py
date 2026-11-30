@@ -226,6 +226,15 @@ def make_remote_handler(api_key, caller_token, transport=vault_completion, *, pa
                                          "provider_verified": False})
                     return
                 self.auth()
+                if self.path == "/internal/teacher/receipt":
+                    if paid_owner is None:
+                        raise RemoteGateError(503,"REMOTE_PAID_OWNER_NOT_CONNECTED")
+                    try:
+                        result=paid_owner.ledger.receipt_readback(self.headers.get("X-AI-Core-Effect-Id",""))
+                    except AccountingError as error:
+                        raise RemoteGateError(409,str(error)) from None
+                    self.send_json(200,result)
+                    return
                 if self.path != "/v1/models":
                     raise RemoteGateError(404, "NOT_FOUND")
                 self.send_json(200, {"object": "list", "data": [{"object": "model", "id": MODEL_ID}]})
@@ -265,6 +274,13 @@ def make_remote_handler(api_key, caller_token, transport=vault_completion, *, pa
                     result=normalize_completion(value)
                     # Only an accounting-verified generation ID reaches callers.
                     result["id"]=value["id"]
+                    try:
+                        receipt=paid_owner.ledger.receipt_readback(effect_id)
+                    except AccountingError as error:
+                        raise RemoteGateError(409,str(error)) from None
+                    if receipt["state"]!="SETTLED" or receipt["generation"]!=result["id"]:
+                        raise RemoteGateError(409,"TEACHER_RECEIPT_BINDING_MISMATCH")
+                    result["teacher_receipt"]=receipt
                 finally:
                     busy.release()
                 self.send_json(200, result)
