@@ -414,10 +414,12 @@ class TeacherPaidOwner:
     Client fields cannot grant admission. Production construction is not
     performed until that readback and historical migration are verified.
     """
-    def __init__(self,ledger,authorize):
+    def __init__(self,ledger,authorize,read_coverage=None):
         require(isinstance(ledger,TeacherLedger) and callable(authorize),
                 "TEACHER_PAID_OWNER_NOT_CONNECTED")
         self.ledger,self.authorize=ledger,authorize
+        require(read_coverage is None or callable(read_coverage),"TEACHER_COVERAGE_OWNER_INVALID")
+        self.read_coverage=read_coverage
 
     def execute(self,effect_id,body,transport):
         require(ident(effect_id),"TEACHER_EFFECT_ID_REQUIRED")
@@ -504,4 +506,23 @@ def connect_teacher_paid_owner(state_dir,authority_sha256):
             result=PaidAdmission(**result)
         require(isinstance(result,PaidAdmission),"TEACHER_ADMISSION_INVALID")
         return result
-    return TeacherPaidOwner(ledger,authorize)
+    coverage_reader=getattr(module,"read_auto_coverage",None)
+    def read_coverage(need_digest):
+        require(sha(need_digest) and callable(coverage_reader),"TEACHER_COVERAGE_OWNER_NOT_CONNECTED")
+        try:
+            authority_source(path,authority_sha256)
+            result=coverage_reader(need_digest)
+            authority_source(path,authority_sha256)
+        except AdmissionError as exc:
+            raise AccountingError("TEACHER_AUTHORITY_CHANGED") from exc
+        fields={"schema","need_digest","decision","topic","asset_refs","evidence_sha256","owner_id","expires_at"}
+        require(isinstance(result,dict) and set(result)==fields and result["schema"]=="gace.kb.auto-coverage/v1"
+                and result["need_digest"]==need_digest and result["decision"] in ("COVERED","TEACHER_REQUIRED")
+                and result["topic"] in ("requirements","architecture","orchestration","debugging","recovery","quality","kb","javascript")
+                and ident(result["owner_id"]) and sha(result["evidence_sha256"])
+                and type(result["expires_at"]) is int and result["expires_at"]>int(time.time())
+                and isinstance(result["asset_refs"],list) and len(result["asset_refs"])<=128
+                and all(ident(x) for x in result["asset_refs"])
+                and (result["decision"]!="COVERED" or bool(result["asset_refs"])),"TEACHER_COVERAGE_RECEIPT_INVALID")
+        return result
+    return TeacherPaidOwner(ledger,authorize,read_coverage=read_coverage if callable(coverage_reader) else None)

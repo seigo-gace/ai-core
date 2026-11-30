@@ -226,6 +226,15 @@ def make_remote_handler(api_key, caller_token, transport=vault_completion, *, pa
                                          "provider_verified": False})
                     return
                 self.auth()
+                if self.path == "/internal/teacher/coverage":
+                    if paid_owner is None or not callable(paid_owner.read_coverage):
+                        raise RemoteGateError(503,"TEACHER_COVERAGE_OWNER_NOT_CONNECTED")
+                    try:
+                        result=paid_owner.read_coverage(self.headers.get("X-AI-Core-Need-Digest",""))
+                    except AccountingError as error:
+                        raise RemoteGateError(409,str(error)) from None
+                    self.send_json(200,result)
+                    return
                 if self.path == "/internal/teacher/receipt":
                     if paid_owner is None:
                         raise RemoteGateError(503,"REMOTE_PAID_OWNER_NOT_CONNECTED")
