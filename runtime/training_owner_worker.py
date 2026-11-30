@@ -7,6 +7,7 @@ The HTTP client cannot choose code, paths, datasets, or authority.
 """
 import argparse
 import hashlib
+import json
 import os
 import stat
 import types
@@ -87,7 +88,13 @@ def run_generation(folder,generation,authority_module,authority_sha256):
         previous_generation=generation,recover=dispatch["action"]=="recovery")
     # Reject missing/stale dispatch BEFORE importing any authority.
     readers=configured_authority(authority_module,authority_sha256)
-    return execute_formal_worker(folder,generation,**readers)
+    exit_code=execute_formal_worker(folder,generation,**readers)
+    if exit_code==0:
+        try:
+            reconcile_completed_batch(dispatch["run_id"],dispatch["model"],authority_module,authority_sha256)
+        except Exception as exc:
+            print(json.dumps({"status":"KB_CONSUMPTION_PENDING","error":type(exc).__name__}),flush=True)
+    return exit_code
 
 def read_completed_batch(binding, authority_module, authority_sha256):
     """Private Core-owner entry for KB result readback, using the same pinned
@@ -107,12 +114,68 @@ def read_completed_batch(binding, authority_module, authority_sha256):
     return read_completed_training_batch(folder,binding,readers["read_job"])
 
 
+def reconcile_completed_batch(run_id,model_key,authority_module,authority_sha256):
+    """Return actual TRAINED evidence to the existing KB owner without rerunning the optimizer."""
+    if __package__:
+        from .adapter_receipts import CandidateBinding,read_published_trained,file_hash
+        from .run_teacher_sft_v1 import run_paths
+    else:
+        from adapter_receipts import CandidateBinding,read_published_trained,file_hash
+        from run_teacher_sft_v1 import run_paths
+    import time
+    from dataclasses import asdict
+    root=run_paths(run_id,model_key=model_key)[0]
+    path=root/"trained-receipt.json"
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size<=16384,
+            "TRAINING_CONSUMPTION_RECEIPT_UNAVAILABLE",409)
+    raw=path.read_bytes()
+    require(len(raw)<=16384 and hashlib.sha256(raw).hexdigest()==file_hash(path),
+            "TRAINING_CONSUMPTION_RECEIPT_CHANGED",409)
+    binding=CandidateBinding(**json.loads(raw)["binding"])
+    require(binding.run_id==run_id,"TRAINING_CONSUMPTION_BINDING_REQUIRED",409)
+    read_published_trained(root,binding,int(time.time()))
+    receipt=read_completed_batch(binding,authority_module,authority_sha256)
+    module=load_pinned_authority_module(authority_module,authority_sha256)
+    read_ack=getattr(module,"read_kb_consumption",None)
+    record=getattr(module,"record_kb_consumption",None)
+    require(callable(read_ack) and callable(record),"TRAINING_KB_CONSUMPTION_OWNER_NOT_CONNECTED",503)
+    payload=asdict(binding)
+    def owner_call(fn):
+        authority_source(authority_module,authority_sha256)
+        result=fn(dict(payload))
+        authority_source(authority_module,authority_sha256)
+        return result
+    expected={"schema":"gace.kb.training-consumption-ack/v1","binding":payload,
+              "consumption_digest":receipt["consumption_digest"]}
+    prior=owner_call(read_ack)
+    if prior is None:
+        # An authenticated absence read precedes the idempotent write.
+        # An ambiguous write is reconciled by readback, not optimizer replay.
+        try:
+            owner_call(record)
+        except Exception:
+            pass
+        prior=owner_call(read_ack)
+    require(prior==expected,"TRAINING_KB_CONSUMPTION_NOT_CONFIRMED",409)
+    require(read_completed_batch(binding,authority_module,authority_sha256)==receipt,
+            "TRAINING_CONSUMPTION_RECEIPT_CHANGED",409)
+    print(json.dumps({"status":"KB_CONSUMPTION_CONFIRMED","consumption_digest":receipt["consumption_digest"]}),flush=True)
+    return prior
+
 def main(argv=None):
     parser=argparse.ArgumentParser(description="Existing AI Core formal training worker")
-    parser.add_argument("--generation",required=True,type=int)
+    group=parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--generation",type=int)
+    group.add_argument("--reconcile-run")
+    parser.add_argument("--model-key",choices=("qwen35","coder"))
     args=parser.parse_args(argv)
     folder=os.environ.get("AI_CORE_TRAINING_STATE_DIR")
     require(bool(folder),"TRAINING_FORMAL_STATE_DIR_REQUIRED",503)
+    if args.reconcile_run is not None:
+        require(args.model_key is not None,"TRAINING_MODEL_INVALID",422)
+        reconcile_completed_batch(args.reconcile_run,args.model_key,os.environ.get("AI_CORE_TRAINING_AUTHORITY_MODULE"),os.environ.get("AI_CORE_TRAINING_AUTHORITY_SHA256"))
+        return 0
+    require(args.model_key is None,"TRAINING_MODEL_INVALID",422)
     return run_generation(folder,args.generation,
         os.environ.get("AI_CORE_TRAINING_AUTHORITY_MODULE"),
         os.environ.get("AI_CORE_TRAINING_AUTHORITY_SHA256"))
