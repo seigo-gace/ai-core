@@ -468,6 +468,7 @@ class ExistingContainerDriver:
             if not actual or actual[0]!=route["gguf_sha256"]:
                 raise AdmissionError(503,"ADAPTER_RUNTIME_ARTIFACT_MISMATCH")
             self.adapter_boots[spec["service"]]=boot
+        return route
 
     def adapter_state(self, spec):
         """Actual loaded paths and scales from the existing private llama-server."""
@@ -1320,11 +1321,28 @@ class Coordinator:
                 self.wait_condition.notify_all()
 
     @contextlib.contextmanager
-    def lease(self, model, wait_seconds=0, client='default'):
+    def lease(self, model, wait_seconds=0, client='default', inference_identity=None):
         self.acquire_wait(model, wait_seconds, client=client)
         try:
+            route = None
             if self.resource_folder is not None and isinstance(self.driver,ExistingContainerDriver):
-                self.driver.verify_adapter_route(self.specs[model],self.resource_folder)
+                route = self.driver.verify_adapter_route(self.specs[model],self.resource_folder)
+            if inference_identity is not None and model in ('qwen35','coder'):
+                # Identity is captured from the backend verified under this
+                # inference lease, never from a separate status request.
+                inference_identity.update({'schema':'gace.ai-core.inference-weight/v1',
+                    'gate_model':model,'model_id':self.specs[model]['model_id'],
+                    'status':'NOT_VERIFIED'})
+                if route is not None:
+                    boot = self.driver.adapter_boots.get(model)
+                    if not boot or boot[-1] != route['gguf_sha256']:
+                        raise AdmissionError(503,'ADAPTER_RUNTIME_IDENTITY_UNAVAILABLE')
+                    inference_identity.update({'status':'PROMOTED_VERIFIED',
+                        'binding_digest':route['binding_digest'],
+                        'gguf_sha256':route['gguf_sha256'],
+                        'base_gguf_sha256':route['base_gguf_sha256'],
+                        'promotion_receipt_digest':route['promotion_receipt_digest'],
+                        'backend_instance_sha256':hashlib.sha256(json.dumps(boot[:2],separators=(',',':')).encode()).hexdigest()})
             yield self.specs[model]
         finally:
             self.release(model)
@@ -1840,7 +1858,13 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                 if wait_ms > 30000:
                     raise AdmissionError(422, 'INVALID_WAIT_DEADLINE')
                 client = self.headers.get('X-AI-Core-Client', 'default')
-                with coordinator.lease(model, wait_seconds=wait_ms / 1000, client=client) as spec:
+                inference_identity = {}
+                expected_binding = self.headers.get('X-AI-Core-Expected-Weight-Binding')
+                if expected_binding is not None and (model not in ('qwen35','coder') or not re.fullmatch(r'[a-f0-9]{64}',expected_binding)):
+                    raise AdmissionError(422,'INVALID_EXPECTED_WEIGHT_BINDING')
+                with coordinator.lease(model, wait_seconds=wait_ms / 1000, client=client, inference_identity=inference_identity) as spec:
+                    if expected_binding is not None and inference_identity.get('binding_digest') != expected_binding:
+                        raise AdmissionError(409,'INFERENCE_WEIGHT_BINDING_MISMATCH')
                     conn = backend_http_connection(spec, timeout=600, upstream=True)
                     try:
                         conn.request('POST','/v1/chat/completions',body=body,
@@ -1853,6 +1877,8 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             # stream terminates (including client disconnect).
                             self.send_response(200)
                             self.send_header('Content-Type','text/event-stream')
+                            if inference_identity:
+                                self.send_header('X-AI-Core-Weight-Identity',json.dumps(inference_identity,separators=(',',':'),ensure_ascii=True))
                             self.send_header('Cache-Control','no-cache')
                             self.send_header('Connection','close')
                             self.end_headers()
@@ -1974,6 +2000,8 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                 raise AdmissionError(502,'UPSTREAM_COMPLETION_CONTRACT_INVALID')
                             self.send_response(response.status)
                             self.send_header('Content-Type','application/json')
+                            if response.status == 200 and inference_identity:
+                                self.send_header('X-AI-Core-Weight-Identity',json.dumps(inference_identity,separators=(',',':'),ensure_ascii=True))
                             self.send_header('Content-Length',str(len(upstream)))
                             self.end_headers()
                             self.wfile.write(upstream)
