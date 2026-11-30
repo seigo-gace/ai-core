@@ -83,6 +83,10 @@ class OwnerClient:
     def dispatch(self,approved):
         return self.call({"op":"dispatch","approved":approved})
 
+    def read_consumption(self,binding):
+        """Read only from the existing private authenticated owner socket."""
+        return self.call({"op":"read_consumption","binding":binding})
+
 def prepare_shared_training_state(folder,uid):
     """Tighten only the existing dedicated Gate volume, not arbitrary paths.
 
@@ -211,7 +215,7 @@ class ProcessDispatcher:
         for pid,proc in list(self.children.items()):
             if proc.poll() is not None:self.children.pop(pid)
 
-def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker):
+def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_consumption=None):
     """Owner process entrypoint. Caller must compose a real worker/rights
     authority, not infer approval from local file names. No implicit launch.
     """
@@ -219,6 +223,7 @@ def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker):
     private_directory(folder,os.geteuid())
     require(type(allowed_gate_uid) is int and callable(read_approved) and callable(dispatch_worker),
             "TRAINING_CONTROL_OWNER_NOT_CONNECTED",503)
+    require(read_consumption is None or callable(read_consumption),"TRAINING_CONSUMPTION_OWNER_INVALID",503)
     path=folder/SOCKET_NAME
     require(not path.exists() and not path.is_symlink(),"TRAINING_OWNER_SOCKET_ALREADY_EXISTS",409)
     class Handler(socketserver.StreamRequestHandler):
@@ -244,6 +249,18 @@ def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker):
                         run_id=a["run_id"],model=a["model"],binding_sha256=a["binding_sha256"],
                         previous_generation=a["expected_generation"],recover=a["action"]=="recovery")
                     result=dispatch_worker(a)
+                elif body.get("op")=="read_consumption":
+                    require(set(body)=={"op","binding"} and isinstance(body["binding"],dict),
+                            "TRAINING_OWNER_PROTOCOL_INVALID",422)
+                    require(read_consumption is not None,"TRAINING_CONSUMPTION_OWNER_NOT_CONNECTED",503)
+                    b=body["binding"]
+                    require(set(b)=={"run_id","model","checkpoint_revision","dataset_version","manifest_sha256","artifact_sha256"} and
+                            identifier(b["run_id"]) and identifier(b["dataset_version"]) and
+                            isinstance(b["checkpoint_revision"],str) and 0<len(b["checkpoint_revision"])<=256 and
+                            b["model"] in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct") and
+                            sha(b["manifest_sha256"]) and sha(b["artifact_sha256"]),
+                            "TRAINING_CONSUMPTION_BINDING_REQUIRED",422)
+                    result=read_consumption(b)
                 else:raise AdmissionError(422,"TRAINING_OWNER_PROTOCOL_INVALID")
                 write_message(self.wfile,{"result":result})
             except AdmissionError as exc:
@@ -411,13 +428,21 @@ def main(argv=None):
     reader=PrivateApprovalReader(args.approvals_dir,
         check_model=preflight_model_assets if script.name=="training_owner_worker.py" else None)
     worker_env={**os.environ,"AI_CORE_TRAINING_STATE_DIR":str(folder)}
+    consumption_reader=None
     if script.name=="training_owner_worker.py":
         if __package__:
-            from .training_owner_worker import authority_source
+            from .training_owner_worker import authority_source,read_completed_batch
+            from .adapter_receipts import CandidateBinding,ReceiptError
         else:
-            from training_owner_worker import authority_source
+            from training_owner_worker import authority_source,read_completed_batch
+            from adapter_receipts import CandidateBinding,ReceiptError
         authority_source(args.authority_module,args.authority_sha256)
         preflight_formal_owner(folder,args.gate_uid)
+        def consumption_reader(binding):
+            try:
+                return read_completed_batch(CandidateBinding(**binding),args.authority_module,args.authority_sha256)
+            except ReceiptError as exc:
+                raise AdmissionError(409,"TRAINING_CONSUMPTION_NOT_VERIFIED") from exc
         worker_env.update(AI_CORE_TRAINING_AUTHORITY_MODULE=args.authority_module,
                           AI_CORE_TRAINING_AUTHORITY_SHA256=args.authority_sha256)
     else:
@@ -426,7 +451,7 @@ def main(argv=None):
     dispatcher=ProcessDispatcher(folder,[sys.executable,"-B",str(script)],cwd=script.parent,
                                  env=worker_env,
                                  worker_identity=(script,args.worker_sha256))
-    server=owner_server(folder,args.gate_uid,reader,dispatcher)
+    server=owner_server(folder,args.gate_uid,reader,dispatcher,read_consumption=consumption_reader)
     try:server.serve_forever(poll_interval=.2)
     finally:server.server_close()
     return 0
