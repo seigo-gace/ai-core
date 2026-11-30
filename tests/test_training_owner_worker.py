@@ -87,5 +87,22 @@ class FixedWorkerTests(unittest.TestCase):
         with self.assertRaisesRegex(AdmissionError,"FORMAL_OWNER_NOT_CONNECTED"):
             worker.configured_authority(self.authority,hashlib.sha256(raw).hexdigest())
 
+
+    def test_reconcile_rejects_other_model_receipt_before_owner_read(self):
+        import json
+        from dataclasses import asdict
+        from runtime.adapter_receipts import CandidateBinding
+        from runtime.qwen_distillation import CODER_MODEL
+        binding=CandidateBinding("test-run",CODER_MODEL,"base","dataset","a"*64,"b"*64)
+        (self.root/"trained-receipt.json").write_text(json.dumps({"binding":asdict(binding)}))
+        with patch("runtime.run_teacher_sft_v1.run_paths",return_value=(self.root,None)), \
+             patch.object(worker,"read_completed_batch") as read, \
+             patch("runtime.adapter_receipts.read_published_trained") as trained:
+            with self.assertRaisesRegex(AdmissionError,"CONSUMPTION_BINDING_REQUIRED"):
+                worker.reconcile_completed_batch("test-run","qwen35",self.authority,self.hash)
+            read.assert_not_called()
+            trained.assert_not_called()
+
+
 if __name__=="__main__":
     unittest.main()

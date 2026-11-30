@@ -124,6 +124,10 @@ def reconcile_completed_batch(run_id,model_key,authority_module,authority_sha256
         from run_teacher_sft_v1 import run_paths
     import time
     from dataclasses import asdict
+    if __package__:
+        from .qwen_distillation import MODEL,CODER_MODEL
+    else:
+        from qwen_distillation import MODEL,CODER_MODEL
     root=run_paths(run_id,model_key=model_key)[0]
     path=root/"trained-receipt.json"
     require(path.is_file() and not path.is_symlink() and path.stat().st_size<=16384,
@@ -132,7 +136,8 @@ def reconcile_completed_batch(run_id,model_key,authority_module,authority_sha256
     require(len(raw)<=16384 and hashlib.sha256(raw).hexdigest()==file_hash(path),
             "TRAINING_CONSUMPTION_RECEIPT_CHANGED",409)
     binding=CandidateBinding(**json.loads(raw)["binding"])
-    require(binding.run_id==run_id,"TRAINING_CONSUMPTION_BINDING_REQUIRED",409)
+    require(binding.run_id==run_id and binding.model=={"qwen35":MODEL,"coder":CODER_MODEL}.get(model_key),
+            "TRAINING_CONSUMPTION_BINDING_REQUIRED",409)
     read_published_trained(root,binding,int(time.time()))
     receipt=read_completed_batch(binding,authority_module,authority_sha256)
     module=load_pinned_authority_module(authority_module,authority_sha256)
