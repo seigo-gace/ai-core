@@ -13,8 +13,12 @@ import sys
 import threading
 import uuid
 
-from .model_gate import AdmissionError
-from .training_control import require
+if __package__:
+    from .model_gate import AdmissionError
+    from .training_control import require
+else:
+    from model_gate import AdmissionError
+    from training_control import require
 
 SCHEMA = "gace.kb.owner-transport/v1"
 MAX_FRAME = 16 * 1024 * 1024

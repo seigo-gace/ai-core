@@ -232,7 +232,7 @@ def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_co
     if __package__:
         from .training_kb_transport import SCHEMA as KB_SCHEMA,write_frame
     else:
-        from runtime.training_kb_transport import SCHEMA as KB_SCHEMA,write_frame
+        from training_kb_transport import SCHEMA as KB_SCHEMA,write_frame
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
             self.request.settimeout(10)
@@ -528,7 +528,7 @@ def main(argv=None):
         if __package__:
             from .training_kb_transport import KBSession
         else:
-            from runtime.training_kb_transport import KBSession
+            from training_kb_transport import KBSession
         kb_session=KBSession()
     server=owner_server(folder,args.gate_uid,reader,dispatcher,read_consumption=consumption_reader,kb_session=kb_session)
     # Compose's ordinary SIGTERM must close the existing Unix socket, so
