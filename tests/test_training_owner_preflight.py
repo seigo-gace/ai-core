@@ -73,3 +73,34 @@ class FormalOwnerPreflightTests(unittest.TestCase):
             "binding_sha256":"c"*64,"expires_at":int(time.time())+60})
         self.assertEqual(reader("stop","coder",stop)["writer_id"],"writer1")
         self.assertEqual(checked,["coder"])
+
+    def test_formal_owner_bootstraps_without_issuing_authority_or_dispatch(self):
+        import time
+        from runtime.training_control import reserve_intent
+        script=self.root/"training_owner_worker.py"
+        script.write_text("# fixture worker")
+        authority=self.root/"training-owner"/"authority.py"
+        approvals=authority.parent/"approvals"
+        argv=["--state-dir",str(self.root),"--approvals-dir",str(approvals),
+              "--gate-uid",str(os.geteuid()),"--worker-script",str(script),
+              "--worker-sha256",hashlib.sha256(script.read_bytes()).hexdigest(),
+              "--authority-module",str(authority),"--authority-sha256",""]
+        with patch.object(training_owner,"preflight_formal_owner"), \
+             patch.object(training_owner,"owner_server") as serve:
+            self.assertEqual(training_owner.main(argv),0)
+            serve.return_value.serve_forever.assert_called_once()
+            _,_,reader,dispatcher=serve.call_args.args
+            self.assertTrue(approvals.is_dir())
+            self.assertFalse(authority.exists())
+            self.assertEqual(list(approvals.iterdir()),[])
+            req={"request_id":"start1","run_id":"run1","expected_generation":0,
+                 "packet_digest":"a"*64,"approval_digest":"b"*64}
+            reserve_intent(approvals/"start1.json",{**req,"action":"start","model":"qwen35",
+                "binding_sha256":"c"*64,"expires_at":int(time.time())+60})
+            with self.assertRaisesRegex(model_gate.AdmissionError,"AUTHORITY_CONFIG_REQUIRED"):
+                reader("start","qwen35",req)
+            stop={**req,"request_id":"stop1","expected_generation":1,"writer_id":"writer1"}
+            reserve_intent(approvals/"stop1.json",{**stop,"action":"stop","model":"qwen35",
+                "binding_sha256":"c"*64,"expires_at":int(time.time())+60})
+            self.assertEqual(reader("stop","qwen35",stop)["writer_id"],"writer1")
+            self.assertEqual(dispatcher.children,{})

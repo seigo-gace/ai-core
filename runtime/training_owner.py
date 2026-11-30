@@ -439,29 +439,45 @@ def main(argv=None):
             hashlib.sha256(script.read_bytes()).hexdigest()==args.worker_sha256,
             "TRAINING_OWNER_WORKER_HASH_MISMATCH",503)
     folder=Path(args.state_dir)
-    reader=PrivateApprovalReader(args.approvals_dir,
-        check_model=preflight_model_assets if script.name=="training_owner_worker.py" else None)
+    formal=script.name=="training_owner_worker.py"
+    approvals=Path(args.approvals_dir)
+    if formal and approvals==folder/"training-owner"/"approvals":
+        # Provision only the existing private owner directories, never a
+        # job, grant, dataset or substitute authority.
+        private_directory(folder,os.geteuid())
+        for directory in (approvals.parent,approvals):
+            directory.mkdir(mode=0o700,exist_ok=True)
+            private_directory(directory,os.geteuid())
+    check_model=None
     worker_env={**os.environ,"AI_CORE_TRAINING_STATE_DIR":str(folder)}
     consumption_reader=None
-    if script.name=="training_owner_worker.py":
+    if formal:
         if __package__:
-            from .training_owner_worker import authority_source,read_completed_batch
+            from .training_owner_worker import authority_source,configured_authority,read_completed_batch
             from .adapter_receipts import CandidateBinding,ReceiptError
         else:
-            from training_owner_worker import authority_source,read_completed_batch
+            from training_owner_worker import authority_source,configured_authority,read_completed_batch
             from adapter_receipts import CandidateBinding,ReceiptError
-        authority_source(args.authority_module,args.authority_sha256)
+        # The control socket must be available even before KB authority
+        # provisioning. No formal start/recovery can pass without a pinned
+        # real authority, and an existing stop remains available.
+        if args.authority_sha256:
+            authority_source(args.authority_module,args.authority_sha256)
         preflight_formal_owner(folder,args.gate_uid)
+        def check_model(model):
+            configured_authority(args.authority_module,args.authority_sha256)
+            preflight_model_assets(model)
         def consumption_reader(binding):
             try:
                 return read_completed_batch(CandidateBinding(**binding),args.authority_module,args.authority_sha256)
             except ReceiptError as exc:
                 raise AdmissionError(409,"TRAINING_CONSUMPTION_NOT_VERIFIED") from exc
-        worker_env.update(AI_CORE_TRAINING_AUTHORITY_MODULE=args.authority_module,
-                          AI_CORE_TRAINING_AUTHORITY_SHA256=args.authority_sha256)
+        worker_env.update(AI_CORE_TRAINING_AUTHORITY_MODULE=args.authority_module or "",
+                          AI_CORE_TRAINING_AUTHORITY_SHA256=args.authority_sha256 or "")
     else:
         require(args.authority_module is None and args.authority_sha256 is None,
                 "TRAINING_FORMAL_WORKER_CONFIG_INVALID",503)
+    reader=PrivateApprovalReader(approvals,check_model=check_model)
     dispatcher=ProcessDispatcher(folder,[sys.executable,"-B",str(script)],cwd=script.parent,
                                  env=worker_env,
                                  worker_identity=(script,args.worker_sha256))
