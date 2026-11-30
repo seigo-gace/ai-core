@@ -153,6 +153,65 @@ class IndependentModelBoundaryTests(unittest.TestCase):
                 make_qwen_runtime(checkpoint=root,revision=CODER_REVISION,manifest_sha256=file_hash(manifest),
                     fence=lambda:True,max_prompt_tokens=512,max_new_tokens=16,model_id=CODER_MODEL)
 
+class EvaluationExecutionAdmissionTests(unittest.TestCase):
+    def test_completed_historical_generation_is_evaluation_only(self):
+        import os
+        from runtime.adapter_evaluation import assert_completed_training_record
+        from runtime.qwen_distillation import MODEL
+        binding=CandidateBinding("prior",MODEL,"rev","v","a"*64,"b"*64)
+        owner={"generation":3,"writer_id":"prior-writer","binding_sha256":"c"*64}
+        prior={"state":"RELEASED","run_id":"prior","epoch":3,"writer_id":"prior-writer",
+               "binding_sha256":"c"*64,"model":"qwen35","process_id":os.getpid()+1}
+        current={**prior,"run_id":"next","epoch":4,"writer_id":"next-writer","binding_sha256":"d"*64,
+                 "completed_runs":{"prior":{"generation":3,"binding_sha256":"c"*64,"model":"qwen35"}}}
+        assert_completed_training_record(prior,binding,owner)
+        assert_completed_training_record(current,binding,owner,allow_historical=True)
+        with self.assertRaisesRegex(ReceiptError,"WRITER_BOUNDARY_REQUIRED"):
+            assert_completed_training_record(current,binding,owner)
+        for invalid in ({**current,"state":"ACTIVE"},{**current,"epoch":3},
+                        {**current,"completed_runs":{}},
+                        {**current,"completed_runs":{"prior":{"generation":3,"binding_sha256":"e"*64,"model":"qwen35"}}},
+                        {**current,"completed_runs":{"prior":{"generation":3,"binding_sha256":"c"*64,"model":"coder"}}}):
+            with self.assertRaisesRegex(ReceiptError,"WRITER_BOUNDARY_REQUIRED"):
+                assert_completed_training_record(invalid,binding,owner,allow_historical=True)
+
+    def test_busy_resource_does_not_reserve_inference_effect(self):
+        from contextlib import contextmanager
+        from unittest.mock import patch,Mock
+        from runtime.adapter_evaluation import run_independent_evaluation
+        from runtime.qwen_distillation import MODEL
+        binding=CandidateBinding("fixture",MODEL,"rev","v","a"*64,"b"*64)
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            (root/"trained-receipt.json").write_text(json.dumps({"owner_binding":{"checkpoint_manifest_sha256":"c"*64}}))
+            (root/"training-result.json").write_text(json.dumps({"examples":[]}))
+            plan={"holdout_digest":"d"*64,"split":"ADOPTION","reference_binding_digest":None,
+                  "max_prompt_tokens":32,"max_new_tokens":8}
+            events=[]
+            @contextmanager
+            def busy(*args,**kwargs):
+                raise ReceiptError("RESOURCE_BUSY")
+                yield
+            @contextmanager
+            def acquired(*args,**kwargs):
+                self.assertTrue(kwargs["allow_historical"])
+                events.append("acquired")
+                yield lambda: events.append("fenced")
+            def reserve():events.append("reserved")
+            def load(**kwargs):
+                events.append("load")
+                raise ReceiptError("FIXTURE_STOP_BEFORE_MODEL")
+            kwargs=dict(folder=root,api_key="fixture",reservation_bytes=1024,run_dir=root,
+                        binding=binding,checkpoint=root,expected_plan_digest="e"*64,
+                        read_plan=lambda _:plan,read_cases=lambda *_:[],oracle=Mock(),before_inference=reserve)
+            with patch("runtime.adapter_evaluation.read_published_trained"),patch("runtime.adapter_evaluation.validate_plan"),patch("runtime.adapter_evaluation.make_qwen_runtime",side_effect=load):
+                with patch("runtime.adapter_evaluation.independent_resource",side_effect=busy):
+                    with self.assertRaisesRegex(ReceiptError,"RESOURCE_BUSY"):run_independent_evaluation(**kwargs)
+                    self.assertEqual(events,[])
+                with patch("runtime.adapter_evaluation.independent_resource",side_effect=acquired):
+                    with self.assertRaisesRegex(ReceiptError,"FIXTURE_STOP_BEFORE_MODEL"):run_independent_evaluation(**kwargs)
+                    self.assertEqual(events,["acquired","fenced","reserved","load"])
+
 class RuntimeArtifactReceiptTests(unittest.TestCase):
     def test_runtime_conversion_missing_formal_receipt_is_rejected(self):
         from runtime.adapter_evaluation import read_runtime_conversion

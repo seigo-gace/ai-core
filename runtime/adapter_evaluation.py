@@ -127,8 +127,23 @@ class AdapterRuntime:
             self.close()
             raise ReceiptError("EVAL_ROLLBACK_FAILED") from exc
 
+def assert_completed_training_record(record,binding,owner,*,allow_historical=False):
+    """Only evaluate an immutable, completed generation under the current idle lock.
+    Runtime conversion/load must still use the current released generation.
+    """
+    model_key="qwen35" if binding.model==MODEL else "coder"
+    check(record is not None and record["state"]=="RELEASED" and
+          record.get("process_id")!=os.getpid(),"EVAL_INDEPENDENT_WRITER_BOUNDARY_REQUIRED")
+    current=(record["run_id"],record["epoch"],record["writer_id"],record["binding_sha256"],record.get("model"))
+    expected=(binding.run_id,owner["generation"],owner["writer_id"],owner["binding_sha256"],model_key)
+    if current==expected:return
+    historical=record.get("completed_runs",{}).get(binding.run_id)
+    check(allow_historical and record["epoch"]>owner["generation"] and
+          historical=={"generation":owner["generation"],"binding_sha256":owner["binding_sha256"],"model":model_key},
+          "EVAL_INDEPENDENT_WRITER_BOUNDARY_REQUIRED")
+
 @contextmanager
-def independent_resource(folder,api_key,reservation_bytes,run_dir,binding):
+def independent_resource(folder,api_key,reservation_bytes,run_dir,binding,*,allow_historical=False):
     """Reuse the existing kernel resource owner, not a second training journal."""
     check(type(reservation_bytes) is int and 0<reservation_bytes<34*GIB,
           "EVAL_RESOURCE_RESERVATION_INVALID")
@@ -146,10 +161,7 @@ def independent_resource(folder,api_key,reservation_bytes,run_dir,binding):
         check(initial["current"]+reservation_bytes<=initial["high"] and initial["swap"]==0 and
               initial["host_available"]>=reservation_bytes+4*GIB,"EVAL_RESOURCE_ADMISSION_DENIED")
         record=read_record(Path(folder)/"training-writer-v1.json")
-        check(record is not None and record["state"]=="RELEASED" and record.get("model")==model_key and
-              (record["run_id"],record["epoch"],record["writer_id"],record["binding_sha256"])==
-              (binding.run_id,owner["generation"],owner["writer_id"],owner["binding_sha256"]) and
-              record.get("process_id")!=os.getpid(),"EVAL_INDEPENDENT_WRITER_BOUNDARY_REQUIRED")
+        assert_completed_training_record(record,binding,owner,allow_historical=allow_historical)
         def fence():
             check(read_record(Path(folder)/"training-writer-v1.json")==record,
                   "EVAL_WRITER_GENERATION_CHANGED")
@@ -324,12 +336,13 @@ def compare_scores(reference,candidate,plan):
     return {"overall":overall,"strata":strata,"passed":overall["passed"] and all(v["passed"] for v in strata.values())}
 
 def run_independent_evaluation(*,folder,api_key,reservation_bytes,run_dir,binding,checkpoint,
-                               expected_plan_digest,read_plan,read_cases,oracle,reference=None):
+                               expected_plan_digest,read_plan,read_cases,oracle,reference=None,before_inference=None):
     """Independent owner executable entry. No FINAL data is passed to trainer.
     The oracle and plan reader must belong to the independent evaluation owner.
     A legacy/unaccepted reference cannot be used as an accepted baseline.
     """
-    check(all(callable(v) for v in (read_plan,read_cases,oracle)),"EVAL_OWNER_NOT_CONNECTED")
+    check(all(callable(v) for v in (read_plan,read_cases,oracle)) and
+          (before_inference is None or callable(before_inference)),"EVAL_OWNER_NOT_CONNECTED")
     root=Path(run_dir);now=int(time.time())
     trained=read_published_trained(root,binding,now)
     owner=json.loads((root/"trained-receipt.json").read_bytes())["owner_binding"]
@@ -355,7 +368,11 @@ def run_independent_evaluation(*,folder,api_key,reservation_bytes,run_dir,bindin
         old_status=inspect_acceptance(old_root,old_binding,old_reader)
         check(old_status["HOLDOUT_PASSED"]=="PASS","EVAL_REFERENCE_NOT_ACCEPTED")
         previous=AdapterTarget(Path(old_root),old_binding.model,old_binding.checkpoint_revision,old_binding.artifact_sha256)
-    with independent_resource(folder,api_key,reservation_bytes,root,binding) as fence:
+    with independent_resource(folder,api_key,reservation_bytes,root,binding,allow_historical=True) as fence:
+        # Do not burn the one-shot intent on preflight or a busy training lease.
+        # Reserve under the exclusive lock, before model load or inference.
+        fence()
+        if before_inference is not None:before_inference()
         runtime,infer=make_qwen_runtime(checkpoint=checkpoint,revision=binding.checkpoint_revision,
                               manifest_sha256=owner["checkpoint_manifest_sha256"],fence=fence,
                               max_prompt_tokens=plan["max_prompt_tokens"],max_new_tokens=plan["max_new_tokens"],model_id=binding.model)

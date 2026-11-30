@@ -78,10 +78,13 @@ def execute(folder,request_id,approval_digest,authority_digest):
                 check(b==old and receipt.previous_digest==prev,"EVAL_REFERENCE_NOT_ACCEPTED")
                 return receipt
             reference=(old_root,old,reader)
+        def reserve_evaluation():
+            recheck()
+            reserve_intent(folder/("evaluation-effect-"+request_id+".json"),
+                {"schema":"gace.ai-core.independent-effect/v1","approval_digest":approval_digest,"binding_digest":binding.binding_digest})
         recheck()
-        reserve_intent(folder/("evaluation-effect-"+request_id+".json"),
-            {"schema":"gace.ai-core.independent-effect/v1","approval_digest":approval_digest,"binding_digest":binding.binding_digest})
-        result=run_independent_evaluation(**common,checkpoint=checkpoint,reference=reference,**readers)
+        result=run_independent_evaluation(**common,checkpoint=checkpoint,reference=reference,
+                                          before_inference=reserve_evaluation,**readers)
     else:
         # Owner-approved ADOPTION receipt only; FINAL never promotes.
         recheck()
