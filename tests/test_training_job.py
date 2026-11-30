@@ -41,4 +41,51 @@ class FormalJobTests(unittest.TestCase):
         with self.assertRaisesRegex(AdmissionError,"OWNER_DENIED"):self.prepare(read_prepared=denied)
         self.assertFalse((self.root/"training-owner"/"jobs").exists())
 
+    def make_prelease_failure(self, *, known=True):
+        from runtime.training_owner import digest as owner_digest
+        req=self.prepare()
+        approved=j.read_intent(self.root/"training-owner"/"approvals"/"request1.json")
+        launch={"schema":"gace.ai-core.owner-launch/v1","approved_digest":owner_digest(approved),
+                "request_id":"request1","state":"RESERVED"}
+        spawn={**launch,"state":"SPAWNED","pid":2147483647,"start_ticks":1,
+               "argv_sha256":"a"*64,"worker_source_sha256":"b"*64}
+        ack={"request_id":"request1","worker_id":"pid-2147483647-1","evidence_sha256":owner_digest(spawn)}
+        dispatch={"schema":"gace.ai-core.training-dispatch/v1",**approved,"state":"ACKNOWLEDGED","worker_receipt":ack}
+        for name,value in (("training-dispatch-0.json",dispatch),("training-owner-launch-0.json",launch),
+                           ("training-owner-spawn-0.json",spawn)):
+            j.reserve_intent(self.root/name,value)
+        log=self.root/"training-owner-worker-0.log"
+        log.write_text("Traceback: acquire_training_writer\nmodel_gate.AdmissionError: "+
+                       ("TRAINING_MEMORY_RESERVATION_DENIED" if known else "UNKNOWN")+"\n")
+        log.chmod(0o600)
+        (self.root/"model-resource-v1.lock").touch(mode=0o600)
+        return req
+    def test_known_prelease_failure_retired_once_and_old_approval_denied(self):
+        from runtime.training_owner import PrivateApprovalReader
+        req=self.make_prelease_failure()
+        with patch.object(j,"run_paths",return_value=(self.root/"output",self.root/"output.lock")):
+            result=j.retire_failed_prelease(self.root,"request1")
+            self.assertEqual(result["state"],"RETIRED_BEFORE_WRITER")
+            self.assertEqual(j.retire_failed_prelease(self.root,"request1"),result)
+        self.assertFalse((self.root/"training-dispatch-0.json").exists())
+        self.assertFalse((self.root/"training-owner-worker-0.log").exists())
+        self.assertIsNone(PrivateApprovalReader(self.root/"training-owner"/"approvals")("start","qwen35",req))
+        with self.assertRaisesRegex(AdmissionError,"PRELEASE_REQUEST_RETIRED"):
+            self.prepare()
+        self.assertEqual(self.prepare(request_id="request2")["expected_generation"],0)
+    def test_unknown_prelease_failure_does_not_remove_dispatch(self):
+        self.make_prelease_failure(known=False)
+        with patch.object(j,"run_paths",return_value=(self.root/"output",self.root/"output.lock")):
+            with self.assertRaisesRegex(AdmissionError,"PRELEASE_OUTCOME_UNKNOWN"):
+                j.retire_failed_prelease(self.root,"request1")
+        self.assertTrue((self.root/"training-dispatch-0.json").exists())
+        self.assertFalse((self.root/"training-owner"/"approvals"/"request1.prelease-failed.json").exists())
+    def test_prelease_artifact_prevents_retirement(self):
+        self.make_prelease_failure()
+        (self.root/"output.partial").mkdir()
+        with patch.object(j,"run_paths",return_value=(self.root/"output",self.root/"output.lock")):
+            with self.assertRaisesRegex(AdmissionError,"PRELEASE_ARTIFACT_PRESENT"):
+                j.retire_failed_prelease(self.root,"request1")
+        self.assertTrue((self.root/"training-dispatch-0.json").exists())
+
 if __name__=="__main__":unittest.main()
