@@ -541,6 +541,33 @@ class StudentPracticeTests(unittest.TestCase):
             self.assertEqual(next_packet["revision"]["binding"]["recoach"],two["recoach"])
             self.assertEqual(next_packet["revision"]["result_digest"],nxt["result_digest"])
             self.assertNotEqual(next_packet["candidate_digest"],packet_v2["candidate_digest"])
+            # One case cycle reuses the two real fixture receipts and revisions,
+            # consumes the saved independent FAIL, and registers only the PASS.
+            cycle_request={k:v for k,v in req.items() if k!="case_teacher_effect_id"}
+            pass_body={**{k:v for k,v in fail_proof.items() if k!="receipt_sha256"},
+                       "candidate_digest":next_packet["candidate_digest"],
+                       "revision_result_digest":next_packet["revision"]["result_digest"],"decision":"PASS"}
+            pass_proof={**pass_body,"receipt_sha256":digest(pass_body)}
+            evaluations=[]
+            def evaluate(p):
+                evaluations.append(p["candidate_digest"])
+                return fail_proof if p==packet_v2 else pass_proof
+            def register_final(p):
+                self.assertEqual(p,next_packet)
+                return {**register(p),"verification_receipt_sha256":pass_proof["receipt_sha256"]}
+            class NoInference:
+                def start_practice(self,*_):raise AssertionError("unexpected new inference")
+                def practice_status(self,*_):raise AssertionError("unexpected new inference")
+            with patch.object(tc,"writer_status",return_value=idle):
+                cycle=worker.run_case_teaching_cycle(root,request=cycle_request,read_practice=lambda:practice,
+                    practice_client=NoInference(),read_teacher_input=no_new_grant,submit=second_submit,
+                    read_rubric=lambda _:rubric,evaluate=evaluate,read_feedback=lambda _:rejected,register=register_final)
+            self.assertEqual(cycle["status"],"TEACHER_CASE_REGISTERED")
+            self.assertEqual(cycle["round"],2)
+            self.assertEqual(cycle["candidate_digest"],next_packet["candidate_digest"])
+            self.assertEqual(evaluations,[packet_v2["candidate_digest"],next_packet["candidate_digest"]])
+            self.assertEqual(round_two,[two["case_teacher_effect_id"]])
+            self.assertFalse(cycle["training_execution_authorized"])
 
     def test_next_practice_resumes_actual_snapshot_and_prevents_duplicate_inflight(self):
         from runtime.qwen_distillation import digest,MODEL

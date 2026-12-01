@@ -1079,6 +1079,129 @@ def execute_case_teacher_recoach(folder,*,request,read_practice,read_rubric=None
             "recovered":receipt is not None,"training_execution_authorized":False}
 
 
+def _validate_cycle_proof(packet,rubric,proof):
+    from runtime.qwen_distillation import digest
+    fields={"schema","candidate_digest","source_review_sha256","revision_result_digest","owner_id",
+            "method","test_digest","evidence_sha256","decision","receipt_sha256"}
+    require(isinstance(proof,dict) and set(proof)==fields
+            and proof["schema"]=="gace.kb.case-teacher-verification/v1"
+            and proof["candidate_digest"]==packet["candidate_digest"]
+            and proof["source_review_sha256"]==packet["source"]["review_sha256"]
+            and proof["revision_result_digest"]==packet["revision"]["result_digest"]
+            and proof["owner_id"]==rubric["owner_id"] and proof["method"]==rubric["method"]
+            and proof["test_digest"]==rubric["rubric_digest"] and sha(proof["evidence_sha256"])
+            and proof["decision"] in ("PASS","FAIL")
+            and proof["receipt_sha256"]==digest({k:v for k,v in proof.items() if k!="receipt_sha256"}),
+            "TRAINING_CASE_CYCLE_EVALUATION_INVALID",409)
+    return proof
+
+
+def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
+                            read_teacher_input=None,submit=None,read_rubric=None,
+                            evaluate=None,read_feedback=None,register=None,
+                            max_reviews=4,wait_seconds=300,clock=time.monotonic,sleep=time.sleep):
+    """Resume one actual KB case through existing owners, not a new scheduler.
+
+    Durable student intents and teacher receipts remain the execution fences.
+    Independent DQ evaluation is read/execute through the existing private KB
+    transport, and registration independently reads its actual saved proof.
+    No automatic formal training, rights issuance, or normal replay.
+    """
+    from runtime.training_owner import OwnerClient
+    from runtime.training_kb_transport import call
+    from runtime.qwen_distillation import digest
+    from runtime.training_control import writer_status
+    folder=Path(folder)
+    require(isinstance(request,dict) and set(request)=={"run_id","dataset_version","dev_digest","model_key","case_id"}
+            and type(max_reviews) is int and 1<=max_reviews<=4
+            and type(wait_seconds) is int and 1<=wait_seconds<=900,
+            "TRAINING_CASE_CYCLE_REQUEST_INVALID",422)
+    # A complete existing baseline is reusable even when its original local
+    # right was renewed; a currently authorized practice view is still required.
+    practice=read_practice()
+    start=clock()
+    client=practice_client if practice_client is not None else OwnerClient(folder,os.geteuid())
+    def idle():
+        w=writer_status(folder)
+        require(w["state"]=="RELEASED" and w["dispatch"] is None and w["kernel_lock"]=="SHARED_AVAILABLE",
+                "TRAINING_PRACTICE_RESOURCE_BUSY",409)
+    def pending(state,round_number,**extra):
+        return {"status":state,"case_id":request["case_id"],"round":round_number,
+                "training_execution_authorized":False,**extra}
+    def finish_practice(req):
+        # The existing owner reserves the intent BEFORE inference. A missing
+        # outcome is not an invitation to call infer again.
+        status=client.practice_status(req)
+        if status["state"]=="NOT_REQUESTED":
+            idle()
+            status=client.start_practice(req)
+        while status["state"] in ("ACCEPTED","RUNNING") and clock()-start<wait_seconds:
+            sleep(1)
+            status=client.practice_status(req)
+        return status
+    args={k:request[k] for k in ("run_id","case_id","model_key")}
+    try:
+        source,_,_,baseline=_read_case_teacher_baseline(folder,**args,practice=practice)
+    except AdmissionError as exc:
+        if exc.code not in ("TRAINING_CASE_TEACHER_BASELINE_REQUIRED","TRAINING_CASE_TEACHER_BASELINE_INCOMPLETE"):
+            raise
+        if exc.code=="TRAINING_CASE_TEACHER_BASELINE_INCOMPLETE":
+            return pending("BASELINE_INCOMPLETE",0)
+        status=finish_practice(request)
+        if status["state"]!="RECORDED":
+            return pending("BASELINE_"+status["state"],0,practice_request_digest=status["request_digest"])
+        if status["result"]["status"]!="LOCAL_STUDENT_COMPLETE":
+            return pending("BASELINE_INCOMPLETE",0,result_digest=status["result"]["result_digest"])
+        source,_,_,baseline=_read_case_teacher_baseline(folder,**args,practice=read_practice())
+    idle()
+    guidance=execute_case_teacher_request(folder,**args,read_practice=read_practice,
+                                          read_teacher_input=read_teacher_input,submit=submit)
+    for round_number in range(1,max_reviews+1):
+        req={**request,"case_teacher_effect_id":guidance["case_teacher_effect_id"]}
+        # Existing durable result first, even if recorded before this cycle
+        # was introduced. Truncation is never classified as a verified answer.
+        path,binding,_=_guided_practice_binding(folder,req,read_practice())
+        existing=read_intent(path)
+        if existing is None:
+            status=finish_practice(req)
+            if status["state"]!="RECORDED":
+                return pending("REVISION_"+status["state"],round_number,
+                               case_teacher_effect_id=req["case_teacher_effect_id"],
+                               practice_request_digest=status["request_digest"])
+            result=status["result"]
+        else:
+            result=_guided_result_summary(existing,binding,False)
+        if result["status"]!="LOCAL_GUIDED_COMPLETE":
+            return pending("REVISION_INCOMPLETE",round_number,case_teacher_effect_id=req["case_teacher_effect_id"],
+                           result_digest=result["result_digest"])
+        idle()
+        value=prepare_case_teacher_evaluation_input(folder,request=req,read_practice=read_practice,read_rubric=read_rubric)
+        packet,rubric=value["packet"],value["rubric"]
+        evaluate_case=evaluate if evaluate is not None else (
+            lambda p:call(folder,os.geteuid(),"evaluate_case_teacher_candidate",p))
+        proof=_validate_cycle_proof(packet,rubric,evaluate_case(packet))
+        if proof["decision"]=="PASS":
+            receipt=return_case_teacher_candidate(folder,request=req,read_practice=read_practice,register=register)
+            require(receipt["verification_receipt_sha256"]==proof["receipt_sha256"],
+                    "TRAINING_CASE_CYCLE_EVALUATION_CHANGED",409)
+            return pending("TEACHER_CASE_REGISTERED",round_number,candidate_digest=packet["candidate_digest"],
+                           verification_receipt_sha256=proof["receipt_sha256"],registration=receipt)
+        if round_number==max_reviews:
+            return pending("INDEPENDENT_REVIEW_LIMIT_REACHED",round_number,candidate_digest=packet["candidate_digest"],
+                           verification_receipt_sha256=proof["receipt_sha256"])
+        # Do not create a new paid round if the elapsed bound has been reached.
+        # Resumption recovers the first effect and every saved independent round.
+        if clock()-start>=wait_seconds:
+            return pending("CASE_CYCLE_CONTINUATION_REQUIRED",round_number,candidate_digest=packet["candidate_digest"])
+        idle()
+        def exact_feedback(p):
+            f=(read_feedback(p) if read_feedback is not None else call(folder,os.geteuid(),"read_case_teacher_feedback",p))
+            require(isinstance(f,dict) and f.get("proof")==proof,"TRAINING_CASE_CYCLE_EVALUATION_CHANGED",409)
+            return f
+        guidance=execute_case_teacher_recoach(folder,request=req,read_practice=read_practice,
+                    read_rubric=read_rubric,read_feedback=exact_feedback,read_teacher_input=read_teacher_input,submit=submit)
+
+
 def return_case_teacher_candidate(folder, *, request, read_practice, register=None):
     """Reuse the private KB owner transport, with independent admission at KB."""
     from runtime.training_kb_transport import call
@@ -1391,6 +1514,7 @@ def main(argv=None):
     parser.add_argument("--case-teacher-feedback-input",action="store_true",
                         help="Private owner pipe for a saved independent rejection only")
     parser.add_argument("--dispatch-case-teacher-recoach",action="store_true")
+    parser.add_argument("--run-case-teaching-cycle",action="store_true")
     parser.add_argument("--case-teacher-effect-id",help="Select an existing settled guidance round")
     parser.add_argument("--case-teacher-retry-of")
     parser.add_argument("--model-key",choices=("qwen35","coder"))
@@ -1406,10 +1530,10 @@ def main(argv=None):
     from re import fullmatch
     require(args.case_teacher_effect_id is None or (selected_action and fullmatch(r"case-teacher-[a-f0-9]{64}",args.case_teacher_effect_id)),
             "TRAINING_CASE_TEACHER_CONFIG_INVALID",422)
-    require(not (args.dispatch_case_teacher or selected_action) or
+    require(not (args.dispatch_case_teacher or selected_action or args.run_case_teaching_cycle) or
             args.case_teacher_run is not None or args.case_teacher_selected is not None,
             "TRAINING_CASE_TEACHER_CONFIG_INVALID",422)
-    require(sum((args.dispatch_case_teacher,args.return_case_teacher,args.case_teacher_evaluation_input,args.case_teacher_feedback_input,args.dispatch_case_teacher_recoach))<=1
+    require(sum((args.dispatch_case_teacher,args.return_case_teacher,args.case_teacher_evaluation_input,args.case_teacher_feedback_input,args.dispatch_case_teacher_recoach,args.run_case_teaching_cycle))<=1
             and (args.case_teacher_retry_of is None or (selected_action and sha(args.case_teacher_retry_of))),
             "TRAINING_CASE_TEACHER_CONFIG_INVALID",422)
     if args.case_teacher_run is not None or args.case_teacher_selected is not None:
@@ -1422,6 +1546,12 @@ def main(argv=None):
         authority=(os.environ.get("AI_CORE_TRAINING_AUTHORITY_MODULE"),os.environ.get("AI_CORE_TRAINING_AUTHORITY_SHA256"))
         read_practice=(lambda:read_selected_practice(folder,args.case_teacher_selected,args.model_key,args.dev_digest,*authority)) if selected else (
             lambda:read_completed_practice(folder,args.case_teacher_run,args.model_key,*authority))
+        if args.run_case_teaching_cycle:
+            request={"run_id":args.case_teacher_run,"dataset_version":args.case_teacher_selected,
+                     "dev_digest":args.dev_digest,"model_key":args.model_key,"case_id":args.practice_case}
+            print(json.dumps(run_case_teaching_cycle(folder,request=request,read_practice=read_practice),
+                             sort_keys=True),flush=True)
+            return 0
         if selected_action:
             source,_,_,baseline=_read_case_teacher_baseline(
                 folder,args.case_teacher_run,args.practice_case,args.model_key,read_practice())
