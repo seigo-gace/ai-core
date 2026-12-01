@@ -546,6 +546,30 @@ def _read_case_teacher_baseline(folder,run_id,case_id,model_key,practice):
     source,_=student_practice_messages(practice,case_id,model_key)
     path,binding,_=_practice_case_binding(folder,run_id,case_id,model_key,practice)
     baseline=read_intent(path)
+    if baseline is None:
+        # Renewal changes the practice receipt digest, not the original
+        # question or the student answer. Require a fresh authorized KB
+        # practice view above; reuse only a complete original receipt with
+        # identical run/selection, model, asset, review and prompt identities.
+        from runtime.qwen_distillation import digest
+        scope={k:v for k,v in binding.items() if k!="practice_digest"}
+        candidates=[]
+        for old_path in sorted(path.parent.glob("student-practice-*.json")):
+            prior=read_intent(old_path)
+            if not isinstance(prior,dict):continue
+            old_binding=prior.get("binding")
+            if not isinstance(old_binding,dict) or {k:v for k,v in old_binding.items() if k!="practice_digest"}!=scope:
+                continue
+            old_digest=old_binding.get("practice_digest")
+            require(sha(old_digest),"TRAINING_PRACTICE_RESULT_BINDING_MISMATCH",409)
+            old_key=digest(["PRE_TRAINING_SELECTED" if run_id is None else run_id,
+                            model_key,source["asset_id"],old_digest])
+            require(old_path.name=="student-practice-"+old_key+".json",
+                    "TRAINING_PRACTICE_RESULT_BINDING_MISMATCH",409)
+            if _practice_result_summary(prior,old_binding,False)["status"]=="LOCAL_STUDENT_COMPLETE":
+                candidates.append((old_path,old_binding,prior))
+        require(len(candidates)<=1,"TRAINING_CASE_TEACHER_BASELINE_AMBIGUOUS",409)
+        if candidates:path,binding,baseline=candidates[0]
     require(isinstance(baseline,dict),"TRAINING_CASE_TEACHER_BASELINE_REQUIRED",409)
     require(_practice_result_summary(baseline,binding,False)["status"]=="LOCAL_STUDENT_COMPLETE"
             and baseline["weight_identity"].get("gate_model")==model_key,
@@ -712,12 +736,9 @@ def _guided_practice_binding(folder,request,practice):
     from runtime.qwen_distillation import digest
     model=request["model_key"]
     base_path,base_binding,messages=_practice_case_binding(folder,request["run_id"],request["case_id"],model,practice)
-    baseline=read_intent(base_path)
-    require(isinstance(baseline,dict),"TRAINING_GUIDANCE_BASELINE_REQUIRED",409)
-    require(_practice_result_summary(baseline,base_binding,False)["status"]=="LOCAL_STUDENT_COMPLETE",
-            "TRAINING_GUIDANCE_BASELINE_INCOMPLETE",409)
     if "case_teacher_effect_id" in request:
-        source,_=student_practice_messages(practice,request["case_id"],model)
+        source,base_path,base_binding,baseline=_read_case_teacher_baseline(
+            folder,request["run_id"],request["case_id"],model,practice)
         guidance,teacher_binding=read_case_teacher_guidance(folder,source,baseline,request["case_teacher_effect_id"])
         revised_messages=[messages[0],{"role":"user","content":json.dumps({
             "exercise":source["review_input"],"initial_student_answer":baseline["answer"],
@@ -727,6 +748,10 @@ def _guided_practice_binding(folder,request,practice):
         binding={**base_binding,"baseline_result_digest":baseline["result_digest"],
                  **teacher_binding,"prompt_sha256":digest(revised_messages)}
     else:
+        baseline=read_intent(base_path)
+        require(isinstance(baseline,dict),"TRAINING_GUIDANCE_BASELINE_REQUIRED",409)
+        require(_practice_result_summary(baseline,base_binding,False)["status"]=="LOCAL_STUDENT_COMPLETE",
+                "TRAINING_GUIDANCE_BASELINE_INCOMPLETE",409)
         guidance=read_historical_teacher_guidance(folder,request["guidance_digest"])
         # The source is a different, already taught synthetic exercise. Use its
         # general principles locally, not as a case-specific teacher review.

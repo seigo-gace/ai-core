@@ -383,6 +383,28 @@ class StudentPracticeTests(unittest.TestCase):
             second=worker.prepare_case_teacher_request(root,**args,read_teacher_input=lambda *_:renewed)
             self.assertEqual(first["effect_id"],second["effect_id"])
             self.assertEqual(first["request_digest"],second["request_digest"])
+            # Renewing the local grant changes the full practice digest. It
+            # must not burn a new teacher effect or repeat a completed answer.
+            current={**practice,"rights_receipt_sha256":"1"*64}
+            current["practice_digest"]=digest({k:v for k,v in current.items() if k!="practice_digest"})
+            renewed_args={**args,"read_practice":lambda:current}
+            third=worker.prepare_case_teacher_request(root,**renewed_args,read_teacher_input=lambda *_:renewed)
+            self.assertEqual(third["effect_id"],first["effect_id"])
+            self.assertEqual(third["binding"],first["binding"])
+            self.assertEqual(third["baseline_result_digest"],first["baseline_result_digest"])
+            restored=worker.execute_case_teacher_request(root,**renewed_args,read_teacher_input=no_new_grant,submit=submit)
+            self.assertTrue(restored["recovered"])
+            self.assertEqual(sends,[first["effect_id"]])
+            with patch.object(tc,"writer_status",return_value=idle):
+                after_renewal=worker._record_guided_practice(root,req,lambda:current,revision)
+            self.assertEqual(after_renewal["result_digest"],revised["result_digest"])
+            self.assertEqual(len(calls_revision),1)
+            other_source={**source,"review_input":{"instruction":"Different exercise","context":"fixture"}}
+            other_source["review_sha256"]=digest({k:v for k,v in other_source.items() if k!="review_sha256"})
+            other={**current,"exercises":[other_source]}
+            other["practice_digest"]=digest({k:v for k,v in other.items() if k!="practice_digest"})
+            with self.assertRaisesRegex(AdmissionError,"BASELINE_REQUIRED"):
+                worker.prepare_case_teacher_request(root,**{**args,"read_practice":lambda:other},read_teacher_input=no_new_grant)
             with self.assertRaisesRegex(AdmissionError,"INPUT_CHANGED"):
                 with patch.object(worker,"time") as clock:
                     clock.time.return_value=grant["expires_at"]-100
