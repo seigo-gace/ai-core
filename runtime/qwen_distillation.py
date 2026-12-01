@@ -806,8 +806,17 @@ def run_sft(*, read_authorized_verified_batch, dataset_version, checkpoint_dir,
             seed=42, learning_rate=1e-4, previous_adapter=None, previous_adapter_sha256=None,
             holdout_rows=None, on_step=None, checkpoint_state=None, resume_checkpoint=False, receipt_context=None, model_id=MODEL):
     """Offline training only; neither production adoption nor quality approval."""
-    rows = read_verified_batch(read_authorized_verified_batch, dataset_version,model_id)
+    require(callable(read_authorized_verified_batch),"DISTILLATION_TRUSTED_KB_READER_NOT_CONNECTED")
+    origins=[]
+    def reader(version):
+        raw=read_authorized_verified_batch(version)
+        if isinstance(raw,list):
+            origins.extend(r.get("teacher_model")==TEACHER for r in raw if isinstance(r,dict))
+        return raw
+    rows = read_verified_batch(reader, dataset_version,model_id)
+    require(len(origins)==len(rows),"DISTILLATION_FORMAT_PROVENANCE_INVALID")
     return _run_sft_rows(rows=rows, training_scope="VERIFIED_KB_TEACHER",
+                         training_provenance={"deepseek_teacher_examples":sum(origins),"local_verified_examples":len(origins)-sum(origins)},
                          dataset_version=dataset_version, checkpoint_dir=checkpoint_dir,
                          checkpoint_revision=checkpoint_revision, checkpoint_sha256=checkpoint_sha256,
                          output_dir=output_dir, device=device, dtype=dtype, epochs=epochs,
@@ -887,7 +896,7 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
                   checkpoint_revision, checkpoint_sha256, output_dir, device, dtype,
                   epochs, max_length, accumulation, cpu_threads, seed, learning_rate,
                   previous_adapter, previous_adapter_sha256, holdout_rows=None, on_step=None,
-                  checkpoint_state=None, resume_checkpoint=False, receipt_context=None,model_id=MODEL):
+                  checkpoint_state=None, resume_checkpoint=False, receipt_context=None,model_id=MODEL,training_provenance=None):
     require(device in ("cpu", "cuda") and dtype in ("bfloat16", "float32")
             and type(epochs) is int and 1 <= epochs <= 20
             and type(max_length) is int and 16 <= max_length <= 8192
@@ -1006,7 +1015,8 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
             "sequence_tokens_max": lengths[-1]}
         report = {"schema": "gace.qwen-lora-result.v1", "model": model_id,
                   "training_scope": training_scope,
-                  "teacher_model": TEACHER if training_scope == "VERIFIED_KB_TEACHER" else None,
+                  "teacher_model": TEACHER if training_provenance and training_provenance["deepseek_teacher_examples"]>0 else None,
+                  "training_provenance":training_provenance,
                   "checkpoint_revision": checkpoint_revision, "checkpoint_sha256": checkpoint_sha256,
                   "dataset_version": dataset_version,
                   "examples": [{"case_id": case, "example_digest": sha} for case, sha, _, _ in encoded],

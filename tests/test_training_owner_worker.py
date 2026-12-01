@@ -193,3 +193,45 @@ class FixedWorkerTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+
+class StudentPracticeTests(unittest.TestCase):
+    def test_label_free_kb_practice_runs_only_local_student_and_reuses_receipt(self):
+        from runtime.qwen_distillation import digest,MODEL
+        body={"schema":"gace.kb.original-candidate-review-input.v1","asset_id":"original:sft-1",
+              "case_id":"sft-1","dataset_version":"original-v1","source_sha256":"a"*64,"archive_sha256":"b"*64,
+              "example_group_id":"prompt:"+"c"*64,"kind":"sft","review_input":{"instruction":"Identify root cause","context":"Example fixture"},
+              "authority":"CANDIDATE_REVIEW_ONLY","execution_authorized":False}
+        exercise={**body,"review_sha256":digest(body)}
+        body={"schema":"gace.kb.student-practice/v1","dataset_version":"formal-v1","target_model":MODEL,
+              "consumption_digest":"d"*64,"dataset_digest":"e"*64,"rights_receipt_sha256":"f"*64,"data_class":"LOCAL_ONLY",
+              "training_execution_authorized":False,"external_transmission_authorized":False,"exercises":[exercise]}
+        practice={**body,"practice_digest":digest(body)}
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);(root/"training-owner").mkdir(mode=0o700)
+            calls=[]
+            def infer(model,messages):
+                calls.append((model,messages))
+                self.assertEqual(model,"qwen35")
+                self.assertEqual(len(messages),2)
+                self.assertIn("Identify root cause",messages[1]["content"])
+                self.assertNotIn("assistant",messages[1]["content"])
+                return {"answer":"Actual fixture student answer","finish_reason":"stop",
+                        "weight_identity":{"gate_model":model,"status":"NOT_VERIFIED"}}
+            with patch.object(tc,"writer_status",return_value={"state":"RELEASED","kernel_lock":"SHARED_AVAILABLE","dispatch":None}):
+                args={"run_id":"run-fixture","case_id":"sft-1","model_key":"qwen35","read_practice":lambda:practice,"infer":infer}
+                result=worker.record_student_practice(root,**args)
+                self.assertTrue(result["new_inference"]);self.assertFalse(result["teacher_called"])
+                self.assertEqual(result["quality_status"],"NOT_INDEPENDENTLY_VERIFIED")
+                self.assertFalse(result["training_execution_authorized"])
+                self.assertEqual(worker.record_student_practice(root,**args)["result_digest"],result["result_digest"])
+                self.assertEqual(len(calls),1)
+                bad={**practice,"external_transmission_authorized":True}
+                with self.assertRaisesRegex(AdmissionError,"KB_BINDING_MISMATCH"):
+                    worker.record_student_practice(root,**{**args,"read_practice":lambda:bad})
+                self.assertEqual(len(calls),1)
+                self.assertEqual(len(list((root/"training-owner").glob("student-practice-*.json"))),1)
+            with patch.object(tc,"writer_status",return_value={"state":"ACTIVE","kernel_lock":"EXCLUSIVE","dispatch":{}}):
+                with self.assertRaisesRegex(AdmissionError,"RESOURCE_BUSY"):
+                    worker.record_student_practice(root,**args)
+                self.assertEqual(len(calls),1)
