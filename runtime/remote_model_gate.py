@@ -136,6 +136,8 @@ def _vault_request(caller_token,payload,*,pending_statuses=()):
         if status in pending_statuses:
             return None
         if status != 200 or provider.get("ok") is not True:
+            if status == 402:
+                raise RemoteGateError(402,"REMOTE_PROVIDER_CREDIT_EXHAUSTED")
             if status in (401,403):
                 raise RemoteGateError(502,"REMOTE_PROVIDER_AUTHORIZATION_DENIED")
             raise RemoteGateError(429 if status == 429 else 502, "REMOTE_PROVIDER_REQUEST_FAILED")

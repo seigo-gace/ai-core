@@ -16,7 +16,6 @@ import sqlite3
 import stat
 import time
 
-CAP = 10 * 10**12
 SCALE = 10**12
 HASH = re.compile(r"[0-9a-f]{64}\Z")
 IDENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,191}\Z")
@@ -131,8 +130,8 @@ class TeacherLedger:
         # Existing owner must supply evidence from actual key readback and old
         # dispatch reconciliation. Missing/unknown historical holds are NOT zero.
         used,raw=money(lifetime_usage)
-        require(money(key_limit)[0]==CAP and limit_reset is None and
-                sha(migration_evidence_digest) and isinstance(prior_unsettled,list),
+        if key_limit is not None:money(key_limit)
+        require(sha(migration_evidence_digest) and isinstance(prior_unsettled,list),
                 "TEACHER_MIGRATION_NOT_VERIFIED")
         holds=[]
         for old in prior_unsettled:
@@ -162,7 +161,7 @@ class TeacherLedger:
                 effect_id TEXT PRIMARY KEY REFERENCES effects(effect_id),
                 execution_id TEXT UNIQUE, origin TEXT NOT NULL,
                 baseline_credit INTEGER NOT NULL DEFAULT 0)""")
-            closed="TEACHER_CAP_EXCEEDED" if used+sum(x[1] for x in holds)>CAP else None
+            closed=None # Provider enforces its actual balance; no independent lifetime cap.
             db.execute("INSERT INTO meta VALUES(1,?,?,?,?)",(used,raw,migration_evidence_digest,closed))
             for effect,units,evidence in holds:
                 db.execute("INSERT INTO effects VALUES(?,?,?,?,?,?,?,'UNKNOWN',?,NULL,NULL,NULL,NULL)",
@@ -259,7 +258,8 @@ class TeacherLedger:
         require(0<=credit<=m[0] and credit<=settled,"TEACHER_BASELINE_CREDIT_INVALID")
         settled-=credit
         return {"historical_units":m[0],"settled_units":settled,"held_units":held,
-                "remaining_units":max(0,CAP-m[0]-settled-held),"closed":m[1]}
+                "remaining_units":None, # No local estimate of provider remaining credit.
+                "closed":None if m[1]=="TEACHER_CAP_EXCEEDED" else m[1]}
 
     def status(self):
         with self.tx() as db:
@@ -282,7 +282,6 @@ class TeacherLedger:
                     "TEACHER_EFFECT_ALREADY_RECORDED")
             require(db.execute("SELECT 1 FROM execution_bindings WHERE execution_id=?",(admission.execution_id,)).fetchone() is None,
                     "TEACHER_EXECUTION_ALREADY_RECORDED")
-            require(maximum<=totals["remaining_units"],"TEACHER_BUDGET_EXHAUSTED")
             db.execute("INSERT INTO effects VALUES(?,?,?,?,?,?,?,'RESERVED',?,NULL,NULL,NULL,NULL)",
                 (effect_id,admission.request_digest,admission.route_digest,admission.rights_digest,
                  admission.model,admission.provider,maximum,int(time.time())))
@@ -506,7 +505,7 @@ class TeacherPaidOwner:
                     and proof["effect_id"]==effect_id
                     and proof["packet_digest"]==digest(case_packet)
                     and proof["request_digest"]==digest(body)
-                    and proof["data_class"]=="SYNTHETIC_QUALIFICATION"
+                    and proof["data_class"] in ("SYNTHETIC_QUALIFICATION","AUTHORIZED_KB")
                     and isinstance(admission,PaidAdmission)
                     and proof["rights_digest"]==admission.rights_digest
                     and sha(proof["rights_digest"])

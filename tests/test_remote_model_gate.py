@@ -111,6 +111,10 @@ class RemoteGateTests(unittest.TestCase):
         self.assertEqual(call({**packet,"request_digest":"0"*64})[0],409)
         self.assertEqual(call({**packet,"student_disclosure_authorized":True})[0],422)
         self.assertEqual(self.calls,[])
+        proof["data_class"]="UNAUTHORIZED"
+        self.assertEqual(call(packet)[0],409)
+        self.assertEqual(self.calls,[])
+        proof["data_class"]="AUTHORIZED_KB"
         status,result=call(packet)
         self.assertEqual(status,200)
         self.assertEqual(result["teacher_receipt"]["state"],"SETTLED")

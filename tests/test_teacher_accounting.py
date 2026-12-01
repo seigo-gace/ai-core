@@ -4,7 +4,7 @@ import time
 import unittest
 from decimal import Decimal
 from runtime.teacher_accounting import (TeacherLedger, TeacherPaidOwner,
-    PaidAdmission, AccountingError, CAP, digest, money)
+    PaidAdmission, AccountingError, digest, money)
 
 class LedgerTests(unittest.TestCase):
     def setUp(self):
@@ -25,20 +25,28 @@ class LedgerTests(unittest.TestCase):
         self.initialize("0.02119764")
         self.assertEqual(self.ledger.status()["historical_units"],21197640000)
         with self.assertRaisesRegex(AccountingError,"ALREADY_EXISTS"):self.initialize("0")
-        self.assertEqual(self.ledger.status()["remaining_units"],CAP-21197640000)
-    def test_exact_equal_and_one_unit_short(self):
-        self.initialize("9.995")
-        with self.assertRaisesRegex(AccountingError,"BUDGET_EXHAUSTED"):
-            self.reserve(max_charge="0.005000000001")
-        self.reserve(max_charge="0.005")
-        self.assertEqual(self.ledger.status()["remaining_units"],0)
+        self.assertIsNone(self.ledger.status()["remaining_units"])
+    def test_provider_managed_balance_no_local_ten_dollar_gate(self):
+        self.ledger.initialize(lifetime_usage="12",key_limit=None,limit_reset=None,
+            migration_evidence_digest="a"*64,prior_unsettled=[])
+        self.reserve(max_charge="0.05")
+        self.assertIsNone(self.ledger.status()["remaining_units"])
+        self.assertEqual(self.ledger.status()["historical_units"],money("12")[0])
+        self.assertEqual(self.ledger.status()["held_units"],money("0.05")[0])
+    def test_legacy_cap_closure_is_not_an_active_provider_denial(self):
+        self.initialize("12")
+        with self.ledger.tx() as db:
+            db.execute("UPDATE meta SET closed='TEACHER_CAP_EXCEEDED' WHERE id=1")
+        self.reserve()
+        self.ledger.dispatch("e1")
+        self.assertIsNone(self.ledger.status()["closed"])
     def test_unknown_holds_survive_reopen_and_duplicate_effect(self):
         self.initialize()
         self.reserve();self.ledger.dispatch("e1");self.ledger.unknown("e1")
         other=TeacherLedger(self.tmp.name)
         self.assertEqual(other.status()["held_units"],money("0.05")[0])
         with self.assertRaisesRegex(AccountingError,"ALREADY_RECORDED"):self.reserve()
-        with self.assertRaisesRegex(AccountingError,"BUDGET_EXHAUSTED"):self.reserve("e2","0.050000000001")
+        self.reserve("e2","0.050000000001")
     def test_concurrent_reservation(self):
         self.initialize("9.90")
         barrier=threading.Barrier(3);out=[]
@@ -50,7 +58,7 @@ class LedgerTests(unittest.TestCase):
         for t in ts:t.start()
         barrier.wait()
         for t in ts:t.join()
-        self.assertCountEqual(out,["PASS","TEACHER_BUDGET_EXHAUSTED"])
+        self.assertCountEqual(out,["PASS","PASS"])
     def test_settle_failure_billed_before_semantic_result(self):
         self.initialize()
         owner=TeacherPaidOwner(self.ledger,lambda e,b:self.admission(e))
@@ -104,7 +112,7 @@ class LedgerTests(unittest.TestCase):
                     ledger.reserve(self.admission("e2"),self.body,"e2")
     def test_prior_unknown_migration_hold_and_expired_permission(self):
         self.initialize("9.9",[{"effect_id":"previous1","max_charge":"0.08","evidence_digest":"d"*64}])
-        with self.assertRaisesRegex(AccountingError,"BUDGET_EXHAUSTED"):self.reserve()
+        self.reserve()
         a=self.admission(max_charge="0.01")
         from dataclasses import replace
         with self.assertRaisesRegex(AccountingError,"ADMISSION_INVALID"):
@@ -341,7 +349,7 @@ def authorize_paid_teacher(effect_id,body):
         self.assertEqual(calls,[1])
         self.assertEqual(self.ledger.receipt_status("legacy-one")["state"],"UNKNOWN")
         self.assertEqual(self.ledger.status()["held_units"],money("0.05")[0])
-        self.assertEqual(self.ledger.status()["remaining_units"],money("0.049")[0])
+        self.assertIsNone(self.ledger.status()["remaining_units"])
         with self.assertRaises((AccountingError,ValueError)):
             connect_teacher_paid_owner(self.root,"invalid",training_authority_sha256=pin)
         p.write_bytes(b"def read_job(*args): return None\n")
