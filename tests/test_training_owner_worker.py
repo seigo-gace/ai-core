@@ -331,3 +331,66 @@ class StudentPracticeTests(unittest.TestCase):
             self.assertEqual(request.full_url,"http://127.0.0.1:%d/v1/chat/completions"%spec["gate_port"])
             self.assertEqual(json.loads(request.data)["model"],spec["model_id"])
             self.assertEqual(result["answer"],"fixture")
+
+
+class PracticeExecutionTests(unittest.TestCase):
+    def test_rpc_independent_execution_duplicate_and_restart_readback(self):
+        import threading
+        from runtime.qwen_distillation import digest,MODEL
+        from runtime import training_owner as own
+        case={"schema":"gace.kb.original-candidate-review-input.v1","asset_id":"original:sft-1",
+              "case_id":"sft-1","dataset_version":"original-v1","source_sha256":"a"*64,"archive_sha256":"b"*64,
+              "example_group_id":"prompt:"+"c"*64,"kind":"sft","review_input":{"instruction":"Find cause","context":"Fixture"},
+              "authority":"CANDIDATE_REVIEW_ONLY","execution_authorized":False}
+        body={"schema":"gace.kb.student-practice/v1","dataset_version":"formal-v1","target_model":MODEL,
+              "consumption_digest":"d"*64,"dataset_digest":"e"*64,"rights_receipt_sha256":"f"*64,"data_class":"LOCAL_ONLY",
+              "training_execution_authorized":False,"external_transmission_authorized":False,
+              "exercises":[{**case,"review_sha256":digest(case)}]}
+        practice={**body,"practice_digest":digest(body)}
+        request={"run_id":"run-v1","dataset_version":None,"dev_digest":None,"model_key":"qwen35","case_id":"sft-1"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);(root/"training-owner").mkdir(mode=0o700)
+            started=threading.Event();release=threading.Event();calls=[]
+            def infer(model,messages):
+                calls.append(model);started.set()
+                if not release.wait(5):raise RuntimeError("test timeout")
+                return {"answer":"Fixture result","finish_reason":"stop","weight_identity":{"gate_model":model,"status":"NOT_VERIFIED"}}
+            p=worker.StudentPracticeExecution(root,"authority","a"*64,infer=infer)
+            server=own.owner_server(root,os.geteuid(),lambda *_:None,lambda *_:None,practice_execution=p)
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            client=own.OwnerClient(root,os.geteuid())
+            try:
+                with patch.object(worker,"read_completed_practice",return_value=practice),patch.object(tc,"writer_status",return_value={"state":"RELEASED","kernel_lock":"SHARED_AVAILABLE","dispatch":None}):
+                    self.assertEqual(client.practice_status(request)["state"],"NOT_REQUESTED")
+                    self.assertEqual(client.start_practice(request)["state"],"ACCEPTED")
+                    self.assertTrue(started.wait(3))
+                    self.assertEqual(client.start_practice(request)["state"],"RUNNING")
+                    with self.assertRaisesRegex(AdmissionError,"ALREADY_RUNNING"):
+                        client.start_practice({**request,"case_id":"sft-2"})
+                    self.assertEqual(calls,["qwen35"])
+                    release.set();p.thread.join(5)
+                    self.assertFalse(p.thread.is_alive())
+                    receipt=client.practice_status(request)
+                    self.assertEqual(receipt["state"],"RECORDED")
+                    self.assertEqual(receipt["result"]["status"],"LOCAL_STUDENT_COMPLETE")
+                    self.assertFalse(receipt["result"]["teacher_called"])
+                    self.assertNotIn("answer",receipt["result"])
+                    restored=worker.StudentPracticeExecution(root,"authority","a"*64,infer=infer)
+                    self.assertEqual(restored.start(request),receipt)
+                    self.assertEqual(calls,["qwen35"])
+            finally:
+                release.set()
+                if p.thread is not None:p.thread.join(5)
+                server.shutdown();server.server_close();thread.join(5)
+
+    def test_unknown_reserved_request_never_redispatches(self):
+        from runtime.qwen_distillation import digest
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);directory=root/"training-owner";directory.mkdir(mode=0o700)
+            req={"run_id":"run-v1","dataset_version":None,"dev_digest":None,"model_key":"qwen35","case_id":"sft-1"}
+            key=digest(req)
+            tc.reserve_intent(directory/("practice-execution-"+key+".json"),
+                              {"schema":"gace.ai-core.practice-execution/v1","request":req,"request_digest":key})
+            p=worker.StudentPracticeExecution(root,"authority","a"*64)
+            self.assertEqual(p.start(req)["state"],"OUTCOME_UNKNOWN")
+            self.assertIsNone(p.thread)

@@ -483,6 +483,116 @@ def record_next_student_practice(folder,*,run_id,model_key,read_practice,infer=l
         return {**result,"counts":counts}
 
 
+class StudentPracticeExecution:
+    """One existing owner-controlled practice execution, independent of RPC lifetime.
+
+    Request identity is deterministic; a restart never replays an uncertain
+    inference. Recover its original immutable student receipt if available.
+    This is local-only practice, not a teacher grant or an optimizer job.
+    """
+    def __init__(self,folder,authority_module,authority_sha256,*,infer=None):
+        self.folder=Path(folder)
+        self.directory=self.folder/"training-owner"
+        self.authority_module=authority_module
+        self.authority_sha256=authority_sha256
+        self.infer=local_student_inference if infer is None else infer
+        self.thread=None
+        self.active=None
+        self.mutex=threading.RLock()
+
+    def _request(self,request):
+        from runtime.training_control import identifier
+        require(isinstance(request,dict) and set(request)=={"run_id","dataset_version","dev_digest","model_key","case_id"}
+                and request["model_key"] in ("qwen35","coder") and identifier(request["case_id"]),
+                "TRAINING_PRACTICE_REQUEST_INVALID",422)
+        run,version,dev=request["run_id"],request["dataset_version"],request["dev_digest"]
+        require((identifier(run) and version is None and dev is None) or
+                (run is None and identifier(version) and sha(dev)),
+                "TRAINING_PRACTICE_REQUEST_INVALID",422)
+        from runtime.qwen_distillation import digest
+        key=digest(request)
+        return key,self.directory/("practice-execution-"+key+".json"),self.directory/("practice-binding-"+key+".json"),self.directory/("practice-outcome-"+key+".json")
+
+    def _read_practice(self,request):
+        if request["run_id"] is not None:
+            return read_completed_practice(self.folder,request["run_id"],request["model_key"],
+                                           self.authority_module,self.authority_sha256)
+        return read_selected_practice(self.folder,request["dataset_version"],request["model_key"],
+                                      request["dev_digest"],self.authority_module,self.authority_sha256)
+
+    def status(self,request):
+        key,intent_path,bound_path,outcome_path=self._request(request)
+        intent=read_intent(intent_path)
+        if intent is None:return {"state":"NOT_REQUESTED","request_digest":key}
+        require(intent=={"schema":"gace.ai-core.practice-execution/v1","request":request,"request_digest":key},
+                "TRAINING_PRACTICE_EXECUTION_BINDING_INVALID",409)
+        bound=read_intent(bound_path)
+        if bound is not None:
+            from re import fullmatch
+            require(set(bound)=={"request_digest","filename","binding"} and bound["request_digest"]==key
+                    and isinstance(bound["filename"],str) and fullmatch("student-practice-[0-9a-f]{64}\\.json",bound["filename"])
+                    and isinstance(bound["binding"],dict)
+                    and bound["binding"].get("case_id")==request["case_id"],
+                    "TRAINING_PRACTICE_EXECUTION_BINDING_INVALID",409)
+            result=read_intent(self.directory/bound["filename"])
+            if result is not None:
+                return {"state":"RECORDED","request_digest":key,
+                        "result":_practice_result_summary(result,bound["binding"],False)}
+        outcome=read_intent(outcome_path)
+        if outcome is not None:
+            require(set(outcome)=={"request_digest","error"} and outcome["request_digest"]==key,
+                    "TRAINING_PRACTICE_EXECUTION_BINDING_INVALID",409)
+            return {"state":"UNRESOLVED","request_digest":key,"error":outcome["error"]}
+        with self.mutex:
+            live=self.active==key and self.thread is not None and self.thread.is_alive()
+        return {"state":"RUNNING" if live else "OUTCOME_UNKNOWN","request_digest":key}
+
+    def start(self,request):
+        from runtime.training_control import reserve_intent,writer_status
+        key,intent_path,bound_path,outcome_path=self._request(request)
+        with self.mutex:
+            private_directory(self.directory,os.geteuid())
+            current=self.status(request)
+            if current["state"]!="NOT_REQUESTED":return current
+            require(self.thread is None or not self.thread.is_alive(),"TRAINING_PRACTICE_ALREADY_RUNNING",409)
+            before=writer_status(self.folder)
+            require(before["state"]=="RELEASED" and before["kernel_lock"]=="SHARED_AVAILABLE" and before["dispatch"] is None,
+                    "TRAINING_PRACTICE_RESOURCE_BUSY",409)
+            # Acquire the same existing cross-process lock before reserving;
+            # a still-running legacy practice cannot burn a new intent.
+            guard=student_practice_lock(self.folder)
+            guard.__enter__()
+            try:
+                reserve_intent(intent_path,{"schema":"gace.ai-core.practice-execution/v1",
+                                            "request":request,"request_digest":key})
+                def execute():
+                    try:
+                        practice=self._read_practice(request)
+                        path,binding,_=_practice_case_binding(self.folder,request["run_id"],request["case_id"],request["model_key"],practice)
+                        reserve_intent(bound_path,{"request_digest":key,"filename":path.name,"binding":binding})
+                        def read_bound():
+                            actual=self._read_practice(request)
+                            require(actual==practice,"TRAINING_PRACTICE_KB_CHANGED",409)
+                            return actual
+                        _record_student_practice(self.folder,run_id=request["run_id"],case_id=request["case_id"],
+                                                 model_key=request["model_key"],read_practice=read_bound,infer=self.infer)
+                    except Exception as exc:
+                        from re import fullmatch
+                        code=getattr(exc,"code","PRACTICE_OUTCOME_UNKNOWN")
+                        if not isinstance(code,str) or not fullmatch("[A-Z0-9_]{1,100}",code):
+                            code="PRACTICE_OUTCOME_UNKNOWN"
+                        reserve_intent(outcome_path,{"request_digest":key,"error":code})
+                    finally:
+                        guard.__exit__(None,None,None)
+                self.active=key
+                self.thread=threading.Thread(target=execute,daemon=True,name="student-practice")
+                self.thread.start()
+            except BaseException:
+                guard.__exit__(None,None,None)
+                raise
+            return {"state":"ACCEPTED","request_digest":key}
+
+
 def prepare_next_replay(folder,authority_module,authority_sha256,kb_session,*,clock=time.time):
     """Existing owner prepares exactly one authorized successor; never dispatch.
 

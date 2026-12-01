@@ -88,6 +88,12 @@ class OwnerClient:
     def prepare_next_replay(self):
         return self.call({"op":"prepare_next_replay"},timeout=900)
 
+    def start_practice(self,request):
+        return self.call({"op":"practice_start","request":request})
+
+    def practice_status(self,request):
+        return self.call({"op":"practice_status","request":request})
+
     def read_consumption(self,binding):
         """Read only from the existing private authenticated owner socket."""
         return self.call({"op":"read_consumption","binding":binding})
@@ -223,7 +229,7 @@ class ProcessDispatcher:
         for pid,proc in list(self.children.items()):
             if proc.poll() is not None:self.children.pop(pid)
 
-def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_consumption=None,kb_session=None,completed_reconciler=None,prepare_next_replay=None):
+def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_consumption=None,kb_session=None,completed_reconciler=None,prepare_next_replay=None,practice_execution=None):
     """Owner process entrypoint. Caller must compose a real worker/rights
     authority, not infer approval from local file names. No implicit launch.
     """
@@ -281,6 +287,11 @@ def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_co
                     else:
                         self.request.settimeout(900)
                         result=prepare_next_replay()
+                elif body.get("op") in ("practice_start","practice_status"):
+                    require(set(body)=={"op","request"},"TRAINING_OWNER_PROTOCOL_INVALID",422)
+                    require(practice_execution is not None,"TRAINING_PRACTICE_OWNER_NOT_CONNECTED",503)
+                    result=(practice_execution.start(body["request"]) if body["op"]=="practice_start"
+                            else practice_execution.status(body["request"]))
                 elif body.get("op")=="authorize":
                     require(set(body)=={"op","action","model","request"},"TRAINING_OWNER_PROTOCOL_INVALID",422)
                     result=read_approved(body["action"],body["model"],body["request"])
@@ -546,6 +557,7 @@ def main(argv=None):
                                  worker_identity=(script,args.worker_sha256))
     kb_session=None
     next_replay=None
+    practice_execution=None
     if formal:
         if __package__:
             from .training_kb_transport import KBSession
@@ -554,12 +566,14 @@ def main(argv=None):
         kb_session=KBSession()
         if args.authority_sha256:
             if __package__:
-                from .training_owner_worker import prepare_next_replay
+                from .training_owner_worker import prepare_next_replay,StudentPracticeExecution
             else:
-                from training_owner_worker import prepare_next_replay
+                from training_owner_worker import prepare_next_replay,StudentPracticeExecution
             next_replay=lambda:prepare_next_replay(folder,args.authority_module,args.authority_sha256,kb_session)
+            practice_execution=StudentPracticeExecution(folder,args.authority_module,args.authority_sha256)
     server=owner_server(folder,args.gate_uid,reader,dispatcher,read_consumption=consumption_reader,
-                        kb_session=kb_session,completed_reconciler=completed_reconciler,prepare_next_replay=next_replay)
+                        kb_session=kb_session,completed_reconciler=completed_reconciler,prepare_next_replay=next_replay,
+                        practice_execution=practice_execution)
     # Compose's ordinary SIGTERM must close the existing Unix socket, so
     # a controlled owner restart does not leave a stale endpoint behind.
     old_term=signal.getsignal(signal.SIGTERM)
