@@ -196,6 +196,46 @@ if __name__=="__main__":
 
 
 class StudentPracticeTests(unittest.TestCase):
+    def test_pretraining_selection_is_local_and_distinct_from_consumed_practice(self):
+        from runtime.qwen_distillation import digest,MODEL
+        from runtime import training_kb_transport as transport
+        item={"schema":"gace.kb.original-candidate-review-input.v1","asset_id":"original:sft-new",
+              "case_id":"sft-new","dataset_version":"original-v1","source_sha256":"a"*64,"archive_sha256":"b"*64,
+              "example_group_id":"prompt:"+"c"*64,"kind":"sft","review_input":{"instruction":"Find root cause","context":"Fixture"},
+              "authority":"CANDIDATE_REVIEW_ONLY","execution_authorized":False}
+        body={"schema":"gace.kb.student-practice/v2","scope":"PRE_TRAINING_SELECTED","dataset_version":"formal-v5",
+              "target_model":MODEL,"selection_digest":"d"*64,"rights_receipt_sha256":"f"*64,"data_class":"LOCAL_ONLY",
+              "training_execution_authorized":False,"external_transmission_authorized":False,
+              "exercises":[{**item,"review_sha256":digest(item)}]}
+        practice={**body,"practice_digest":digest(body)}
+        with patch.object(worker,"authority_source"),patch.object(transport,"call",return_value=practice) as rpc:
+            self.assertEqual(worker.read_selected_practice("/tmp","formal-v5","qwen35","e"*64,"owner","f"*64),practice)
+            self.assertEqual(rpc.call_args.args[2:],("read_selected_student_practice",MODEL,"formal-v5","e"*64))
+        transport.validate_call("read_selected_student_practice",[MODEL,"formal-v5","e"*64])
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);(root/"training-owner").mkdir(mode=0o700)
+            calls=[]
+            def infer(model,messages):
+                calls.append(messages)
+                return {"answer":"Fixture solution","finish_reason":"stop",
+                        "weight_identity":{"gate_model":model,"status":"NOT_VERIFIED"}}
+            args={"run_id":None,"case_id":"sft-new","model_key":"qwen35","read_practice":lambda:practice,"infer":infer}
+            with patch.object(tc,"writer_status",return_value={"state":"RELEASED","kernel_lock":"SHARED_AVAILABLE","dispatch":None}):
+                first=worker.record_student_practice(root,**args)
+                self.assertEqual(first["practice_scope"],"PRE_TRAINING_SELECTED")
+                self.assertEqual(first["quality_status"],"NOT_INDEPENDENTLY_VERIFIED")
+                self.assertFalse(first["teacher_called"])
+                self.assertFalse(first["training_execution_authorized"])
+                self.assertFalse(worker.record_student_practice(root,**args)["new_inference"])
+                with self.assertRaisesRegex(AdmissionError,"SCOPE_MISMATCH"):
+                    worker.record_student_practice(root,**{**args,"run_id":"run-existing"})
+                bad={**body,"external_transmission_authorized":True}
+                with self.assertRaisesRegex(AdmissionError,"KB_BINDING_MISMATCH"):
+                    worker.record_student_practice(root,**{**args,"read_practice":lambda:{**bad,"practice_digest":digest(bad)}})
+                self.assertEqual(len(calls),1)
+                self.assertIn("Find root cause",calls[0][1]["content"])
+
+
     def test_label_free_kb_practice_runs_only_local_student_and_reuses_receipt(self):
         from runtime.qwen_distillation import digest,MODEL
         body={"schema":"gace.kb.original-candidate-review-input.v1","asset_id":"original:sft-1",

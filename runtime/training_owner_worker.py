@@ -219,6 +219,27 @@ def read_completed_practice(folder,run_id,model_key,authority_module,authority_s
     return practice
 
 
+def read_selected_practice(folder,version,model_key,dev_digest,authority_module,authority_sha256):
+    """Read only the owner's selected, not-yet-consumed practice material."""
+    if __package__:
+        from .qwen_distillation import MODEL,CODER_MODEL
+        from .training_kb_transport import call
+    else:
+        from qwen_distillation import MODEL,CODER_MODEL
+        from training_kb_transport import call
+    model={"qwen35":MODEL,"coder":CODER_MODEL}.get(model_key)
+    require(model is not None and isinstance(version,str) and bool(version.strip()) and sha(dev_digest),
+            "TRAINING_PRACTICE_CONFIG_INVALID",422)
+    authority_source(authority_module,authority_sha256)
+    practice=call(folder,os.geteuid(),"read_selected_student_practice",model,version,dev_digest)
+    require(isinstance(practice,dict) and practice.get("schema")=="gace.kb.student-practice/v2"
+            and practice.get("scope")=="PRE_TRAINING_SELECTED" and practice.get("dataset_version")==version
+            and practice.get("target_model")==model and sha(practice.get("selection_digest")),
+            "TRAINING_PRACTICE_KB_BINDING_MISMATCH",409)
+    authority_source(authority_module,authority_sha256)
+    return practice
+
+
 def student_practice_messages(practice,case_id,model_key):
     """Only the original label-free training input reaches the local student."""
     if __package__:
@@ -228,12 +249,18 @@ def student_practice_messages(practice,case_id,model_key):
     fields={"schema","dataset_version","target_model","consumption_digest","dataset_digest",
             "data_class","training_execution_authorized","external_transmission_authorized",
             "exercises","rights_receipt_sha256","practice_digest"}
-    require(isinstance(practice,dict) and set(practice)==fields and
-            practice["schema"]=="gace.kb.student-practice/v1" and practice["data_class"]=="LOCAL_ONLY"
+    require(isinstance(practice,dict),"TRAINING_PRACTICE_KB_BINDING_MISMATCH",409)
+    selected_scope=practice.get("schema")=="gace.kb.student-practice/v2"
+    binding_fields=("selection_digest",) if selected_scope else ("consumption_digest","dataset_digest")
+    if selected_scope:
+        fields=(fields-{"consumption_digest","dataset_digest"})|{"scope","selection_digest"}
+    require(set(practice)==fields and
+            (practice.get("scope")=="PRE_TRAINING_SELECTED" if selected_scope else practice["schema"]=="gace.kb.student-practice/v1")
+            and practice["data_class"]=="LOCAL_ONLY"
             and practice["target_model"]=={"qwen35":MODEL,"coder":CODER_MODEL}.get(model_key)
             and practice["training_execution_authorized"] is False
             and practice["external_transmission_authorized"] is False
-            and all(sha(practice[k]) for k in ("consumption_digest","dataset_digest","rights_receipt_sha256","practice_digest"))
+            and all(sha(practice[k]) for k in (*binding_fields,"rights_receipt_sha256","practice_digest"))
             and practice["practice_digest"]==digest({k:v for k,v in practice.items() if k!="practice_digest"})
             and isinstance(practice["exercises"],list) and bool(practice["exercises"]),
             "TRAINING_PRACTICE_KB_BINDING_MISMATCH",409)
@@ -330,9 +357,13 @@ def _practice_case_binding(folder,run_id,case_id,model_key,practice):
     else:
         from qwen_distillation import digest
     e,messages=student_practice_messages(practice,case_id,model_key)
-    key=digest([run_id,model_key,e["asset_id"],practice["practice_digest"]])
+    selected_scope=practice["schema"]=="gace.kb.student-practice/v2"
+    require((run_id is None) if selected_scope else isinstance(run_id,str) and bool(run_id.strip()),
+            "TRAINING_PRACTICE_SCOPE_MISMATCH",409)
+    key=digest(["PRE_TRAINING_SELECTED" if selected_scope else run_id,model_key,e["asset_id"],practice["practice_digest"]])
     path=Path(folder)/"training-owner"/("student-practice-"+key+".json")
-    binding={"run_id":run_id,"target_model":practice["target_model"],"dataset_version":practice["dataset_version"],
+    scope_binding={"practice_scope":"PRE_TRAINING_SELECTED","selection_digest":practice["selection_digest"]} if selected_scope else {"run_id":run_id}
+    binding={**scope_binding,"target_model":practice["target_model"],"dataset_version":practice["dataset_version"],
              "practice_digest":practice["practice_digest"],"asset_id":e["asset_id"],"case_id":case_id,
              "review_sha256":e["review_sha256"],"prompt_sha256":digest(messages)}
     return path,binding,messages
@@ -354,6 +385,7 @@ def _practice_result_summary(record,binding,new):
             and record.get("result_digest")==digest({k:v for k,v in record.items() if k!="result_digest"}),
             "TRAINING_PRACTICE_RESULT_BINDING_MISMATCH",409)
     return {"status":"LOCAL_STUDENT_COMPLETE" if record["finish_reason"]=="stop" else "LOCAL_STUDENT_INCOMPLETE",
+            **({"practice_scope":binding["practice_scope"]} if "practice_scope" in binding else {}),
             "new_inference":new,"case_id":binding["case_id"],"result_digest":record["result_digest"],
             "weight_status":record["weight_identity"]["status"],"quality_status":record["quality_status"],
             "teacher_called":False,"training_execution_authorized":False}
@@ -441,6 +473,7 @@ def record_next_student_practice(folder,*,run_id,model_key,read_practice,infer=l
         if not pending:
             read_bound()
             return {"status":"LOCAL_PRACTICE_SNAPSHOT_RECORDED","counts":counts,
+                    **({"practice_scope":"PRE_TRAINING_SELECTED"} if run_id is None else {}),
                     "teacher_called":False,"training_execution_authorized":False,
                     "quality_status":"NOT_INDEPENDENTLY_VERIFIED"}
         result=_record_student_practice(folder,run_id=run_id,case_id=pending[0],model_key=model_key,
@@ -606,6 +639,7 @@ def main(argv=None):
     group.add_argument("--reconcile-run")
     group.add_argument("--prepare-run")
     group.add_argument("--practice-run")
+    group.add_argument("--practice-selected")
     practice_choice=parser.add_mutually_exclusive_group()
     practice_choice.add_argument("--practice-case")
     practice_choice.add_argument("--practice-next",action="store_true")
@@ -618,14 +652,17 @@ def main(argv=None):
     args=parser.parse_args(argv)
     folder=os.environ.get("AI_CORE_TRAINING_STATE_DIR")
     require(bool(folder),"TRAINING_FORMAL_STATE_DIR_REQUIRED",503)
-    if args.practice_run is not None:
+    if args.practice_run is not None or args.practice_selected is not None:
+        selected=args.practice_selected is not None
         require(args.model_key is not None and (args.practice_next or
                 isinstance(args.practice_case,str) and bool(args.practice_case.strip()))
-                and all(getattr(args,k) is None for k in ("dataset_version","dev_digest","reservation_bytes","request_id","expires_at")),
+                and all(getattr(args,k) is None for k in ("dataset_version","reservation_bytes","request_id","expires_at"))
+                and (sha(args.dev_digest) if selected else args.dev_digest is None),
                 "TRAINING_PRACTICE_CONFIG_INVALID",422)
-        kwargs={"run_id":args.practice_run,"model_key":args.model_key,
-                "read_practice":lambda:read_completed_practice(folder,args.practice_run,args.model_key,
-                os.environ.get("AI_CORE_TRAINING_AUTHORITY_MODULE"),os.environ.get("AI_CORE_TRAINING_AUTHORITY_SHA256"))}
+        authority=(os.environ.get("AI_CORE_TRAINING_AUTHORITY_MODULE"),os.environ.get("AI_CORE_TRAINING_AUTHORITY_SHA256"))
+        read_practice=(lambda:read_selected_practice(folder,args.practice_selected,args.model_key,args.dev_digest,*authority)) if selected else (
+            lambda:read_completed_practice(folder,args.practice_run,args.model_key,*authority))
+        kwargs={"run_id":args.practice_run,"model_key":args.model_key,"read_practice":read_practice}
         result=(record_next_student_practice(folder,**kwargs) if args.practice_next else
                 record_student_practice(folder,case_id=args.practice_case,**kwargs))
         print(json.dumps(result,sort_keys=True),flush=True)
