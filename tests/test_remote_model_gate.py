@@ -44,7 +44,7 @@ class RemoteGateTests(unittest.TestCase):
         conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
         headers = {"Content-Type": "application/json","X-AI-Core-Effect-Id":effect_id or "fixture-"+str(len(self.calls)+1)}
         if auth: headers["Authorization"] = "Bearer test-gate-key"
-        if external: headers["X-AI-Core-Data-Class"] = "SYNTHETIC_QUALIFICATION"
+        if external: headers["X-AI-Core-Data-Class"] = external if isinstance(external,str) else "SYNTHETIC_QUALIFICATION"
         try:
             conn.request("POST" if body is not None else "GET", path,
                          json.dumps(body) if body is not None else None, headers)
@@ -86,6 +86,38 @@ class RemoteGateTests(unittest.TestCase):
         self.assertEqual(len(self.calls),1)
         self.assertEqual(self.ledger.status()["settled_units"],1000000000)
         self.assertNotIn("reasoning",original["choices"][0]["message"])
+
+    def test_case_packet_requires_pinned_full_disclosure_and_cannot_use_generic_gate(self):
+        from runtime.remote_model_gate import validate_completion
+        baseline="e"*64
+        effect="case-teacher-"+digest(["case-guidance-v1",baseline])
+        packet={"schema":"gace.ai-core.case-teacher-request/v1","effect_id":effect,
+                "binding":{"asset_id":"asset","case_id":"case","review_sha256":"d"*64},
+                "baseline_result_digest":baseline,"source_input_digest":"a"*64,
+                "source_rights_digest":"f"*64,"request_digest":digest(validate_completion(self.body)),
+                "data_class":"LOCAL_ONLY","paid_execution_authorized":False,
+                "student_disclosure_authorized":False,"training_execution_authorized":False,
+                "request":self.body}
+        def call(p):
+            return self.call("/internal/teacher/case",p,external="LOCAL_ONLY",effect_id=effect)
+        self.assertEqual(self.call("/v1/chat/completions",self.body,effect_id=effect)[0],403)
+        self.assertEqual(call(packet),(409,{"error":{"code":"TEACHER_CASE_DISCLOSURE_OWNER_NOT_CONNECTED"}}))
+        proof={"schema":"gace.ai-core.teacher-case-disclosure/v1","effect_id":effect,
+               "packet_digest":digest(packet),"request_digest":packet["request_digest"],
+               "data_class":"SYNTHETIC_QUALIFICATION","rights_digest":"c"*64,
+               "expires_at":int(time.time())+120}
+        self.owner.read_case_disclosure=lambda _:proof
+        self.assertEqual(call({**packet,"source_rights_digest":"0"*64})[0],409)
+        self.assertEqual(call({**packet,"request_digest":"0"*64})[0],409)
+        self.assertEqual(call({**packet,"student_disclosure_authorized":True})[0],422)
+        self.assertEqual(self.calls,[])
+        status,result=call(packet)
+        self.assertEqual(status,200)
+        self.assertEqual(result["teacher_receipt"]["state"],"SETTLED")
+        self.assertEqual(call(packet)[0],409)
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual(self.ledger.status()["settled_units"],1000000000)
+        self.assertEqual(self.call("/internal/teacher/result",self.body,effect_id=effect),(200,result))
 
     def test_accounting_only_receipt_is_not_a_recoverable_answer(self):
         from runtime.remote_model_gate import validate_completion

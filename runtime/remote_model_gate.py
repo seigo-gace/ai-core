@@ -13,9 +13,9 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler
 if __package__:
-    from .teacher_accounting import AccountingError, ProviderReceipt, digest, ident, money, validate_teacher_coverage
+    from .teacher_accounting import AccountingError, ProviderReceipt, digest, ident, money, sha, validate_teacher_coverage
 else:
-    from teacher_accounting import AccountingError, ProviderReceipt, digest, ident, money, validate_teacher_coverage
+    from teacher_accounting import AccountingError, ProviderReceipt, digest, ident, money, sha, validate_teacher_coverage
 
 REMOTE_PORT = 18186
 MODEL_ID = "deepseek/deepseek-v4.1-flash-1017"
@@ -258,6 +258,31 @@ def project_complete_answer(value):
         return None
 
 
+def validate_case_teacher_packet(packet):
+    # Local transport only. This is a request for owner authorization, not
+    # permission to send. The paid owner must check its independent proof.
+    fields={"schema","effect_id","binding","baseline_result_digest","source_input_digest",
+            "source_rights_digest","request_digest","data_class","paid_execution_authorized",
+            "student_disclosure_authorized","training_execution_authorized","request"}
+    if (not isinstance(packet,dict) or set(packet)!=fields
+            or packet["schema"]!="gace.ai-core.case-teacher-request/v1"
+            or packet["data_class"]!="LOCAL_ONLY"
+            or any(packet[k] is not False for k in ("paid_execution_authorized",
+                  "student_disclosure_authorized","training_execution_authorized"))
+            or not all(sha(packet[k]) for k in ("baseline_result_digest","source_input_digest",
+                      "source_rights_digest","request_digest"))
+            or packet["effect_id"]!="case-teacher-"+digest(["case-guidance-v1",packet["baseline_result_digest"]])
+            or not isinstance(packet["binding"],dict)
+            or not ident(packet["binding"].get("asset_id"))
+            or not ident(packet["binding"].get("case_id"))
+            or not sha(packet["binding"].get("review_sha256"))):
+        raise RemoteGateError(422,"REMOTE_CASE_PACKET_INVALID")
+    body=validate_completion(packet["request"])
+    if digest(body)!=packet["request_digest"]:
+        raise RemoteGateError(409,"REMOTE_CASE_REQUEST_MISMATCH")
+    return body
+
+
 def make_remote_handler(api_key, caller_token, transport=vault_completion, *, paid_owner=None, kb_coverage_reader=None):
     # KB lookup is read-only and independent of paid teacher admission.
     # The authenticated owner callback must return the same verified receipt.
@@ -323,9 +348,10 @@ def make_remote_handler(api_key, caller_token, transport=vault_completion, *, pa
         def do_POST(self):
             try:
                 self.auth()
-                if self.path not in ("/v1/chat/completions","/internal/teacher/result"):
+                if self.path not in ("/v1/chat/completions","/internal/teacher/result","/internal/teacher/case"):
                     raise RemoteGateError(404, "NOT_FOUND")
-                if self.headers.get("X-AI-Core-Data-Class") != "SYNTHETIC_QUALIFICATION":
+                is_case=self.path=="/internal/teacher/case"
+                if self.headers.get("X-AI-Core-Data-Class") != ("LOCAL_ONLY" if is_case else "SYNTHETIC_QUALIFICATION"):
                     raise RemoteGateError(403, "REMOTE_DATA_CLASS_NOT_ADMITTED")
                 length = self.headers.get("Content-Length", "")
                 if self.headers.get("Transfer-Encoding") or not length.isascii() or not length.isdecimal():
@@ -338,7 +364,8 @@ def make_remote_handler(api_key, caller_token, transport=vault_completion, *, pa
                     raw = self.rfile.read(size)
                     if len(raw) != size:
                         raise ValueError("SHORT_BODY")
-                    body = validate_completion(json.loads(raw))
+                    parsed=json.loads(raw)
+                    body=validate_case_teacher_packet(parsed) if is_case else validate_completion(parsed)
                 except (ValueError, UnicodeError, OSError):
                     raise RemoteGateError(400, "REMOTE_REQUEST_JSON_INVALID") from None
                 if self.path=="/internal/teacher/result":
@@ -362,9 +389,14 @@ def make_remote_handler(api_key, caller_token, transport=vault_completion, *, pa
                     if paid_owner is None:
                         raise RemoteGateError(503,"REMOTE_PAID_OWNER_NOT_CONNECTED")
                     effect_id=self.headers.get("X-AI-Core-Effect-Id","")
+                    if is_case and effect_id!=parsed["effect_id"]:
+                        raise RemoteGateError(409,"REMOTE_CASE_EFFECT_MISMATCH")
+                    if not is_case and effect_id.startswith("case-teacher-"):
+                        raise RemoteGateError(403,"REMOTE_CASE_PACKET_REQUIRED")
                     try:
                         value=paid_owner.execute(effect_id,body,lambda: transport(caller_token,body),
-                                                 project_completion=project_complete_answer)
+                                                 project_completion=project_complete_answer,
+                                                 case_packet=parsed if is_case else None)
                     except AccountingError as error:
                         raise RemoteGateError(409,str(error)) from None
                     # Return the very same durable projection that recovery

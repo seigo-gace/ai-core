@@ -334,13 +334,29 @@ class StudentPracticeTests(unittest.TestCase):
             admission=PaidAdmission(effect_id=first["effect_id"],request_digest=digest(body),
                 route_digest="b"*64,rights_digest="c"*64,model=TEACHER,provider="fixture-provider",
                 max_charge="0.01",expires_at=int(time.time())+3600,execution_id="fixture-exec",origin="teacher")
-            owner=TeacherPaidOwner(ledger,lambda *_:admission)
+            disclosure={"schema":"gace.ai-core.teacher-case-disclosure/v1","effect_id":first["effect_id"],
+                        "packet_digest":digest(first),"request_digest":first["request_digest"],
+                        "data_class":"SYNTHETIC_QUALIFICATION","rights_digest":admission.rights_digest,
+                        "expires_at":admission.expires_at}
+            owner=TeacherPaidOwner(ledger,lambda *_:admission,read_case_disclosure=lambda _:disclosure)
             feedback={"feedback":"Missing boundary case","correction":"Cover the boundary","verification_criteria":"Check the boundary independently"}
             import json
-            owner.execute(first["effect_id"],body,lambda:{"id":"fixture-generation","model":TEACHER,
-                "provider":"fixture-provider","usage":{"cost":Decimal("0.001")},
-                "choices":[{"finish_reason":"stop","message":{"content":json.dumps(feedback)}}]},
-                project_completion=project_complete_answer)
+            sends=[]
+            def submit(p):
+                sends.append(p["effect_id"])
+                owner.execute(p["effect_id"],body,lambda:{"id":"fixture-generation","model":TEACHER,
+                    "provider":"fixture-provider","usage":{"cost":Decimal("0.001")},
+                    "choices":[{"finish_reason":"stop","message":{"content":json.dumps(feedback)}}]},
+                    project_completion=project_complete_answer,case_packet=p)
+            actual=worker.execute_case_teacher_request(root,**args,read_teacher_input=read_input,submit=submit)
+            self.assertEqual(actual["status"],"CASE_TEACHER_GUIDANCE_RECORDED")
+            self.assertFalse(actual["recovered"])
+            def no_new_grant(*_):
+                self.fail("settled guidance must not re-read external grant")
+            restored=worker.execute_case_teacher_request(root,**args,read_teacher_input=no_new_grant,submit=submit)
+            self.assertTrue(restored["recovered"])
+            self.assertEqual(actual["teacher_receipt_digest"],restored["teacher_receipt_digest"])
+            self.assertEqual(sends,[first["effect_id"]])
             path,binding,messages=worker._guided_practice_binding(root,req,practice)
             self.assertIn("Missing boundary case",messages[1]["content"])
             self.assertEqual(binding["baseline_result_digest"],first["baseline_result_digest"])

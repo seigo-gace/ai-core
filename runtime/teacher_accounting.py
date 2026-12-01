@@ -463,7 +463,7 @@ class TeacherPaidOwner:
     Client fields cannot grant admission. Production construction is not
     performed until that readback and historical migration are verified.
     """
-    def __init__(self,ledger,authorize,read_coverage=None,*,read_legacy_receipt=None):
+    def __init__(self,ledger,authorize,read_coverage=None,*,read_legacy_receipt=None,read_case_disclosure=None):
         require(isinstance(ledger,TeacherLedger) and callable(authorize),
                 "TEACHER_PAID_OWNER_NOT_CONNECTED")
         self.ledger,self.authorize=ledger,authorize
@@ -471,15 +471,48 @@ class TeacherPaidOwner:
         self.read_coverage=read_coverage
         require(read_legacy_receipt is None or callable(read_legacy_receipt),"TEACHER_RECONCILE_OWNER_REQUIRED")
         self.read_legacy_receipt=read_legacy_receipt
+        require(read_case_disclosure is None or callable(read_case_disclosure),"TEACHER_CASE_DISCLOSURE_OWNER_INVALID")
+        self.read_case_disclosure=read_case_disclosure
 
-    def execute(self,effect_id,body,transport,*,project_completion=None):
+    def execute(self,effect_id,body,transport,*,project_completion=None,case_packet=None):
         require(ident(effect_id),"TEACHER_EFFECT_ID_REQUIRED")
-        admission=self.authorize(effect_id,body)
+        require(effect_id.startswith("case-teacher-")== (case_packet is not None),
+                "TEACHER_CASE_PACKET_REQUIRED")
+        if case_packet is not None:
+            require(callable(self.read_case_disclosure),"TEACHER_CASE_DISCLOSURE_OWNER_NOT_CONNECTED")
+            require(isinstance(case_packet,dict) and case_packet.get("effect_id")==effect_id
+                    and case_packet.get("request_digest")==digest(body),
+                    "TEACHER_CASE_PACKET_MISMATCH")
+        def read_admission():
+            admission=self.authorize(effect_id,body)
+            proof=None
+            if case_packet is not None:
+                # A client cannot relabel a LOCAL_ONLY baseline. The existing
+                # pinned paid owner must independently authorize the complete
+                # case (source, answer and exact normalized request).
+                proof=self.read_case_disclosure(case_packet)
+                require(isinstance(proof,dict) and set(proof)=={
+                    "schema","effect_id","packet_digest","request_digest","data_class",
+                    "rights_digest","expires_at"}
+                    and proof["schema"]=="gace.ai-core.teacher-case-disclosure/v1"
+                    and proof["effect_id"]==effect_id
+                    and proof["packet_digest"]==digest(case_packet)
+                    and proof["request_digest"]==digest(body)
+                    and proof["data_class"]=="SYNTHETIC_QUALIFICATION"
+                    and isinstance(admission,PaidAdmission)
+                    and proof["rights_digest"]==admission.rights_digest
+                    and sha(proof["rights_digest"])
+                    and type(proof["expires_at"]) is int
+                    and type(admission.expires_at) is int
+                    and proof["expires_at"]>=admission.expires_at>int(time.time()),
+                    "TEACHER_CASE_DISCLOSURE_DENIED")
+            return admission,proof
+        admission,proof=read_admission()
         self.ledger.reserve(admission,body,effect_id)
-        # Re-read the owner decision immediately before the external effect.
+        # Re-read both owner decisions immediately before the external effect.
         # Changed scope/price/right retains the hold and sends no request.
-        current=self.authorize(effect_id,body)
-        require(current==admission and admission.expires_at>int(time.time()),
+        current,current_proof=read_admission()
+        require(current==admission and current_proof==proof and admission.expires_at>int(time.time()),
                 "TEACHER_ADMISSION_CHANGED")
         self.ledger.dispatch(effect_id,admission=admission)
         try:
@@ -617,5 +650,17 @@ def connect_teacher_paid_owner(state_dir,authority_sha256):
             value=ProviderReceipt(**value)
         require(isinstance(value,ProviderReceipt),"TEACHER_RECONCILE_BINDING_INVALID")
         return value
+    case_reader=getattr(module,"read_case_disclosure",None)
+    def read_case_disclosure(packet):
+        try:
+            authority_source(path,authority_sha256)
+            result=case_reader(packet)
+            authority_source(path,authority_sha256)
+        except AdmissionError as exc:
+            raise AccountingError("TEACHER_AUTHORITY_CHANGED") from exc
+        except (OSError,ValueError,TypeError,KeyError):
+            raise AccountingError("TEACHER_CASE_DISCLOSURE_DENIED") from None
+        return result
     return TeacherPaidOwner(ledger,authorize,read_coverage=read_coverage if callable(coverage_reader) else None,
-                            read_legacy_receipt=read_legacy_receipt if callable(legacy_reader) else None)
+                            read_legacy_receipt=read_legacy_receipt if callable(legacy_reader) else None,
+                            read_case_disclosure=read_case_disclosure if callable(case_reader) else None)

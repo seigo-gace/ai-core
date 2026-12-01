@@ -542,6 +542,17 @@ def read_case_teacher_guidance(folder,source,baseline,effect_id):
                      "teacher_receipt_digest":digest(receipt)}
 
 
+def _read_case_teacher_baseline(folder,run_id,case_id,model_key,practice):
+    source,_=student_practice_messages(practice,case_id,model_key)
+    path,binding,_=_practice_case_binding(folder,run_id,case_id,model_key,practice)
+    baseline=read_intent(path)
+    require(isinstance(baseline,dict),"TRAINING_CASE_TEACHER_BASELINE_REQUIRED",409)
+    require(_practice_result_summary(baseline,binding,False)["status"]=="LOCAL_STUDENT_COMPLETE"
+            and baseline["weight_identity"].get("gate_model")==model_key,
+            "TRAINING_CASE_TEACHER_BASELINE_INCOMPLETE",409)
+    return source,path,binding,baseline
+
+
 def prepare_case_teacher_request(folder, *, run_id, case_id, model_key, read_practice,
                                  read_teacher_input=None):
     """Bind a real local baseline to the exact KB task and current source right.
@@ -556,13 +567,7 @@ def prepare_case_teacher_request(folder, *, run_id, case_id, model_key, read_pra
     folder=Path(folder)
     private_directory(folder/"training-owner",os.geteuid())
     practice=read_practice()
-    source,_=student_practice_messages(practice,case_id,model_key)
-    path,binding,_=_practice_case_binding(folder,run_id,case_id,model_key,practice)
-    baseline=read_intent(path)
-    require(isinstance(baseline,dict),"TRAINING_CASE_TEACHER_BASELINE_REQUIRED",409)
-    require(_practice_result_summary(baseline,binding,False)["status"]=="LOCAL_STUDENT_COMPLETE"
-            and baseline["weight_identity"].get("gate_model")==model_key,
-            "TRAINING_CASE_TEACHER_BASELINE_INCOMPLETE",409)
+    source,path,binding,baseline=_read_case_teacher_baseline(folder,run_id,case_id,model_key,practice)
     reader=read_teacher_input if read_teacher_input is not None else (
         lambda *args:call(folder,os.geteuid(),"read_teacher_case_input",*args))
     args=(binding["target_model"],binding["asset_id"],binding["review_sha256"])
@@ -597,6 +602,75 @@ def prepare_case_teacher_request(folder, *, run_id, case_id, model_key, read_pra
             "request_digest":digest(validate_completion(body)),"data_class":"LOCAL_ONLY",
             "paid_execution_authorized":False,"student_disclosure_authorized":False,
             "training_execution_authorized":False,"request":body}
+
+
+def submit_case_teacher_packet(packet):
+    # This is the existing authenticated local Gate, never OpenRouter or
+    # Vault directly. The packet deliberately retains LOCAL_ONLY.
+    import urllib.request
+    import urllib.error
+    from runtime.remote_model_gate import REMOTE_PORT,MAX_INPUT_BYTES
+    from re import fullmatch
+    key=os.environ.get("AI_CORE_API_KEY","")
+    require(len(key)>=16,"TRAINING_PRACTICE_GATE_CREDENTIAL_REQUIRED",503)
+    raw=json.dumps(packet,ensure_ascii=False,allow_nan=False).encode()
+    require(len(raw)<=MAX_INPUT_BYTES,"TRAINING_CASE_TEACHER_REQUEST_TOO_LARGE",422)
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self,*args,**kwargs):
+            raise AdmissionError(503,"TRAINING_CASE_TEACHER_REDIRECT_DENIED")
+    req=urllib.request.Request("http://127.0.0.1:%d/internal/teacher/case"%REMOTE_PORT,
+        data=raw,headers={"Authorization":"Bearer "+key,"Content-Type":"application/json",
+                          "X-AI-Core-Data-Class":"LOCAL_ONLY",
+                          "X-AI-Core-Effect-Id":packet["effect_id"]})
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+    try:
+        with opener.open(req,timeout=180) as response:
+            raw=response.read(1024*1024+1)
+            require(len(raw)<=1024*1024,"TRAINING_CASE_TEACHER_RESPONSE_TOO_LARGE",503)
+    except urllib.error.HTTPError as exc:
+        try:
+            result=json.loads(exc.read(8192))
+            code=result.get("error",{}).get("code","")
+        except (ValueError,OSError,AttributeError):
+            code=""
+        raise AdmissionError(exc.code,code if isinstance(code,str) and fullmatch("[A-Z0-9_]{1,100}",code)
+                             else "TRAINING_CASE_TEACHER_GATE_REJECTED") from None
+    except (OSError,ValueError) as exc:
+        if isinstance(exc,AdmissionError):raise
+        raise AdmissionError(503,"TRAINING_CASE_TEACHER_OUTCOME_UNCONFIRMED") from None
+    # The HTTP body is not authoritative; read the durable ledger next.
+
+
+def execute_case_teacher_request(folder,*,run_id,case_id,model_key,read_practice,
+                                 read_teacher_input=None,submit=None):
+    from runtime.teacher_accounting import TeacherLedger,AccountingError
+    from runtime.qwen_distillation import digest
+    folder=Path(folder)
+    practice=read_practice()
+    source,path,binding,baseline=_read_case_teacher_baseline(folder,run_id,case_id,model_key,practice)
+    _,effect_id=_case_teacher_body(source,baseline)
+    ledger=TeacherLedger(folder)
+    try:
+        receipt=ledger.receipt_readback(effect_id)
+    except AccountingError as exc:
+        if str(exc)!="TEACHER_EFFECT_STATE_INVALID":
+            from re import fullmatch
+            code=str(exc)
+            raise AdmissionError(409,code if fullmatch("[A-Z0-9_]{1,100}",code)
+                                 else "TRAINING_CASE_TEACHER_READBACK_FAILED") from None
+        receipt=None
+    if receipt is None:
+        packet=prepare_case_teacher_request(folder,run_id=run_id,case_id=case_id,
+                   model_key=model_key,read_practice=read_practice,read_teacher_input=read_teacher_input)
+        require(packet["effect_id"]==effect_id and packet["binding"]==binding
+                and read_intent(path)==baseline,"TRAINING_CASE_TEACHER_INPUT_CHANGED",409)
+        (submit_case_teacher_packet if submit is None else submit)(packet)
+    else:
+        require(receipt["state"]=="SETTLED","TRAINING_CASE_TEACHER_RECONCILIATION_REQUIRED",409)
+    guidance,proof=read_case_teacher_guidance(folder,source,baseline,effect_id)
+    return {"status":"CASE_TEACHER_GUIDANCE_RECORDED","binding":binding,
+            "baseline_result_digest":baseline["result_digest"],**proof,
+            "recovered":receipt is not None,"training_execution_authorized":False}
 
 
 def read_historical_teacher_guidance(folder,guidance_digest):
@@ -1012,6 +1086,7 @@ def main(argv=None):
     practice_choice=parser.add_mutually_exclusive_group()
     practice_choice.add_argument("--practice-case")
     practice_choice.add_argument("--practice-next",action="store_true")
+    parser.add_argument("--dispatch-case-teacher",action="store_true")
     parser.add_argument("--model-key",choices=("qwen35","coder"))
     parser.add_argument("--dataset-version")
     parser.add_argument("--dev-digest")
@@ -1021,6 +1096,8 @@ def main(argv=None):
     args=parser.parse_args(argv)
     folder=os.environ.get("AI_CORE_TRAINING_STATE_DIR")
     require(bool(folder),"TRAINING_FORMAL_STATE_DIR_REQUIRED",503)
+    require(not args.dispatch_case_teacher or args.case_teacher_run is not None or args.case_teacher_selected is not None,
+            "TRAINING_CASE_TEACHER_CONFIG_INVALID",422)
     if args.case_teacher_run is not None or args.case_teacher_selected is not None:
         selected=args.case_teacher_selected is not None
         require(args.model_key is not None and isinstance(args.practice_case,str) and bool(args.practice_case.strip())
@@ -1031,8 +1108,9 @@ def main(argv=None):
         authority=(os.environ.get("AI_CORE_TRAINING_AUTHORITY_MODULE"),os.environ.get("AI_CORE_TRAINING_AUTHORITY_SHA256"))
         read_practice=(lambda:read_selected_practice(folder,args.case_teacher_selected,args.model_key,args.dev_digest,*authority)) if selected else (
             lambda:read_completed_practice(folder,args.case_teacher_run,args.model_key,*authority))
-        packet=prepare_case_teacher_request(folder,run_id=args.case_teacher_run,case_id=args.practice_case,
-                                           model_key=args.model_key,read_practice=read_practice)
+        operation=execute_case_teacher_request if args.dispatch_case_teacher else prepare_case_teacher_request
+        packet=operation(folder,run_id=args.case_teacher_run,case_id=args.practice_case,
+                         model_key=args.model_key,read_practice=read_practice)
         # No prompt, answer, rights document or credential enters Host stdout.
         print(json.dumps({k:v for k,v in packet.items() if k!="request"},sort_keys=True),flush=True)
         return 0
