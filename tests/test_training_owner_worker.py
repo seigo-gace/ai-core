@@ -197,6 +197,58 @@ if __name__=="__main__":
 
 
 class StudentPracticeTests(unittest.TestCase):
+    def test_case_training_resume_recovers_exact_dispatch_without_teacher_or_start(self):
+        from runtime import training_job
+        from runtime.qwen_distillation import digest
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp)
+            directory=folder/"training-owner"
+            directory.mkdir(mode=0o700)
+            approvals=directory/"approvals"
+            approvals.mkdir(mode=0o700)
+            jobs=directory/"jobs"
+            jobs.mkdir(mode=0o700)
+            job={"binding_sha256":"a"*64,"dataset_version":"teacher-v1","dataset_digest":"b"*64,
+                 "dev_holdout_digest":"c"*64,"checkpoint_manifest_sha256":"d"*64,
+                 "memory_reservation_bytes":123,"params":{},"rights_receipt_sha256":"e"*64}
+            job["packet_digest"]=training_job.job_digest(job)
+            tc.reserve_intent(jobs/(job["packet_digest"]+".json"),job)
+            approval={"request_id":"teacher-start","run_id":"teacher-v1","expected_generation":4,
+                      "packet_digest":job["packet_digest"],"action":"start","model":"qwen35",
+                      "binding_sha256":"a"*64,"expires_at":1}
+            approval["approval_digest"]=digest(approval)
+            tc.reserve_intent(approvals/"teacher-start.json",approval)
+            args=dict(model_key="qwen35",version="teacher-v1",dev_digest="c"*64,
+                      reservation=123,request_id="teacher-start",expires_at=1)
+            self.assertIsNone(worker.read_case_training_dispatch(folder,**args))
+            intent={"schema":"gace.ai-core.training-dispatch/v1",**approval,"state":"RESERVED"}
+            path=tc.dispatch_path(folder,4)
+            tc.reserve_intent(path,intent)
+            self.assertEqual(worker.read_case_training_dispatch(folder,**args)["status"],
+                             "TRAINING_DISPATCH_OUTCOME_UNKNOWN")
+            ack={"request_id":"teacher-start","worker_id":"worker-1","evidence_sha256":"f"*64}
+            tc.write_record(path,{**intent,"state":"ACKNOWLEDGED","worker_receipt":ack})
+            argv=["--case-teacher-selected","source-v1","--practice-case","source-case",
+                  "--model-key","qwen35","--run-case-teaching-cycle","--dataset-version","teacher-v1",
+                  "--dev-digest","c"*64,"--reservation-bytes","123","--request-id","teacher-start",
+                  "--expires-at","1"]
+            with patch.dict(os.environ,{"AI_CORE_TRAINING_STATE_DIR":tmp}), \
+                 patch.object(worker,"run_case_teaching_cycle") as cycle, \
+                 patch.object(worker,"start_registered_case_training") as start, \
+                 patch("builtins.print") as output:
+                self.assertEqual(worker.main(argv),0)
+                value=json.loads(output.call_args.args[0])
+                self.assertEqual(value["status"],"DISPATCH_ACKNOWLEDGED")
+                self.assertEqual(value["training_dispatch"]["worker_id"],"worker-1")
+                cycle.assert_not_called()
+                start.assert_not_called()
+                with self.assertRaisesRegex(AdmissionError,"EXISTING_REQUEST_CONFLICT"):
+                    worker.read_case_training_dispatch(folder,**{**args,"reservation":124})
+                with self.assertRaisesRegex(AdmissionError,"ACTION_EXPIRED"):
+                    worker.main([*argv[:argv.index("teacher-start")],"new-request","--expires-at","1"])
+                cycle.assert_not_called()
+
     def test_registered_case_continues_only_through_exact_teacher_batch_and_existing_start(self):
         from runtime import training_job
         from unittest.mock import Mock

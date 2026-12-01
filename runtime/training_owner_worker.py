@@ -1282,6 +1282,49 @@ def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
                     read_rubric=read_rubric,read_feedback=exact_feedback,read_teacher_input=read_teacher_input,submit=submit)
 
 
+def read_case_training_dispatch(folder,*,model_key,version,dev_digest,reservation,request_id,expires_at):
+    """Recover the exact existing training dispatch without repeating effects.
+
+    The saved dispatch proves worker admission, not case lineage, optimizer
+    completion or adoption. An unacknowledged reservation remains unknown.
+    """
+    from runtime.training_control import identifier, validate_dispatch_intent
+    from runtime.training_job import read_job
+    from runtime.qwen_distillation import digest
+    require(model_key in ("qwen35","coder") and identifier(version) and identifier(request_id)
+            and sha(dev_digest) and type(reservation) is int and 0<reservation<34*1024**3
+            and type(expires_at) is int and expires_at>0,
+            "TRAINING_CASE_DISTILL_CONFIG_INVALID",422)
+    folder=Path(folder)
+    approval=read_intent(folder/"training-owner"/"approvals"/(request_id+".json"))
+    if approval is None:return None
+    fields={"request_id","run_id","expected_generation","packet_digest","action","model",
+            "binding_sha256","expires_at","approval_digest"}
+    require(set(approval)==fields and approval["request_id"]==request_id
+            and approval["run_id"]==version and approval["model"]==model_key
+            and approval["action"]=="start" and approval["expires_at"]==expires_at
+            and type(approval["expected_generation"]) is int and approval["expected_generation"]>=0
+            and sha(approval["packet_digest"]) and sha(approval["binding_sha256"])
+            and approval["approval_digest"]==digest({k:v for k,v in approval.items() if k!="approval_digest"}),
+            "TRAINING_CASE_DISTILL_EXISTING_REQUEST_CONFLICT",409)
+    job=read_job(folder,approval["packet_digest"])
+    require(job["dataset_version"]==version and job["dev_holdout_digest"]==dev_digest
+            and job["memory_reservation_bytes"]==reservation
+            and job["binding_sha256"]==approval["binding_sha256"],
+            "TRAINING_CASE_DISTILL_EXISTING_REQUEST_CONFLICT",409)
+    generation=approval["expected_generation"]
+    value=read_intent(dispatch_path(folder,generation))
+    if value is None:return None
+    validate_dispatch_intent(value,generation)
+    require(all(value.get(k)==v for k,v in approval.items()),
+            "TRAINING_CASE_DISTILL_EXISTING_REQUEST_CONFLICT",409)
+    if value["state"]=="RESERVED":
+        return {"status":"TRAINING_DISPATCH_OUTCOME_UNKNOWN","request_id":request_id,
+                "previous_generation":generation}
+    return {"status":"DISPATCH_ACKNOWLEDGED","training_dispatch":{
+            "state":"DISPATCH_ACKNOWLEDGED","previous_generation":generation,**value["worker_receipt"]}}
+
+
 def start_registered_case_training(folder,*,cycle,model_key,version,dev_digest,reservation,request_id,expires_at,
                                   read_prepared,read_bound_batch,read_dev,start=None):
     """Continue the existing verified case cycle into the ordinary trainer.
@@ -1714,6 +1757,14 @@ def main(argv=None):
         read_practice=(lambda:read_selected_practice(folder,args.case_teacher_selected,args.model_key,args.dev_digest,*authority)) if selected else (
             lambda:read_completed_practice(folder,args.case_teacher_run,args.model_key,*authority))
         if args.run_case_teaching_cycle:
+            if continue_training:
+                previous=read_case_training_dispatch(folder,model_key=args.model_key,
+                    version=args.dataset_version,dev_digest=args.dev_digest,reservation=args.reservation_bytes,
+                    request_id=args.request_id,expires_at=args.expires_at)
+                if previous is not None:
+                    print(json.dumps(previous,sort_keys=True),flush=True)
+                    return 0
+                require(args.expires_at>int(time.time()),"TRAINING_CONTROL_ACTION_EXPIRED",403)
             request={"run_id":args.case_teacher_run,"dataset_version":args.case_teacher_selected,
                      "dev_digest":args.dev_digest if selected else None,"model_key":args.model_key,"case_id":args.practice_case}
             cycle=run_case_teaching_cycle(folder,request=request,read_practice=read_practice)
