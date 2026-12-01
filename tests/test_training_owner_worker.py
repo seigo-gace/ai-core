@@ -383,6 +383,21 @@ class StudentPracticeTests(unittest.TestCase):
             self.assertEqual(packet_v2["revision"]["result_digest"],revised["result_digest"])
             self.assertFalse(packet_v2["training_execution_authorized"])
             self.assertEqual(packet_v2["candidate_digest"],digest({k:v for k,v in packet_v2.items() if k!="candidate_digest"}))
+            rubric={"schema":"gace.kb.case-evaluation-rubric/v1","source_review_sha256":source["review_sha256"],
+                    "owner_id":"independent-owner","method":"INDEPENDENT_EVALUATION","scope":"TEXT_ONLY",
+                    "criteria":[{"id":"exact","requirement":"Preserve the exact boundary."}]}
+            rubric["rubric_digest"]=digest(rubric)
+            calls_rubric=[]
+            def read_rubric(value):
+                calls_rubric.append(value)
+                return rubric
+            evaluation_input=worker.prepare_case_teacher_evaluation_input(root,request=req,
+                read_practice=lambda:practice,read_rubric=read_rubric)
+            self.assertEqual(evaluation_input,{"packet":packet_v2,"rubric":rubric})
+            self.assertEqual(calls_rubric,[packet_v2])
+            with self.assertRaisesRegex(AdmissionError,"RUBRIC_INVALID"):
+                worker.prepare_case_teacher_evaluation_input(root,request=req,read_practice=lambda:practice,
+                    read_rubric=lambda _:{"decision":"PASS"})
             returns=[]
             def register(value):
                 returns.append(value)

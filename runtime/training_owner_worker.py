@@ -860,6 +860,29 @@ def read_case_teacher_verification_input(folder, request, read_practice):
     return {**body,"candidate_digest":digest(body)}
 
 
+def prepare_case_teacher_evaluation_input(folder, *, request, read_practice, read_rubric=None):
+    """Private local verifier input: original saved trajectory + KB rubric.
+
+    No teacher dispatch, student inference, verifier execution, rights grant,
+    or training request. The rubric is from the existing pinned KB owner.
+    """
+    from runtime.qwen_distillation import digest
+    from runtime.training_kb_transport import call
+    packet=read_case_teacher_verification_input(folder,request,read_practice)
+    if read_rubric is None:
+        read_rubric=lambda value:call(folder,os.geteuid(),"read_case_teacher_rubric",value)
+    rubric=read_rubric(packet)
+    require(isinstance(rubric,dict)
+            and rubric.get("schema")=="gace.kb.case-evaluation-rubric/v1"
+            and rubric.get("source_review_sha256")==packet["source"]["review_sha256"]
+            and rubric.get("method")=="INDEPENDENT_EVALUATION"
+            and rubric.get("scope")=="TEXT_ONLY"
+            and isinstance(rubric.get("criteria"),list) and bool(rubric["criteria"])
+            and rubric.get("rubric_digest")==digest({k:v for k,v in rubric.items() if k!="rubric_digest"}),
+            "TRAINING_CASE_VERIFICATION_RUBRIC_INVALID",409)
+    return {"packet":packet,"rubric":rubric}
+
+
 def return_case_teacher_candidate(folder, *, request, read_practice, register=None):
     """Reuse the private KB owner transport, with independent admission at KB."""
     from runtime.training_kb_transport import call
@@ -1167,6 +1190,8 @@ def main(argv=None):
     practice_choice.add_argument("--practice-next",action="store_true")
     parser.add_argument("--dispatch-case-teacher",action="store_true")
     parser.add_argument("--return-case-teacher",action="store_true")
+    parser.add_argument("--case-teacher-evaluation-input",action="store_true",
+                        help="Private owner stdio pipe to the existing independent verifier only")
     parser.add_argument("--case-teacher-retry-of")
     parser.add_argument("--model-key",choices=("qwen35","coder"))
     parser.add_argument("--dataset-version")
@@ -1177,12 +1202,12 @@ def main(argv=None):
     args=parser.parse_args(argv)
     folder=os.environ.get("AI_CORE_TRAINING_STATE_DIR")
     require(bool(folder),"TRAINING_FORMAL_STATE_DIR_REQUIRED",503)
-    require(not (args.dispatch_case_teacher or args.return_case_teacher) or
+    require(not (args.dispatch_case_teacher or args.return_case_teacher or args.case_teacher_evaluation_input) or
             args.case_teacher_run is not None or args.case_teacher_selected is not None,
             "TRAINING_CASE_TEACHER_CONFIG_INVALID",422)
-    require(not (args.dispatch_case_teacher and args.return_case_teacher)
+    require(sum((args.dispatch_case_teacher,args.return_case_teacher,args.case_teacher_evaluation_input))<=1
             and (args.case_teacher_retry_of is None or
-                 (args.return_case_teacher and sha(args.case_teacher_retry_of))),
+                 ((args.return_case_teacher or args.case_teacher_evaluation_input) and sha(args.case_teacher_retry_of))),
             "TRAINING_CASE_TEACHER_CONFIG_INVALID",422)
     if args.case_teacher_run is not None or args.case_teacher_selected is not None:
         selected=args.case_teacher_selected is not None
@@ -1194,7 +1219,7 @@ def main(argv=None):
         authority=(os.environ.get("AI_CORE_TRAINING_AUTHORITY_MODULE"),os.environ.get("AI_CORE_TRAINING_AUTHORITY_SHA256"))
         read_practice=(lambda:read_selected_practice(folder,args.case_teacher_selected,args.model_key,args.dev_digest,*authority)) if selected else (
             lambda:read_completed_practice(folder,args.case_teacher_run,args.model_key,*authority))
-        if args.return_case_teacher:
+        if args.return_case_teacher or args.case_teacher_evaluation_input:
             source,_,_,baseline=_read_case_teacher_baseline(
                 folder,args.case_teacher_run,args.practice_case,args.model_key,read_practice())
             _,effect_id=_case_teacher_body(source,baseline)
@@ -1203,6 +1228,16 @@ def main(argv=None):
                      "case_id":args.practice_case,"case_teacher_effect_id":effect_id}
             if args.case_teacher_retry_of is not None:
                 request["retry_of"]=args.case_teacher_retry_of
+            if args.case_teacher_evaluation_input:
+                import sys,stat
+                # Only explicit private pipe mode can transport raw material.
+                # Do not run this mode as a standalone Host log command.
+                require(stat.S_ISFIFO(os.fstat(sys.stdout.fileno()).st_mode),
+                        "TRAINING_CASE_VERIFICATION_PRIVATE_PIPE_REQUIRED",422)
+                value=prepare_case_teacher_evaluation_input(folder,request=request,read_practice=read_practice)
+                sys.stdout.write(json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(",",":")))
+                sys.stdout.flush()
+                return 0
             # Only the registration receipt, never the trajectory, enters stdout.
             print(json.dumps(return_case_teacher_candidate(folder,request=request,
                   read_practice=read_practice),sort_keys=True),flush=True)
