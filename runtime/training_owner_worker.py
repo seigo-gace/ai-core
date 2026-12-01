@@ -258,11 +258,11 @@ def local_student_inference(model_key,messages):
     """Use only the existing authenticated loopback model Gate and its lease."""
     import urllib.request
     if __package__:
-        from .model_gate import load_policy,DEFAULT_POLICY
+        from .model_gate import load_policy,DEFAULT_POLICY,model_specs_from_compose
     else:
-        from model_gate import load_policy,DEFAULT_POLICY
+        from model_gate import load_policy,DEFAULT_POLICY,model_specs_from_compose
     require(model_key in ("qwen35","coder"),"TRAINING_MODEL_INVALID",422)
-    spec=load_policy(DEFAULT_POLICY)["models"][model_key]
+    spec=model_specs_from_compose(Path(__file__).resolve().parents[1]/"compose.runtime.yml",load_policy(DEFAULT_POLICY))[model_key]
     key=os.environ.get("AI_CORE_API_KEY","")
     require(len(key)>=16,"TRAINING_PRACTICE_GATE_CREDENTIAL_REQUIRED",503)
     payload={"model":spec["model_id"],"messages":messages,"max_tokens":1024,
@@ -277,7 +277,11 @@ def local_student_inference(model_key,messages):
     # The existing Gate arbitrates all resource access; no direct model or
     # provider call and no external-transmission fallback.
     try:
-        with urllib.request.urlopen(request,timeout=610) as response:
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,*args,**kwargs):
+                raise AdmissionError(503,"TRAINING_PRACTICE_REDIRECT_DENIED")
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+        with opener.open(request,timeout=610) as response:
             raw=response.read(1024*1024+1)
             require(len(raw)<=1024*1024,"TRAINING_PRACTICE_RESPONSE_TOO_LARGE",503)
             weight=json.loads(response.headers.get("X-AI-Core-Weight-Identity","null"))

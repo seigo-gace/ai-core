@@ -235,3 +235,21 @@ class StudentPracticeTests(unittest.TestCase):
                 with self.assertRaisesRegex(AdmissionError,"RESOURCE_BUSY"):
                     worker.record_student_practice(root,**args)
                 self.assertEqual(len(calls),1)
+
+    def test_local_inference_uses_actual_compose_gate_identity(self):
+        import json
+        import urllib.request
+        from runtime.model_gate import load_policy,DEFAULT_POLICY,model_specs_from_compose
+        spec=model_specs_from_compose(Path(worker.__file__).resolve().parents[1]/"compose.runtime.yml",load_policy(DEFAULT_POLICY))["qwen35"]
+        class Response:
+            headers={"X-AI-Core-Weight-Identity":json.dumps({"schema":"gace.ai-core.inference-weight/v1","gate_model":"qwen35","model_id":spec["model_id"],"status":"NOT_VERIFIED"})}
+            def __enter__(self):return self
+            def __exit__(self,*_):pass
+            def read(self,_):return json.dumps({"choices":[{"message":{"content":"fixture"},"finish_reason":"stop"}]}).encode()
+        with patch.dict(os.environ,{"AI_CORE_API_KEY":"fixture-only-test-key"}),patch.object(urllib.request,"build_opener") as opener:
+            opener.return_value.open.return_value=Response()
+            result=worker.local_student_inference("qwen35",[{"role":"user","content":"fixture"}])
+            request=opener.return_value.open.call_args.args[0]
+            self.assertEqual(request.full_url,"http://127.0.0.1:%d/v1/chat/completions"%spec["gate_port"])
+            self.assertEqual(json.loads(request.data)["model"],spec["model_id"])
+            self.assertEqual(result["answer"],"fixture")
