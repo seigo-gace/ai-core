@@ -302,6 +302,49 @@ class GenerationRecoveryTests(unittest.TestCase):
             self.assertEqual(self.ledger.status()["held_units"],money("0.05")[0])
 
 
+class VaultDenialClassificationTests(unittest.TestCase):
+    def test_exact_vault_scope_denial_is_distinct_and_keeps_receipt_pending(self):
+        from runtime import remote_model_gate as gate
+        from runtime.teacher_accounting import money
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as d:
+            ledger=TeacherLedger(d)
+            ledger.initialize(lifetime_usage="0.02119764",key_limit="10",limit_reset=None,
+                migration_evidence_digest="a"*64,prior_unsettled=[])
+            body={"model":MODEL_ID}
+            a=PaidAdmission("e",digest(body),"b"*64,"c"*64,MODEL_ID,
+                           "fixture-provider","0.05",int(time.time())+60,"exec-e","teacher")
+            ledger.reserve(a,body,"e")
+            ledger.dispatch("e")
+            ledger.unknown("e",generation="gen-1")
+            cases=[
+                (403,{"error":{"code":"AI_CORE_PROVIDER_SCOPE_DENIED","message":"private"}},
+                 "REMOTE_VAULT_PROVIDER_SCOPE_DENIED"),
+                (403,{"error":{"code":"OTHER","message":"private"}},
+                 "REMOTE_VAULT_AUTHORIZATION_DENIED"),
+                (200,{"provider":{"status":403,"ok":False,"body":"private"}},
+                 "REMOTE_PROVIDER_AUTHORIZATION_DENIED"),
+                (504,{"error":{"code":"UPSTREAM_TIMEOUT","message":"private"}},
+                 "REMOTE_VAULT_REQUEST_FAILED")]
+            for status,value,expected in cases:
+                conn=Mock()
+                conn.getresponse.return_value.status=status
+                conn.getresponse.return_value.read.return_value=json.dumps(value).encode()
+                with patch.object(gate.http.client,"HTTPConnection",return_value=conn):
+                    with self.assertRaisesRegex(RemoteGateError,expected) as caught:
+                        gate.reconcile_known_generation(ledger,"e","fixture-token")
+                    self.assertNotIn("private",str(caught.exception))
+                    request=conn.request.call_args
+                    self.assertEqual(request.args[1],"/internal/v1/actions/http")
+                    self.assertEqual(json.loads(request.kwargs["body"])["method"],"GET")
+                    self.assertEqual(json.loads(request.kwargs["body"])["url"],
+                        "https://openrouter.ai/api/v1/generation?id=gen-1")
+                    conn.request.assert_called_once()
+                self.assertEqual(ledger.receipt_status("e")["state"],"UNKNOWN")
+                self.assertEqual(ledger.status()["held_units"],money("0.05")[0])
+                self.assertEqual(ledger.status()["historical_units"],money("0.02119764")[0])
+
+
 class AutomaticTeacherReconciliationTests(unittest.TestCase):
     def test_pending_receipt_does_not_starve_other_effect_and_no_unknown_id_lookup(self):
         from runtime.remote_model_gate import TeacherReconciliation

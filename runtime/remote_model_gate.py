@@ -114,6 +114,18 @@ def _vault_request(caller_token,payload,*,pending_statuses=()):
         if len(raw) > MAX_VAULT_BYTES:
             raise RemoteGateError(502, "REMOTE_VAULT_RESPONSE_TOO_LARGE")
         if response.status != 200:
+            # Only the exact documented local Vault policy error is exposed.
+            # Never forward provider error bodies or assume an unpaid outcome.
+            if response.status==403:
+                try:
+                    failure=json.loads(raw)
+                except (ValueError,UnicodeError):
+                    failure=None
+                if (isinstance(failure,dict) and isinstance(failure.get("error"),dict)
+                        and failure["error"].get("code")=="AI_CORE_PROVIDER_SCOPE_DENIED"):
+                    raise RemoteGateError(502,"REMOTE_VAULT_PROVIDER_SCOPE_DENIED")
+            if response.status in (401,403):
+                raise RemoteGateError(502,"REMOTE_VAULT_AUTHORIZATION_DENIED")
             raise RemoteGateError(504 if response.status == 504 else 502,
                                   "REMOTE_VAULT_REQUEST_FAILED")
         envelope = json.loads(raw)
@@ -124,6 +136,8 @@ def _vault_request(caller_token,payload,*,pending_statuses=()):
         if status in pending_statuses:
             return None
         if status != 200 or provider.get("ok") is not True:
+            if status in (401,403):
+                raise RemoteGateError(502,"REMOTE_PROVIDER_AUTHORIZATION_DENIED")
             raise RemoteGateError(429 if status == 429 else 502, "REMOTE_PROVIDER_REQUEST_FAILED")
         return json.loads(provider["body"], parse_float=Decimal)
     except (TimeoutError,):
