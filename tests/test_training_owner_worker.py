@@ -490,6 +490,58 @@ class StudentPracticeTests(unittest.TestCase):
             with self.assertRaisesRegex(AdmissionError,"SOURCE_RIGHT_INVALID"):
                 worker.prepare_case_teacher_request(root,**args,read_teacher_input=lambda *_:denied)
 
+            # Actual round two uses the existing paid Owner/Gate contract with
+            # fixture evidence only. A rejection does not itself authorize send.
+            from runtime.remote_model_gate import validate_case_teacher_packet,RemoteGateError
+            reargs={"request":req,"read_practice":lambda:practice,"read_rubric":lambda _:rubric,
+                    "read_feedback":lambda _:rejected}
+            round_two=[]
+            def second_submit(p):
+                normalized=validate_case_teacher_packet(p)
+                self.assertEqual(p["schema"],"gace.ai-core.case-teacher-request/v2")
+                self.assertNotEqual(p["effect_id"],first["effect_id"])
+                self.assertIn("Revised boundary answer",p["request"]["messages"][1]["content"])
+                self.assertIn("Preserve the exact boundary",p["request"]["messages"][1]["content"])
+                with self.assertRaises(RemoteGateError):
+                    validate_case_teacher_packet({**p,"recoach":{**p["recoach"],"feedback_digest":"0"*64}})
+                a2=PaidAdmission(effect_id=p["effect_id"],request_digest=digest(normalized),
+                    route_digest="b"*64,rights_digest="c"*64,model=TEACHER,provider="fixture-provider",
+                    max_charge="0.01",expires_at=int(time.time())+3600,execution_id="fixture-exec-2",origin="teacher")
+                proof2={"schema":"gace.ai-core.teacher-case-disclosure/v1","effect_id":p["effect_id"],
+                        "packet_digest":digest(p),"request_digest":p["request_digest"],"data_class":"SYNTHETIC_QUALIFICATION",
+                        "rights_digest":a2.rights_digest,"expires_at":a2.expires_at}
+                o2=TeacherPaidOwner(ledger,lambda *_:a2,read_case_disclosure=lambda _:proof2)
+                o2.execute(p["effect_id"],normalized,lambda:{"id":"fixture-generation-2","model":TEACHER,
+                    "provider":"fixture-provider","usage":{"cost":Decimal("0.001")},
+                    "choices":[{"finish_reason":"stop","message":{"content":json.dumps({"feedback":"The prior revision still misses exactness.",
+                        "correction":"Explain the exact boundary.","verification_criteria":"Check the boundary."})}}]},
+                    project_completion=project_complete_answer,case_packet=p)
+                round_two.append(p["effect_id"])
+            with self.assertRaisesRegex(AdmissionError,"SOURCE_RIGHT_INVALID"):
+                worker.execute_case_teacher_recoach(root,**reargs,read_teacher_input=lambda *_:denied,submit=second_submit)
+            self.assertEqual(round_two,[])
+            two=worker.execute_case_teacher_recoach(root,**reargs,read_teacher_input=read_input,submit=second_submit)
+            self.assertEqual(round_two,[two["case_teacher_effect_id"]])
+            self.assertEqual(two["recoach"]["parent_revision_result_digest"],revised["result_digest"])
+            self.assertEqual(two["recoach"]["feedback_digest"],rejected["feedback_digest"])
+            self.assertFalse(two["training_execution_authorized"])
+            recovered=worker.execute_case_teacher_recoach(root,**reargs,read_teacher_input=no_new_grant,submit=second_submit)
+            self.assertTrue(recovered["recovered"])
+            self.assertEqual(round_two,[two["case_teacher_effect_id"]])
+            next_req={**req,"case_teacher_effect_id":two["case_teacher_effect_id"]}
+            def next_revision(model,messages):
+                self.assertIn("Revised boundary answer",messages[1]["content"])
+                self.assertIn("The prior revision still misses exactness",messages[1]["content"])
+                return {"answer":"Second independently checkable revision","finish_reason":"stop",
+                        "weight_identity":{"gate_model":model,"status":"NOT_VERIFIED"}}
+            with patch.object(tc,"writer_status",return_value=idle):
+                nxt=worker._record_guided_practice(root,next_req,lambda:practice,next_revision)
+            next_packet=worker.read_case_teacher_verification_input(root,next_req,lambda:practice)
+            self.assertEqual(next_packet["initial"],packet_v2["initial"])
+            self.assertEqual(next_packet["revision"]["binding"]["recoach"],two["recoach"])
+            self.assertEqual(next_packet["revision"]["result_digest"],nxt["result_digest"])
+            self.assertNotEqual(next_packet["candidate_digest"],packet_v2["candidate_digest"])
+
     def test_next_practice_resumes_actual_snapshot_and_prevents_duplicate_inflight(self):
         from runtime.qwen_distillation import digest,MODEL
         exercises=[]

@@ -264,18 +264,36 @@ def validate_case_teacher_packet(packet):
     fields={"schema","effect_id","binding","baseline_result_digest","source_input_digest",
             "source_rights_digest","request_digest","data_class","paid_execution_authorized",
             "student_disclosure_authorized","training_execution_authorized","request"}
-    if (not isinstance(packet,dict) or set(packet)!=fields
-            or packet["schema"]!="gace.ai-core.case-teacher-request/v1"
+    if not isinstance(packet,dict):
+        raise RemoteGateError(422,"REMOTE_CASE_PACKET_INVALID")
+    version=packet.get("schema")
+    if version=="gace.ai-core.case-teacher-request/v2":
+        fields=fields|{"recoach"}
+    if (set(packet)!=fields
+            or version not in ("gace.ai-core.case-teacher-request/v1","gace.ai-core.case-teacher-request/v2")
             or packet["data_class"]!="LOCAL_ONLY"
             or any(packet[k] is not False for k in ("paid_execution_authorized",
                   "student_disclosure_authorized","training_execution_authorized"))
             or not all(sha(packet[k]) for k in ("baseline_result_digest","source_input_digest",
                       "source_rights_digest","request_digest"))
-            or packet["effect_id"]!="case-teacher-"+digest(["case-guidance-v1",packet["baseline_result_digest"]])
             or not isinstance(packet["binding"],dict)
             or not ident(packet["binding"].get("asset_id"))
             or not ident(packet["binding"].get("case_id"))
             or not sha(packet["binding"].get("review_sha256"))):
+        raise RemoteGateError(422,"REMOTE_CASE_PACKET_INVALID")
+    identity=["case-guidance-v1",packet["baseline_result_digest"]]
+    if version=="gace.ai-core.case-teacher-request/v2":
+        lineage=packet["recoach"]
+        if (not isinstance(lineage,dict) or set(lineage)!={"parent_effect_id","parent_receipt_digest",
+                    "parent_candidate_digest","parent_revision_result_digest","feedback_digest"}
+                or not ident(lineage["parent_effect_id"]) or not lineage["parent_effect_id"].startswith("case-teacher-")
+                or len(lineage["parent_effect_id"])!=len("case-teacher-")+64
+                or not sha(lineage["parent_effect_id"][len("case-teacher-"):])
+                or lineage["parent_effect_id"]==packet["effect_id"]
+                or not all(sha(lineage[k]) for k in ("parent_receipt_digest","parent_candidate_digest","parent_revision_result_digest","feedback_digest"))):
+            raise RemoteGateError(422,"REMOTE_CASE_RECOACH_LINEAGE_INVALID")
+        identity=["case-guidance-v2",packet["baseline_result_digest"],lineage]
+    if packet["effect_id"]!="case-teacher-"+digest(identity):
         raise RemoteGateError(422,"REMOTE_CASE_PACKET_INVALID")
     body=validate_completion(packet["request"])
     if digest(body)!=packet["request_digest"]:
