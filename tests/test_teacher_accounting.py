@@ -33,6 +33,24 @@ class LedgerTests(unittest.TestCase):
         self.assertIsNone(self.ledger.status()["remaining_units"])
         self.assertEqual(self.ledger.status()["historical_units"],money("12")[0])
         self.assertEqual(self.ledger.status()["held_units"],money("0.05")[0])
+    def test_unknown_historical_total_does_not_block_new_effect(self):
+        self.ledger.initialize(lifetime_usage=None,key_limit=None,limit_reset=None,
+            migration_evidence_digest="a"*64,prior_unsettled=[
+                {"effect_id":"legacy-known","max_charge":"0.04","evidence_digest":"d"*64}])
+        self.assertIsNone(self.ledger.status()["historical_units"])
+        self.assertEqual(self.ledger.status()["held_units"],money("0.04")[0])
+        owner=TeacherPaidOwner(self.ledger,lambda e,b:self.admission(e))
+        owner.execute("e1",self.body,lambda:{"id":"gen1","model":self.body["model"],
+                      "provider":"fixture-provider","usage":{"cost":"0.001"}})
+        status=TeacherLedger(self.tmp.name).status()
+        self.assertIsNone(status["historical_units"])
+        self.assertEqual(status["settled_units"],money("0.001")[0])
+        self.assertEqual(status["held_units"],money("0.04")[0])
+        self.assertIsNone(status["remaining_units"])
+        with self.assertRaisesRegex(AccountingError,"ALREADY_RECORDED"):
+            self.reserve()
+        with self.assertRaisesRegex(AccountingError,"ALREADY_EXISTS"):
+            self.initialize("0")
     def test_legacy_cap_closure_is_not_an_active_provider_denial(self):
         self.initialize("12")
         with self.ledger.tx() as db:

@@ -1,8 +1,9 @@
 """Single AI Core paid-teacher accounting owner; existing private Gate state.
 
 No external call is authorized by this module alone. Initialization is an
-owner-only migration of verified lifetime spend AND reconciled outstanding
-effects, never an automatic empty/zero database on Gate startup.
+owner-only initialization with evidence of the historical accounting boundary.
+Unknown legacy totals do not block new independent effects; never create a
+database automatically on Gate startup or represent unknown costs as zero.
 """
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -127,9 +128,12 @@ class TeacherLedger:
 
     def initialize(self, *, lifetime_usage, key_limit, limit_reset,
                    migration_evidence_digest, prior_unsettled):
-        # Existing owner must supply evidence from actual key readback and old
-        # dispatch reconciliation. Missing/unknown historical holds are NOT zero.
-        used,raw=money(lifetime_usage)
+        # The authenticated existing owner supplies the historical boundary
+        # evidence. A provider-managed balance does not need a completed
+        # lifetime reconciliation before a new independent effect.
+        # The stored numeric zero is only an internal credit baseline;
+        # UNKNOWN is exposed as None, not a claimed zero historical spend.
+        used,raw=(0,"UNKNOWN") if lifetime_usage is None else money(lifetime_usage)
         if key_limit is not None:money(key_limit)
         require(sha(migration_evidence_digest) and isinstance(prior_unsettled,list),
                 "TEACHER_MIGRATION_NOT_VERIFIED")
@@ -248,8 +252,9 @@ class TeacherLedger:
 
     @staticmethod
     def totals(db):
-        m=db.execute("SELECT baseline,closed FROM meta WHERE id=1").fetchone()
-        require(m is not None and type(m[0]) is int and m[0]>=0,"TEACHER_LEDGER_INVALID")
+        m=db.execute("SELECT baseline,closed,baseline_decimal FROM meta WHERE id=1").fetchone()
+        require(m is not None and type(m[0]) is int and m[0]>=0
+                and (m[2]!="UNKNOWN" or m[0]==0),"TEACHER_LEDGER_INVALID")
         settled,held=db.execute("""SELECT
             COALESCE(SUM(CASE WHEN state='SETTLED' THEN charge ELSE 0 END),0),
             COALESCE(SUM(CASE WHEN state!='SETTLED' THEN maximum ELSE 0 END),0)
@@ -257,7 +262,7 @@ class TeacherLedger:
         credit=db.execute("SELECT COALESCE(SUM(baseline_credit),0) FROM execution_bindings").fetchone()[0]
         require(0<=credit<=m[0] and credit<=settled,"TEACHER_BASELINE_CREDIT_INVALID")
         settled-=credit
-        return {"historical_units":m[0],"settled_units":settled,"held_units":held,
+        return {"historical_units":None if m[2]=="UNKNOWN" else m[0],"settled_units":settled,"held_units":held,
                 "remaining_units":None, # No local estimate of provider remaining credit.
                 "closed":None if m[1]=="TEACHER_CAP_EXCEEDED" else m[1]}
 
@@ -460,7 +465,7 @@ class TeacherPaidOwner:
     """The existing owner supplies a trusted packet/route/rights readback.
 
     Client fields cannot grant admission. Production construction is not
-    performed until that readback and historical migration are verified.
+    performed until that readback and the existing ledger are connected.
     """
     def __init__(self,ledger,authorize,read_coverage=None,*,read_legacy_receipt=None,read_case_disclosure=None):
         require(isinstance(ledger,TeacherLedger) and callable(authorize),
@@ -617,7 +622,7 @@ def connect_teacher_paid_owner(state_dir,authority_sha256,*,training_authority_s
         from training_owner_worker import authority_source,load_pinned_authority_module
         from model_gate import AdmissionError
     ledger=TeacherLedger(state_dir)
-    ledger.status() # verified lifetime usage plus bounded historical holds
+    ledger.status() # actual effect ledger; historical total may be unknown
     path=Path(state_dir)/("training-owner" if shared else "teacher-owner")/"authority.py"
     module=load_pinned_authority_module(path,authority_sha256)
     reader=getattr(module,"authorize_paid_teacher",None)
