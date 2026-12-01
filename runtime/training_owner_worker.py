@@ -351,7 +351,7 @@ def student_practice_lock(folder):
         os.close(fd)
 
 
-def _practice_case_binding(folder,run_id,case_id,model_key,practice):
+def _practice_case_binding(folder,run_id,case_id,model_key,practice,*,baseline_retry_of=None):
     if __package__:
         from .qwen_distillation import digest
     else:
@@ -366,7 +366,23 @@ def _practice_case_binding(folder,run_id,case_id,model_key,practice):
     binding={**scope_binding,"target_model":practice["target_model"],"dataset_version":practice["dataset_version"],
              "practice_digest":practice["practice_digest"],"asset_id":e["asset_id"],"case_id":case_id,
              "review_sha256":e["review_sha256"],"prompt_sha256":digest(messages)}
+    if baseline_retry_of is not None:
+        return _baseline_retry_binding(path,binding,messages,baseline_retry_of)
     return path,binding,messages
+
+
+def _baseline_retry_binding(path,binding,messages,retry_of):
+    from runtime.qwen_distillation import digest
+    prior=read_intent(path)
+    require(isinstance(prior,dict) and sha(retry_of)
+            and _practice_result_summary(prior,binding,False)["status"]=="LOCAL_STUDENT_INCOMPLETE"
+            and prior["result_digest"]==retry_of,
+            "TRAINING_BASELINE_RETRY_INCOMPLETE_REQUIRED",409)
+    revised=[messages[0],{"role":"user","content":messages[1]["content"]+
+        "\nThe prior attempt reached the output limit. Produce a complete concise answer to the original task, preserving all requirements and verification conditions. Omit repeated narrative."}]
+    new_binding={**binding,"baseline_retry_of":retry_of,"prompt_sha256":digest(revised)}
+    new_path=path.parent/("student-practice-"+digest(["baseline-retry-v1",path.name,retry_of])+".json")
+    return new_path,new_binding,revised
 
 
 def _practice_result_summary(record,binding,new):
@@ -398,7 +414,7 @@ def record_student_practice(folder,*,run_id,case_id,model_key,read_practice,infe
                                         read_practice=read_practice,infer=infer)
 
 
-def _record_student_practice(folder,*,run_id,case_id,model_key,read_practice,infer):
+def _record_student_practice(folder,*,run_id,case_id,model_key,read_practice,infer,baseline_retry_of=None):
     if __package__:
         from .qwen_distillation import digest
         from .training_control import reserve_intent,writer_status
@@ -412,7 +428,8 @@ def _record_student_practice(folder,*,run_id,case_id,model_key,read_practice,inf
     require(before["state"]=="RELEASED" and before["kernel_lock"]=="SHARED_AVAILABLE" and before["dispatch"] is None,
             "TRAINING_PRACTICE_RESOURCE_BUSY",409)
     practice=read_practice()
-    path,binding,messages=_practice_case_binding(folder,run_id,case_id,model_key,practice)
+    path,binding,messages=_practice_case_binding(folder,run_id,case_id,model_key,practice,
+                                               baseline_retry_of=baseline_retry_of)
     prior=read_intent(path)
     if prior is not None:
         require(read_practice()==practice,"TRAINING_PRACTICE_KB_CHANGED",409)
@@ -545,15 +562,24 @@ def read_case_teacher_guidance(folder,source,baseline,effect_id):
 
 
 def _read_case_teacher_baseline(folder,run_id,case_id,model_key,practice):
+    from runtime.qwen_distillation import digest
     source,_=student_practice_messages(practice,case_id,model_key)
-    path,binding,_=_practice_case_binding(folder,run_id,case_id,model_key,practice)
+    path,binding,messages=_practice_case_binding(folder,run_id,case_id,model_key,practice)
+    def completed(p,b,record):
+        if not isinstance(record,dict):return None
+        summary=_practice_result_summary(record,b,False)
+        if summary["status"]=="LOCAL_STUDENT_COMPLETE":
+            return p,b,record
+        retry_path,retry_binding,_=_baseline_retry_binding(p,b,messages,record["result_digest"])
+        retry=read_intent(retry_path)
+        if retry is not None and _practice_result_summary(retry,retry_binding,False)["status"]=="LOCAL_STUDENT_COMPLETE":
+            return retry_path,retry_binding,retry
+        return None
     baseline=read_intent(path)
-    if baseline is None:
-        # Renewal changes the practice receipt digest, not the original
-        # question or the student answer. Require a fresh authorized KB
-        # practice view above; reuse only a complete original receipt with
-        # identical run/selection, model, asset, review and prompt identities.
-        from runtime.qwen_distillation import digest
+    selected=completed(path,binding,baseline)
+    if selected is None and baseline is None:
+        # A renewed local right changes the receipt digest, not the original
+        # task. Recover the exact old complete baseline or its bound retry.
         scope={k:v for k,v in binding.items() if k!="practice_digest"}
         candidates=[]
         for old_path in sorted(path.parent.glob("student-practice-*.json")):
@@ -568,13 +594,14 @@ def _read_case_teacher_baseline(folder,run_id,case_id,model_key,practice):
                             model_key,source["asset_id"],old_digest])
             require(old_path.name=="student-practice-"+old_key+".json",
                     "TRAINING_PRACTICE_RESULT_BINDING_MISMATCH",409)
-            if _practice_result_summary(prior,old_binding,False)["status"]=="LOCAL_STUDENT_COMPLETE":
-                candidates.append((old_path,old_binding,prior))
+            value=completed(old_path,old_binding,prior)
+            if value is not None:candidates.append(value)
         require(len(candidates)<=1,"TRAINING_CASE_TEACHER_BASELINE_AMBIGUOUS",409)
-        if candidates:path,binding,baseline=candidates[0]
-    require(isinstance(baseline,dict),"TRAINING_CASE_TEACHER_BASELINE_REQUIRED",409)
-    require(_practice_result_summary(baseline,binding,False)["status"]=="LOCAL_STUDENT_COMPLETE"
-            and baseline["weight_identity"].get("gate_model")==model_key,
+        if candidates:selected=candidates[0]
+    require(selected is not None,
+            "TRAINING_CASE_TEACHER_BASELINE_REQUIRED" if baseline is None else "TRAINING_CASE_TEACHER_BASELINE_INCOMPLETE",409)
+    path,binding,baseline=selected
+    require(baseline["weight_identity"].get("gate_model")==model_key,
             "TRAINING_CASE_TEACHER_BASELINE_INCOMPLETE",409)
     return source,path,binding,baseline
 
@@ -668,7 +695,7 @@ def submit_case_teacher_packet(packet):
 
 
 def execute_case_teacher_request(folder,*,run_id,case_id,model_key,read_practice,
-                                 read_teacher_input=None,submit=None):
+                                 read_teacher_input=None,submit=None,read_source_rubric=None):
     from runtime.teacher_accounting import TeacherLedger,AccountingError
     from runtime.qwen_distillation import digest
     folder=Path(folder)
@@ -690,6 +717,15 @@ def execute_case_teacher_request(folder,*,run_id,case_id,model_key,read_practice
                    model_key=model_key,read_practice=read_practice,read_teacher_input=read_teacher_input)
         require(packet["effect_id"]==effect_id and packet["binding"]==binding
                 and read_intent(path)==baseline,"TRAINING_CASE_TEACHER_INPUT_CHANGED",409)
+        # Check that the same independent evaluator can actually accept this
+        # source before spending on the first teacher call. This uses the
+        # existing local KB owner and does not grant external disclosure.
+        from runtime.training_kb_transport import call
+        lookup={"schema":"gace.kb.case-rubric-source/v1","asset_id":binding["asset_id"],
+                "target_model":binding["target_model"],"source_review_sha256":binding["review_sha256"]}
+        reader=read_source_rubric if read_source_rubric is not None else (
+            lambda value:call(folder,os.geteuid(),"read_case_teacher_rubric",value))
+        _validate_source_case_rubric(source,reader(lookup))
         (submit_case_teacher_packet if submit is None else submit)(packet)
     else:
         require(receipt["state"]=="SETTLED","TRAINING_CASE_TEACHER_RECONCILIATION_REQUIRED",409)
@@ -886,15 +922,21 @@ def prepare_case_teacher_evaluation_input(folder, *, request, read_practice, rea
     if read_rubric is None:
         read_rubric=lambda value:call(folder,os.geteuid(),"read_case_teacher_rubric",value)
     rubric=read_rubric(packet)
+    _validate_source_case_rubric(packet["source"],rubric)
+    return {"packet":packet,"rubric":rubric}
+
+
+def _validate_source_case_rubric(source,rubric):
+    from runtime.qwen_distillation import digest
     require(isinstance(rubric,dict)
             and rubric.get("schema")=="gace.kb.case-evaluation-rubric/v1"
-            and rubric.get("source_review_sha256")==packet["source"]["review_sha256"]
+            and rubric.get("source_review_sha256")==source["review_sha256"]
             and rubric.get("method")=="INDEPENDENT_EVALUATION"
             and rubric.get("scope")=="TEXT_ONLY"
             and isinstance(rubric.get("criteria"),list) and bool(rubric["criteria"])
             and rubric.get("rubric_digest")==digest({k:v for k,v in rubric.items() if k!="rubric_digest"}),
             "TRAINING_CASE_VERIFICATION_RUBRIC_INVALID",409)
-    return {"packet":packet,"rubric":rubric}
+    return rubric
 
 
 def prepare_case_teacher_feedback_input(folder, *, request, read_practice,
@@ -1106,7 +1148,7 @@ def _validate_cycle_proof(packet,rubric,proof):
 
 def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
                             read_teacher_input=None,submit=None,read_rubric=None,
-                            evaluate=None,read_feedback=None,register=None,
+                            evaluate=None,read_feedback=None,register=None,read_source_rubric=None,
                             max_reviews=4,wait_seconds=300,clock=time.monotonic,sleep=time.sleep):
     """Resume one actual KB case through existing owners, not a new scheduler.
 
@@ -1155,17 +1197,32 @@ def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
     except AdmissionError as exc:
         if exc.code not in ("TRAINING_CASE_TEACHER_BASELINE_REQUIRED","TRAINING_CASE_TEACHER_BASELINE_INCOMPLETE"):
             raise
-        if exc.code=="TRAINING_CASE_TEACHER_BASELINE_INCOMPLETE":
-            return pending("BASELINE_INCOMPLETE",0)
-        status=finish_practice(request)
-        if status["state"]!="RECORDED":
-            return pending("BASELINE_"+status["state"],0,practice_request_digest=status["request_digest"])
-        if status["result"]["status"]!="LOCAL_STUDENT_COMPLETE":
-            return pending("BASELINE_INCOMPLETE",0,result_digest=status["result"]["result_digest"])
+        # Resume an incomplete original answer only through its exact saved
+        # result. One bounded local retry; never rerun an unknown outcome.
+        base_req=request
+        for attempt in range(2):
+            p,b,_=_practice_case_binding(folder,**args,practice=read_practice(),
+                                        baseline_retry_of=base_req.get("baseline_retry_of"))
+            record=read_intent(p)
+            if record is None:
+                status=finish_practice(base_req)
+                if status["state"]!="RECORDED":
+                    return pending("BASELINE_"+status["state"],0,practice_request_digest=status["request_digest"])
+                record=read_intent(p)
+                require(isinstance(record,dict),"TRAINING_CASE_CYCLE_BASELINE_READBACK_REQUIRED",409)
+                result=_practice_result_summary(record,b,False)
+                require(result["result_digest"]==status["result"]["result_digest"],
+                        "TRAINING_CASE_CYCLE_BASELINE_CHANGED",409)
+            else:
+                result=_practice_result_summary(record,b,False)
+            if result["status"]=="LOCAL_STUDENT_COMPLETE":break
+            if attempt==1:
+                return pending("BASELINE_RETRY_LIMIT_REACHED",0,result_digest=result["result_digest"])
+            base_req={**request,"baseline_retry_of":result["result_digest"]}
         source,_,_,baseline=_read_case_teacher_baseline(folder,**args,practice=read_practice())
     idle()
     guidance=execute_case_teacher_request(folder,**args,read_practice=read_practice,
-                                          read_teacher_input=read_teacher_input,submit=submit)
+                read_teacher_input=read_teacher_input,submit=submit,read_source_rubric=read_source_rubric)
     for round_number in range(1,max_reviews+1):
         req={**request,"case_teacher_effect_id":guidance["case_teacher_effect_id"]}
         # At most one explicit retry of a recorded length-limited revision.
@@ -1267,11 +1324,12 @@ class StudentPracticeExecution:
         fields={"run_id","dataset_version","dev_digest","model_key","case_id"}
         from re import fullmatch
         require(isinstance(request,dict) and set(request) in (fields,fields|{"guidance_digest"},fields|{"guidance_digest","retry_of"},
-                fields|{"case_teacher_effect_id"},fields|{"case_teacher_effect_id","retry_of"})
+                fields|{"case_teacher_effect_id"},fields|{"case_teacher_effect_id","retry_of"},fields|{"baseline_retry_of"})
                 and ("case_teacher_effect_id" not in request or (isinstance(request["case_teacher_effect_id"],str)
                      and fullmatch("case-teacher-[a-f0-9]{64}",request["case_teacher_effect_id"])))
                 and ("guidance_digest" not in request or sha(request["guidance_digest"]))
                 and ("retry_of" not in request or sha(request["retry_of"]))
+                and ("baseline_retry_of" not in request or sha(request["baseline_retry_of"]))
                 and request["model_key"] in ("qwen35","coder") and identifier(request["case_id"]),
                 "TRAINING_PRACTICE_REQUEST_INVALID",422)
         run,version,dev=request["run_id"],request["dataset_version"],request["dev_digest"]
@@ -1304,7 +1362,9 @@ class StudentPracticeExecution:
                     and bound["binding"].get("case_id")==request["case_id"]
                     and bound["binding"].get("guidance_digest")==request.get("guidance_digest")
                     and bound["binding"].get("case_teacher_effect_id")==request.get("case_teacher_effect_id")
-                    and bound["binding"].get("retry_of")==request.get("retry_of"),
+                    and bound["binding"].get("retry_of")==request.get("retry_of")
+                    and ("case_teacher_effect_id" in request or "guidance_digest" in request or
+                         bound["binding"].get("baseline_retry_of")==request.get("baseline_retry_of")),
                     "TRAINING_PRACTICE_EXECUTION_BINDING_INVALID",409)
             result=read_intent(self.directory/bound["filename"])
             if result is not None:
@@ -1342,7 +1402,8 @@ class StudentPracticeExecution:
                         practice=self._read_practice(request)
                         guided="guidance_digest" in request or "case_teacher_effect_id" in request
                         if guided:path,binding,_=_guided_practice_binding(self.folder,request,practice)
-                        else:path,binding,_=_practice_case_binding(self.folder,request["run_id"],request["case_id"],request["model_key"],practice)
+                        else:path,binding,_=_practice_case_binding(self.folder,request["run_id"],request["case_id"],request["model_key"],practice,
+                                                                      baseline_retry_of=request.get("baseline_retry_of"))
                         reserve_intent(bound_path,{"request_digest":key,"filename":path.name,"binding":binding})
                         def read_bound():
                             actual=self._read_practice(request)
@@ -1350,7 +1411,8 @@ class StudentPracticeExecution:
                             return actual
                         if guided:_record_guided_practice(self.folder,request,read_bound,self.infer)
                         else:_record_student_practice(self.folder,run_id=request["run_id"],case_id=request["case_id"],
-                                                 model_key=request["model_key"],read_practice=read_bound,infer=self.infer)
+                                                 model_key=request["model_key"],read_practice=read_bound,infer=self.infer,
+                                                 baseline_retry_of=request.get("baseline_retry_of"))
                     except Exception as exc:
                         from re import fullmatch
                         code=getattr(exc,"code","PRACTICE_OUTCOME_UNKNOWN")

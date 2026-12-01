@@ -307,8 +307,27 @@ class StudentPracticeTests(unittest.TestCase):
             self.assertEqual(calls,[])
             idle={"state":"RELEASED","kernel_lock":"SHARED_AVAILABLE","dispatch":None}
             with patch.object(tc,"writer_status",return_value=idle):
-                worker.record_student_practice(root,**args,infer=lambda *_:{"answer":"Actual student answer","finish_reason":"stop",
+                cut=worker.record_student_practice(root,**args,infer=lambda *_:{"answer":"Incomplete student answer","finish_reason":"length",
                     "weight_identity":{"gate_model":"qwen35","status":"NOT_VERIFIED"}})
+                base_request={"run_id":"run-fixture","dataset_version":None,"dev_digest":None,"model_key":"qwen35","case_id":"case"}
+                retry_request={**base_request,"baseline_retry_of":cut["result_digest"]}
+                def concise(model,messages):
+                    self.assertIn("prior attempt reached the output limit",messages[1]["content"])
+                    return {"answer":"Actual student answer","finish_reason":"stop",
+                            "weight_identity":{"gate_model":model,"status":"NOT_VERIFIED"}}
+                with patch.object(worker,"read_completed_practice",return_value=practice):
+                    execution=worker.StudentPracticeExecution(root,"authority","a"*64,infer=concise)
+                    class Client:
+                        def practice_status(self,r):return execution.status(r)
+                        def start_practice(self,r):
+                            if r!=retry_request:raise AssertionError("unexpected baseline retry")
+                            return execution.start(r)
+                    with self.assertRaisesRegex(AdmissionError,"TEACHER_LEDGER_NOT_INITIALIZED"):
+                        worker.run_case_teaching_cycle(root,request=base_request,read_practice=lambda:practice,
+                                                       practice_client=Client(),read_teacher_input=read_input)
+                    execution.thread.join(5)
+                    self.assertEqual(execution.status(retry_request)["result"]["status"],"LOCAL_STUDENT_COMPLETE")
+                    self.assertEqual(worker._read_case_teacher_baseline(root,"run-fixture","case","qwen35",practice)[3]["answer"],"Actual student answer")
             first=worker.prepare_case_teacher_request(root,**args,read_teacher_input=read_input)
             self.assertEqual(calls,[(MODEL,source["asset_id"],source["review_sha256"])]*2)
             self.assertIn("Fix the cause",first["request"]["messages"][1]["content"])
@@ -349,7 +368,20 @@ class StudentPracticeTests(unittest.TestCase):
                     "provider":"fixture-provider","usage":{"cost":Decimal("0.001")},
                     "choices":[{"finish_reason":"stop","message":{"content":json.dumps(feedback)}}]},
                     project_completion=project_complete_answer,case_packet=p)
-            actual=worker.execute_case_teacher_request(root,**args,read_teacher_input=read_input,submit=submit)
+            preflight_rubric={"schema":"gace.kb.case-evaluation-rubric/v1","source_review_sha256":source["review_sha256"],
+                "owner_id":"fixture-independent","method":"INDEPENDENT_EVALUATION","scope":"TEXT_ONLY",
+                "criteria":[{"id":"check","requirement":"Verify independently"}]}
+            preflight_rubric["rubric_digest"]=digest(preflight_rubric)
+            with self.assertRaisesRegex(AdmissionError,"RUBRIC_INVALID"):
+                worker.execute_case_teacher_request(root,**args,read_teacher_input=read_input,
+                    submit=submit,read_source_rubric=lambda _:{"decision":"PASS"})
+            self.assertEqual(sends,[])
+            def source_rubric(lookup):
+                self.assertEqual(lookup,{"schema":"gace.kb.case-rubric-source/v1","asset_id":source["asset_id"],
+                                 "target_model":MODEL,"source_review_sha256":source["review_sha256"]})
+                return preflight_rubric
+            actual=worker.execute_case_teacher_request(root,**args,read_teacher_input=read_input,submit=submit,
+                                                       read_source_rubric=source_rubric)
             self.assertEqual(actual["status"],"CASE_TEACHER_GUIDANCE_RECORDED")
             self.assertFalse(actual["recovered"])
             def no_new_grant(*_):
