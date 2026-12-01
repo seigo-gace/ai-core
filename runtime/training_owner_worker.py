@@ -695,7 +695,7 @@ def submit_case_teacher_packet(packet):
 
 
 def execute_case_teacher_request(folder,*,run_id,case_id,model_key,read_practice,
-                                 read_teacher_input=None,submit=None,read_source_rubric=None):
+                                 read_teacher_input=None,submit=None):
     from runtime.teacher_accounting import TeacherLedger,AccountingError
     from runtime.qwen_distillation import digest
     folder=Path(folder)
@@ -717,15 +717,9 @@ def execute_case_teacher_request(folder,*,run_id,case_id,model_key,read_practice
                    model_key=model_key,read_practice=read_practice,read_teacher_input=read_teacher_input)
         require(packet["effect_id"]==effect_id and packet["binding"]==binding
                 and read_intent(path)==baseline,"TRAINING_CASE_TEACHER_INPUT_CHANGED",409)
-        # Check that the same independent evaluator can actually accept this
-        # source before spending on the first teacher call. This uses the
-        # existing local KB owner and does not grant external disclosure.
-        from runtime.training_kb_transport import call
-        lookup={"schema":"gace.kb.case-rubric-source/v1","asset_id":binding["asset_id"],
-                "target_model":binding["target_model"],"source_review_sha256":binding["review_sha256"]}
-        reader=read_source_rubric if read_source_rubric is not None else (
-            lambda value:call(folder,os.geteuid(),"read_case_teacher_rubric",value))
-        _validate_source_case_rubric(source,reader(lookup))
+        # Independent evaluation belongs to the revised-answer stage.
+        # A missing rubric must not prevent authorized teacher guidance.
+        # Registration and training still require actual independent proof.
         (submit_case_teacher_packet if submit is None else submit)(packet)
     else:
         require(receipt["state"]=="SETTLED","TRAINING_CASE_TEACHER_RECONCILIATION_REQUIRED",409)
@@ -1148,7 +1142,7 @@ def _validate_cycle_proof(packet,rubric,proof):
 
 def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
                             read_teacher_input=None,submit=None,read_rubric=None,
-                            evaluate=None,read_feedback=None,register=None,read_source_rubric=None,
+                            evaluate=None,read_feedback=None,register=None,
                             max_reviews=4,wait_seconds=300,clock=time.monotonic,sleep=time.sleep):
     """Resume one actual KB case through existing owners, not a new scheduler.
 
@@ -1222,7 +1216,7 @@ def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
         source,_,_,baseline=_read_case_teacher_baseline(folder,**args,practice=read_practice())
     idle()
     guidance=execute_case_teacher_request(folder,**args,read_practice=read_practice,
-                read_teacher_input=read_teacher_input,submit=submit,read_source_rubric=read_source_rubric)
+                read_teacher_input=read_teacher_input,submit=submit)
     for round_number in range(1,max_reviews+1):
         req={**request,"case_teacher_effect_id":guidance["case_teacher_effect_id"]}
         # At most one explicit retry of a recorded length-limited revision.

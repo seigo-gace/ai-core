@@ -462,20 +462,11 @@ class StudentPracticeTests(unittest.TestCase):
                     "provider":"fixture-provider","usage":{"cost":Decimal("0.001")},
                     "choices":[{"finish_reason":"stop","message":{"content":json.dumps(feedback)}}]},
                     project_completion=project_complete_answer,case_packet=p)
-            preflight_rubric={"schema":"gace.kb.case-evaluation-rubric/v1","source_review_sha256":source["review_sha256"],
-                "owner_id":"fixture-independent","method":"INDEPENDENT_EVALUATION","scope":"TEXT_ONLY",
-                "criteria":[{"id":"check","requirement":"Verify independently"}]}
-            preflight_rubric["rubric_digest"]=digest(preflight_rubric)
-            with self.assertRaisesRegex(AdmissionError,"RUBRIC_INVALID"):
-                worker.execute_case_teacher_request(root,**args,read_teacher_input=read_input,
-                    submit=submit,read_source_rubric=lambda _:{"decision":"PASS"})
-            self.assertEqual(sends,[])
-            def source_rubric(lookup):
-                self.assertEqual(lookup,{"schema":"gace.kb.case-rubric-source/v1","asset_id":source["asset_id"],
-                                 "target_model":MODEL,"source_review_sha256":source["review_sha256"]})
-                return preflight_rubric
-            actual=worker.execute_case_teacher_request(root,**args,read_teacher_input=read_input,submit=submit,
-                                                       read_source_rubric=source_rubric)
+            # The first paid guidance must not depend on a future
+            # independent-evaluation rubric. The real evaluation below still
+            # rejects an invalid rubric before accepting the revised answer.
+            with patch("runtime.training_kb_transport.call",side_effect=AssertionError("unexpected pre-teaching KB call")):
+                actual=worker.execute_case_teacher_request(root,**args,read_teacher_input=read_input,submit=submit)
             self.assertEqual(actual["status"],"CASE_TEACHER_GUIDANCE_RECORDED")
             self.assertFalse(actual["recovered"])
             def no_new_grant(*_):
