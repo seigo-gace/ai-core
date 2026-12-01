@@ -375,6 +375,28 @@ class StudentPracticeTests(unittest.TestCase):
             self.assertEqual(revised["quality_status"],"NOT_INDEPENDENTLY_VERIFIED")
             self.assertEqual(revised["result_digest"],again["result_digest"])
             self.assertEqual(len(calls_revision),1)
+            packet_v2=worker.read_case_teacher_verification_input(root,req,lambda:practice)
+            self.assertEqual(packet_v2["source"],source)
+            self.assertEqual(packet_v2["initial"]["answer"],"Actual student answer")
+            self.assertEqual(packet_v2["teacher_guidance"],feedback)
+            self.assertEqual(packet_v2["revision"]["answer"],"Revised boundary answer")
+            self.assertEqual(packet_v2["revision"]["result_digest"],revised["result_digest"])
+            self.assertFalse(packet_v2["training_execution_authorized"])
+            self.assertEqual(packet_v2["candidate_digest"],digest({k:v for k,v in packet_v2.items() if k!="candidate_digest"}))
+            returns=[]
+            def register(value):
+                returns.append(value)
+                return {"schema":"gace.kb.teacher-candidate-return/v2","status":"REGISTERED",
+                        "candidate_digest":value["candidate_digest"],"source_asset_id":source["asset_id"],
+                        "verification_receipt_sha256":"a"*64,"archive_sha256":"b"*64,
+                        "training_execution_authorized":False,"external_transmission_authorized":False}
+            result=worker.return_case_teacher_candidate(root,request=req,read_practice=lambda:practice,register=register)
+            self.assertEqual(result["candidate_digest"],packet_v2["candidate_digest"])
+            self.assertEqual(returns,[packet_v2])
+            with self.assertRaisesRegex(AdmissionError,"RETURN_INVALID"):
+                worker.return_case_teacher_candidate(root,request=req,read_practice=lambda:practice,register=lambda _:{"status":"PASS"})
+            self.assertEqual(len(calls_revision),1)
+            self.assertEqual(sends,[first["effect_id"]])
             with self.assertRaisesRegex(AdmissionError,"EFFECT_MISMATCH"):
                 worker._guided_practice_binding(root,{**req,"case_teacher_effect_id":"case-teacher-"+"0"*64},practice)
 
@@ -398,6 +420,7 @@ class StudentPracticeTests(unittest.TestCase):
             with patch.object(tc,"writer_status",return_value=idle):
                 after_renewal=worker._record_guided_practice(root,req,lambda:current,revision)
             self.assertEqual(after_renewal["result_digest"],revised["result_digest"])
+            self.assertEqual(worker.read_case_teacher_verification_input(root,req,lambda:current),packet_v2)
             self.assertEqual(len(calls_revision),1)
             other_source={**source,"review_input":{"instruction":"Different exercise","context":"fixture"}}
             other_source["review_sha256"]=digest({k:v for k,v in other_source.items() if k!="review_sha256"})

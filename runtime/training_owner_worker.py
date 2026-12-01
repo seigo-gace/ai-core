@@ -826,6 +826,60 @@ def _record_guided_practice(folder,request,read_practice,infer):
     return _guided_result_summary(read_intent(path),binding,True)
 
 
+def read_case_teacher_verification_input(folder, request, read_practice):
+    """Project the exact saved case trajectory for the existing private verifier.
+
+    This is not a verifier, a training row, or a grant. Historical synthetic
+    guidance and truncated revisions cannot qualify as case-specific teaching.
+    No provider or student inference is executed by this reader.
+    """
+    from runtime.qwen_distillation import digest
+    require(isinstance(request,dict) and "case_teacher_effect_id" in request
+            and "guidance_digest" not in request,
+            "TRAINING_CASE_VERIFICATION_REQUEST_INVALID",422)
+    practice=read_practice()
+    source,_,baseline_binding,baseline=_read_case_teacher_baseline(
+        folder,request["run_id"],request["case_id"],request["model_key"],practice)
+    guidance,teacher_binding=read_case_teacher_guidance(
+        folder,source,baseline,request["case_teacher_effect_id"])
+    revision_path,revision_binding,_=_guided_practice_binding(folder,request,practice)
+    revision=read_intent(revision_path)
+    require(isinstance(revision,dict),"TRAINING_CASE_VERIFICATION_REVISION_REQUIRED",409)
+    require(_guided_result_summary(revision,revision_binding,False)["status"]=="LOCAL_GUIDED_COMPLETE"
+            and revision["weight_identity"].get("gate_model")==request["model_key"]
+            and revision_binding["baseline_result_digest"]==baseline["result_digest"]
+            and all(revision_binding.get(k)==v for k,v in teacher_binding.items())
+            and baseline_binding["asset_id"]==revision_binding["asset_id"]
+            and baseline_binding["review_sha256"]==revision_binding["review_sha256"],
+            "TRAINING_CASE_VERIFICATION_REVISION_INVALID",409)
+    require(read_practice()==practice,"TRAINING_CASE_TEACHER_INPUT_CHANGED",409)
+    body={"schema":"gace.dq.teacher-candidate-return/v2","source":source,
+          "initial":baseline,"teacher_guidance":guidance,"revision":revision,
+          "data_class":"LOCAL_ONLY","training_execution_authorized":False,
+          "external_transmission_authorized":False}
+    return {**body,"candidate_digest":digest(body)}
+
+
+def return_case_teacher_candidate(folder, *, request, read_practice, register=None):
+    """Reuse the private KB owner transport, with independent admission at KB."""
+    from runtime.training_kb_transport import call
+    packet=read_case_teacher_verification_input(folder,request,read_practice)
+    if register is None:
+        register=lambda value:call(folder,os.geteuid(),"register_teacher_candidate",value)
+    receipt=register(packet)
+    require(isinstance(receipt,dict)
+            and receipt.get("schema")=="gace.kb.teacher-candidate-return/v2"
+            and receipt.get("status") in ("REGISTERED","ALREADY_REGISTERED")
+            and receipt.get("candidate_digest")==packet["candidate_digest"]
+            and receipt.get("source_asset_id")==packet["source"]["asset_id"]
+            and sha(receipt.get("verification_receipt_sha256"))
+            and sha(receipt.get("archive_sha256"))
+            and receipt.get("training_execution_authorized") is False
+            and receipt.get("external_transmission_authorized") is False,
+            "TRAINING_CASE_VERIFICATION_RETURN_INVALID",409)
+    return receipt
+
+
 class StudentPracticeExecution:
     """One existing owner-controlled practice execution, independent of RPC lifetime.
 
@@ -1112,6 +1166,8 @@ def main(argv=None):
     practice_choice.add_argument("--practice-case")
     practice_choice.add_argument("--practice-next",action="store_true")
     parser.add_argument("--dispatch-case-teacher",action="store_true")
+    parser.add_argument("--return-case-teacher",action="store_true")
+    parser.add_argument("--case-teacher-retry-of")
     parser.add_argument("--model-key",choices=("qwen35","coder"))
     parser.add_argument("--dataset-version")
     parser.add_argument("--dev-digest")
@@ -1121,7 +1177,12 @@ def main(argv=None):
     args=parser.parse_args(argv)
     folder=os.environ.get("AI_CORE_TRAINING_STATE_DIR")
     require(bool(folder),"TRAINING_FORMAL_STATE_DIR_REQUIRED",503)
-    require(not args.dispatch_case_teacher or args.case_teacher_run is not None or args.case_teacher_selected is not None,
+    require(not (args.dispatch_case_teacher or args.return_case_teacher) or
+            args.case_teacher_run is not None or args.case_teacher_selected is not None,
+            "TRAINING_CASE_TEACHER_CONFIG_INVALID",422)
+    require(not (args.dispatch_case_teacher and args.return_case_teacher)
+            and (args.case_teacher_retry_of is None or
+                 (args.return_case_teacher and sha(args.case_teacher_retry_of))),
             "TRAINING_CASE_TEACHER_CONFIG_INVALID",422)
     if args.case_teacher_run is not None or args.case_teacher_selected is not None:
         selected=args.case_teacher_selected is not None
@@ -1133,6 +1194,19 @@ def main(argv=None):
         authority=(os.environ.get("AI_CORE_TRAINING_AUTHORITY_MODULE"),os.environ.get("AI_CORE_TRAINING_AUTHORITY_SHA256"))
         read_practice=(lambda:read_selected_practice(folder,args.case_teacher_selected,args.model_key,args.dev_digest,*authority)) if selected else (
             lambda:read_completed_practice(folder,args.case_teacher_run,args.model_key,*authority))
+        if args.return_case_teacher:
+            source,_,_,baseline=_read_case_teacher_baseline(
+                folder,args.case_teacher_run,args.practice_case,args.model_key,read_practice())
+            _,effect_id=_case_teacher_body(source,baseline)
+            request={"run_id":args.case_teacher_run,"dataset_version":args.case_teacher_selected,
+                     "dev_digest":args.dev_digest,"model_key":args.model_key,
+                     "case_id":args.practice_case,"case_teacher_effect_id":effect_id}
+            if args.case_teacher_retry_of is not None:
+                request["retry_of"]=args.case_teacher_retry_of
+            # Only the registration receipt, never the trajectory, enters stdout.
+            print(json.dumps(return_case_teacher_candidate(folder,request=request,
+                  read_practice=read_practice),sort_keys=True),flush=True)
+            return 0
         operation=execute_case_teacher_request if args.dispatch_case_teacher else prepare_case_teacher_request
         packet=operation(folder,run_id=args.case_teacher_run,case_id=args.practice_case,
                          model_key=args.model_key,read_practice=read_practice)
