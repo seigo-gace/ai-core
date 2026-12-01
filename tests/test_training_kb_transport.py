@@ -118,6 +118,22 @@ assert unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
         with self.assertRaisesRegex(AdmissionError,"OPERATION_INVALID"):
             kb.call(self.root,self.uid,"register_teacher_candidate",{},{})
 
+    def test_teacher_case_input_uses_existing_private_socket(self):
+        sock,stream=self.connect()
+        args=["Qwen/Qwen3.5-4B","fixture-case","a"*64]
+        def respond():
+            req=kb.read_frame(stream)
+            self.assertEqual(req["op"],"read_teacher_case_input")
+            self.assertEqual(req["args"],args)
+            kb.write_frame(stream,{"schema":kb.SCHEMA,"id":req["id"],"ok":True,
+                "result":{"paid_execution_authorized":False,"training_execution_authorized":False}})
+        thread=threading.Thread(target=respond,daemon=True);thread.start()
+        result=kb.call(self.root,self.uid,"read_teacher_case_input",*args)
+        self.assertFalse(result["paid_execution_authorized"])
+        thread.join(2)
+        with self.assertRaisesRegex(AdmissionError,"OPERATION_INVALID"):
+            kb.call(self.root,self.uid,"read_teacher_case_input",*args,{"decision":"allowed"})
+
     def test_caller_cannot_supply_training_receipt(self):
         with self.assertRaisesRegex(AdmissionError,"OPERATION_INVALID"):
             kb.call(self.root,self.uid,"record_kb_consumption",{},{"stage":"TRAINED"})
