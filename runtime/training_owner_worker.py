@@ -6,6 +6,8 @@ private source module. The owning service pins that module's exact bytes.
 The HTTP client cannot choose code, paths, datasets, or authority.
 """
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -303,8 +305,68 @@ def local_student_inference(model_key,messages):
     return {"answer":answer,"finish_reason":choice["finish_reason"],"weight_identity":weight}
 
 
+@contextlib.contextmanager
+def student_practice_lock(folder):
+    """A single local practice writer; reconnects must not duplicate a live inference."""
+    directory=Path(folder)/"training-owner"
+    private_directory(directory,os.geteuid())
+    fd=os.open(directory/"student-practice.lock",os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+    try:
+        st=os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_nlink==1
+                and not st.st_mode&0o077,"TRAINING_PRACTICE_LOCK_INVALID",503)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise AdmissionError(409,"TRAINING_PRACTICE_ALREADY_RUNNING") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def _practice_case_binding(folder,run_id,case_id,model_key,practice):
+    if __package__:
+        from .qwen_distillation import digest
+    else:
+        from qwen_distillation import digest
+    e,messages=student_practice_messages(practice,case_id,model_key)
+    key=digest([run_id,model_key,e["asset_id"],practice["practice_digest"]])
+    path=Path(folder)/"training-owner"/("student-practice-"+key+".json")
+    binding={"run_id":run_id,"target_model":practice["target_model"],"dataset_version":practice["dataset_version"],
+             "practice_digest":practice["practice_digest"],"asset_id":e["asset_id"],"case_id":case_id,
+             "review_sha256":e["review_sha256"],"prompt_sha256":digest(messages)}
+    return path,binding,messages
+
+
+def _practice_result_summary(record,binding,new):
+    if __package__:
+        from .qwen_distillation import digest
+    else:
+        from qwen_distillation import digest
+    require(record.get("schema")=="gace.ai-core.student-practice-result/v1"
+            and record.get("binding")==binding and record.get("quality_status")=="NOT_INDEPENDENTLY_VERIFIED"
+            and record.get("teacher_called") is False and record.get("data_class")=="LOCAL_ONLY"
+            and record.get("training_execution_authorized") is False
+            and record.get("finish_reason") in ("stop","length")
+            and isinstance(record.get("answer"),str) and bool(record["answer"].strip())
+            and isinstance(record.get("weight_identity"),dict)
+            and record["weight_identity"].get("status") in ("NOT_VERIFIED","PROMOTED_VERIFIED")
+            and record.get("result_digest")==digest({k:v for k,v in record.items() if k!="result_digest"}),
+            "TRAINING_PRACTICE_RESULT_BINDING_MISMATCH",409)
+    return {"status":"LOCAL_STUDENT_COMPLETE" if record["finish_reason"]=="stop" else "LOCAL_STUDENT_INCOMPLETE",
+            "new_inference":new,"case_id":binding["case_id"],"result_digest":record["result_digest"],
+            "weight_status":record["weight_identity"]["status"],"quality_status":record["quality_status"],
+            "teacher_called":False,"training_execution_authorized":False}
+
+
 def record_student_practice(folder,*,run_id,case_id,model_key,read_practice,infer=local_student_inference):
     """Produce immutable local student evidence, not a teacher or acceptance receipt."""
+    with student_practice_lock(folder):
+        return _record_student_practice(folder,run_id=run_id,case_id=case_id,model_key=model_key,
+                                        read_practice=read_practice,infer=infer)
+
+
+def _record_student_practice(folder,*,run_id,case_id,model_key,read_practice,infer):
     if __package__:
         from .qwen_distillation import digest
         from .training_control import reserve_intent,writer_status
@@ -318,27 +380,11 @@ def record_student_practice(folder,*,run_id,case_id,model_key,read_practice,infe
     require(before["state"]=="RELEASED" and before["kernel_lock"]=="SHARED_AVAILABLE" and before["dispatch"] is None,
             "TRAINING_PRACTICE_RESOURCE_BUSY",409)
     practice=read_practice()
-    e,messages=student_practice_messages(practice,case_id,model_key)
-    key=digest([run_id,model_key,e["asset_id"],practice["practice_digest"]])
-    path=directory/("student-practice-"+key+".json")
-    binding={"run_id":run_id,"target_model":practice["target_model"],"dataset_version":practice["dataset_version"],
-             "practice_digest":practice["practice_digest"],"asset_id":e["asset_id"],"case_id":case_id,
-             "review_sha256":e["review_sha256"],"prompt_sha256":digest(messages)}
-    def summary(record,new):
-        require(record.get("schema")=="gace.ai-core.student-practice-result/v1"
-                and record.get("binding")==binding and record.get("quality_status")=="NOT_INDEPENDENTLY_VERIFIED"
-                and record.get("teacher_called") is False and record.get("data_class")=="LOCAL_ONLY"
-                and record.get("training_execution_authorized") is False
-                and record.get("result_digest")==digest({k:v for k,v in record.items() if k!="result_digest"}),
-                "TRAINING_PRACTICE_RESULT_BINDING_MISMATCH",409)
-        return {"status":"LOCAL_STUDENT_COMPLETE" if record["finish_reason"]=="stop" else "LOCAL_STUDENT_INCOMPLETE",
-                "new_inference":new,"case_id":case_id,"result_digest":record["result_digest"],
-                "weight_status":record["weight_identity"]["status"],"quality_status":record["quality_status"],
-                "teacher_called":False,"training_execution_authorized":False}
+    path,binding,messages=_practice_case_binding(folder,run_id,case_id,model_key,practice)
     prior=read_intent(path)
     if prior is not None:
         require(read_practice()==practice,"TRAINING_PRACTICE_KB_CHANGED",409)
-        return summary(prior,False)
+        return _practice_result_summary(prior,binding,False)
     response=infer(model_key,messages)
     require(isinstance(response,dict) and set(response)=={"answer","finish_reason","weight_identity"}
             and isinstance(response["answer"],str) and bool(response["answer"].strip())
@@ -353,7 +399,55 @@ def record_student_practice(folder,*,run_id,case_id,model_key,read_practice,infe
     record={**body,"result_digest":digest(body)}
     reserve_intent(path,record)
     require(read_intent(path)==record,"TRAINING_PRACTICE_RESULT_BINDING_MISMATCH",409)
-    return summary(record,True)
+    return _practice_result_summary(record,binding,True)
+
+
+def record_next_student_practice(folder,*,run_id,model_key,read_practice,infer=local_student_inference):
+    """Resume the actual admitted KB snapshot, one previously unseen case per call.
+
+    Existing receipts, including truncated answers, are retained and reported
+    separately; neither counts as independent verification or new training.
+    No scheduler, teacher request, external disclosure or new authorization.
+    """
+    if __package__:
+        from .training_control import writer_status
+    else:
+        from training_control import writer_status
+    with student_practice_lock(folder):
+        before=writer_status(Path(folder))
+        require(before["state"]=="RELEASED" and before["kernel_lock"]=="SHARED_AVAILABLE" and before["dispatch"] is None,
+                "TRAINING_PRACTICE_RESOURCE_BUSY",409)
+        practice=read_practice()
+        exercises=practice.get("exercises") if isinstance(practice,dict) else None
+        require(isinstance(exercises,list) and bool(exercises),"TRAINING_PRACTICE_KB_BINDING_MISMATCH",409)
+        cases=[e.get("case_id") if isinstance(e,dict) else None for e in exercises]
+        require(all(isinstance(c,str) and bool(c.strip()) for c in cases) and len(set(cases))==len(cases),
+                "TRAINING_PRACTICE_CASE_MISSING_OR_DUPLICATE",409)
+        counts={"total":len(cases),"complete":0,"incomplete":0,"pending":0}
+        pending=[]
+        for case in cases:
+            path,binding,_=_practice_case_binding(folder,run_id,case,model_key,practice)
+            record=read_intent(path)
+            if record is None:
+                pending.append(case)
+                counts["pending"]+=1
+            else:
+                result=_practice_result_summary(record,binding,False)
+                counts["complete" if result["status"]=="LOCAL_STUDENT_COMPLETE" else "incomplete"]+=1
+        def read_bound():
+            current=read_practice()
+            require(current==practice,"TRAINING_PRACTICE_KB_CHANGED",409)
+            return current
+        if not pending:
+            read_bound()
+            return {"status":"LOCAL_PRACTICE_SNAPSHOT_RECORDED","counts":counts,
+                    "teacher_called":False,"training_execution_authorized":False,
+                    "quality_status":"NOT_INDEPENDENTLY_VERIFIED"}
+        result=_record_student_practice(folder,run_id=run_id,case_id=pending[0],model_key=model_key,
+                                        read_practice=read_bound,infer=infer)
+        counts["pending"]-=1
+        counts["complete" if result["status"]=="LOCAL_STUDENT_COMPLETE" else "incomplete"]+=1
+        return {**result,"counts":counts}
 
 
 def prepare_next_replay(folder,authority_module,authority_sha256,kb_session,*,clock=time.time):
@@ -512,7 +606,9 @@ def main(argv=None):
     group.add_argument("--reconcile-run")
     group.add_argument("--prepare-run")
     group.add_argument("--practice-run")
-    parser.add_argument("--practice-case")
+    practice_choice=parser.add_mutually_exclusive_group()
+    practice_choice.add_argument("--practice-case")
+    practice_choice.add_argument("--practice-next",action="store_true")
     parser.add_argument("--model-key",choices=("qwen35","coder"))
     parser.add_argument("--dataset-version")
     parser.add_argument("--dev-digest")
@@ -523,15 +619,18 @@ def main(argv=None):
     folder=os.environ.get("AI_CORE_TRAINING_STATE_DIR")
     require(bool(folder),"TRAINING_FORMAL_STATE_DIR_REQUIRED",503)
     if args.practice_run is not None:
-        require(args.model_key is not None and isinstance(args.practice_case,str) and bool(args.practice_case.strip())
+        require(args.model_key is not None and (args.practice_next or
+                isinstance(args.practice_case,str) and bool(args.practice_case.strip()))
                 and all(getattr(args,k) is None for k in ("dataset_version","dev_digest","reservation_bytes","request_id","expires_at")),
                 "TRAINING_PRACTICE_CONFIG_INVALID",422)
-        result=record_student_practice(folder,run_id=args.practice_run,case_id=args.practice_case,model_key=args.model_key,
-            read_practice=lambda:read_completed_practice(folder,args.practice_run,args.model_key,
-                os.environ.get("AI_CORE_TRAINING_AUTHORITY_MODULE"),os.environ.get("AI_CORE_TRAINING_AUTHORITY_SHA256")))
+        kwargs={"run_id":args.practice_run,"model_key":args.model_key,
+                "read_practice":lambda:read_completed_practice(folder,args.practice_run,args.model_key,
+                os.environ.get("AI_CORE_TRAINING_AUTHORITY_MODULE"),os.environ.get("AI_CORE_TRAINING_AUTHORITY_SHA256"))}
+        result=(record_next_student_practice(folder,**kwargs) if args.practice_next else
+                record_student_practice(folder,case_id=args.practice_case,**kwargs))
         print(json.dumps(result,sort_keys=True),flush=True)
         return 0
-    require(args.practice_case is None,"TRAINING_PRACTICE_CONFIG_INVALID",422)
+    require(args.practice_case is None and not args.practice_next,"TRAINING_PRACTICE_CONFIG_INVALID",422)
     if args.prepare_run is not None:
         from runtime.training_job import prepare
         from runtime.training_kb_transport import call

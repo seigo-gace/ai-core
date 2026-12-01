@@ -236,6 +236,44 @@ class StudentPracticeTests(unittest.TestCase):
                     worker.record_student_practice(root,**args)
                 self.assertEqual(len(calls),1)
 
+    def test_next_practice_resumes_actual_snapshot_and_prevents_duplicate_inflight(self):
+        from runtime.qwen_distillation import digest,MODEL
+        exercises=[]
+        for case in ("sft-1","sft-2"):
+            body={"schema":"gace.kb.original-candidate-review-input.v1","asset_id":"original:"+case,
+                  "case_id":case,"dataset_version":"original-v1","source_sha256":"a"*64,"archive_sha256":"b"*64,
+                  "example_group_id":"prompt:"+"c"*64,"kind":"sft","review_input":{"instruction":case,"context":"Example fixture"},
+                  "authority":"CANDIDATE_REVIEW_ONLY","execution_authorized":False}
+            exercises.append({**body,"review_sha256":digest(body)})
+        body={"schema":"gace.kb.student-practice/v1","dataset_version":"formal-v1","target_model":MODEL,
+              "consumption_digest":"d"*64,"dataset_digest":"e"*64,"rights_receipt_sha256":"f"*64,"data_class":"LOCAL_ONLY",
+              "training_execution_authorized":False,"external_transmission_authorized":False,"exercises":exercises}
+        practice={**body,"practice_digest":digest(body)}
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);(root/"training-owner").mkdir(mode=0o700)
+            calls=[]
+            def infer(model,messages):
+                calls.append(messages)
+                with self.assertRaisesRegex(AdmissionError,"PRACTICE_ALREADY_RUNNING"):
+                    worker.record_next_student_practice(root,**args)
+                return {"answer":"Student answer","finish_reason":"length" if len(calls)==1 else "stop",
+                        "weight_identity":{"gate_model":model,"status":"NOT_VERIFIED"}}
+            args={"run_id":"run-fixture","model_key":"qwen35","read_practice":lambda:practice,"infer":infer}
+            with patch.object(tc,"writer_status",return_value={"state":"RELEASED","kernel_lock":"SHARED_AVAILABLE","dispatch":None}):
+                first=worker.record_next_student_practice(root,**args)
+                self.assertEqual(first["case_id"],"sft-1")
+                self.assertEqual(first["counts"],{"total":2,"complete":0,"incomplete":1,"pending":1})
+                second=worker.record_next_student_practice(root,**args)
+                self.assertEqual(second["case_id"],"sft-2")
+                self.assertEqual(second["counts"],{"total":2,"complete":1,"incomplete":1,"pending":0})
+                done=worker.record_next_student_practice(root,**args)
+                self.assertEqual(done["status"],"LOCAL_PRACTICE_SNAPSHOT_RECORDED")
+                self.assertEqual(done["counts"],second["counts"])
+                self.assertEqual(len(calls),2)
+                self.assertEqual(done["quality_status"],"NOT_INDEPENDENTLY_VERIFIED")
+                self.assertFalse(done["teacher_called"])
+                self.assertFalse(done["training_execution_authorized"])
+
     def test_local_inference_uses_actual_compose_gate_identity(self):
         import json
         import urllib.request
