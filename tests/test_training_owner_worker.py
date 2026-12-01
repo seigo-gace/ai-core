@@ -395,6 +395,39 @@ class StudentPracticeTests(unittest.TestCase):
                 read_practice=lambda:practice,read_rubric=read_rubric)
             self.assertEqual(evaluation_input,{"packet":packet_v2,"rubric":rubric})
             self.assertEqual(calls_rubric,[packet_v2])
+            fail_proof={"schema":"gace.kb.case-teacher-verification/v1",
+                        "candidate_digest":packet_v2["candidate_digest"],
+                        "source_review_sha256":source["review_sha256"],
+                        "revision_result_digest":revised["result_digest"],"owner_id":rubric["owner_id"],
+                        "method":rubric["method"],"test_digest":rubric["rubric_digest"],
+                        "evidence_sha256":"a"*64,"decision":"FAIL"}
+            fail_proof["receipt_sha256"]=digest(fail_proof)
+            rejected={"schema":"gace.dq.case-revision-feedback/v1","proof":fail_proof,
+                      "reviewer_verdict":"REJECT","reviewer_decision":"REVISE",
+                      "criteria":[{**rubric["criteria"][0],"status":"FAIL"}],
+                      "data_class":"LOCAL_ONLY","paid_execution_authorized":False,
+                      "training_execution_authorized":False,"external_transmission_authorized":False}
+            rejected["feedback_digest"]=digest(rejected)
+            failures=[]
+            def read_feedback(value):
+                failures.append(value)
+                return rejected
+            result=worker.prepare_case_teacher_feedback_input(root,request=req,read_practice=lambda:practice,
+                    read_rubric=lambda _:rubric,read_feedback=read_feedback)
+            self.assertEqual(result,{"packet":packet_v2,"rubric":rubric,"feedback":rejected})
+            self.assertEqual(failures,[packet_v2])
+            for changes in ({"paid_execution_authorized":True},{"criteria":[{"id":"other","requirement":"Different","status":"FAIL"}]},
+                            {"proof":{**fail_proof,"decision":"PASS"}},{"proof":{**fail_proof,"candidate_digest":"0"*64}}):
+                wrong={**{k:v for k,v in rejected.items() if k!="feedback_digest"},**changes}
+                if "proof" in changes:
+                    wrong["proof"]={k:v for k,v in wrong["proof"].items() if k!="receipt_sha256"}
+                    wrong["proof"]["receipt_sha256"]=digest(wrong["proof"])
+                wrong["feedback_digest"]=digest(wrong)
+                with self.assertRaisesRegex(AdmissionError,"FEEDBACK_"):
+                    worker.prepare_case_teacher_feedback_input(root,request=req,read_practice=lambda:practice,
+                        read_rubric=lambda _:rubric,read_feedback=lambda _:wrong)
+            self.assertEqual(len(calls_revision),1)
+            self.assertEqual(sends,[first["effect_id"]])
             with self.assertRaisesRegex(AdmissionError,"RUBRIC_INVALID"):
                 worker.prepare_case_teacher_evaluation_input(root,request=req,read_practice=lambda:practice,
                     read_rubric=lambda _:{"decision":"PASS"})
