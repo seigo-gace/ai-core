@@ -328,6 +328,8 @@ class VaultDenialClassificationTests(unittest.TestCase):
                  "REMOTE_VAULT_AUTHORIZATION_DENIED"),
                 (200,{"provider":{"status":403,"ok":False,"body":"private"}},
                  "REMOTE_PROVIDER_AUTHORIZATION_DENIED"),
+                (200,{"provider":{"status":402,"ok":False,"body":"private"}},
+                 "REMOTE_PROVIDER_CREDIT_EXHAUSTED"),
                 (504,{"error":{"code":"UPSTREAM_TIMEOUT","message":"private"}},
                  "REMOTE_VAULT_REQUEST_FAILED")]
             for status,value,expected in cases:
