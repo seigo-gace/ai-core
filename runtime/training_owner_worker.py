@@ -779,6 +779,14 @@ def _guided_practice_binding(folder,request,practice):
         # replay unknown/completed prior executions.
         binding={**binding,"retry_of":request["retry_of"]}
         path=Path(folder)/"training-owner"/("guided-student-practice-"+digest(binding)+".json")
+        if "case_teacher_effect_id" in request and read_intent(path) is None:
+            # Preserve already recorded legacy retries. New case retries use
+            # the same original task and teacher evidence with an explicitly
+            # bounded answer, rather than repeating a deterministic long reply.
+            revised_messages=[revised_messages[0],{"role":"user","content":
+                revised_messages[1]["content"]+"\nThe previous attempt reached the output limit. Give one complete, concise replacement answer. Cover every requirement, correction and verification condition; omit repeated explanations, restatement of the prompt and unnecessary narrative."}]
+            binding={**binding,"prompt_sha256":digest(revised_messages)}
+            path=Path(folder)/"training-owner"/("guided-student-practice-"+digest(binding)+".json")
     return path,binding,revised_messages
 
 
@@ -1133,6 +1141,8 @@ def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
         # outcome is not an invitation to call infer again.
         status=client.practice_status(req)
         if status["state"]=="NOT_REQUESTED":
+            if clock()-start>=wait_seconds:
+                return status
             idle()
             status=client.start_practice(req)
         while status["state"] in ("ACCEPTED","RUNNING") and clock()-start<wait_seconds:
@@ -1158,22 +1168,35 @@ def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
                                           read_teacher_input=read_teacher_input,submit=submit)
     for round_number in range(1,max_reviews+1):
         req={**request,"case_teacher_effect_id":guidance["case_teacher_effect_id"]}
-        # Existing durable result first, even if recorded before this cycle
-        # was introduced. Truncation is never classified as a verified answer.
-        path,binding,_=_guided_practice_binding(folder,req,read_practice())
-        existing=read_intent(path)
-        if existing is None:
-            status=finish_practice(req)
-            if status["state"]!="RECORDED":
-                return pending("REVISION_"+status["state"],round_number,
+        # At most one explicit retry of a recorded length-limited revision.
+        # Both attempts retain the same settled teacher effect; a missing or
+        # uncertain outcome is never a retry authorization. On restart inspect
+        # durable records before requesting any new inference.
+        for attempt in range(2):
+            path,binding,_=_guided_practice_binding(folder,req,read_practice())
+            existing=read_intent(path)
+            if existing is None:
+                status=finish_practice(req)
+                if status["state"]!="RECORDED":
+                    return pending("REVISION_"+status["state"],round_number,
+                                   case_teacher_effect_id=req["case_teacher_effect_id"],
+                                   practice_request_digest=status["request_digest"])
+                # RPC metadata is not evidence by itself. Require the exact
+                # original immutable result for evaluation and retry identity.
+                existing=read_intent(path)
+                require(isinstance(existing,dict),"TRAINING_CASE_CYCLE_REVISION_READBACK_REQUIRED",409)
+                result=_guided_result_summary(existing,binding,False)
+                require(result["result_digest"]==status["result"]["result_digest"],
+                        "TRAINING_CASE_CYCLE_REVISION_CHANGED",409)
+            else:
+                result=_guided_result_summary(existing,binding,False)
+            if result["status"]=="LOCAL_GUIDED_COMPLETE":
+                break
+            if attempt==1:
+                return pending("REVISION_RETRY_LIMIT_REACHED",round_number,
                                case_teacher_effect_id=req["case_teacher_effect_id"],
-                               practice_request_digest=status["request_digest"])
-            result=status["result"]
-        else:
-            result=_guided_result_summary(existing,binding,False)
-        if result["status"]!="LOCAL_GUIDED_COMPLETE":
-            return pending("REVISION_INCOMPLETE",round_number,case_teacher_effect_id=req["case_teacher_effect_id"],
-                           result_digest=result["result_digest"])
+                               result_digest=result["result_digest"])
+            req={**req,"retry_of":result["result_digest"]}
         idle()
         value=prepare_case_teacher_evaluation_input(folder,request=req,read_practice=read_practice,read_rubric=read_rubric)
         packet,rubric=value["packet"],value["rubric"]

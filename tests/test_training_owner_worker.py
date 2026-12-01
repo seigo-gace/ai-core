@@ -570,6 +570,60 @@ class StudentPracticeTests(unittest.TestCase):
             self.assertEqual(round_two,[two["case_teacher_effect_id"]])
             self.assertFalse(cycle["training_execution_authorized"])
 
+            # Test the automatic length-limited retry on the same settled
+            # second round without mutating the original saved fixture.
+            from shutil import copytree
+            with tempfile.TemporaryDirectory() as tmp_retry:
+                retry_root=Path(tmp_retry)
+                copytree(root,retry_root,dirs_exist_ok=True)
+                path,binding,_=worker._guided_practice_binding(retry_root,next_req,practice)
+                saved=tc.read_intent(path)
+                truncated_body={**{k:v for k,v in saved.items() if k!="result_digest"},
+                                "finish_reason":"length","answer":"Incomplete second revision"}
+                # Separate fixture only; production receipts are immutable.
+                path.unlink()
+                truncated={**truncated_body,"result_digest":digest(truncated_body)}
+                tc.reserve_intent(path,truncated)
+                retry_req={**next_req,"retry_of":truncated["result_digest"]}
+                starts=[]
+                class LocalRetry:
+                    def practice_status(self,r):
+                        self.assert_req(r)
+                        return {"state":"NOT_REQUESTED","request_digest":digest(r)}
+                    def assert_req(self,r):
+                        if r!=retry_req:raise AssertionError("unexpected request")
+                    def start_practice(self,r):
+                        self.assert_req(r)
+                        starts.append(r)
+                        def concise(model,messages):
+                            if "previous attempt reached the output limit" not in messages[1]["content"]:
+                                raise AssertionError("missing compact retry instruction")
+                            return {"answer":"Complete concise second revision","finish_reason":"stop",
+                                    "weight_identity":{"gate_model":model,"status":"NOT_VERIFIED"}}
+                        result=worker._record_guided_practice(retry_root,r,lambda:practice,concise)
+                        return {"state":"RECORDED","request_digest":digest(r),"result":result}
+                def retry_evaluate(p):
+                    if p==packet_v2:return fail_proof
+                    self.assertEqual(p["revision"]["binding"]["retry_of"],truncated["result_digest"])
+                    self.assertEqual(p["revision"]["finish_reason"],"stop")
+                    body={**pass_body,"candidate_digest":p["candidate_digest"],
+                          "revision_result_digest":p["revision"]["result_digest"]}
+                    return {**body,"receipt_sha256":digest(body)}
+                def retry_register(p):
+                    return {**register(p),"verification_receipt_sha256":retry_evaluate(p)["receipt_sha256"]}
+                with patch.object(tc,"writer_status",return_value=idle):
+                    for client in (LocalRetry(),NoInference()):
+                        result=worker.run_case_teaching_cycle(retry_root,request=cycle_request,
+                            read_practice=lambda:practice,practice_client=client,
+                            read_teacher_input=no_new_grant,submit=second_submit,
+                            read_rubric=lambda _:rubric,evaluate=retry_evaluate,
+                            read_feedback=lambda _:rejected,register=retry_register)
+                        self.assertEqual(result["status"],"TEACHER_CASE_REGISTERED")
+                        self.assertEqual(result["round"],2)
+                self.assertEqual(starts,[retry_req])
+                self.assertEqual(round_two,[two["case_teacher_effect_id"]])
+                self.assertEqual(tc.read_intent(path),truncated)
+
     def test_next_practice_resumes_actual_snapshot_and_prevents_duplicate_inflight(self):
         from runtime.qwen_distillation import digest,MODEL
         exercises=[]
