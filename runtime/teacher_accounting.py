@@ -512,9 +512,20 @@ class TeacherPaidOwner:
         # A bad/incomplete output is still billed. Do not persist raw provider
         # responses or reasoning, and do not infer an answer from accounting.
         completion=None
+        projection_failed=False
         if project_completion is not None:
-            require(callable(project_completion),"TEACHER_COMPLETION_PROJECTOR_INVALID")
-            completion=project_completion(value)
+            try:
+                require(callable(project_completion),"TEACHER_COMPLETION_PROJECTOR_INVALID")
+                completion=project_completion(value)
+                if completion is not None:
+                    require(isinstance(completion,dict),"TEACHER_COMPLETION_PROJECTION_INVALID")
+                    # Detect a non-serializable projection before entering the
+                    # atomic settlement transaction, which must retain the
+                    # actual charge even if no usable answer can be retained.
+                    json.dumps(completion,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False)
+            except Exception:
+                completion=None
+                projection_failed=True
         try:
             self.ledger.settle(effect_id,generation=generation,charge=charge,
                 provider=provider,model=model,receipt_digest=proof,completion=completion)
@@ -522,6 +533,8 @@ class TeacherPaidOwner:
             if str(exc) not in ("TEACHER_ROUTE_CHANGED","TEACHER_RESERVATION_EXCEEDED"):
                 self.ledger.unknown(effect_id,generation=generation,receipt_digest=proof)
             raise
+        if projection_failed:
+            raise AccountingError("TEACHER_COMPLETION_PROJECTION_FAILED")
         return value
 
 

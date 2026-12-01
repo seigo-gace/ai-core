@@ -59,6 +59,27 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(r["choices"],[])
         self.assertEqual(self.ledger.status()["settled_units"],money("0.0123")[0])
         self.assertEqual(self.ledger.status()["held_units"],0)
+    def test_projection_error_still_settles_exact_paid_receipt(self):
+        self.initialize()
+        owner=TeacherPaidOwner(self.ledger,lambda e,b:self.admission(e))
+        def broken(value):
+            raise RuntimeError("fixture private error")
+        for index,project in enumerate((broken,lambda v:{"bad":object()},lambda v:{"bad":float("nan")})):
+            effect="e"+str(index+1)
+            generation="gen"+str(index+1)
+            value={"id":generation,"model":self.body["model"],
+                   "provider":"fixture-provider","usage":{"cost":Decimal("0.0123")}}
+            with self.assertRaisesRegex(AccountingError,"^TEACHER_COMPLETION_PROJECTION_FAILED$"):
+                owner.execute(effect,self.body,lambda:value,project_completion=project)
+            receipt=self.ledger.receipt_readback(effect)
+            self.assertEqual((receipt["state"],receipt["generation"],receipt["charge_units"]),
+                             ("SETTLED",generation,money("0.0123")[0]))
+            with self.assertRaisesRegex(AccountingError,"COMPLETION_NOT_RECORDED"):
+                self.ledger.read_completion(effect,self.body)
+            with self.assertRaisesRegex(AccountingError,"EFFECT_ALREADY_RECORDED"):
+                owner.execute(effect,self.body,lambda:self.fail("duplicate paid call"))
+        self.assertEqual(self.ledger.status()["settled_units"],money("0.0369")[0])
+        self.assertEqual(self.ledger.status()["held_units"],0)
     def test_lost_response_and_missing_receipt(self):
         self.initialize()
         owner=TeacherPaidOwner(self.ledger,lambda e,b:self.admission(e))
