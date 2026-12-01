@@ -341,6 +341,29 @@ class TeacherLedger:
             return {"schema":"gace.ai-core.teacher-receipt/v1","effect_id":effect_id,
                     **dict(zip(("state","generation","maximum_units","charge_units","receipt_digest","execution_id","origin"),row))}
 
+    def read_completion(self,effect_id,body):
+        """Recover only the exact settled synthetic request, never dispatch.
+        The output was atomically retained with its original settled charge.
+        Historical or incomplete results are not reconstructed from metadata.
+        """
+        require(ident(effect_id),"TEACHER_EFFECT_ID_REQUIRED")
+        with self.tx() as db:
+            row=db.execute("SELECT state,request_digest,generation,maximum,charge,receipt_digest FROM effects WHERE effect_id=?",(effect_id,)).fetchone()
+            require(row is not None and row[1]==digest(body),"TEACHER_COMPLETION_REQUEST_MISMATCH")
+            require(row[0]=="SETTLED" and ident(row[2]) and type(row[4]) is int and row[4]<=row[3]
+                    and sha(row[5]),"TEACHER_COMPLETION_NOT_SETTLED")
+            require(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='teacher_completions'").fetchone() is not None,
+                    "TEACHER_COMPLETION_NOT_RECORDED")
+            saved=db.execute("SELECT generation,receipt_digest,output_digest,output FROM teacher_completions WHERE effect_id=?",(effect_id,)).fetchone()
+            require(saved is not None,"TEACHER_COMPLETION_NOT_RECORDED")
+            require(saved[:2]==(row[2],row[5]),"TEACHER_COMPLETION_BINDING_INVALID")
+            try:
+                value=json.loads(saved[3])
+                require(isinstance(value,dict) and digest(value)==saved[2],"TEACHER_COMPLETION_BINDING_INVALID")
+            except (ValueError,TypeError) as exc:
+                raise AccountingError("TEACHER_COMPLETION_BINDING_INVALID") from exc
+            return value
+
     def reconcile(self,effect_id,read_provider_receipt):
         """Read-only provider lookup through the authorized owner, never resend.
         A missing/late receipt leaves the hold intact, including after SIGKILL.
@@ -393,7 +416,7 @@ class TeacherLedger:
                 db.execute("UPDATE meta SET closed=? WHERE id=1",(violation,))
         if violation: raise AccountingError(violation)
 
-    def settle(self,effect_id,*,generation,charge,provider,model,receipt_digest):
+    def settle(self,effect_id,*,generation,charge,provider,model,receipt_digest,completion=None):
         require(ident(generation) and sha(receipt_digest),"TEACHER_RECEIPT_INVALID")
         units,raw=money(charge)
         with self.tx() as db:
@@ -419,6 +442,17 @@ class TeacherLedger:
                        (generation,units,raw,receipt_digest,effect_id))
             if violation:
                 db.execute("UPDATE meta SET closed=? WHERE id=1",(violation,))
+            elif completion is not None:
+                # Same private accounting transaction: no second ledger and
+                # no window where a returned lesson is lost after settlement.
+                # Only the Gate's normalized, complete response is retained.
+                db.execute("""CREATE TABLE IF NOT EXISTS teacher_completions(
+                    effect_id TEXT PRIMARY KEY REFERENCES effects(effect_id),
+                    generation TEXT NOT NULL, receipt_digest TEXT NOT NULL,
+                    output_digest TEXT NOT NULL, output TEXT NOT NULL)""")
+                db.execute("INSERT INTO teacher_completions VALUES(?,?,?,?,?)",
+                    (effect_id,generation,receipt_digest,digest(completion),
+                     json.dumps(completion,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False)))
         if violation:
             raise AccountingError(violation)
 
@@ -438,7 +472,7 @@ class TeacherPaidOwner:
         require(read_legacy_receipt is None or callable(read_legacy_receipt),"TEACHER_RECONCILE_OWNER_REQUIRED")
         self.read_legacy_receipt=read_legacy_receipt
 
-    def execute(self,effect_id,body,transport):
+    def execute(self,effect_id,body,transport,*,project_completion=None):
         require(ident(effect_id),"TEACHER_EFFECT_ID_REQUIRED")
         admission=self.authorize(effect_id,body)
         self.ledger.reserve(admission,body,effect_id)
@@ -475,9 +509,15 @@ class TeacherPaidOwner:
         except (AccountingError,TypeError,ValueError):
             self.ledger.unknown(effect_id,generation=generation,receipt_digest=partial_proof)
             raise AccountingError("TEACHER_RECEIPT_UNKNOWN") from None
+        # A bad/incomplete output is still billed. Do not persist raw provider
+        # responses or reasoning, and do not infer an answer from accounting.
+        completion=None
+        if project_completion is not None:
+            require(callable(project_completion),"TEACHER_COMPLETION_PROJECTOR_INVALID")
+            completion=project_completion(value)
         try:
             self.ledger.settle(effect_id,generation=generation,charge=charge,
-                provider=provider,model=model,receipt_digest=proof)
+                provider=provider,model=model,receipt_digest=proof,completion=completion)
         except AccountingError as exc:
             if str(exc) not in ("TEACHER_ROUTE_CHANGED","TEACHER_RESERVATION_EXCEEDED"):
                 self.ledger.unknown(effect_id,generation=generation,receipt_digest=proof)

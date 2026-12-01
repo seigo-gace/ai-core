@@ -247,6 +247,17 @@ def normalize_completion(value):
             "usage": safe_usage}
 
 
+def project_complete_answer(value):
+    """Only the established public answer projection, never hidden reasoning."""
+    try:
+        result=normalize_completion(value)
+        if len(json.dumps(result,ensure_ascii=False,allow_nan=False).encode("utf-8"))>1024*1024:
+            return None
+        return result
+    except (RemoteGateError,ValueError,TypeError,OverflowError):
+        return None
+
+
 def make_remote_handler(api_key, caller_token, transport=vault_completion, *, paid_owner=None, kb_coverage_reader=None):
     # KB lookup is read-only and independent of paid teacher admission.
     # The authenticated owner callback must return the same verified receipt.
@@ -312,7 +323,7 @@ def make_remote_handler(api_key, caller_token, transport=vault_completion, *, pa
         def do_POST(self):
             try:
                 self.auth()
-                if self.path != "/v1/chat/completions":
+                if self.path not in ("/v1/chat/completions","/internal/teacher/result"):
                     raise RemoteGateError(404, "NOT_FOUND")
                 if self.headers.get("X-AI-Core-Data-Class") != "SYNTHETIC_QUALIFICATION":
                     raise RemoteGateError(403, "REMOTE_DATA_CLASS_NOT_ADMITTED")
@@ -330,6 +341,21 @@ def make_remote_handler(api_key, caller_token, transport=vault_completion, *, pa
                     body = validate_completion(json.loads(raw))
                 except (ValueError, UnicodeError, OSError):
                     raise RemoteGateError(400, "REMOTE_REQUEST_JSON_INVALID") from None
+                if self.path=="/internal/teacher/result":
+                    # Exact request readback on the same auth/data-class
+                    # boundary. Never call transport or acquire paid capacity.
+                    if paid_owner is None:
+                        raise RemoteGateError(503,"REMOTE_PAID_OWNER_NOT_CONNECTED")
+                    effect_id=self.headers.get("X-AI-Core-Effect-Id","")
+                    try:
+                        result=paid_owner.ledger.read_completion(effect_id,body)
+                        receipt=paid_owner.ledger.receipt_readback(effect_id)
+                    except AccountingError as error:
+                        raise RemoteGateError(409,str(error)) from None
+                    result["id"]=receipt["generation"]
+                    result["teacher_receipt"]=receipt
+                    self.send_json(200,result)
+                    return
                 if not busy.acquire(blocking=False):
                     raise RemoteGateError(429, "REMOTE_BUSY")
                 try:
@@ -337,10 +363,16 @@ def make_remote_handler(api_key, caller_token, transport=vault_completion, *, pa
                         raise RemoteGateError(503,"REMOTE_PAID_OWNER_NOT_CONNECTED")
                     effect_id=self.headers.get("X-AI-Core-Effect-Id","")
                     try:
-                        value=paid_owner.execute(effect_id,body,lambda: transport(caller_token,body))
+                        value=paid_owner.execute(effect_id,body,lambda: transport(caller_token,body),
+                                                 project_completion=project_complete_answer)
                     except AccountingError as error:
                         raise RemoteGateError(409,str(error)) from None
-                    result=normalize_completion(value)
+                    # Return the very same durable projection that recovery
+                    # would read. Incomplete answers remain billed but unavailable.
+                    try:
+                        result=paid_owner.ledger.read_completion(effect_id,body)
+                    except AccountingError as error:
+                        raise RemoteGateError(502,str(error)) from None
                     # Only an accounting-verified generation ID reaches callers.
                     result["id"]=value["id"]
                     try:

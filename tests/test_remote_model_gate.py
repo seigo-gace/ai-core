@@ -40,9 +40,9 @@ class RemoteGateTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join()
 
-    def call(self, path, body=None, auth=True, external=True):
+    def call(self, path, body=None, auth=True, external=True,effect_id=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
-        headers = {"Content-Type": "application/json","X-AI-Core-Effect-Id":"fixture-"+str(len(self.calls)+1)}
+        headers = {"Content-Type": "application/json","X-AI-Core-Effect-Id":effect_id or "fixture-"+str(len(self.calls)+1)}
         if auth: headers["Authorization"] = "Bearer test-gate-key"
         if external: headers["X-AI-Core-Data-Class"] = "SYNTHETIC_QUALIFICATION"
         try:
@@ -69,6 +69,36 @@ class RemoteGateTests(unittest.TestCase):
         self.assertFalse(p["allow_fallbacks"])
         self.assertEqual(p["max_price"], {"prompt":0.20,"completion":1.0})
         self.assertEqual(self.calls[0][1]["reasoning"], {"effort": "none"})
+
+    def test_exact_paid_answer_recovery_is_durable_and_never_redispatches(self):
+        effect="recover-original"
+        code,original=self.call("/v1/chat/completions",self.body,effect_id=effect)
+        self.assertEqual(code,200)
+        # Reopen the durable ledger (no process-local response cache).
+        self.owner.ledger=TeacherLedger(self.tmp.name)
+        for _ in range(2):
+            self.assertEqual(self.call("/internal/teacher/result",self.body,effect_id=effect),(200,original))
+        self.assertEqual(self.call("/internal/teacher/result",{**self.body,"max_tokens":64},effect_id=effect)[0],409)
+        self.assertEqual(self.call("/internal/teacher/result",self.body,effect_id="unissued")[0],409)
+        self.assertEqual(self.call("/internal/teacher/result",self.body,effect_id=effect,auth=False)[0],401)
+        self.assertEqual(self.call("/internal/teacher/result",self.body,effect_id=effect,external=False)[0],403)
+        self.assertEqual(self.call("/v1/chat/completions",self.body,effect_id=effect)[0],409)
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual(self.ledger.status()["settled_units"],1000000000)
+        self.assertNotIn("reasoning",original["choices"][0]["message"])
+
+    def test_accounting_only_receipt_is_not_a_recoverable_answer(self):
+        from runtime.remote_model_gate import validate_completion
+        effect="accounting-only"
+        body=validate_completion(self.body)
+        admission=self.owner.authorize(effect,body)
+        self.ledger.reserve(admission,body,effect)
+        self.ledger.dispatch(effect)
+        self.ledger.settle(effect,generation="old-generation",charge="0.001",provider="fixture-provider",
+                           model=MODEL_ID,receipt_digest="d"*64)
+        self.assertEqual(self.call("/internal/teacher/result",self.body,effect_id=effect),
+                         (409,{"error":{"code":"TEACHER_COMPLETION_NOT_RECORDED"}}))
+        self.assertEqual(self.calls,[])
 
     def test_auth_data_class_and_override_rejected_without_call(self):
         self.assertEqual(self.call("/v1/chat/completions", self.body, auth=False)[0], 401)
