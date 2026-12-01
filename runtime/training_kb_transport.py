@@ -34,6 +34,7 @@ OPS = {
     "read_next_formal_replay": 3,
     "read_consumed_student_practice": 3,
     "read_selected_student_practice": 3,
+    "register_teacher_candidate": 1,
 }
 
 

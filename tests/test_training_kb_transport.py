@@ -103,6 +103,21 @@ assert unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
                                  cwd=root,capture_output=True,text=True,timeout=25)
         self.assertEqual(completed.returncode,0,completed.stderr)
 
+    def test_teacher_candidate_return_uses_existing_socket(self):
+        sock,stream=self.connect()
+        def respond():
+            req=kb.read_frame(stream)
+            self.assertEqual(req["op"],"register_teacher_candidate")
+            self.assertEqual(req["args"],[{"schema":"gace.dq.teacher-candidate-return/v1"}])
+            kb.write_frame(stream,{"schema":kb.SCHEMA,"id":req["id"],"ok":True,
+                "result":{"status":"REGISTERED","training_execution_authorized":False}})
+        thread=threading.Thread(target=respond,daemon=True);thread.start()
+        result=kb.call(self.root,self.uid,"register_teacher_candidate",{"schema":"gace.dq.teacher-candidate-return/v1"})
+        self.assertFalse(result["training_execution_authorized"])
+        thread.join(2)
+        with self.assertRaisesRegex(AdmissionError,"OPERATION_INVALID"):
+            kb.call(self.root,self.uid,"register_teacher_candidate",{},{})
+
     def test_caller_cannot_supply_training_receipt(self):
         with self.assertRaisesRegex(AdmissionError,"OPERATION_INVALID"):
             kb.call(self.root,self.uid,"record_kb_consumption",{},{"stage":"TRAINED"})
