@@ -76,7 +76,8 @@ class FixedWorkerTests(unittest.TestCase):
             self.assertEqual(worker.run_generation(self.root,0,self.authority,self.hash),0)
             args,kw=actual.call_args
             self.assertEqual(args,(self.root,0))
-            self.assertEqual(set(kw),set(worker.CALLBACKS))
+            self.assertEqual(set(kw),set(worker.CALLBACKS)|{"teacher_only"})
+            self.assertIs(kw["teacher_only"],True)
             self.assertEqual(kw["read_job"]("packet"),"packet")
         with self.assertRaisesRegex(AdmissionError,"HASH_MISMATCH"):
             worker.run_generation(self.root,0,self.authority,"0"*64)

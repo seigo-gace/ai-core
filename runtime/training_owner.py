@@ -363,7 +363,7 @@ def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_co
         server.server_close()
         raise
 
-def execute_formal_worker(folder,generation,*,read_job,read_authorized_verified_batch,read_dev_holdout):
+def execute_formal_worker(folder,generation,*,read_job,read_authorized_verified_batch,read_dev_holdout,teacher_only=False):
     """Actual SFT entry, called ONLY by the already authenticated host owner.
     All three functions must come from existing trusted owners. No raw JSONL
     fallback, no acceptance/FINAL holdout supplied to the trainer.
@@ -409,6 +409,12 @@ def execute_formal_worker(folder,generation,*,read_job,read_authorized_verified_
             batch["rights_receipt_sha256"]==current["rights_receipt_sha256"] and
             isinstance(batch["rows"],list) and bool(batch["rows"]),
             "TRAINING_FORMAL_BATCH_RIGHTS_BINDING_MISMATCH",403)
+        if teacher_only:
+            if __package__:
+                from .training_job import require_teacher_derived_rows
+            else:
+                from training_job import require_teacher_derived_rows
+            require_teacher_derived_rows(batch["rows"])
         revalidate_job()
         return batch["rows"]
     # KB creates and verifies its immutable formal snapshot when supplying

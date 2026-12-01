@@ -92,7 +92,7 @@ def run_generation(folder,generation,authority_module,authority_sha256):
         previous_generation=generation,recover=dispatch["action"]=="recovery")
     # Reject missing/stale dispatch BEFORE importing any authority.
     readers=configured_authority(authority_module,authority_sha256)
-    exit_code=execute_formal_worker(folder,generation,**readers)
+    exit_code=execute_formal_worker(folder,generation,teacher_only=True,**readers)
     if exit_code==0:
         try:
             reconcile_completed_batch(dispatch["run_id"],dispatch["model"],authority_module,authority_sha256)
@@ -1613,7 +1613,7 @@ def main(argv=None):
             version=args.dataset_version,dev_digest=args.dev_digest,
             reservation=args.reservation_bytes,request_id=args.request_id,expires_at=args.expires_at,
             read_prepared=lambda *a:call(folder,os.geteuid(),"prepare_formal_batch",*a),
-            read_bound_batch=readers["read_authorized_verified_batch"],read_dev=readers["read_dev_holdout"])
+            read_bound_batch=readers["read_authorized_verified_batch"],read_dev=readers["read_dev_holdout"],teacher_only=True)
         print(json.dumps(result,sort_keys=True),flush=True)
         return 0
     require(all(getattr(args,k) is None for k in ("dataset_version","dev_digest","reservation_bytes","request_id","expires_at")),

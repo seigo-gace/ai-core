@@ -46,6 +46,19 @@ def read_job(folder, packet):
     return value
 
 
+def require_teacher_derived_rows(rows):
+    """Master's teacher-only scope; independent evidence and rights still
+    come from the existing authorized reader, not these row labels."""
+    if __package__:
+        from .qwen_distillation import TEACHER
+    else:
+        from qwen_distillation import TEACHER
+    require(isinstance(rows,list) and bool(rows)
+            and all(isinstance(row,dict) and row.get("teacher_model")==TEACHER
+                    and row.get("provenance")!="local_independently_verified" for row in rows),
+            "TRAINING_FORMAL_TEACHER_ONLY_REQUIRED",403)
+
+
 def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared):
     require(model_key in ("qwen35","coder") and identifier(run_id) and identifier(version)
             and sha(dev_digest) and type(reservation) is int and 0<reservation<34*1024**3,
@@ -74,7 +87,7 @@ def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared):
     return {"packet_digest":job_digest(body),**body}
 
 
-def prepare(folder,*,model_key,run_id,version,dev_digest,reservation,request_id,expires_at,read_prepared,read_bound_batch,read_dev):
+def prepare(folder,*,model_key,run_id,version,dev_digest,reservation,request_id,expires_at,read_prepared,read_bound_batch,read_dev,teacher_only=False):
     """Create the existing immutable job/approval only after real owner readback.
 
     Re-read the final job-bound batch and DEV before publishing either file.
@@ -89,6 +102,10 @@ def prepare(folder,*,model_key,run_id,version,dev_digest,reservation,request_id,
     require(model_key in ("qwen35","coder"),"TRAINING_MODEL_INVALID",422)
     model=MODEL if model_key=="qwen35" else CODER_MODEL
     prepared=json.loads(json.dumps(read_prepared(version,model,dev_digest),allow_nan=False))
+    if teacher_only:
+        require(isinstance(prepared,dict) and isinstance(prepared.get("batch"),dict),
+                "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
+        require_teacher_derived_rows(prepared["batch"].get("rows"))
     job=build_job(model_key=model_key,run_id=run_id,version=version,dev_digest=dev_digest,
                   reservation=reservation,prepared=prepared)
     current=read_bound_batch(job)

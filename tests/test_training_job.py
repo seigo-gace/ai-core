@@ -31,6 +31,19 @@ class FormalJobTests(unittest.TestCase):
         approval=j.read_intent(self.root/"training-owner"/"approvals"/"request1.json")
         self.assertEqual(approval["binding_sha256"],self.job["binding_sha256"])
         self.assertEqual(approval["expected_generation"],0)
+    def test_teacher_only_prepare_rejects_local_and_mixed_before_job_publication(self):
+        from runtime.qwen_distillation import TEACHER
+        teacher={"teacher_model":TEACHER,"provenance":"teacher_fixture"}
+        local={"teacher_model":None,"provenance":"local_independently_verified"}
+        for rows in ([local],[teacher,local],[{**teacher,"provenance":"local_independently_verified"}]):
+            self.batch["rows"]=rows
+            with self.assertRaisesRegex(AdmissionError,"TEACHER_ONLY_REQUIRED"):
+                self.prepare(teacher_only=True)
+            self.assertFalse((self.root/"training-owner"/"jobs").exists())
+            self.assertEqual(list((self.root/"training-owner"/"approvals").iterdir()),[])
+        self.batch["rows"]=[teacher]
+        self.assertEqual(self.prepare(teacher_only=True)["packet_digest"],self.job["packet_digest"])
+
     def test_changed_batch_creates_no_job_or_approval(self):
         with self.assertRaisesRegex(AdmissionError,"PACKET_OR_RIGHTS_CHANGED"):
             self.prepare(read_bound_batch=lambda _:{**self.batch,"dataset_digest":"f"*64})
