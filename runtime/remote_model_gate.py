@@ -245,9 +245,7 @@ def make_remote_handler(api_key, caller_token, transport=vault_completion, *, pa
                         result=validate_teacher_coverage(need,coverage_reader(need))
                     except AccountingError as error:
                         raise RemoteGateError(409,str(error)) from None
-                    except (OSError,ValueError) as error:
-                        if isinstance(error,RemoteGateError):
-                            raise
+                    except (OSError,ValueError,TypeError):
                         raise RemoteGateError(503,"TEACHER_COVERAGE_OWNER_UNAVAILABLE") from None
                     self.send_json(200,result)
                     return

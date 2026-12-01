@@ -478,6 +478,7 @@ def validate_teacher_coverage(need_digest,result):
             and type(result["expires_at"]) is int and result["expires_at"]>int(time.time())
             and isinstance(result["asset_refs"],list) and len(result["asset_refs"])<=128
             and all(ident(x) for x in result["asset_refs"])
+            and len(set(result["asset_refs"]))==len(result["asset_refs"])
             and (result["decision"]!="COVERED" or bool(result["asset_refs"])),"TEACHER_COVERAGE_RECEIPT_INVALID")
     return result
 

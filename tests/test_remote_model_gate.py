@@ -165,10 +165,13 @@ class IndependentKBCoverageTests(unittest.TestCase):
         result["need_digest"]="c"*64
         self.assertEqual(request(path)[0],409)
         result["need_digest"]=need
+        result["asset_refs"]=["asset-1","asset-1"]
+        self.assertEqual(request(path)[0],409)
+        result["asset_refs"]=["asset-1"]
         result["expires_at"]=int(time.time())-1
         self.assertEqual(request(path)[0],409)
         self.assertEqual(request("/v1/chat/completions",body={"model":MODEL_ID,
-            "messages":[{"role":"user","content":"Synthetic fixture"}],"max_tokens":32,
+            "messages":[{"role":"system","content":"Return JSON"},{"role":"user","content":"Synthetic fixture"}],"max_tokens":32,
             "temperature":0,"stream":False,"response_format":{"type":"json_object"}}),
             (503,{"error":{"code":"REMOTE_PAID_OWNER_NOT_CONNECTED"}}))
         self.assertEqual(calls,[])
