@@ -238,3 +238,53 @@ class GenerationRecoveryTests(unittest.TestCase):
             with self.assertRaises(AccountingError):
                 reconcile_known_generation(self.ledger,"e","fixture-token",lambda *_:{"data":{**good,**edit}})
             self.assertEqual(self.ledger.status()["held_units"],money("0.05")[0])
+
+
+class AutomaticTeacherReconciliationTests(unittest.TestCase):
+    def test_pending_receipt_does_not_starve_other_effect_and_no_unknown_id_lookup(self):
+        from runtime.remote_model_gate import TeacherReconciliation
+        from runtime.teacher_accounting import AccountingError,money
+        with tempfile.TemporaryDirectory() as d:
+            ledger=TeacherLedger(d)
+            ledger.initialize(lifetime_usage="0",key_limit="10",limit_reset=None,
+                migration_evidence_digest="a"*64,prior_unsettled=[])
+            body={"model":MODEL_ID}
+            def admit(effect,b):
+                return PaidAdmission(effect,digest(b),"b"*64,"c"*64,MODEL_ID,
+                    "fixture-provider","0.05",int(time.time())+60,"exec-"+effect,"teacher")
+            owner=TeacherPaidOwner(ledger,admit)
+            for e,g in (("a","gen-a"),("b","gen-b"),("c",None)):
+                ledger.reserve(admit(e,body),body,e);ledger.dispatch(e);ledger.unknown(e,generation=g)
+            calls=[]
+            def lookup(token,g):
+                calls.append(g)
+                if g=="gen-a":return None
+                return {"data":{"id":g,"provider_name":"fixture-provider","model":MODEL_ID,"total_cost":"0.01"}}
+            worker=TeacherReconciliation(owner,"fixture-token",transport=lookup)
+            with self.assertRaisesRegex(AccountingError,"RECONCILE_PENDING"):worker.run_once()
+            self.assertTrue(worker.run_once())
+            with self.assertRaisesRegex(AccountingError,"RECONCILE_PENDING"):worker.run_once()
+            self.assertEqual(calls,["gen-a","gen-b","gen-a"])
+            self.assertEqual(ledger.status()["held_units"],money("0.10")[0])
+            self.assertEqual(ledger.status()["settled_units"],money("0.01")[0])
+            self.assertEqual(ledger.receipt_status("b")["state"],"SETTLED")
+
+    def test_legacy_pending_requires_exact_owner_and_preserves_credit(self):
+        from runtime.remote_model_gate import TeacherReconciliation
+        from runtime.teacher_accounting import ProviderReceipt,money
+        with tempfile.TemporaryDirectory() as d:
+            ledger=TeacherLedger(d)
+            ledger.initialize(lifetime_usage="0.02",key_limit="10",limit_reset=None,
+                migration_evidence_digest="a"*64,prior_unsettled=[{"effect_id":"legacy","max_charge":"0.05","evidence_digest":"d"*64}])
+            owner=TeacherPaidOwner(ledger,lambda *a:self.fail("no paid call"))
+            lookup=lambda *a:self.fail("no arbitrary generation lookup")
+            self.assertFalse(TeacherReconciliation(owner,"fixture",transport=lookup).run_once())
+            owner=TeacherPaidOwner(ledger,lambda *a:self.fail("no paid call"),read_legacy_receipt=lambda e,g:
+                ProviderReceipt(e,"d"*64,"d"*64,"legacy-generation","fixture-provider",MODEL_ID,
+                                "0.01","e"*64,"0.01","a"*64))
+            worker=TeacherReconciliation(owner,"fixture",transport=lookup)
+            self.assertTrue(worker.run_once())
+            self.assertFalse(worker.run_once())
+            self.assertEqual(ledger.status()["held_units"],0)
+            self.assertEqual(ledger.status()["settled_units"],0)
+            self.assertEqual(ledger.status()["historical_units"],money("0.02")[0])

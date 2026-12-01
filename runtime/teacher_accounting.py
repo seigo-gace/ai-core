@@ -225,6 +225,21 @@ class TeacherLedger:
             require(row is not None,"TEACHER_EFFECT_STATE_INVALID")
             return dict(zip(("state","generation","request_digest","route_digest","model","provider","origin","execution_id"),row))
 
+    def next_reconcilable_effect(self,after="",*,include_legacy=False):
+        """One existing unresolved effect, round-robin; no inferred IDs."""
+        require(after=="" or ident(after),"TEACHER_EFFECT_ID_REQUIRED")
+        with self.tx() as db:
+            predicate="""e.state IN ('UNKNOWN','DISPATCHED') AND
+                ((b.origin!='legacy' AND e.generation IS NOT NULL)
+                 OR (b.origin='legacy' AND ?=1))"""
+            query="""SELECT e.effect_id,b.origin FROM effects e JOIN execution_bindings b USING(effect_id)
+                     WHERE """+predicate
+            row=db.execute(query+" AND e.effect_id>? ORDER BY e.effect_id LIMIT 1",
+                           (int(include_legacy),after)).fetchone()
+            if row is None and after:
+                row=db.execute(query+" ORDER BY e.effect_id LIMIT 1",(int(include_legacy),)).fetchone()
+            return row
+
     def classify_retry(self,effect_id):
         # Not a global work stop. Local Source/Tool/KB tasks need no paid retry.
         c=self.reconciliation_context(effect_id)
@@ -414,12 +429,14 @@ class TeacherPaidOwner:
     Client fields cannot grant admission. Production construction is not
     performed until that readback and historical migration are verified.
     """
-    def __init__(self,ledger,authorize,read_coverage=None):
+    def __init__(self,ledger,authorize,read_coverage=None,*,read_legacy_receipt=None):
         require(isinstance(ledger,TeacherLedger) and callable(authorize),
                 "TEACHER_PAID_OWNER_NOT_CONNECTED")
         self.ledger,self.authorize=ledger,authorize
         require(read_coverage is None or callable(read_coverage),"TEACHER_COVERAGE_OWNER_INVALID")
         self.read_coverage=read_coverage
+        require(read_legacy_receipt is None or callable(read_legacy_receipt),"TEACHER_RECONCILE_OWNER_REQUIRED")
+        self.read_legacy_receipt=read_legacy_receipt
 
     def execute(self,effect_id,body,transport):
         require(ident(effect_id),"TEACHER_EFFECT_ID_REQUIRED")
@@ -531,4 +548,21 @@ def connect_teacher_paid_owner(state_dir,authority_sha256):
         except AdmissionError as exc:
             raise AccountingError("TEACHER_AUTHORITY_CHANGED") from exc
         return validate_teacher_coverage(need_digest,result)
-    return TeacherPaidOwner(ledger,authorize,read_coverage=read_coverage if callable(coverage_reader) else None)
+    legacy_reader=getattr(module,"read_legacy_provider_receipt",None)
+    def read_legacy_receipt(effect_id,generation):
+        # The existing accounting authority alone may correlate historical
+        # effects, actual provider evidence and migration credit.
+        try:
+            authority_source(path,authority_sha256)
+            value=legacy_reader(effect_id,generation)
+            authority_source(path,authority_sha256)
+        except AdmissionError as exc:
+            raise AccountingError("TEACHER_AUTHORITY_CHANGED") from exc
+        if value is None:return None
+        if isinstance(value,dict):
+            require(set(value)==set(ProviderReceipt.__dataclass_fields__),"TEACHER_RECONCILE_BINDING_INVALID")
+            value=ProviderReceipt(**value)
+        require(isinstance(value,ProviderReceipt),"TEACHER_RECONCILE_BINDING_INVALID")
+        return value
+    return TeacherPaidOwner(ledger,authorize,read_coverage=read_coverage if callable(coverage_reader) else None,
+                            read_legacy_receipt=read_legacy_receipt if callable(legacy_reader) else None)

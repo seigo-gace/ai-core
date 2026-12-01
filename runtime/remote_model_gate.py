@@ -10,6 +10,7 @@ import math
 import os
 import stat
 import threading
+import time
 from http.server import BaseHTTPRequestHandler
 if __package__:
     from .teacher_accounting import AccountingError, ProviderReceipt, digest, ident, money, validate_teacher_coverage
@@ -169,6 +170,51 @@ def reconcile_known_generation(ledger,effect_id,caller_token,transport=vault_gen
         return ProviderReceipt(e,c["request_digest"],c["route_digest"],g,provider,model,charge,proof)
     ledger.reconcile(effect_id,reader)
     return ledger.receipt_status(effect_id)
+
+
+class TeacherReconciliation:
+    """Existing Gate maintenance, one old effect at a time.
+    Only provider metadata GET or the pinned historical owner callback.
+    No new completion, credential, ledger initialization or hold release on
+    a missing response. Neither caller-supplied IDs nor new grants are used.
+    """
+    def __init__(self,owner,caller_token,*,transport=vault_generation_metadata,clock=time.monotonic,interval=60):
+        self.owner=owner;self.caller_token=caller_token
+        self.transport=transport;self.clock=clock;self.interval=interval
+        self.after="";self.next_poll=0;self.thread=None
+
+    def run_once(self):
+        ledger=self.owner.ledger
+        legacy=getattr(self.owner,"read_legacy_receipt",None)
+        selected=ledger.next_reconcilable_effect(self.after,include_legacy=callable(legacy))
+        if selected is None:return False
+        effect_id,origin=selected
+        self.after=effect_id
+        if origin=="legacy":
+            ledger.reconcile(effect_id,legacy)
+        else:
+            reconcile_known_generation(ledger,effect_id,self.caller_token,self.transport)
+        return ledger.receipt_status(effect_id)["state"]=="SETTLED"
+
+    def _maintain(self):
+        try:
+            self.run_once()
+        except Exception as error:
+            # Avoid leaking provider payloads, identifiers or private evidence.
+            # Pending/failed reconciliation keeps the hold and the next effect
+            # can proceed on the next normal maintenance tick.
+            code=str(error) if isinstance(error,AccountingError) else getattr(error,"code",None)
+            import re
+            safe=code if isinstance(code,str) and re.fullmatch("[A-Z0-9_]{1,100}",code) else "TEACHER_RECONCILE_PENDING"
+            print("AI_CORE_TEACHER_RECONCILE="+safe,flush=True)
+
+    def poll(self):
+        if self.thread is not None and self.thread.is_alive():return
+        now=self.clock()
+        if now<self.next_poll:return
+        self.next_poll=now+self.interval
+        self.thread=threading.Thread(target=self._maintain,daemon=True,name="teacher-accounting-reconcile")
+        self.thread.start()
 
 
 def normalize_completion(value):

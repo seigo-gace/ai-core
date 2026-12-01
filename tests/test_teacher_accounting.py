@@ -318,3 +318,18 @@ def authorize_paid_teacher(effect_id,body):
                          cwd=str(Path(__file__).resolve().parents[1]/"runtime"),
                          capture_output=True,text=True,timeout=10)
         self.assertEqual(r.returncode,0,r.stderr)
+
+
+class ConfiguredHistoricalReaderTests(ConfiguredPaidOwnerTests):
+    def test_historical_owner_is_pinned_and_optional(self):
+        import hashlib
+        from runtime.teacher_accounting import connect_teacher_paid_owner
+        self.init_ledger()
+        self.assertIsNone(connect_teacher_paid_owner(self.root,self.pin).read_legacy_receipt)
+        raw=self.raw+b"\ndef read_legacy_provider_receipt(effect_id,generation):\n    return None\n"
+        self.file.write_bytes(raw)
+        owner=connect_teacher_paid_owner(self.root,hashlib.sha256(raw).hexdigest())
+        self.assertIsNone(owner.read_legacy_receipt("historical",None))
+        self.file.write_bytes(raw+b"# changed")
+        with self.assertRaisesRegex(AccountingError,"AUTHORITY_CHANGED"):
+            owner.read_legacy_receipt("historical",None)

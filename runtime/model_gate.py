@@ -2058,6 +2058,7 @@ def run_servers(coordinator, token, state_dir, *, training_owner=None, teacher_p
         coordinator.preflight()
         servers = []
         started_servers = []
+        teacher_reconciler=None
         try:
             for model,spec in coordinator.specs.items():
                 server = ThreadingHTTPServer(('127.0.0.1',spec['gate_port']),
@@ -2069,9 +2070,9 @@ def run_servers(coordinator, token, state_dir, *, training_owner=None, teacher_p
             token_file = os.environ.get('AI_CORE_OPENROUTER_TOKEN_FILE')
             if token_file:
                 if __package__:
-                    from .remote_model_gate import make_remote_handler, read_caller_token, REMOTE_PORT
+                    from .remote_model_gate import make_remote_handler, read_caller_token, REMOTE_PORT, TeacherReconciliation
                 else:
-                    from remote_model_gate import make_remote_handler, read_caller_token, REMOTE_PORT
+                    from remote_model_gate import make_remote_handler, read_caller_token, REMOTE_PORT, TeacherReconciliation
                 if REMOTE_PORT in {s['gate_port'] for s in coordinator.specs.values()}:
                     raise AdmissionError(503, 'REMOTE_GATE_PORT_COLLISION')
                 try:
@@ -2090,6 +2091,8 @@ def run_servers(coordinator, token, state_dir, *, training_owner=None, teacher_p
                         # Missing/corrupt owner or migration blocks paid calls,
                         # not unrelated local inference or health endpoints.
                         print("AI_CORE_PAID_OWNER=UNAVAILABLE",file=sys.stderr)
+                if teacher_paid_owner is not None:
+                    teacher_reconciler=TeacherReconciliation(teacher_paid_owner,remote_caller)
                 kb_coverage_reader=None
                 if training_owner is not None:
                     if __package__:
@@ -2117,6 +2120,8 @@ def run_servers(coordinator, token, state_dir, *, training_owner=None, teacher_p
             signal.signal(signal.SIGINT,on_signal)
             signal.signal(signal.SIGTERM,on_signal)
             while not stop.wait(2):
+                if teacher_reconciler is not None:
+                    teacher_reconciler.poll()
                 if training_owner is not None and callable(getattr(training_owner,"poll_next_replay",None)):
                     training_owner.poll_next_replay()
                 try:
