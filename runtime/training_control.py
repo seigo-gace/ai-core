@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import stat
 import time
+import threading
 if __package__:
     from .training_writer import read_record, write_record, require, HASH, IDENT
     from .model_gate import model_resource_lock, AdmissionError
@@ -169,7 +170,7 @@ class TrainingControl:
     The HTTP body is only a request to look up an authorized action.
     No network call, worker or training state is fabricated on missing owner.
     """
-    def __init__(self,folder,read_approved_action,dispatch_worker,*,prepare_training=None):
+    def __init__(self,folder,read_approved_action,dispatch_worker,*,prepare_training=None,prepare_next_replay=None):
         require(callable(read_approved_action) and callable(dispatch_worker),
                 "TRAINING_CONTROL_OWNER_NOT_CONNECTED",503)
         self.folder=Path(folder)
@@ -178,6 +179,47 @@ class TrainingControl:
         require(prepare_training is None or callable(prepare_training),
                 "TRAINING_PREPARE_INVALID",503)
         self.prepare_training=prepare_training
+        require(prepare_next_replay is None or callable(prepare_next_replay),"TRAINING_PREPARE_INVALID",503)
+        self.prepare_next_replay=prepare_next_replay
+        self.replay_thread=None
+        self.replay_next_poll=0
+
+    def continue_replay_once(self):
+        if self.prepare_next_replay is None:return None
+        status=writer_status(self.folder)
+        if status["state"]!="RELEASED" or status["kernel_lock"]!="SHARED_AVAILABLE" or status["dispatch"] is not None:
+            return None
+        result=self.prepare_next_replay()
+        require(isinstance(result,dict),"TRAINING_AUTO_REPLAY_RESPONSE_INVALID",503)
+        if result.get("state") in ("WAIT","DISABLED","NO_NEXT"):
+            require(set(result)=={"state"},"TRAINING_AUTO_REPLAY_RESPONSE_INVALID",503)
+            return None
+        require(set(result)=={"state","model","request"} and result["state"]=="READY" and
+                result["model"]==status["record"]["model"] and isinstance(result["request"],dict) and
+                result["request"].get("expected_generation")==status["record"]["epoch"],
+                "TRAINING_AUTO_REPLAY_RESPONSE_INVALID",503)
+        # Recheck the exact writer and pending dispatch before the same
+        # ordinary Gate admission/lease/reservation/dispatch path.
+        if writer_status(self.folder)!=status:return None
+        return self.execute("start",result["model"],result["request"])
+
+    def _maintain_replay(self):
+        try:
+            self.continue_replay_once()
+        except Exception as exc:
+            code=getattr(exc,"code",type(exc).__name__)
+            print(json.dumps({"status":"TRAINING_AUTO_REPLAY_PENDING","error":code}),flush=True)
+
+    def poll_next_replay(self):
+        # Called by the existing Gate maintenance loop. No second service,
+        # scheduler, writer, or overlapping continuation thread.
+        if self.prepare_next_replay is None:return
+        if self.replay_thread is not None and self.replay_thread.is_alive():return
+        now=time.monotonic()
+        if now<self.replay_next_poll:return
+        self.replay_next_poll=now+30
+        self.replay_thread=threading.Thread(target=self._maintain_replay,daemon=True,name="training-auto-replay")
+        self.replay_thread.start()
 
     def execute(self,action,model,request):
         fields={"request_id","run_id","expected_generation","packet_digest","approval_digest"}

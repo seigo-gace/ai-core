@@ -134,5 +134,62 @@ class FixedWorkerTests(unittest.TestCase):
             trained.assert_not_called()
 
 
+    def test_prepare_next_replay_uses_verified_parent_and_existing_job_path(self):
+        from runtime import training_job,training_control
+        from runtime.qwen_distillation import MODEL
+        from unittest.mock import Mock
+        state={"state":"RELEASED","kernel_lock":"SHARED_AVAILABLE","dispatch":None,
+               "record":{"run_id":"run-v4","epoch":4,"binding_sha256":"a"*64,"model":"qwen35"}}
+        ack={"binding":{"run_id":"run-v4","model":MODEL,"checkpoint_revision":"rev",
+                        "dataset_version":"v4","manifest_sha256":"b"*64,"artifact_sha256":"c"*64},
+             "consumption_digest":"d"*64}
+        receipt={"consumption_digest":"d"*64,"owner_binding":{"generation":4,"binding_sha256":"a"*64,
+                    "dispatch_packet_digest":"e"*64}}
+        successor={"dataset_version":"v5","target_model":MODEL,"dev_holdout_digest":"f"*64,
+                   "parent_version":"v4","parent_consumption_digest":"d"*64}
+        kb=Mock()
+        def invoke(op,args):
+            if op=="probe":return {"operations":["read_next_formal_replay"]}
+            self.assertEqual(op,"read_next_formal_replay")
+            self.assertEqual(args,[MODEL,"v4","d"*64])
+            return successor
+        kb.invoke.side_effect=invoke
+        readers={"read_job":lambda _:{"dataset_version":"v4","dev_holdout_digest":"f"*64,
+                   "binding_sha256":"a"*64,"memory_reservation_bytes":123},
+                 "read_authorized_verified_batch":lambda _:None,"read_dev_holdout":lambda *_:None}
+        def prep(folder,**kw):
+            self.assertEqual(kw["reservation"],123)
+            self.assertEqual(kw["version"],"v5")
+            self.assertEqual(kw["run_id"],"v5")
+            self.assertEqual(kw["expires_at"],7200)
+            return {"expected_generation":4,"run_id":"v5","request_id":kw["request_id"],
+                    "packet_digest":"1"*64,"approval_digest":"2"*64}
+        with patch.object(training_control,"writer_status",return_value=state), \
+             patch.object(worker,"reconcile_completed_batch",return_value=ack) as reconcile, \
+             patch.object(worker,"read_completed_batch",return_value=receipt), \
+             patch.object(worker,"configured_authority",return_value=readers), \
+             patch.object(training_job,"prepare",side_effect=prep) as prepared:
+            first=worker.prepare_next_replay(self.root,self.authority,self.hash,kb,clock=lambda:3700)
+            second=worker.prepare_next_replay(self.root,self.authority,self.hash,kb,clock=lambda:3800)
+            self.assertEqual(first,second)
+            self.assertEqual(first["state"],"READY")
+            self.assertEqual(prepared.call_count,2)
+            self.assertEqual(reconcile.call_args.kwargs["expected_owner"],
+                             {"generation":4,"binding_sha256":"a"*64,"model":"qwen35"})
+            state["dispatch"]={"state":"OUTCOME_UNKNOWN"}
+            self.assertEqual(worker.prepare_next_replay(self.root,self.authority,self.hash,kb),{"state":"WAIT"})
+            self.assertEqual(prepared.call_count,2)
+
+    def test_auto_replay_without_owner_queue_is_disabled(self):
+        from runtime import training_control
+        from unittest.mock import Mock
+        kb=Mock();kb.invoke.return_value={"operations":[]}
+        state={"state":"RELEASED","kernel_lock":"SHARED_AVAILABLE","dispatch":None,"record":{}}
+        with patch.object(training_control,"writer_status",return_value=state), \
+             patch.object(worker,"reconcile_completed_batch") as reconcile:
+            self.assertEqual(worker.prepare_next_replay(self.root,self.authority,self.hash,kb),{"state":"DISABLED"})
+            reconcile.assert_not_called()
+
+
 if __name__=="__main__":
     unittest.main()

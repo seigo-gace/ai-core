@@ -2103,6 +2103,8 @@ def run_servers(coordinator, token, state_dir, *, training_owner=None, teacher_p
             signal.signal(signal.SIGINT,on_signal)
             signal.signal(signal.SIGTERM,on_signal)
             while not stop.wait(2):
+                if training_owner is not None and callable(getattr(training_owner,"poll_next_replay",None)):
+                    training_owner.poll_next_replay()
                 try:
                     coordinator.handoff_expire()
                 except AdmissionError:

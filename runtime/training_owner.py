@@ -58,13 +58,13 @@ class OwnerClient:
         self.path=Path(folder)/SOCKET_NAME
         self.uid=uid
 
-    def call(self,body):
+    def call(self,body,*,timeout=10):
         try:
             st=self.path.lstat()
             require(stat.S_ISSOCK(st.st_mode) and st.st_uid==self.uid and not st.st_mode&0o077,
                     "TRAINING_OWNER_SOCKET_INVALID",503)
             with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
-                sock.settimeout(10)
+                sock.settimeout(timeout)
                 sock.connect(str(self.path))
                 require(peer_uid(sock)==self.uid,"TRAINING_OWNER_PEER_INVALID",503)
                 with sock.makefile("rwb") as stream:
@@ -84,6 +84,9 @@ class OwnerClient:
 
     def dispatch(self,approved):
         return self.call({"op":"dispatch","approved":approved})
+
+    def prepare_next_replay(self):
+        return self.call({"op":"prepare_next_replay"},timeout=900)
 
     def read_consumption(self,binding):
         """Read only from the existing private authenticated owner socket."""
@@ -135,7 +138,8 @@ def connect_training_owner(folder,uid_setting,*,prepare_training=None):
     require(uid==os.geteuid(),"TRAINING_SHARED_STATE_UID_MISMATCH",503)
     prepare_shared_training_state(folder,uid)
     client=OwnerClient(folder,uid)
-    return TrainingControl(folder,client.read,client.dispatch,prepare_training=prepare_training)
+    return TrainingControl(folder,client.read,client.dispatch,prepare_training=prepare_training,
+                           prepare_next_replay=client.prepare_next_replay)
 
 class PrivateApprovalReader:
     """Read owner-provisioned immutable approval files, never caller JSON.
@@ -219,7 +223,7 @@ class ProcessDispatcher:
         for pid,proc in list(self.children.items()):
             if proc.poll() is not None:self.children.pop(pid)
 
-def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_consumption=None,kb_session=None,completed_reconciler=None):
+def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_consumption=None,kb_session=None,completed_reconciler=None,prepare_next_replay=None):
     """Owner process entrypoint. Caller must compose a real worker/rights
     authority, not infer approval from local file names. No implicit launch.
     """
@@ -228,6 +232,7 @@ def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_co
     require(type(allowed_gate_uid) is int and callable(read_approved) and callable(dispatch_worker),
             "TRAINING_CONTROL_OWNER_NOT_CONNECTED",503)
     require(read_consumption is None or callable(read_consumption),"TRAINING_CONSUMPTION_OWNER_INVALID",503)
+    require(prepare_next_replay is None or callable(prepare_next_replay),"TRAINING_PREPARE_INVALID",503)
     path=folder/SOCKET_NAME
     require(not path.exists() and not path.is_symlink(),"TRAINING_OWNER_SOCKET_ALREADY_EXISTS",409)
     operation_lock=threading.RLock()
@@ -269,7 +274,14 @@ def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_co
                 # ordering even while a KB SSH session remains connected.
                 operation_lock.acquire()
                 locked=True
-                if body.get("op")=="authorize":
+                if body.get("op")=="prepare_next_replay":
+                    require(body=={"op":"prepare_next_replay"},"TRAINING_OWNER_PROTOCOL_INVALID",422)
+                    if prepare_next_replay is None:
+                        result={"state":"DISABLED"}
+                    else:
+                        self.request.settimeout(900)
+                        result=prepare_next_replay()
+                elif body.get("op")=="authorize":
                     require(set(body)=={"op","action","model","request"},"TRAINING_OWNER_PROTOCOL_INVALID",422)
                     result=read_approved(body["action"],body["model"],body["request"])
                 elif body.get("op")=="dispatch":
@@ -533,13 +545,21 @@ def main(argv=None):
                                  env=worker_env,
                                  worker_identity=(script,args.worker_sha256))
     kb_session=None
+    next_replay=None
     if formal:
         if __package__:
             from .training_kb_transport import KBSession
         else:
             from training_kb_transport import KBSession
         kb_session=KBSession()
-    server=owner_server(folder,args.gate_uid,reader,dispatcher,read_consumption=consumption_reader,kb_session=kb_session,completed_reconciler=completed_reconciler)
+        if args.authority_sha256:
+            if __package__:
+                from .training_owner_worker import prepare_next_replay
+            else:
+                from training_owner_worker import prepare_next_replay
+            next_replay=lambda:prepare_next_replay(folder,args.authority_module,args.authority_sha256,kb_session)
+    server=owner_server(folder,args.gate_uid,reader,dispatcher,read_consumption=consumption_reader,
+                        kb_session=kb_session,completed_reconciler=completed_reconciler,prepare_next_replay=next_replay)
     # Compose's ordinary SIGTERM must close the existing Unix socket, so
     # a controlled owner restart does not leave a stale endpoint behind.
     old_term=signal.getsignal(signal.SIGTERM)

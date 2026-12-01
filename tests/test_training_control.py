@@ -177,3 +177,27 @@ class AtomicIntentPublicationTests(unittest.TestCase):
                 tc.reserve_intent(path,{"request_id":"different"})
             self.assertEqual(tc.read_intent(path),value)
             self.assertEqual(list(Path(d).iterdir()),[path])
+
+class AutomaticReplayTests(unittest.TestCase):
+    def test_existing_gate_dispatch_only_when_idle_and_generation_exact(self):
+        from unittest.mock import Mock,patch
+        from runtime import training_control as control
+        request={"expected_generation":4}
+        prepare=Mock(return_value={"state":"READY","model":"qwen35","request":request})
+        gate=control.TrainingControl(".",lambda *_:None,lambda *_:None,prepare_next_replay=prepare)
+        status={"state":"RELEASED","kernel_lock":"SHARED_AVAILABLE","dispatch":None,
+                "record":{"epoch":4,"model":"qwen35"}}
+        with patch.object(control,"writer_status",return_value=status),patch.object(gate,"execute") as execute:
+            gate.continue_replay_once()
+            execute.assert_called_once_with("start","qwen35",request)
+            execute.reset_mock()
+            status["dispatch"]={"state":"OUTCOME_UNKNOWN"}
+            gate.continue_replay_once()
+            execute.assert_not_called()
+            self.assertEqual(prepare.call_count,1)
+            status["dispatch"]=None
+            request["expected_generation"]=3
+            with self.assertRaisesRegex(Exception,"AUTO_REPLAY_RESPONSE_INVALID"):
+                gate.continue_replay_once()
+            execute.assert_not_called()
+

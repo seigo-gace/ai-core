@@ -176,6 +176,82 @@ def reconcile_completed_batch(run_id,model_key,authority_module,authority_sha256
     print(json.dumps({"status":"KB_CONSUMPTION_CONFIRMED","consumption_digest":receipt["consumption_digest"]}),flush=True)
     return prior
 
+def prepare_next_replay(folder,authority_module,authority_sha256,kb_session,*,clock=time.time):
+    """Existing owner prepares exactly one authorized successor; never dispatch.
+
+    The KB's pinned owner queue is the opt-in authority. The current writer
+    and the independently read TRAINED/KB consumption receipt bind its parent.
+    No new grant, proof, model selection or memory allowance is inferred.
+    """
+    if __package__:
+        from .training_control import writer_status,identifier
+        from .training_job import prepare
+        from .adapter_receipts import CandidateBinding
+    else:
+        from training_control import writer_status,identifier
+        from training_job import prepare
+        from adapter_receipts import CandidateBinding
+    folder=Path(folder)
+    before=writer_status(folder)
+    if before["state"]!="RELEASED" or before["kernel_lock"]!="SHARED_AVAILABLE" or before["dispatch"] is not None:
+        return {"state":"WAIT"}
+    capabilities=kb_session.invoke("probe",[])
+    if "read_next_formal_replay" not in capabilities.get("operations",[]):
+        return {"state":"DISABLED"}
+    record=before["record"]
+    model=record["model"]
+    require(model in ("qwen35","coder"),"TRAINING_MODEL_INVALID",422)
+    expected={"generation":record["epoch"],"binding_sha256":record["binding_sha256"],"model":model}
+    ack=reconcile_completed_batch(record["run_id"],model,authority_module,authority_sha256,expected_owner=expected)
+    binding=CandidateBinding(**ack["binding"])
+    receipt=read_completed_batch(binding,authority_module,authority_sha256)
+    require(receipt["consumption_digest"]==ack["consumption_digest"] and
+            receipt["owner_binding"]["generation"]==record["epoch"] and
+            receipt["owner_binding"]["binding_sha256"]==record["binding_sha256"],
+            "TRAINING_KB_COMPLETED_WRITER_MISMATCH",409)
+    args=[binding.model,binding.dataset_version,ack["consumption_digest"]]
+    successor=kb_session.invoke("read_next_formal_replay",args)
+    if successor is None:
+        return {"state":"NO_NEXT"}
+    fields={"dataset_version","target_model","dev_holdout_digest","parent_version","parent_consumption_digest"}
+    require(isinstance(successor,dict) and set(successor)==fields and
+            successor["target_model"]==binding.model and successor["parent_version"]==binding.dataset_version and
+            successor["parent_consumption_digest"]==ack["consumption_digest"] and
+            identifier(successor["dataset_version"]) and successor["dataset_version"]!=binding.dataset_version and
+            sha(successor["dev_holdout_digest"]),
+            "TRAINING_AUTO_REPLAY_BINDING_INVALID",409)
+    readers=configured_authority(authority_module,authority_sha256)
+    parent_job=readers["read_job"](receipt["owner_binding"]["dispatch_packet_digest"])
+    require(parent_job["dataset_version"]==binding.dataset_version and
+            parent_job["dev_holdout_digest"]==successor["dev_holdout_digest"] and
+            parent_job["binding_sha256"]==record["binding_sha256"],
+            "TRAINING_AUTO_REPLAY_PARENT_JOB_MISMATCH",409)
+    if writer_status(folder)!=before:
+        return {"state":"WAIT"}
+    version=successor["dataset_version"]
+    # The already used one-hour approval lifetime is time-bucketed for
+    # deterministic preparation retries. Unknown/recorded dispatches NEVER
+    # enter this path, even after approval expiry.
+    expires=(int(clock())//3600+1)*3600
+    request_id="auto-replay-"+hashlib.sha256(json.dumps(
+        [record["epoch"],args,version,expires],separators=(",",":")).encode()).hexdigest()[:32]
+    def read_prepared(*params):
+        require(kb_session.invoke("read_next_formal_replay",args)==successor,
+                "TRAINING_AUTO_REPLAY_QUEUE_CHANGED",409)
+        return kb_session.invoke("prepare_formal_batch",list(params))
+    request=prepare(folder,model_key=model,run_id=version,version=version,
+                    dev_digest=successor["dev_holdout_digest"],reservation=parent_job["memory_reservation_bytes"],
+                    request_id=request_id,expires_at=expires,read_prepared=read_prepared,
+                    read_bound_batch=readers["read_authorized_verified_batch"],read_dev=readers["read_dev_holdout"])
+    require(request["expected_generation"]==record["epoch"] and
+            request["run_id"]==version and request["request_id"]==request_id and
+            kb_session.invoke("read_next_formal_replay",args)==successor,
+            "TRAINING_AUTO_REPLAY_QUEUE_CHANGED",409)
+    if writer_status(folder)!=before:
+        return {"state":"WAIT"}
+    return {"state":"READY","model":model,"request":request}
+
+
 class CompletedBatchReconciler:
     """Reuse the existing durable writer history and KB consumption reader.
     Only the receipt handoff is retried. No optimizer, dispatch, approval,
