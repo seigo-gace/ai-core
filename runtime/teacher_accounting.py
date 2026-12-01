@@ -468,6 +468,20 @@ class TeacherPaidOwner:
         return value
 
 
+def validate_teacher_coverage(need_digest,result):
+    require(sha(need_digest),"TEACHER_COVERAGE_NEED_INVALID")
+    fields={"schema","need_digest","decision","topic","asset_refs","evidence_sha256","owner_id","expires_at"}
+    require(isinstance(result,dict) and set(result)==fields and result["schema"]=="gace.kb.auto-coverage/v1"
+            and result["need_digest"]==need_digest and result["decision"] in ("COVERED","TEACHER_REQUIRED")
+            and result["topic"] in ("requirements","architecture","orchestration","debugging","recovery","quality","kb","javascript")
+            and ident(result["owner_id"]) and sha(result["evidence_sha256"])
+            and type(result["expires_at"]) is int and result["expires_at"]>int(time.time())
+            and isinstance(result["asset_refs"],list) and len(result["asset_refs"])<=128
+            and all(ident(x) for x in result["asset_refs"])
+            and (result["decision"]!="COVERED" or bool(result["asset_refs"])),"TEACHER_COVERAGE_RECEIPT_INVALID")
+    return result
+
+
 def connect_teacher_paid_owner(state_dir,authority_sha256):
     """Compose the existing paid Gate with an actual, pre-provisioned owner.
 
@@ -515,14 +529,5 @@ def connect_teacher_paid_owner(state_dir,authority_sha256):
             authority_source(path,authority_sha256)
         except AdmissionError as exc:
             raise AccountingError("TEACHER_AUTHORITY_CHANGED") from exc
-        fields={"schema","need_digest","decision","topic","asset_refs","evidence_sha256","owner_id","expires_at"}
-        require(isinstance(result,dict) and set(result)==fields and result["schema"]=="gace.kb.auto-coverage/v1"
-                and result["need_digest"]==need_digest and result["decision"] in ("COVERED","TEACHER_REQUIRED")
-                and result["topic"] in ("requirements","architecture","orchestration","debugging","recovery","quality","kb","javascript")
-                and ident(result["owner_id"]) and sha(result["evidence_sha256"])
-                and type(result["expires_at"]) is int and result["expires_at"]>int(time.time())
-                and isinstance(result["asset_refs"],list) and len(result["asset_refs"])<=128
-                and all(ident(x) for x in result["asset_refs"])
-                and (result["decision"]!="COVERED" or bool(result["asset_refs"])),"TEACHER_COVERAGE_RECEIPT_INVALID")
-        return result
+        return validate_teacher_coverage(need_digest,result)
     return TeacherPaidOwner(ledger,authorize,read_coverage=read_coverage if callable(coverage_reader) else None)

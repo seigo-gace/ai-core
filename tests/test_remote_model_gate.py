@@ -126,6 +126,54 @@ class RemoteGateTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError,"CALLER_FILE_EXPECTATION_INVALID"):
                         read_caller_token(p)
 
+class IndependentKBCoverageTests(unittest.TestCase):
+    def test_read_only_kb_coverage_without_paid_owner(self):
+        need="a"*64
+        result={"schema":"gace.kb.auto-coverage/v1","need_digest":need,"decision":"COVERED",
+                "topic":"architecture","asset_refs":["asset-1"],"evidence_sha256":"b"*64,
+                "owner_id":"kb-owner","expires_at":int(time.time())+60}
+        reads=[]
+        calls=[]
+        def reader(value):
+            reads.append(value)
+            return dict(result)
+        def upstream(*args):
+            calls.append(args)
+            raise AssertionError("paid transport must remain disabled")
+        server=ThreadingHTTPServer(("127.0.0.1",0),
+            make_remote_handler("fixture-key","fixture-caller",upstream,kb_coverage_reader=reader))
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        def request(path,*,digest_value=need,auth=True,body=None):
+            c=http.client.HTTPConnection("127.0.0.1",server.server_port,timeout=3)
+            headers={"X-AI-Core-Need-Digest":digest_value,"X-AI-Core-Data-Class":"SYNTHETIC_QUALIFICATION",
+                     "Content-Type":"application/json","X-AI-Core-Effect-Id":"fixture-effect"}
+            if auth:headers["Authorization"]="Bearer fixture-key"
+            try:
+                c.request("POST" if body is not None else "GET",path,json.dumps(body) if body is not None else None,headers)
+                r=c.getresponse()
+                return r.status,json.loads(r.read())
+            finally:c.close()
+        path="/internal/teacher/coverage"
+        self.assertEqual(request(path,auth=False)[0],401)
+        self.assertEqual(request(path,digest_value="invalid")[0],422)
+        self.assertEqual(reads,[])
+        self.assertEqual(request(path),(200,result))
+        self.assertEqual(reads,[need])
+        result["need_digest"]="c"*64
+        self.assertEqual(request(path)[0],409)
+        result["need_digest"]=need
+        result["expires_at"]=int(time.time())-1
+        self.assertEqual(request(path)[0],409)
+        self.assertEqual(request("/v1/chat/completions",body={"model":MODEL_ID,
+            "messages":[{"role":"user","content":"Synthetic fixture"}],"max_tokens":32,
+            "temperature":0,"stream":False,"response_format":{"type":"json_object"}}),
+            (503,{"error":{"code":"REMOTE_PAID_OWNER_NOT_CONNECTED"}}))
+        self.assertEqual(calls,[])
+
+
 class GenerationRecoveryTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)

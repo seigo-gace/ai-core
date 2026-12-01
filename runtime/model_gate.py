@@ -2090,8 +2090,22 @@ def run_servers(coordinator, token, state_dir, *, training_owner=None, teacher_p
                         # Missing/corrupt owner or migration blocks paid calls,
                         # not unrelated local inference or health endpoints.
                         print("AI_CORE_PAID_OWNER=UNAVAILABLE",file=sys.stderr)
+                kb_coverage_reader=None
+                if training_owner is not None:
+                    if __package__:
+                        from .training_kb_transport import call as read_kb_owner
+                    else:
+                        from training_kb_transport import call as read_kb_owner
+                    def kb_coverage_reader(need):
+                        try:
+                            return read_kb_owner(folder,os.geteuid(),"read_auto_coverage",need)
+                        except (AdmissionError,OSError,ValueError,TypeError) as error:
+                            # No fallback to search rank, caller-provided data,
+                            # external inference, or a newly issued decision.
+                            raise ValueError("TEACHER_COVERAGE_OWNER_UNAVAILABLE") from error
                 remote = ThreadingHTTPServer(('127.0.0.1', REMOTE_PORT),
-                                             make_remote_handler(token, remote_caller,paid_owner=teacher_paid_owner))
+                                             make_remote_handler(token, remote_caller,paid_owner=teacher_paid_owner,
+                                                                 kb_coverage_reader=kb_coverage_reader))
                 remote.daemon_threads = True
                 servers.append(remote)
             for server in servers:

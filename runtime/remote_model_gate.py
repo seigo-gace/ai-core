@@ -12,9 +12,9 @@ import stat
 import threading
 from http.server import BaseHTTPRequestHandler
 if __package__:
-    from .teacher_accounting import AccountingError, ProviderReceipt, digest, ident, money
+    from .teacher_accounting import AccountingError, ProviderReceipt, digest, ident, money, validate_teacher_coverage
 else:
-    from teacher_accounting import AccountingError, ProviderReceipt, digest, ident, money
+    from teacher_accounting import AccountingError, ProviderReceipt, digest, ident, money, validate_teacher_coverage
 
 REMOTE_PORT = 18186
 MODEL_ID = "deepseek/deepseek-v4.1-flash-1017"
@@ -201,7 +201,15 @@ def normalize_completion(value):
             "usage": safe_usage}
 
 
-def make_remote_handler(api_key, caller_token, transport=vault_completion, *, paid_owner=None):
+def make_remote_handler(api_key, caller_token, transport=vault_completion, *, paid_owner=None, kb_coverage_reader=None):
+    # KB lookup is read-only and independent of paid teacher admission.
+    # The authenticated owner callback must return the same verified receipt.
+    # It cannot authorize external dispatch or alter the paid ledger.
+    if kb_coverage_reader is not None and not callable(kb_coverage_reader):
+        raise ValueError("TEACHER_COVERAGE_OWNER_INVALID")
+    coverage_reader=(paid_owner.read_coverage
+                     if paid_owner is not None and callable(paid_owner.read_coverage)
+                     else kb_coverage_reader)
     # No additional scheduling authority: one bounded outbound call at a time,
     # fail fast while busy, and let the existing caller own scheduling.
     busy = threading.BoundedSemaphore(1)
@@ -227,12 +235,20 @@ def make_remote_handler(api_key, caller_token, transport=vault_completion, *, pa
                     return
                 self.auth()
                 if self.path == "/internal/teacher/coverage":
-                    if paid_owner is None or not callable(paid_owner.read_coverage):
+                    if coverage_reader is None:
                         raise RemoteGateError(503,"TEACHER_COVERAGE_OWNER_NOT_CONNECTED")
+                    need=self.headers.get("X-AI-Core-Need-Digest","")
                     try:
-                        result=paid_owner.read_coverage(self.headers.get("X-AI-Core-Need-Digest",""))
+                        from re import fullmatch
+                        if not fullmatch("[a-f0-9]{64}",need):
+                            raise RemoteGateError(422,"TEACHER_COVERAGE_NEED_INVALID")
+                        result=validate_teacher_coverage(need,coverage_reader(need))
                     except AccountingError as error:
                         raise RemoteGateError(409,str(error)) from None
+                    except (OSError,ValueError) as error:
+                        if isinstance(error,RemoteGateError):
+                            raise
+                        raise RemoteGateError(503,"TEACHER_COVERAGE_OWNER_UNAVAILABLE") from None
                     self.send_json(200,result)
                     return
                 if self.path == "/internal/teacher/receipt":
