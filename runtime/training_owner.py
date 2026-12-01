@@ -566,10 +566,14 @@ def main(argv=None):
         kb_session=KBSession()
         if args.authority_sha256:
             if __package__:
-                from .training_owner_worker import prepare_next_replay,StudentPracticeExecution
+                from .training_owner_worker import StudentPracticeExecution
             else:
-                from training_owner_worker import prepare_next_replay,StudentPracticeExecution
-            next_replay=lambda:prepare_next_replay(folder,args.authority_module,args.authority_sha256,kb_session)
+                from training_owner_worker import StudentPracticeExecution
+            # Master 2026-12-01: ordinary teacher-free replay must not
+            # prepare or start a successor automatically. Retain the existing
+            # approved explicit training/control path and completed evidence.
+            # Wire automatic continuation only when the teacher-derived
+            # admission and evaluation cycle is verified end to end.
             practice_execution=StudentPracticeExecution(folder,args.authority_module,args.authority_sha256)
     server=owner_server(folder,args.gate_uid,reader,dispatcher,read_consumption=consumption_reader,
                         kb_session=kb_session,completed_reconciler=completed_reconciler,prepare_next_replay=next_replay,
