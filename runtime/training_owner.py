@@ -484,9 +484,18 @@ def preflight_formal_owner(folder,gate_uid):
     require(trainer.RUNS.is_dir() and not trainer.RUNS.is_symlink() and
             os.access(trainer.RUNS,os.W_OK|os.X_OK),"TRAINING_OUTPUT_ROOT_UNAVAILABLE",503)
     preflight_model_assets("qwen35")
+    preflight_training_imports(sys.executable)
+
+
+def preflight_training_imports(executable):
+    # PEFT import alone can consume most of the former 30-second deadline
+    # on the CPU Host. Distinguish timeouts from genuine import failures.
+    # This is only a bounded library import, not a checkpoint/optimizer load.
     try:
-        subprocess.run([sys.executable,"-B","-c","import torch,transformers,peft"],
-                       check=True,timeout=30,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        subprocess.run([executable,"-B","-c","import torch,transformers,peft"],
+                       check=True,timeout=90,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired as exc:
+        raise AdmissionError(503,"TRAINING_MODEL_OR_VENV_IMPORT_TIMEOUT") from exc
     except (OSError,subprocess.SubprocessError) as exc:
         raise AdmissionError(503,"TRAINING_MODEL_OR_VENV_UNAVAILABLE") from exc
 

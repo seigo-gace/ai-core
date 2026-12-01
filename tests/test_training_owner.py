@@ -140,3 +140,21 @@ class OwnerIntegrationTests(unittest.TestCase):
 if __name__=="__main__":
     if "--worker" in sys.argv:worker(int(sys.argv[sys.argv.index("--generation")+1]))
     else:unittest.main()
+
+
+class OwnerImportPreflightTests(unittest.TestCase):
+    def test_import_deadline_has_cpu_host_headroom_without_loading_weights(self):
+        with patch.object(own.subprocess,"run") as run:
+            own.preflight_training_imports(sys.executable)
+        self.assertEqual(run.call_args.args[0],[sys.executable,"-B","-c","import torch,transformers,peft"])
+        self.assertEqual(run.call_args.kwargs["timeout"],90)
+        self.assertTrue(run.call_args.kwargs["check"])
+
+    def test_timeout_and_actual_import_failure_are_distinct(self):
+        for error,expected in (
+                (own.subprocess.TimeoutExpired(["python"],90),"TRAINING_MODEL_OR_VENV_IMPORT_TIMEOUT"),
+                (own.subprocess.CalledProcessError(1,["python"]),"TRAINING_MODEL_OR_VENV_UNAVAILABLE")):
+            with patch.object(own.subprocess,"run",side_effect=error):
+                with self.assertRaises(AdmissionError) as caught:
+                    own.preflight_training_imports(sys.executable)
+                self.assertEqual(caught.exception.code,expected)
