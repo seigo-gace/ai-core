@@ -483,6 +483,14 @@ class TeacherPaidOwner:
             require(isinstance(case_packet,dict) and case_packet.get("effect_id")==effect_id
                     and case_packet.get("request_digest")==digest(body),
                     "TEACHER_CASE_PACKET_MISMATCH")
+            if case_packet.get("schema")=="gace.ai-core.case-teacher-request/v2":
+                lineage=case_packet.get("recoach")
+                require(isinstance(lineage,dict) and ident(lineage.get("parent_effect_id"))
+                        and lineage["parent_effect_id"]!=effect_id and sha(lineage.get("parent_receipt_digest")),
+                        "TEACHER_CASE_RECOACH_PARENT_INVALID")
+                prior=self.ledger.receipt_readback(lineage["parent_effect_id"])
+                require(prior["state"]=="SETTLED" and digest(prior)==lineage["parent_receipt_digest"],
+                        "TEACHER_CASE_RECOACH_PARENT_INVALID")
         def read_admission():
             admission=self.authorize(effect_id,body)
             proof=None
