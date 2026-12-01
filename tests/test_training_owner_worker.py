@@ -276,6 +276,66 @@ class StudentPracticeTests(unittest.TestCase):
                     worker.record_student_practice(root,**args)
                 self.assertEqual(len(calls),1)
 
+    def test_case_teacher_request_binds_exact_original_and_baseline_without_granting_disclosure(self):
+        from runtime.qwen_distillation import digest,MODEL,TEACHER
+        from runtime.remote_model_gate import validate_completion
+        source={"schema":"gace.kb.original-candidate-review-input.v1","asset_id":"original:case",
+                "case_id":"case","dataset_version":"original-v1","source_sha256":"a"*64,"archive_sha256":"b"*64,
+                "example_group_id":"prompt:"+"c"*64,"kind":"sft","review_input":{"instruction":"Fix the cause","context":"fixture"},
+                "authority":"CANDIDATE_REVIEW_ONLY","execution_authorized":False}
+        source={**source,"review_sha256":digest(source)}
+        practice={"schema":"gace.kb.student-practice/v1","dataset_version":"formal-v1","target_model":MODEL,
+                  "consumption_digest":"d"*64,"dataset_digest":"e"*64,"rights_receipt_sha256":"f"*64,"data_class":"LOCAL_ONLY",
+                  "training_execution_authorized":False,"external_transmission_authorized":False,"exercises":[source]}
+        practice={**practice,"practice_digest":digest(practice)}
+        grant={"schema":"gace.rights-confirmation.v1","decision":"allowed","revocation_state":"not_revoked",
+               "expires_at":int(time.time())+3600,"binding":{"asset_id":source["asset_id"],"purpose":"external_teacher_transmission",
+               "provider":TEACHER,"target_model":MODEL}}
+        packet={"schema":"gace.kb.teacher-case-input/v1","source":source,"source_rights_receipt":grant,"provider":TEACHER,
+                "target_model":MODEL,"paid_execution_authorized":False,"training_execution_authorized":False}
+        packet={**packet,"input_digest":digest(packet)}
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);(root/"training-owner").mkdir(mode=0o700)
+            calls=[]
+            def read_input(*args):
+                calls.append(args)
+                return packet
+            args={"run_id":"run-fixture","case_id":"case","model_key":"qwen35","read_practice":lambda:practice}
+            with self.assertRaisesRegex(AdmissionError,"BASELINE_REQUIRED"):
+                worker.prepare_case_teacher_request(root,**args,read_teacher_input=read_input)
+            self.assertEqual(calls,[])
+            idle={"state":"RELEASED","kernel_lock":"SHARED_AVAILABLE","dispatch":None}
+            with patch.object(tc,"writer_status",return_value=idle):
+                worker.record_student_practice(root,**args,infer=lambda *_:{"answer":"Actual student answer","finish_reason":"stop",
+                    "weight_identity":{"gate_model":"qwen35","status":"NOT_VERIFIED"}})
+            first=worker.prepare_case_teacher_request(root,**args,read_teacher_input=read_input)
+            self.assertEqual(calls,[(MODEL,source["asset_id"],source["review_sha256"])]*2)
+            self.assertIn("Fix the cause",first["request"]["messages"][1]["content"])
+            self.assertIn("Actual student answer",first["request"]["messages"][1]["content"])
+            self.assertEqual(first["request_digest"],digest(validate_completion(first["request"])))
+            self.assertFalse(first["paid_execution_authorized"])
+            self.assertFalse(first["student_disclosure_authorized"])
+            self.assertFalse(first["training_execution_authorized"])
+            self.assertEqual(first["data_class"],"LOCAL_ONLY")
+            renewed={**packet,"source_rights_receipt":{**grant,"expires_at":grant["expires_at"]+3600}}
+            renewed["input_digest"]=digest({k:v for k,v in renewed.items() if k!="input_digest"})
+            second=worker.prepare_case_teacher_request(root,**args,read_teacher_input=lambda *_:renewed)
+            self.assertEqual(first["effect_id"],second["effect_id"])
+            self.assertEqual(first["request_digest"],second["request_digest"])
+            with self.assertRaisesRegex(AdmissionError,"INPUT_CHANGED"):
+                with patch.object(worker,"time") as clock:
+                    clock.time.return_value=grant["expires_at"]-100
+                    answers=iter((packet,renewed))
+                    worker.prepare_case_teacher_request(root,**args,read_teacher_input=lambda *_:next(answers))
+            bad={**packet,"source":{**source,"case_id":"other"}}
+            bad["input_digest"]=digest({k:v for k,v in bad.items() if k!="input_digest"})
+            with self.assertRaisesRegex(AdmissionError,"SOURCE_MISMATCH"):
+                worker.prepare_case_teacher_request(root,**args,read_teacher_input=lambda *_:bad)
+            denied={**packet,"source_rights_receipt":{**grant,"binding":{**grant["binding"],"purpose":"local_learning"}}}
+            denied["input_digest"]=digest({k:v for k,v in denied.items() if k!="input_digest"})
+            with self.assertRaisesRegex(AdmissionError,"SOURCE_RIGHT_INVALID"):
+                worker.prepare_case_teacher_request(root,**args,read_teacher_input=lambda *_:denied)
+
     def test_next_practice_resumes_actual_snapshot_and_prevents_duplicate_inflight(self):
         from runtime.qwen_distillation import digest,MODEL
         exercises=[]
