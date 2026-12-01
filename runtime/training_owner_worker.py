@@ -1165,10 +1165,9 @@ def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
     practice=read_practice()
     start=clock()
     client=practice_client if practice_client is not None else OwnerClient(folder,os.geteuid())
-    def idle():
+    def local_idle():
         w=writer_status(folder)
-        require(w["state"]=="RELEASED" and w["dispatch"] is None and w["kernel_lock"]=="SHARED_AVAILABLE",
-                "TRAINING_PRACTICE_RESOURCE_BUSY",409)
+        return w["state"]=="RELEASED" and w["dispatch"] is None and w["kernel_lock"]=="SHARED_AVAILABLE"
     def pending(state,round_number,**extra):
         return {"status":state,"case_id":request["case_id"],"round":round_number,
                 "training_execution_authorized":False,**extra}
@@ -1179,7 +1178,8 @@ def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
         if status["state"]=="NOT_REQUESTED":
             if clock()-start>=wait_seconds:
                 return status
-            idle()
+            if not local_idle():
+                return {"state":"WAIT_LOCAL_RESOURCE","request_digest":status["request_digest"]}
             status=client.start_practice(req)
         while status["state"] in ("ACCEPTED","RUNNING") and clock()-start<wait_seconds:
             sleep(1)
@@ -1214,7 +1214,8 @@ def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
                 return pending("BASELINE_RETRY_LIMIT_REACHED",0,result_digest=result["result_digest"])
             base_req={**request,"baseline_retry_of":result["result_digest"]}
         source,_,_,baseline=_read_case_teacher_baseline(folder,**args,practice=read_practice())
-    idle()
+    # The saved baseline and remote teacher use no local model slot.
+    # Existing paid admission and effect fences remain authoritative.
     guidance=execute_case_teacher_request(folder,**args,read_practice=read_practice,
                 read_teacher_input=read_teacher_input,submit=submit)
     for round_number in range(1,max_reviews+1):
@@ -1248,7 +1249,9 @@ def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
                                case_teacher_effect_id=req["case_teacher_effect_id"],
                                result_digest=result["result_digest"])
             req={**req,"retry_of":result["result_digest"]}
-        idle()
+        if not local_idle():
+            return pending("EVALUATION_WAIT_LOCAL_RESOURCE",round_number,
+                           case_teacher_effect_id=req["case_teacher_effect_id"])
         value=prepare_case_teacher_evaluation_input(folder,request=req,read_practice=read_practice,read_rubric=read_rubric)
         packet,rubric=value["packet"],value["rubric"]
         evaluate_case=evaluate if evaluate is not None else (
@@ -1267,7 +1270,8 @@ def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
         # Resumption recovers the first effect and every saved independent round.
         if clock()-start>=wait_seconds:
             return pending("CASE_CYCLE_CONTINUATION_REQUIRED",round_number,candidate_digest=packet["candidate_digest"])
-        idle()
+        # The independent rejection is already saved. Re-coaching is
+        # external inference and may proceed without the local writer.
         def exact_feedback(p):
             f=(read_feedback(p) if read_feedback is not None else call(folder,os.geteuid(),"read_case_teacher_feedback",p))
             require(isinstance(f,dict) and f.get("proof")==proof,"TRAINING_CASE_CYCLE_EVALUATION_CHANGED",409)

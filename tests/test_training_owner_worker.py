@@ -741,6 +741,31 @@ class StudentPracticeTests(unittest.TestCase):
                 self.assertEqual(round_two,[two["case_teacher_effect_id"]])
                 self.assertEqual(tc.read_intent(path),truncated)
 
+    def test_case_teacher_progress_is_independent_of_local_writer(self):
+        from runtime.qwen_distillation import digest
+        request={"run_id":"fixture-run","dataset_version":None,"dev_digest":None,
+                 "model_key":"qwen35","case_id":"case"}
+        effect="case-teacher-"+"a"*64
+        active={"state":"ACTIVE","dispatch":{},"kernel_lock":"EXCLUSIVE"}
+        class Client:
+            def practice_status(self,r):
+                return {"state":"NOT_REQUESTED","request_digest":digest(r)}
+            def start_practice(self,*_):
+                raise AssertionError("local inference must wait")
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            with patch.object(tc,"writer_status",return_value=active), \
+                 patch.object(worker,"_read_case_teacher_baseline",return_value=({},None,{},{})), \
+                 patch.object(worker,"execute_case_teacher_request",return_value={"case_teacher_effect_id":effect}) as teacher, \
+                 patch.object(worker,"_guided_practice_binding",return_value=(root/"unrecorded.json",{},[])), \
+                 patch.object(worker,"prepare_case_teacher_evaluation_input") as evaluate:
+                result=worker.run_case_teaching_cycle(root,request=request,read_practice=lambda:{},
+                                                      practice_client=Client())
+                self.assertEqual(result["status"],"REVISION_WAIT_LOCAL_RESOURCE")
+                self.assertEqual(result["case_teacher_effect_id"],effect)
+                teacher.assert_called_once()
+                evaluate.assert_not_called()
+
     def test_next_practice_resumes_actual_snapshot_and_prevents_duplicate_inflight(self):
         from runtime.qwen_distillation import digest,MODEL
         exercises=[]
