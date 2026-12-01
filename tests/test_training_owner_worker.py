@@ -317,6 +317,51 @@ class StudentPracticeTests(unittest.TestCase):
             self.assertFalse(first["student_disclosure_authorized"])
             self.assertFalse(first["training_execution_authorized"])
             self.assertEqual(first["data_class"],"LOCAL_ONLY")
+            # A case-specific revision cannot be manufactured from a local
+            # baseline or an asserted historical lesson; the exact settled
+            # accounting record is required. All data below is test fixture.
+            from decimal import Decimal
+            from runtime.teacher_accounting import TeacherLedger,TeacherPaidOwner,PaidAdmission
+            from runtime.remote_model_gate import project_complete_answer
+            req={"run_id":"run-fixture","dataset_version":None,"dev_digest":None,"case_id":"case",
+                 "model_key":"qwen35","case_teacher_effect_id":first["effect_id"]}
+            with self.assertRaisesRegex(AdmissionError,"TEACHER_LEDGER_NOT_INITIALIZED"):
+                worker._guided_practice_binding(root,req,practice)
+            ledger=TeacherLedger(root)
+            ledger.initialize(lifetime_usage="0",key_limit="10",limit_reset=None,
+                migration_evidence_digest="a"*64,prior_unsettled=[])
+            body=validate_completion(first["request"])
+            admission=PaidAdmission(effect_id=first["effect_id"],request_digest=digest(body),
+                route_digest="b"*64,rights_digest="c"*64,model=TEACHER,provider="fixture-provider",
+                max_charge="0.01",expires_at=int(time.time())+3600,execution_id="fixture-exec",origin="teacher")
+            owner=TeacherPaidOwner(ledger,lambda *_:admission)
+            feedback={"feedback":"Missing boundary case","correction":"Cover the boundary","verification_criteria":"Check the boundary independently"}
+            import json
+            owner.execute(first["effect_id"],body,lambda:{"id":"fixture-generation","model":TEACHER,
+                "provider":"fixture-provider","usage":{"cost":Decimal("0.001")},
+                "choices":[{"finish_reason":"stop","message":{"content":json.dumps(feedback)}}]},
+                project_completion=project_complete_answer)
+            path,binding,messages=worker._guided_practice_binding(root,req,practice)
+            self.assertIn("Missing boundary case",messages[1]["content"])
+            self.assertEqual(binding["baseline_result_digest"],first["baseline_result_digest"])
+            self.assertEqual(binding["case_teacher_guidance_digest"],digest(feedback))
+            calls_revision=[]
+            def revision(model,messages):
+                calls_revision.append(messages)
+                return {"answer":"Revised boundary answer","finish_reason":"stop",
+                        "weight_identity":{"gate_model":model,"status":"NOT_VERIFIED"}}
+            with patch.object(tc,"writer_status",return_value=idle):
+                revised=worker._record_guided_practice(root,req,lambda:practice,revision)
+                again=worker._record_guided_practice(root,req,lambda:practice,revision)
+            self.assertTrue(revised["case_specific_teacher_review"])
+            self.assertFalse(revised["teacher_called"])
+            self.assertFalse(revised["training_execution_authorized"])
+            self.assertEqual(revised["quality_status"],"NOT_INDEPENDENTLY_VERIFIED")
+            self.assertEqual(revised["result_digest"],again["result_digest"])
+            self.assertEqual(len(calls_revision),1)
+            with self.assertRaisesRegex(AdmissionError,"EFFECT_MISMATCH"):
+                worker._guided_practice_binding(root,{**req,"case_teacher_effect_id":"case-teacher-"+"0"*64},practice)
+
             renewed={**packet,"source_rights_receipt":{**grant,"expires_at":grant["expires_at"]+3600}}
             renewed["input_digest"]=digest({k:v for k,v in renewed.items() if k!="input_digest"})
             second=worker.prepare_case_teacher_request(root,**args,read_teacher_input=lambda *_:renewed)
