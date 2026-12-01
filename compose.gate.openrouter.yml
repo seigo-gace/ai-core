@@ -4,8 +4,9 @@ services:
   gate:
     environment:
       AI_CORE_OPENROUTER_TOKEN_FILE: /run/secrets/ai-core-openrouter-caller
-      # Existing owner provisions the fixed private authority in Gate state
-      # and migrates verified cumulative spend before paid dispatch is enabled.
+      # Reuse the existing Core owner pin if it supplies actual paid-teacher
+      # authorization. A dedicated teacher owner pin is optional and explicit.
+      AI_CORE_TRAINING_AUTHORITY_SHA256: "${AI_CORE_TRAINING_AUTHORITY_SHA256:-}"
       AI_CORE_TEACHER_AUTHORITY_SHA256: "${AI_CORE_TEACHER_AUTHORITY_SHA256:-}"
       AI_CORE_CALLER_FILE_EXPECTED_UID: "1000"
       AI_CORE_CALLER_FILE_EXPECTED_GID: "${AI_CORE_CALLER_FILE_EXPECTED_GID:?verify an owner-private caller group first}"

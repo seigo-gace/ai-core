@@ -594,14 +594,21 @@ def validate_teacher_coverage(need_digest,result):
     return result
 
 
-def connect_teacher_paid_owner(state_dir,authority_sha256):
+def connect_teacher_paid_owner(state_dir,authority_sha256,*,training_authority_sha256=None):
     """Compose the existing paid Gate with an actual, pre-provisioned owner.
 
     No automatic ledger creation, balance reset, inferred rights, new credential
     or provider request. The fixed private module must read current owner
     authorization on every call; its result is not HTTP caller JSON.
     """
-    if authority_sha256 is None or authority_sha256=="":
+    # A separately configured teacher authority remains supported. When none
+    # is configured, the existing pinned Core training authority may own
+    # both responsibilities. Neither a missing callback nor an invalid pin
+    # is permission, and an explicitly configured teacher pin never falls back.
+    shared=authority_sha256 in (None,"")
+    if shared:
+        authority_sha256=training_authority_sha256
+    if authority_sha256 in (None,""):
         return None
     require(sha(authority_sha256),"TEACHER_AUTHORITY_HASH_REQUIRED")
     if __package__:
@@ -611,8 +618,8 @@ def connect_teacher_paid_owner(state_dir,authority_sha256):
         from training_owner_worker import authority_source,load_pinned_authority_module
         from model_gate import AdmissionError
     ledger=TeacherLedger(state_dir)
-    ledger.status() # require the existing verified historical migration
-    path=Path(state_dir)/"teacher-owner"/"authority.py"
+    ledger.status() # verified lifetime usage plus bounded historical holds
+    path=Path(state_dir)/("training-owner" if shared else "teacher-owner")/"authority.py"
     module=load_pinned_authority_module(path,authority_sha256)
     reader=getattr(module,"authorize_paid_teacher",None)
     require(callable(reader),"TEACHER_PAID_OWNER_NOT_CONNECTED")

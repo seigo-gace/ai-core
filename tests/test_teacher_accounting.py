@@ -321,6 +321,34 @@ def authorize_paid_teacher(effect_id,body):
         with self.assertRaisesRegex(AccountingError,"ALREADY_RECORDED"):
             owner.execute("one",self.body,upstream)
         self.assertEqual(calls,[1])
+    def test_shared_core_authority_and_bounded_legacy_hold_do_not_block_independent_effect(self):
+        import hashlib
+        from runtime.teacher_accounting import connect_teacher_paid_owner
+        shared=self.root/"training-owner";shared.mkdir(mode=0o700)
+        p=shared/"authority.py";p.write_bytes(self.raw);p.chmod(0o600)
+        pin=hashlib.sha256(self.raw).hexdigest()
+        # Existing owner-supplied verified bound, not invented settlement.
+        self.ledger.initialize(lifetime_usage="9.90",key_limit="10",limit_reset=None,
+            migration_evidence_digest="a"*64,prior_unsettled=[{"effect_id":"legacy-one",
+                "max_charge":"0.05","evidence_digest":"d"*64}])
+        self.file.unlink()
+        owner=connect_teacher_paid_owner(self.root,None,training_authority_sha256=pin)
+        calls=[]
+        def provider():
+            calls.append(1)
+            return {"id":"fixture-new","provider":"fixture-provider","model":"fixture-model","usage":{"cost":"0.001"}}
+        owner.execute("new",self.body,provider)
+        self.assertEqual(calls,[1])
+        self.assertEqual(self.ledger.receipt_status("legacy-one")["state"],"UNKNOWN")
+        self.assertEqual(self.ledger.status()["held_units"],money("0.05")[0])
+        self.assertEqual(self.ledger.status()["remaining_units"],money("0.049")[0])
+        with self.assertRaises((AccountingError,ValueError)):
+            connect_teacher_paid_owner(self.root,"invalid",training_authority_sha256=pin)
+        p.write_bytes(b"def read_job(*args): return None\n")
+        with self.assertRaisesRegex(AccountingError,"PAID_OWNER_NOT_CONNECTED"):
+            connect_teacher_paid_owner(self.root,None,training_authority_sha256=hashlib.sha256(p.read_bytes()).hexdigest())
+        self.assertEqual(calls,[1])
+
     def test_changed_authority_denies_before_reservation_and_transport(self):
         from runtime.teacher_accounting import connect_teacher_paid_owner
         self.init_ledger()

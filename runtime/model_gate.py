@@ -2147,7 +2147,8 @@ def run_servers(coordinator, token, state_dir, *, training_owner=None, teacher_p
                         from teacher_accounting import connect_teacher_paid_owner,AccountingError
                     try:
                         teacher_paid_owner=connect_teacher_paid_owner(
-                            folder,os.environ.get("AI_CORE_TEACHER_AUTHORITY_SHA256"))
+                            folder,os.environ.get("AI_CORE_TEACHER_AUTHORITY_SHA256"),
+                            training_authority_sha256=os.environ.get("AI_CORE_TRAINING_AUTHORITY_SHA256"))
                     except (AccountingError,AdmissionError,OSError,ValueError):
                         # Missing/corrupt owner or migration blocks paid calls,
                         # not unrelated local inference or health endpoints.
