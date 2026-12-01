@@ -330,6 +330,7 @@ class StudentPracticeTests(unittest.TestCase):
             request=opener.return_value.open.call_args.args[0]
             self.assertEqual(request.full_url,"http://127.0.0.1:%d/v1/chat/completions"%spec["gate_port"])
             self.assertEqual(json.loads(request.data)["model"],spec["model_id"])
+            self.assertEqual(json.loads(request.data)["max_tokens"],8192)
             self.assertEqual(result["answer"],"fixture")
 
 
@@ -420,7 +421,7 @@ class HistoricalGuidanceTests(unittest.TestCase):
             req={**base,"guidance_digest":gd};calls=[]
             def infer(model,messages):
                 calls.append(messages)
-                return {"answer":"Initial answer" if len(calls)==1 else "Revised answer","finish_reason":"stop",
+                return {"answer":"Initial answer" if len(calls)==1 else "Revised answer","finish_reason":"length" if len(calls)==2 else "stop",
                         "weight_identity":{"gate_model":model,"status":"NOT_VERIFIED"}}
             idle={"state":"RELEASED","kernel_lock":"SHARED_AVAILABLE","dispatch":None}
             with patch.object(tc,"writer_status",return_value=idle),patch.object(worker,"read_completed_practice",return_value=practice):
@@ -429,13 +430,23 @@ class HistoricalGuidanceTests(unittest.TestCase):
                 worker.record_student_practice(root,run_id=base["run_id"],case_id=base["case_id"],model_key="qwen35",read_practice=lambda:practice,infer=infer)
                 p=worker.StudentPracticeExecution(root,"authority","a"*64,infer=infer)
                 self.assertEqual(p.start(req)["state"],"ACCEPTED");p.thread.join(5)
-                receipt=p.status(req);self.assertEqual(receipt["state"],"RECORDED")
+                first=p.status(req);self.assertEqual(first["state"],"RECORDED")
+                self.assertEqual(first["result"]["status"],"LOCAL_GUIDED_INCOMPLETE")
+                self.assertEqual(p.start(req),first)
+                with self.assertRaisesRegex(AdmissionError,"GUIDANCE_RETRY_INCOMPLETE_REQUIRED"):
+                    worker._guided_practice_binding(root,{**req,"retry_of":"0"*64},practice)
+                retry={**req,"retry_of":first["result"]["result_digest"]}
+                self.assertEqual(p.start(retry)["state"],"ACCEPTED");p.thread.join(5)
+                receipt=p.status(retry);self.assertEqual(receipt["state"],"RECORDED")
                 self.assertEqual(receipt["result"]["status"],"LOCAL_GUIDED_COMPLETE")
+                self.assertEqual(p.status(req),first)
+                self.assertNotEqual(receipt["result"]["result_digest"],first["result"]["result_digest"])
                 self.assertFalse(receipt["result"]["case_specific_teacher_review"])
                 self.assertFalse(receipt["result"]["training_execution_authorized"])
                 self.assertEqual(receipt["result"]["quality_status"],"NOT_INDEPENDENTLY_VERIFIED")
                 self.assertIn("Reproduce first",calls[1][1]["content"])
                 self.assertIn("Initial answer",calls[1][1]["content"])
-                self.assertEqual(p.start(req),receipt);self.assertEqual(len(calls),2)
+                self.assertEqual(p.start(retry),receipt);self.assertEqual(len(calls),3)
+                self.assertEqual(calls[1],calls[2])
                 with self.assertRaisesRegex(AdmissionError,"GUIDANCE_SOURCE_INVALID"):
                     worker.read_historical_teacher_guidance(root,"0"*64)

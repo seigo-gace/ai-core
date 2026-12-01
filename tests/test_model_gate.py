@@ -1363,9 +1363,24 @@ class GateHttpTests(unittest.TestCase):
             def do_GET(self):
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(b'{}')
+                self.wfile.write(json.dumps({'default_generation_settings':{'n_ctx':8192},'total_slots':1}).encode() if self.path=='/props' else b'{}')
             def do_POST(self):
                 data=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                if self.path == '/apply-template':
+                    output=json.dumps({'prompt': data['messages'][0]['content']}).encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type','application/json')
+                    self.end_headers()
+                    self.wfile.write(output)
+                    return
+                if self.path == '/tokenize':
+                    count=8000 if data['content']=='too-long' else 2000
+                    output=json.dumps({'tokens':[1]*count}).encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type','application/json')
+                    self.end_headers()
+                    self.wfile.write(output)
+                    return
                 if data.get('stream') is True:
                     output=(b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
                             b'data: [DONE]\n\n')
@@ -1379,7 +1394,9 @@ class GateHttpTests(unittest.TestCase):
                     self.end_headers()
                     self.wfile.write(output)
                     return
-                output=json.dumps({'choices':[{'message':{'content':data['model']}}]}).encode()
+                output=json.dumps({'choices':[{'message':{'content':data['model']}}],
+                    'usage':{'prompt_tokens':2000,'completion_tokens':20},
+                    'received_max_tokens':data.get('max_tokens')}).encode()
                 if data.get('messages', [{}])[0].get('content') == 'invalid-json':
                     output=b'{invalid json'
                 if data.get('messages', [{}])[0].get('content') == 'empty-choices':
@@ -1418,6 +1435,28 @@ class GateHttpTests(unittest.TestCase):
                 return resp.status,json.load(resp)
         except error.HTTPError as exc:
             return exc.code,json.loads(exc.read())
+    def test_student_practice_budget_uses_local_template_and_token_count(self):
+        def run(content, client):
+            body={'model':'/models/coder.gguf','messages':[{'role':'user','content':content}],
+                  'max_tokens':8192,'stream':False}
+            req=request.Request(self.base+'/v1/chat/completions',
+                data=json.dumps(body).encode(),headers={'Content-Type':'application/json',
+                'Authorization':'Bearer EXISTING_TEST_KEY_12345','X-AI-Core-Client':client})
+            try:
+                with request.urlopen(req,timeout=3) as response:
+                    return response.status,json.load(response)
+            except error.HTTPError as exc:
+                return exc.code,json.load(exc)
+        status,data=run('fixture','student-practice')
+        self.assertEqual(status,200)
+        self.assertEqual(data['received_max_tokens'],6160)
+        status,data=run('too-long','student-practice')
+        self.assertEqual(status,422)
+        self.assertEqual(data['error']['code'],'STUDENT_PRACTICE_CONTEXT_INSUFFICIENT')
+        status,data=run('fixture','default')
+        self.assertEqual(status,200)
+        self.assertEqual(data['received_max_tokens'],8192)
+
     def test_unauthorized(self):
         status,_=self.req('/v1/models',auth=False)
         self.assertEqual(status,401)

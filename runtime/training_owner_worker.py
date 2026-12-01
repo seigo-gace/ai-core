@@ -294,7 +294,7 @@ def local_student_inference(model_key,messages):
     spec=model_specs_from_compose(Path(__file__).resolve().parents[1]/"compose.runtime.yml",load_policy(DEFAULT_POLICY))[model_key]
     key=os.environ.get("AI_CORE_API_KEY","")
     require(len(key)>=16,"TRAINING_PRACTICE_GATE_CREDENTIAL_REQUIRED",503)
-    payload={"model":spec["model_id"],"messages":messages,"max_tokens":1024,
+    payload={"model":spec["model_id"],"messages":messages,"max_tokens":8192,
              "temperature":0,"stream":False}
     if model_key=="qwen35":
         payload["chat_template_kwargs"]={"enable_thinking":False}
@@ -537,6 +537,16 @@ def _guided_practice_binding(folder,request,practice):
     binding={**base_binding,"baseline_result_digest":baseline["result_digest"],
              "guidance_digest":request["guidance_digest"],"prompt_sha256":digest(revised_messages)}
     path=Path(folder)/"training-owner"/("guided-student-practice-"+digest(binding)+".json")
+    if "retry_of" in request:
+        previous=read_intent(path)
+        require(isinstance(previous,dict) and
+                _guided_result_summary(previous,binding,False)["status"]=="LOCAL_GUIDED_INCOMPLETE" and
+                previous["result_digest"]==request["retry_of"],
+                "TRAINING_GUIDANCE_RETRY_INCOMPLETE_REQUIRED",409)
+        # A distinct, immutable attempt: do not overwrite or automatically
+        # replay unknown/completed prior executions.
+        binding={**binding,"retry_of":request["retry_of"]}
+        path=Path(folder)/"training-owner"/("guided-student-practice-"+digest(binding)+".json")
     return path,binding,revised_messages
 
 
@@ -607,8 +617,9 @@ class StudentPracticeExecution:
     def _request(self,request):
         from runtime.training_control import identifier
         fields={"run_id","dataset_version","dev_digest","model_key","case_id"}
-        require(isinstance(request,dict) and set(request) in (fields,fields|{"guidance_digest"})
+        require(isinstance(request,dict) and set(request) in (fields,fields|{"guidance_digest"},fields|{"guidance_digest","retry_of"})
                 and ("guidance_digest" not in request or sha(request["guidance_digest"]))
+                and ("retry_of" not in request or sha(request["retry_of"]))
                 and request["model_key"] in ("qwen35","coder") and identifier(request["case_id"]),
                 "TRAINING_PRACTICE_REQUEST_INVALID",422)
         run,version,dev=request["run_id"],request["dataset_version"],request["dev_digest"]
@@ -639,7 +650,8 @@ class StudentPracticeExecution:
                     and isinstance(bound["filename"],str) and fullmatch(("guided-" if "guidance_digest" in request else "")+"student-practice-[0-9a-f]{64}\\.json",bound["filename"])
                     and isinstance(bound["binding"],dict)
                     and bound["binding"].get("case_id")==request["case_id"]
-                    and bound["binding"].get("guidance_digest")==request.get("guidance_digest"),
+                    and bound["binding"].get("guidance_digest")==request.get("guidance_digest")
+                    and bound["binding"].get("retry_of")==request.get("retry_of"),
                     "TRAINING_PRACTICE_EXECUTION_BINDING_INVALID",409)
             result=read_intent(self.directory/bound["filename"])
             if result is not None:
