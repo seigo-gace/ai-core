@@ -483,6 +483,110 @@ def record_next_student_practice(folder,*,run_id,model_key,read_practice,infer=l
         return {**result,"counts":counts}
 
 
+def read_historical_teacher_guidance(folder,guidance_digest):
+    """Owner-imported historical synthetic lesson, never a new teacher grant.
+
+    The private source projection is prepared by the existing owner from an
+    actual archived turn and batch status. Its digest is the request identity;
+    neither a caller's text nor an asserted PASS is accepted as guidance.
+    """
+    from runtime.qwen_distillation import digest
+    from runtime.remote_model_gate import MODEL_ID
+    from math import isfinite
+    from re import fullmatch
+    require(sha(guidance_digest),"TRAINING_GUIDANCE_DIGEST_INVALID",422)
+    value=read_intent(Path(folder)/"training-owner"/("teacher-guidance-"+guidance_digest+".json"))
+    fields={"schema","batch_id","turn_id","turn_sha256","status_sha256","topic","stage_index","stage"}
+    require(isinstance(value,dict) and set(value)==fields
+            and value["schema"]=="gace.ai-core.historical-teacher-guidance/v1"
+            and digest(value)==guidance_digest
+            and sha(value["turn_sha256"]) and sha(value["status_sha256"])
+            and isinstance(value["batch_id"],str) and fullmatch("teaching-batch-[A-Za-z0-9-]{1,80}",value["batch_id"])
+            and isinstance(value["turn_id"],str) and fullmatch("[a-f0-9-]{36}",value["turn_id"])
+            and value["topic"] in ("requirements","architecture","orchestration","debugging","recovery","quality","kb","javascript")
+            and type(value["stage_index"]) is int and value["stage_index"]>=0,
+            "TRAINING_GUIDANCE_SOURCE_INVALID",409)
+    stage=value["stage"]
+    require(isinstance(stage,dict) and stage.get("state")=="complete" and stage.get("model")=="deepseek"
+            and stage.get("model_id")==MODEL_ID and stage.get("phase") in ("teacher_lesson","teacher_lesson_format_repair")
+            and type(stage.get("cost")) in (int,float) and isfinite(stage["cost"]) and stage["cost"]>=0,
+            "TRAINING_GUIDANCE_TEACHER_INVALID",409)
+    output=stage.get("output")
+    require(isinstance(output,dict) and set(output)=={"lesson","exercise","criteria"}
+            and all(isinstance(x,str) and x.strip() and len(x.encode())<=6000 for x in output.values()),
+            "TRAINING_GUIDANCE_OUTPUT_INVALID",409)
+    return value
+
+
+def _guided_practice_binding(folder,request,practice):
+    from runtime.qwen_distillation import digest
+    model=request["model_key"]
+    base_path,base_binding,messages=_practice_case_binding(folder,request["run_id"],request["case_id"],model,practice)
+    baseline=read_intent(base_path)
+    require(isinstance(baseline,dict),"TRAINING_GUIDANCE_BASELINE_REQUIRED",409)
+    require(_practice_result_summary(baseline,base_binding,False)["status"]=="LOCAL_STUDENT_COMPLETE",
+            "TRAINING_GUIDANCE_BASELINE_INCOMPLETE",409)
+    guidance=read_historical_teacher_guidance(folder,request["guidance_digest"])
+    # The source is a different, already taught synthetic exercise. Use its
+    # general principles locally, not as a case-specific teacher review.
+    revised_messages=[messages[0],{"role":"user","content":json.dumps({
+        "exercise":json.loads(messages[1]["content"]),"initial_student_answer":baseline["answer"],
+        "historical_teacher_guidance":{"topic":guidance["topic"],"instruction":guidance["stage"]["output"]},
+        "task":"Revise the initial answer to the original exercise using only relevant principles from the historical teacher lesson. Preserve the original requirements, explain changes, and state verification conditions. The teacher has not reviewed this exercise. Do not claim unexecuted tests."
+    },ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False)}]
+    binding={**base_binding,"baseline_result_digest":baseline["result_digest"],
+             "guidance_digest":request["guidance_digest"],"prompt_sha256":digest(revised_messages)}
+    path=Path(folder)/"training-owner"/("guided-student-practice-"+digest(binding)+".json")
+    return path,binding,revised_messages
+
+
+def _guided_result_summary(record,binding,new):
+    from runtime.qwen_distillation import digest
+    require(isinstance(record,dict) and record.get("schema")=="gace.ai-core.guided-student-practice/v1"
+            and record.get("binding")==binding and record.get("data_class")=="LOCAL_ONLY"
+            and record.get("teacher_called") is False and record.get("case_specific_teacher_review") is False
+            and record.get("training_execution_authorized") is False
+            and record.get("quality_status")=="NOT_INDEPENDENTLY_VERIFIED"
+            and record.get("finish_reason") in ("stop","length")
+            and isinstance(record.get("answer"),str) and bool(record["answer"].strip())
+            and isinstance(record.get("weight_identity"),dict)
+            and record["weight_identity"].get("status") in ("NOT_VERIFIED","PROMOTED_VERIFIED")
+            and record.get("result_digest")==digest({k:v for k,v in record.items() if k!="result_digest"}),
+            "TRAINING_GUIDANCE_RESULT_BINDING_INVALID",409)
+    return {"status":"LOCAL_GUIDED_COMPLETE" if record["finish_reason"]=="stop" else "LOCAL_GUIDED_INCOMPLETE",
+            "case_id":binding["case_id"],"new_inference":new,"result_digest":record["result_digest"],
+            "baseline_result_digest":binding["baseline_result_digest"],"guidance_digest":binding["guidance_digest"],
+            "teacher_called":False,"case_specific_teacher_review":False,"training_execution_authorized":False,
+            "quality_status":record["quality_status"]}
+
+
+def _record_guided_practice(folder,request,read_practice,infer):
+    from runtime.qwen_distillation import digest
+    from runtime.training_control import reserve_intent,writer_status
+    before=writer_status(Path(folder))
+    require(before["state"]=="RELEASED" and before["kernel_lock"]=="SHARED_AVAILABLE" and before["dispatch"] is None,
+            "TRAINING_PRACTICE_RESOURCE_BUSY",409)
+    practice=read_practice()
+    path,binding,messages=_guided_practice_binding(folder,request,practice)
+    prior=read_intent(path)
+    if prior is not None:return _guided_result_summary(prior,binding,False)
+    response=infer(request["model_key"],messages)
+    require(isinstance(response,dict) and set(response)=={"answer","finish_reason","weight_identity"}
+            and isinstance(response["answer"],str) and bool(response["answer"].strip())
+            and response["finish_reason"] in ("stop","length") and isinstance(response["weight_identity"],dict)
+            and response["weight_identity"].get("gate_model")==request["model_key"]
+            and response["weight_identity"].get("status") in ("NOT_VERIFIED","PROMOTED_VERIFIED"),
+            "TRAINING_GUIDANCE_RESPONSE_INVALID",503)
+    require(read_practice()==practice and _guided_practice_binding(folder,request,practice)==(path,binding,messages),
+            "TRAINING_GUIDANCE_INPUT_CHANGED",409)
+    body={"schema":"gace.ai-core.guided-student-practice/v1","binding":binding,
+          "data_class":"LOCAL_ONLY","teacher_called":False,"case_specific_teacher_review":False,
+          "training_execution_authorized":False,"quality_status":"NOT_INDEPENDENTLY_VERIFIED",**response}
+    result={**body,"result_digest":digest(body)}
+    reserve_intent(path,result)
+    return _guided_result_summary(read_intent(path),binding,True)
+
+
 class StudentPracticeExecution:
     """One existing owner-controlled practice execution, independent of RPC lifetime.
 
@@ -502,7 +606,9 @@ class StudentPracticeExecution:
 
     def _request(self,request):
         from runtime.training_control import identifier
-        require(isinstance(request,dict) and set(request)=={"run_id","dataset_version","dev_digest","model_key","case_id"}
+        fields={"run_id","dataset_version","dev_digest","model_key","case_id"}
+        require(isinstance(request,dict) and set(request) in (fields,fields|{"guidance_digest"})
+                and ("guidance_digest" not in request or sha(request["guidance_digest"]))
                 and request["model_key"] in ("qwen35","coder") and identifier(request["case_id"]),
                 "TRAINING_PRACTICE_REQUEST_INVALID",422)
         run,version,dev=request["run_id"],request["dataset_version"],request["dev_digest"]
@@ -530,14 +636,15 @@ class StudentPracticeExecution:
         if bound is not None:
             from re import fullmatch
             require(set(bound)=={"request_digest","filename","binding"} and bound["request_digest"]==key
-                    and isinstance(bound["filename"],str) and fullmatch("student-practice-[0-9a-f]{64}\\.json",bound["filename"])
+                    and isinstance(bound["filename"],str) and fullmatch(("guided-" if "guidance_digest" in request else "")+"student-practice-[0-9a-f]{64}\\.json",bound["filename"])
                     and isinstance(bound["binding"],dict)
-                    and bound["binding"].get("case_id")==request["case_id"],
+                    and bound["binding"].get("case_id")==request["case_id"]
+                    and bound["binding"].get("guidance_digest")==request.get("guidance_digest"),
                     "TRAINING_PRACTICE_EXECUTION_BINDING_INVALID",409)
             result=read_intent(self.directory/bound["filename"])
             if result is not None:
                 return {"state":"RECORDED","request_digest":key,
-                        "result":_practice_result_summary(result,bound["binding"],False)}
+                        "result":(_guided_result_summary if "guidance_digest" in request else _practice_result_summary)(result,bound["binding"],False)}
         outcome=read_intent(outcome_path)
         if outcome is not None:
             require(set(outcome)=={"request_digest","error"} and outcome["request_digest"]==key,
@@ -568,13 +675,16 @@ class StudentPracticeExecution:
                 def execute():
                     try:
                         practice=self._read_practice(request)
-                        path,binding,_=_practice_case_binding(self.folder,request["run_id"],request["case_id"],request["model_key"],practice)
+                        guided="guidance_digest" in request
+                        if guided:path,binding,_=_guided_practice_binding(self.folder,request,practice)
+                        else:path,binding,_=_practice_case_binding(self.folder,request["run_id"],request["case_id"],request["model_key"],practice)
                         reserve_intent(bound_path,{"request_digest":key,"filename":path.name,"binding":binding})
                         def read_bound():
                             actual=self._read_practice(request)
                             require(actual==practice,"TRAINING_PRACTICE_KB_CHANGED",409)
                             return actual
-                        _record_student_practice(self.folder,run_id=request["run_id"],case_id=request["case_id"],
+                        if guided:_record_guided_practice(self.folder,request,read_bound,self.infer)
+                        else:_record_student_practice(self.folder,run_id=request["run_id"],case_id=request["case_id"],
                                                  model_key=request["model_key"],read_practice=read_bound,infer=self.infer)
                     except Exception as exc:
                         from re import fullmatch

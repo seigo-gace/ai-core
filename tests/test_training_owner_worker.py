@@ -394,3 +394,48 @@ class PracticeExecutionTests(unittest.TestCase):
             p=worker.StudentPracticeExecution(root,"authority","a"*64)
             self.assertEqual(p.start(req)["state"],"OUTCOME_UNKNOWN")
             self.assertIsNone(p.thread)
+
+
+class HistoricalGuidanceTests(unittest.TestCase):
+    def test_actual_baseline_and_bound_historical_lesson_are_local_only(self):
+        from runtime.qwen_distillation import digest,MODEL
+        from runtime.remote_model_gate import MODEL_ID
+        case={"schema":"gace.kb.original-candidate-review-input.v1","asset_id":"original:sft-1",
+              "case_id":"sft-1","dataset_version":"original-v1","source_sha256":"a"*64,"archive_sha256":"b"*64,
+              "example_group_id":"prompt:"+"c"*64,"kind":"sft","review_input":{"instruction":"Find cause","context":"Fixture"},
+              "authority":"CANDIDATE_REVIEW_ONLY","execution_authorized":False}
+        body={"schema":"gace.kb.student-practice/v1","dataset_version":"formal-v1","target_model":MODEL,
+              "consumption_digest":"d"*64,"dataset_digest":"e"*64,"rights_receipt_sha256":"f"*64,"data_class":"LOCAL_ONLY",
+              "training_execution_authorized":False,"external_transmission_authorized":False,
+              "exercises":[{**case,"review_sha256":digest(case)}]}
+        practice={**body,"practice_digest":digest(body)}
+        base={"run_id":"run-v1","dataset_version":None,"dev_digest":None,"model_key":"qwen35","case_id":"sft-1"}
+        guide={"schema":"gace.ai-core.historical-teacher-guidance/v1","batch_id":"teaching-batch-fixture",
+               "turn_id":"12345678-1234-1234-1234-123456789abc","turn_sha256":"a"*64,"status_sha256":"b"*64,
+               "topic":"debugging","stage_index":0,"stage":{"state":"complete","phase":"teacher_lesson","model":"deepseek",
+                 "model_id":MODEL_ID,"cost":0.001,"output":{"lesson":"Reproduce first","exercise":"Find cause","criteria":"Evidence"}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);directory=root/"training-owner";directory.mkdir(mode=0o700)
+            gd=digest(guide);tc.reserve_intent(directory/("teacher-guidance-"+gd+".json"),guide)
+            req={**base,"guidance_digest":gd};calls=[]
+            def infer(model,messages):
+                calls.append(messages)
+                return {"answer":"Initial answer" if len(calls)==1 else "Revised answer","finish_reason":"stop",
+                        "weight_identity":{"gate_model":model,"status":"NOT_VERIFIED"}}
+            idle={"state":"RELEASED","kernel_lock":"SHARED_AVAILABLE","dispatch":None}
+            with patch.object(tc,"writer_status",return_value=idle),patch.object(worker,"read_completed_practice",return_value=practice):
+                with self.assertRaisesRegex(AdmissionError,"GUIDANCE_BASELINE_REQUIRED"):
+                    worker._guided_practice_binding(root,req,practice)
+                worker.record_student_practice(root,run_id=base["run_id"],case_id=base["case_id"],model_key="qwen35",read_practice=lambda:practice,infer=infer)
+                p=worker.StudentPracticeExecution(root,"authority","a"*64,infer=infer)
+                self.assertEqual(p.start(req)["state"],"ACCEPTED");p.thread.join(5)
+                receipt=p.status(req);self.assertEqual(receipt["state"],"RECORDED")
+                self.assertEqual(receipt["result"]["status"],"LOCAL_GUIDED_COMPLETE")
+                self.assertFalse(receipt["result"]["case_specific_teacher_review"])
+                self.assertFalse(receipt["result"]["training_execution_authorized"])
+                self.assertEqual(receipt["result"]["quality_status"],"NOT_INDEPENDENTLY_VERIFIED")
+                self.assertIn("Reproduce first",calls[1][1]["content"])
+                self.assertIn("Initial answer",calls[1][1]["content"])
+                self.assertEqual(p.start(req),receipt);self.assertEqual(len(calls),2)
+                with self.assertRaisesRegex(AdmissionError,"GUIDANCE_SOURCE_INVALID"):
+                    worker.read_historical_teacher_guidance(root,"0"*64)
