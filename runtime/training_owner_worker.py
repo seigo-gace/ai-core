@@ -1180,7 +1180,16 @@ def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
                 return status
             if not local_idle():
                 return {"state":"WAIT_LOCAL_RESOURCE","request_digest":status["request_digest"]}
-            status=client.start_practice(req)
+            try:
+                status=client.start_practice(req)
+            except AdmissionError as exc:
+                if exc.code not in ("TRAINING_PRACTICE_ALREADY_RUNNING","TRAINING_PRACTICE_RESOURCE_BUSY"):
+                    raise
+                # The owner may have admitted another request since local_idle().
+                # Recover our exact intent before deciding whether to wait.
+                status=client.practice_status(req)
+                if status["state"]=="NOT_REQUESTED":
+                    return {"state":"WAIT_LOCAL_RESOURCE","request_digest":status["request_digest"]}
         while status["state"] in ("ACCEPTED","RUNNING") and clock()-start<wait_seconds:
             sleep(1)
             status=client.practice_status(req)

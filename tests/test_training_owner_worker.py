@@ -766,6 +766,49 @@ class StudentPracticeTests(unittest.TestCase):
                 teacher.assert_called_once()
                 evaluate.assert_not_called()
 
+    def test_case_teacher_practice_start_race_waits_without_repeating_effect(self):
+        from runtime.qwen_distillation import digest
+        request={"run_id":"fixture-run","dataset_version":None,"dev_digest":None,
+                 "model_key":"qwen35","case_id":"case"}
+        effect="case-teacher-"+"a"*64
+        idle={"state":"RELEASED","dispatch":None,"kernel_lock":"SHARED_AVAILABLE"}
+        class Client:
+            def __init__(self,code):
+                self.code=code
+                self.starts=0
+                self.reads=0
+            def practice_status(self,r):
+                self.reads+=1
+                return {"state":"NOT_REQUESTED","request_digest":digest(r)}
+            def start_practice(self,r):
+                self.starts+=1
+                raise AdmissionError(409,self.code)
+        for code in ("TRAINING_PRACTICE_ALREADY_RUNNING","TRAINING_PRACTICE_RESOURCE_BUSY",
+                     "TRAINING_OWNER_UNAVAILABLE"):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp)
+                client=Client(code)
+                with patch.object(tc,"writer_status",return_value=idle), \
+                     patch.object(worker,"_read_case_teacher_baseline",return_value=({},None,{},{})), \
+                     patch.object(worker,"execute_case_teacher_request",return_value={"case_teacher_effect_id":effect}) as teacher, \
+                     patch.object(worker,"_guided_practice_binding",return_value=(root/"unrecorded.json",{},[])), \
+                     patch.object(worker,"prepare_case_teacher_evaluation_input") as evaluate:
+                    if code=="TRAINING_OWNER_UNAVAILABLE":
+                        with self.assertRaisesRegex(AdmissionError,code):
+                            worker.run_case_teaching_cycle(root,request=request,read_practice=lambda:{},
+                                                          practice_client=client)
+                        self.assertEqual(client.reads,1)
+                    else:
+                        result=worker.run_case_teaching_cycle(root,request=request,read_practice=lambda:{},
+                                                              practice_client=client)
+                        self.assertEqual(result["status"],"REVISION_WAIT_LOCAL_RESOURCE")
+                        self.assertEqual(result["case_teacher_effect_id"],effect)
+                        self.assertEqual(result["practice_request_digest"],digest({**request,"case_teacher_effect_id":effect}))
+                        self.assertEqual(client.reads,2)
+                    self.assertEqual(client.starts,1)
+                    teacher.assert_called_once()
+                    evaluate.assert_not_called()
+
     def test_next_practice_resumes_actual_snapshot_and_prevents_duplicate_inflight(self):
         from runtime.qwen_distillation import digest,MODEL
         exercises=[]
