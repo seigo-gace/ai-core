@@ -1282,6 +1282,86 @@ def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
                     read_rubric=read_rubric,read_feedback=exact_feedback,read_teacher_input=read_teacher_input,submit=submit)
 
 
+def start_registered_case_training(folder,*,cycle,model_key,version,dev_digest,reservation,request_id,expires_at,
+                                  read_prepared,read_bound_batch,read_dev,start=None):
+    """Continue the existing verified case cycle into the ordinary trainer.
+
+    Selection, current rights, independent DEV and the formal owner remain
+    authoritative. The registered candidate must be present in the exact
+    batch, not merely in a status message. No second queue or approval store.
+    """
+    from runtime.training_job import prepare
+    from runtime.training_control import identifier
+    require(isinstance(cycle,dict) and cycle.get("status")=="TEACHER_CASE_REGISTERED"
+            and sha(cycle.get("candidate_digest")) and sha(cycle.get("verification_receipt_sha256"))
+            and isinstance(cycle.get("registration"),dict),
+            "TRAINING_CASE_DISTILL_REGISTRATION_REQUIRED",409)
+    r=cycle["registration"]
+    require(r.get("schema")=="gace.kb.teacher-candidate-return/v2"
+            and r.get("status") in ("REGISTERED","ALREADY_REGISTERED")
+            and identifier(r.get("asset_id"))
+            and r.get("candidate_digest")==cycle["candidate_digest"]
+            and r.get("verification_receipt_sha256")==cycle["verification_receipt_sha256"]
+            and r.get("training_execution_authorized") is False,
+            "TRAINING_CASE_DISTILL_REGISTRATION_REQUIRED",409)
+    def exact_prepared(*args):
+        value=read_prepared(*args)
+        rows=value.get("batch",{}).get("rows") if isinstance(value,dict) else None
+        require(isinstance(rows,list) and sum(1 for row in rows if isinstance(row,dict)
+                    and row.get("source_asset_id")==r["asset_id"]
+                    and row.get("candidate_digest")==r["candidate_digest"])==1,
+                "TRAINING_CASE_DISTILL_BATCH_MISSING_CANDIDATE",409)
+        return value
+    req=prepare(folder,model_key=model_key,run_id=version,version=version,dev_digest=dev_digest,
+                reservation=reservation,request_id=request_id,expires_at=expires_at,
+                read_prepared=exact_prepared,read_bound_batch=read_bound_batch,read_dev=read_dev,
+                teacher_only=True)
+    ack=(start_case_training_gate if start is None else start)(model_key,req)
+    require(isinstance(ack,dict) and ack.get("state")=="DISPATCH_ACKNOWLEDGED"
+            and ack.get("request_id")==req["request_id"]
+            and ack.get("previous_generation")==req["expected_generation"]
+            and identifier(ack.get("worker_id")) and sha(ack.get("evidence_sha256")),
+            "TRAINING_CASE_DISTILL_DISPATCH_UNKNOWN",503)
+    return {**cycle,"status":"TEACHER_CASE_TRAINING_DISPATCHED","training_dispatch":ack}
+
+
+def start_case_training_gate(model_key,request):
+    """Use the existing model Gate for admission, reservation and dispatch.
+    An uncertain HTTP result is never automatically retried.
+    """
+    import urllib.request
+    import urllib.error
+    from re import fullmatch
+    from runtime.model_gate import load_policy,DEFAULT_POLICY,model_specs_from_compose
+    require(model_key in ("qwen35","coder"),"TRAINING_MODEL_INVALID",422)
+    spec=model_specs_from_compose(Path(__file__).resolve().parents[1]/"compose.runtime.yml",load_policy(DEFAULT_POLICY))[model_key]
+    key=os.environ.get("AI_CORE_API_KEY","")
+    require(len(key)>=16,"TRAINING_PRACTICE_GATE_CREDENTIAL_REQUIRED",503)
+    raw=json.dumps(request,ensure_ascii=False,allow_nan=False).encode()
+    require(0<len(raw)<=4096,"TRAINING_CONTROL_REQUEST_INVALID",422)
+    req=urllib.request.Request("http://127.0.0.1:%d/internal/training/start"%spec["gate_port"],
+        data=raw,headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"})
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self,*args,**kwargs):
+            raise AdmissionError(503,"TRAINING_CASE_DISTILL_DISPATCH_UNKNOWN")
+    try:
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+        with opener.open(req,timeout=30) as response:
+            body=response.read(4097)
+            require(response.status==202 and len(body)<=4096,"TRAINING_CASE_DISTILL_DISPATCH_UNKNOWN",503)
+            return json.loads(body)
+    except urllib.error.HTTPError as exc:
+        try:
+            code=json.loads(exc.read(4096)).get("error",{}).get("code","")
+        except (ValueError,OSError,AttributeError):
+            code=""
+        raise AdmissionError(exc.code if 400<=exc.code<=599 else 503,
+            code if isinstance(code,str) and fullmatch("[A-Z0-9_]{1,100}",code)
+            else "TRAINING_CASE_DISTILL_DISPATCH_UNKNOWN") from None
+    except (OSError,ValueError):
+        raise AdmissionError(503,"TRAINING_CASE_DISTILL_DISPATCH_UNKNOWN") from None
+
+
 def return_case_teacher_candidate(folder, *, request, read_practice, register=None):
     """Reuse the private KB owner transport, with independent admission at KB."""
     from runtime.training_kb_transport import call
@@ -1623,19 +1703,29 @@ def main(argv=None):
             "TRAINING_CASE_TEACHER_CONFIG_INVALID",422)
     if args.case_teacher_run is not None or args.case_teacher_selected is not None:
         selected=args.case_teacher_selected is not None
+        training_args=(args.dataset_version,args.reservation_bytes,args.request_id,args.expires_at)
+        continue_training=any(v is not None for v in training_args)
         require(args.model_key is not None and isinstance(args.practice_case,str) and bool(args.practice_case.strip())
                 and not args.practice_next
-                and all(getattr(args,k) is None for k in ("dataset_version","reservation_bytes","request_id","expires_at"))
-                and (sha(args.dev_digest) if selected else args.dev_digest is None),
+                and (not continue_training or (args.run_case_teaching_cycle and all(v is not None for v in training_args)))
+                and (sha(args.dev_digest) if selected or continue_training else args.dev_digest is None),
                 "TRAINING_CASE_TEACHER_CONFIG_INVALID",422)
         authority=(os.environ.get("AI_CORE_TRAINING_AUTHORITY_MODULE"),os.environ.get("AI_CORE_TRAINING_AUTHORITY_SHA256"))
         read_practice=(lambda:read_selected_practice(folder,args.case_teacher_selected,args.model_key,args.dev_digest,*authority)) if selected else (
             lambda:read_completed_practice(folder,args.case_teacher_run,args.model_key,*authority))
         if args.run_case_teaching_cycle:
             request={"run_id":args.case_teacher_run,"dataset_version":args.case_teacher_selected,
-                     "dev_digest":args.dev_digest,"model_key":args.model_key,"case_id":args.practice_case}
-            print(json.dumps(run_case_teaching_cycle(folder,request=request,read_practice=read_practice),
-                             sort_keys=True),flush=True)
+                     "dev_digest":args.dev_digest if selected else None,"model_key":args.model_key,"case_id":args.practice_case}
+            cycle=run_case_teaching_cycle(folder,request=request,read_practice=read_practice)
+            if continue_training and cycle["status"]=="TEACHER_CASE_REGISTERED":
+                from runtime.training_kb_transport import call
+                readers=configured_authority(*authority)
+                cycle=start_registered_case_training(folder,cycle=cycle,model_key=args.model_key,
+                    version=args.dataset_version,dev_digest=args.dev_digest,reservation=args.reservation_bytes,
+                    request_id=args.request_id,expires_at=args.expires_at,
+                    read_prepared=lambda *a:call(folder,os.geteuid(),"prepare_formal_batch",*a),
+                    read_bound_batch=readers["read_authorized_verified_batch"],read_dev=readers["read_dev_holdout"])
+            print(json.dumps(cycle,sort_keys=True),flush=True)
             return 0
         if selected_action:
             source,_,_,baseline=_read_case_teacher_baseline(

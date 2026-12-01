@@ -197,6 +197,48 @@ if __name__=="__main__":
 
 
 class StudentPracticeTests(unittest.TestCase):
+    def test_registered_case_continues_only_through_exact_teacher_batch_and_existing_start(self):
+        from runtime import training_job
+        from unittest.mock import Mock
+        candidate="a"*64;proof="b"*64;asset="original-v3.1:dq-case-"+candidate
+        cycle={"status":"TEACHER_CASE_REGISTERED","candidate_digest":candidate,
+               "verification_receipt_sha256":proof,"registration":{
+                   "schema":"gace.kb.teacher-candidate-return/v2","status":"REGISTERED",
+                   "asset_id":asset,"candidate_digest":candidate,"verification_receipt_sha256":proof,
+                   "training_execution_authorized":False}}
+        row={"source_asset_id":asset,"candidate_digest":candidate,"teacher_model":"deepseek/deepseek-v4.1-flash-1017"}
+        prepared={"batch":{"rows":[row]},"dev_rows":[{}]}
+        req={"request_id":"fixture-start","expected_generation":4}
+        ack={"state":"DISPATCH_ACKNOWLEDGED","request_id":"fixture-start","previous_generation":4,
+             "worker_id":"fixture-worker","evidence_sha256":"c"*64}
+        reader=Mock(return_value=prepared);start=Mock(return_value=ack)
+        def existing_prepare(folder,**kw):
+            self.assertTrue(kw["teacher_only"])
+            self.assertEqual(kw["run_id"],"teacher-v1")
+            value=kw["read_prepared"]("teacher-v1","Qwen/Qwen3.5-4B","d"*64)
+            training_job.require_teacher_derived_rows(value["batch"]["rows"])
+            return req
+        with tempfile.TemporaryDirectory() as tmp,patch.object(training_job,"prepare",side_effect=existing_prepare) as prep:
+            args=dict(folder=Path(tmp),cycle=cycle,model_key="qwen35",version="teacher-v1",
+                dev_digest="d"*64,reservation=123,request_id="fixture-start",expires_at=9999999999,
+                read_prepared=reader,read_bound_batch=lambda _:None,read_dev=lambda *_:None,start=start)
+            with self.assertRaisesRegex(AdmissionError,"REGISTRATION_REQUIRED"):
+                worker.start_registered_case_training(**{**args,"cycle":{**cycle,"status":"REVISION_INCOMPLETE"}})
+            prep.assert_not_called()
+            reader.return_value={"batch":{"rows":[{**row,"candidate_digest":"0"*64}]},"dev_rows":[{}]}
+            with self.assertRaisesRegex(AdmissionError,"BATCH_MISSING_CANDIDATE"):
+                worker.start_registered_case_training(**args)
+            start.assert_not_called()
+            reader.return_value={"batch":{"rows":[{**row,"teacher_model":None}]},"dev_rows":[{}]}
+            with self.assertRaisesRegex(AdmissionError,"TEACHER_ONLY_REQUIRED"):
+                worker.start_registered_case_training(**args)
+            start.assert_not_called()
+            reader.return_value=prepared
+            result=worker.start_registered_case_training(**args)
+            self.assertEqual(result["status"],"TEACHER_CASE_TRAINING_DISPATCHED")
+            self.assertEqual(result["training_dispatch"],ack)
+            start.assert_called_once_with("qwen35",req)
+
     def test_pretraining_selection_is_local_and_distinct_from_consumed_practice(self):
         from runtime.qwen_distillation import digest,MODEL
         from runtime import training_kb_transport as transport
