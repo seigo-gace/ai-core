@@ -43,15 +43,15 @@ valid_image_ref() {
 }
 persist_overlay() {
   local file="$1" gate_ref="$2" owner_ref="$3"
-  valid_image_ref "$gate_ref" && valid_image_ref "$owner_ref"
+  valid_image_ref "$gate_ref" && valid_image_ref "$owner_ref" || return 1
   if [[ -e "$file" || -L "$file" ]]; then
-    [[ -f "$file" && ! -L "$file" ]]
+    [[ -f "$file" && ! -L "$file" ]] || return 1
     image_overlay "$gate_ref" "$owner_ref" | cmp -s - "$file"
   else
     (umask 077; set -o noclobber; image_overlay "$gate_ref" "$owner_ref" > "$file")
   fi
 }
-valid_image_ref "$old_gate_ref" && valid_image_ref "$old_owner_ref"
+valid_image_ref "$old_gate_ref" && valid_image_ref "$old_owner_ref" || exit 64
 [[ "$(docker image inspect --format '{{.Id}}' "$old_gate_ref")" == "$old_id" &&
    "$(docker image inspect --format '{{.Id}}' "$old_owner_ref")" == "$old_id" ]]
 # A prior Compose invocation used -f - for its final image-only overlay.
