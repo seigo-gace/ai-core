@@ -1230,18 +1230,24 @@ def run_direct_teacher_case(folder,*,request,read_practice,read_teacher_input=No
         receipt=ledger.receipt_readback(effect_id)
     require(receipt.get("state")=="SETTLED","TRAINING_CASE_TEACHER_RECONCILIATION_REQUIRED",409)
     response=ledger.read_completion(effect_id,normalized)
+    # Integrity failures remain fatal to the selected batch. Only the quality
+    # of an authenticated, already settled response is a case-local failure.
+    require(receipt.get("schema")=="gace.ai-core.teacher-receipt/v1"
+            and receipt.get("effect_id")==effect_id and ident(receipt.get("generation"))
+            and ident(receipt.get("execution_id")) and sha(receipt.get("receipt_digest"))
+            and receipt.get("request_digest")==request_digest and sha(receipt.get("answer_digest"))
+            and isinstance(response,dict) and response.get("model")==TEACHER,
+            "TRAINING_CASE_TEACHER_RESPONSE_INVALID",409)
     try:
         choices=response["choices"]
-        require(len(choices)==1 and choices[0]["finish_reason"]=="stop" and response["model"]==TEACHER,
+        require(len(choices)==1 and choices[0]["finish_reason"]=="stop",
                 "TRAINING_CASE_TEACHER_RESPONSE_INCOMPLETE",409)
         output=json.loads(choices[0]["message"]["content"])
     except (KeyError,IndexError,TypeError,ValueError):
-        require(False,"TRAINING_CASE_TEACHER_RESPONSE_INVALID",409)
+        require(False,"TRAINING_CASE_TEACHER_OUTPUT_INVALID",409)
     require(isinstance(output,dict) and set(output)=={"answer"} and isinstance(output["answer"],str)
-            and output["answer"].strip() and receipt.get("schema")=="gace.ai-core.teacher-receipt/v1"
-            and receipt.get("effect_id")==effect_id and ident(receipt.get("generation"))
-            and ident(receipt.get("execution_id")) and sha(receipt.get("receipt_digest"))
-            and receipt.get("request_digest")==request_digest and receipt.get("answer_digest")==digest(output["answer"]),
+            and output["answer"].strip(),"TRAINING_CASE_TEACHER_OUTPUT_INVALID",409)
+    require(receipt.get("answer_digest")==digest(output["answer"]),
             "TRAINING_CASE_TEACHER_RESPONSE_INVALID",409)
     answer={"schema":"gace.ai-core.direct-teacher-answer/v1","binding":{**binding,
             "case_teacher_effect_id":effect_id,"teacher_receipt_digest":digest(receipt),"request_digest":request_digest},
@@ -1502,7 +1508,8 @@ def run_selected_teaching_cases(folder,*,request,read_practice,run_cycle=None):
                 value={"status":"CASE_TEACHER_INPUT_TOO_LARGE",
                        "case_id":case,"error":exc.code,"training_execution_authorized":False}
             elif (exc.status,exc.code) in ((502,"TEACHER_COMPLETION_NOT_RECORDED"),
-                    (409,"TEACHER_DIRECT_ANSWER_INVALID"),(409,"TEACHER_COMPLETION_PROJECTION_FAILED")):
+                    (409,"TEACHER_DIRECT_ANSWER_INVALID"),(409,"TEACHER_COMPLETION_PROJECTION_FAILED"),
+                    (409,"TRAINING_CASE_TEACHER_RESPONSE_INCOMPLETE"),(409,"TRAINING_CASE_TEACHER_OUTPUT_INVALID")):
                 value={"status":"CASE_TEACHER_OUTPUT_UNAVAILABLE","case_id":case,
                        "error":exc.code,"training_execution_authorized":False}
             elif exc.status==409 and exc.code in ("CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE",

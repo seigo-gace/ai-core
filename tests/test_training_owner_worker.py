@@ -316,7 +316,13 @@ class StudentPracticeTests(unittest.TestCase):
         self.assertEqual(result["status"],"TEACHING_CASES_PENDING")
         self.assertTrue(all(x["status"]=="CASE_TEACHER_OUTPUT_UNAVAILABLE" for x in result["results"][:6]))
         self.assertTrue(all(x["training_execution_authorized"] is False for x in result["results"]))
-        for failure in (AccountingError("TEACHER_COMPLETION_BINDING_INVALID"),
+        for code in ("TRAINING_CASE_TEACHER_RESPONSE_INCOMPLETE","TRAINING_CASE_TEACHER_OUTPUT_INVALID"):
+            failures["a"]=AdmissionError(409,code)
+            result=worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=cycle)
+            self.assertEqual(result["results"][0]["status"],"CASE_TEACHER_OUTPUT_UNAVAILABLE")
+            self.assertEqual(result["registered"],1)
+        for failure in (AdmissionError(409,"TRAINING_CASE_TEACHER_RESPONSE_INVALID"),
+                        AccountingError("TEACHER_COMPLETION_BINDING_INVALID"),
                         AccountingError("TEACHER_COMPLETION_REQUEST_MISMATCH"),
                         AdmissionError(403,"TEACHER_DIRECT_ANSWER_INVALID")):
             failures["a"]=failure
@@ -445,6 +451,16 @@ class StudentPracticeTests(unittest.TestCase):
             self.assertEqual(first["status"],"TEACHER_CASE_REGISTERED")
             second=worker.run_direct_teacher_case(Path(tmp),submit=lambda _:self.fail("paid replay"),**kwargs)
             self.assertEqual(first,second)
+            settled=ledger.read_completion.return_value
+            for bad,code in (
+                ({"model":TEACHER,"choices":[{"finish_reason":"length"}]},"TEACHER_RESPONSE_INCOMPLETE"),
+                ({"model":TEACHER,"choices":[{"finish_reason":"stop","message":{"content":"invalid json"}}]},"TEACHER_OUTPUT_INVALID"),
+                ({"model":"wrong-model","choices":[]},"TEACHER_RESPONSE_INVALID"),
+            ):
+                ledger.read_completion.return_value=bad
+                with self.assertRaisesRegex(AdmissionError,code):
+                    worker.run_direct_teacher_case(Path(tmp),submit=lambda _:self.fail("paid replay"),**kwargs)
+            ledger.read_completion.return_value=settled
             saved["answer_digest"]="0"*64
             with self.assertRaisesRegex(AdmissionError,"TEACHER_RESPONSE_INVALID"):
                 worker.run_direct_teacher_case(Path(tmp),submit=lambda _:self.fail("paid replay"),**kwargs)
