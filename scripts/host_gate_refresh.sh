@@ -85,29 +85,57 @@ release() {
   printf 'services:\n  gate:\n    image: "%s"\n  training-owner:\n    image: "%s"\n' "$target" "$target" |
     AI_CORE_TRAINING_WORKER_SHA256="$worker" "${args[@]}" -f - "$@"
 }
-healthy() {
+gate_ready() {
   local expected="$1"
   for _ in {1..40}; do
-    if [[ "$(docker inspect --format '{{.Image}}' "$gate")" == "$expected" && "$(docker inspect --format '{{.Image}}' "$owner")" == "$expected" ]] &&
-      docker exec "$gate" python3 -B -c 'import yaml,urllib.request; p=yaml.safe_load(open("/app/runtime/model-policy.yaml")); [urllib.request.urlopen("http://127.0.0.1:%d/health"%v["gate_port"],timeout=2).close() for v in p["models"].values()]' >/dev/null 2>&1 &&
-      docker exec "$owner" python3 -B -c 'from pathlib import Path; from runtime.training_control import writer_status; w=writer_status(Path("/run/ai-core")); assert w["dispatch"] is None and w["kernel_lock"]=="SHARED_AVAILABLE"' >/dev/null 2>&1; then return 0; fi
+    if [[ "$(docker inspect --format '{{.Image}}' "$gate")" == "$expected" ]] &&
+      docker exec "$gate" python3 -B -c 'import yaml,urllib.request; p=yaml.safe_load(open("/app/runtime/model-policy.yaml")); [urllib.request.urlopen("http://127.0.0.1:%d/health"%v["gate_port"],timeout=2).close() for v in p["models"].values()]' >/dev/null 2>&1; then return 0; fi
+    sleep 2
+  done
+  return 1
+}
+owner_ready() {
+  local expected="$1"
+  # The owner has restart:no and preflights the live Gate source before
+  # binding its socket. Allow the existing 90s import preflight to finish.
+  for _ in {1..60}; do
+    if [[ "$(docker inspect --format '{{.Image}}' "$owner")" == "$expected" ]] &&
+      timeout 8 docker exec "$owner" python3 -B -c '
+import os
+from pathlib import Path
+from runtime.training_control import writer_status
+from runtime.training_kb_transport import call
+folder=Path("/run/ai-core")
+w=writer_status(folder)
+assert w["state"] in ("NO_RECORD","RELEASED") and w["dispatch"] is None and w["kernel_lock"]=="SHARED_AVAILABLE"
+p=call(folder,os.geteuid(),"probe")
+assert p["state"]=="OWNER_READERS_CONFIGURED" and "read_teacher_case_input" in p["operations"]
+' >/dev/null 2>&1; then return 0; fi
     sleep 2
   done
   return 1
 }
 [[ "$(docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint sha256sum "$image" /app/runtime/training_owner_worker.py | cut -d ' ' -f1)" == "$new_worker" ]]
 release "$image" "$new_worker" config -q
+# Preserve the currently connected KB peer as a deployment acceptance condition.
+owner_ready "$old_id"
 idle
 restore() {
   local code=$?
   trap - ERR; set +e
   # Restore the verified baseline Compose configuration, not an image-ID alias.
-  AI_CORE_TRAINING_WORKER_SHA256="$old_worker" "${args[@]}" up -d --no-deps --no-build --pull never --force-recreate gate training-owner >/dev/null
-  if [[ $? == 0 ]] && healthy "$old_id"; then echo AI_CORE_PAIR_ROLLBACK=PASS; else echo AI_CORE_PAIR_ROLLBACK=FAIL; fi
+  if AI_CORE_TRAINING_WORKER_SHA256="$old_worker" "${args[@]}" up -d --no-deps --no-build --pull never --force-recreate gate >/dev/null &&
+     gate_ready "$old_id" &&
+     AI_CORE_TRAINING_WORKER_SHA256="$old_worker" "${args[@]}" up -d --no-deps --no-build --pull never --force-recreate training-owner >/dev/null &&
+     owner_ready "$old_id"; then echo AI_CORE_PAIR_ROLLBACK=PASS; else echo AI_CORE_PAIR_ROLLBACK=FAIL; fi
   exit "$code"
 }
 trap restore ERR
-release "$image" "$new_worker" up -d --no-deps --no-build --pull never --force-recreate gate training-owner >/dev/null
-healthy "$new_id"
+# The new owner checks the live Gate source during startup. With --no-deps,
+# starting both together can launch it before Gate readiness and strand it.
+release "$image" "$new_worker" up -d --no-deps --no-build --pull never --force-recreate gate >/dev/null
+gate_ready "$new_id"
+release "$image" "$new_worker" up -d --no-deps --no-build --pull never --force-recreate training-owner >/dev/null
+owner_ready "$new_id"
 trap - ERR
 echo "AI_CORE_PAIR_REFRESH=PASS SOURCE_HEAD=$head"
