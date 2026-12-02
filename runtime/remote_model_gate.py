@@ -283,6 +283,26 @@ def validate_case_teacher_packet(packet):
     if not isinstance(packet,dict):
         raise RemoteGateError(422,"REMOTE_CASE_PACKET_INVALID")
     version=packet.get("schema")
+    if version=="gace.ai-core.case-teacher-request/v3":
+        # A direct teacher answer contains only the admitted original exercise.
+        # It still needs the very same independent paid-owner disclosure.
+        fields=fields-{"baseline_result_digest"}
+        if (set(packet)!=fields or packet.get("data_class")!="LOCAL_ONLY"
+                or any(packet.get(k) is not False for k in ("paid_execution_authorized",
+                     "student_disclosure_authorized","training_execution_authorized"))
+                or not all(sha(packet.get(k)) for k in ("source_input_digest","source_rights_digest","request_digest"))):
+            raise RemoteGateError(422,"REMOTE_CASE_PACKET_INVALID")
+        binding=packet.get("binding")
+        if (not isinstance(binding,dict) or set(binding)!={"asset_id","case_id","review_sha256","target_model"}
+                or not ident(binding["asset_id"]) or not ident(binding["case_id"])
+                or not sha(binding["review_sha256"])
+                or binding["target_model"] not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct")):
+            raise RemoteGateError(422,"REMOTE_CASE_PACKET_INVALID")
+        body=validate_completion(packet["request"])
+        if (digest(body)!=packet["request_digest"]
+                or packet["effect_id"]!="case-teacher-direct-"+digest(["direct-teacher-v1",binding,packet["request_digest"]])):
+            raise RemoteGateError(409,"REMOTE_CASE_REQUEST_MISMATCH")
+        return body
     if version=="gace.ai-core.case-teacher-request/v2":
         fields=fields|{"recoach"}
     if (set(packet)!=fields
