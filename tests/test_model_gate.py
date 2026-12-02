@@ -48,12 +48,14 @@ class SourceTests(unittest.TestCase):
                          {'coder','qwen35'})
         self.assertTrue(policy['restore_warm'])
         items=model_specs_from_compose(ROOT/'compose.runtime.yml',policy)
-        self.assertEqual(set(items),set(specs()) | {'qwen35'})
-        self.assertEqual(items['ministral']['backend_socket'],
-                         '/run/ai-core-backend/ministral.sock')
+        self.assertEqual(set(items), {'coder','qwen35'})
+        self.assertEqual(items['qwen35']['backend_socket'],
+                         '/run/ai-core-backend/qwen35.sock')
+        import yaml
+        self.assertEqual(set(yaml.safe_load((ROOT/'compose.runtime.yml').read_text())['services']),set(items))
         self.assertEqual(items['coder']['model_id'],
                          '/models/qwen2.5-coder-7b-instruct-q4_k_m.gguf')
-        self.assertEqual(items['qwen3']['memory_limit_bytes'],9216*(1024**2))
+        self.assertEqual(items['qwen35']['memory_limit_bytes'],9216*(1024**2))
     def test_qwen35_candidate_preserves_shared_budget_and_private_socket(self):
         policy = load_policy(ROOT/'runtime/model-policy.yaml')
         items = model_specs_from_compose(ROOT/'compose.runtime.yml', policy)
@@ -65,7 +67,7 @@ class SourceTests(unittest.TestCase):
         self.assertTrue(candidate['warm'])
         self.assertEqual((policy['max_resident'], policy['max_active'], policy['idle_seconds']),
                          (2, 2, 120))
-        driver = FakeDriver(('coder', 'granite'))
+        driver = FakeDriver(('coder',))
         coordinator = Coordinator(items, driver, max_loaded=policy['max_resident'],
                                   max_active=policy['max_active'])
         with coordinator.lease('qwen35'):
@@ -73,8 +75,8 @@ class SourceTests(unittest.TestCase):
             self.assertLessEqual(len(driver.loaded), 2)
             self.assertEqual(coordinator.active['qwen35'], 1)
         self.assertEqual(coordinator.active['qwen35'], 0)
-        with coordinator.lease('granite'):
-            self.assertIn('granite', driver.loaded)
+        with coordinator.lease('coder'):
+            self.assertIn('coder', driver.loaded)
             self.assertLessEqual(len(driver.loaded), 2)
 
     def test_policy_rejects_boolean_numeric_fields(self):
@@ -119,7 +121,7 @@ class SourceTests(unittest.TestCase):
         text=(ROOT/'runtime/model-policy.yaml').read_text()
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'policy.yaml'
-            path.write_text(text.replace('gate_port: 18182','gate_port: 18181'))
+            path.write_text(text.replace('gate_port: 18185','gate_port: 18184'))
             with self.assertRaisesRegex(ValueError,'DUPLICATE_GATE_PORT'):
                 load_policy(path)
     def test_memory_input_rejects_invalid_values(self):
@@ -163,7 +165,7 @@ class SourceTests(unittest.TestCase):
             self.assertEqual(resolver.call_count, 2)
             self.assertEqual(budget['parent_memory_current'], 14*1024**3)
             self.assertEqual(budget['selected_memory_ceiling'],
-                             3*9216*(1024**2))
+                             2*9216*(1024**2))
 
     def test_existing_parent_budget_preserved(self):
         policy=load_policy(ROOT/'runtime/model-policy.yaml')

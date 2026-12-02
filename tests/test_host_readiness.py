@@ -33,17 +33,17 @@ class TestHostReadiness(unittest.TestCase):
     def run_probe(self, driver):
         return report(ROOT/'compose.runtime.yml',self.policy,driver=driver,
                       parent_budget=self.budget)
-    def test_all_registered_running_blocks_without_mutation(self):
+    def test_all_two_registered_running_does_not_prove_cutover(self):
         driver=ReadOnlyDriver(self.policy['models'])
         output=self.run_probe(driver)
-        self.assertEqual(output['running_backends'],5)
-        self.assertEqual(output['admission'],'BLOCKED')
+        self.assertEqual(output['running_backends'],2)
+        self.assertEqual(output['admission'],'SOURCE_AND_HOST_ONLY')
         self.assertEqual(output['consumer_exclusivity'],'UNKNOWN')
         self.assertFalse(output['production_cutover_approved'])
-        self.assertEqual(len(driver.ops),5)
+        self.assertEqual(len(driver.ops),2)
         self.assertTrue(all(op=='inspect' for op,_ in driver.ops))
     def test_two_running_still_does_not_prove_traffic_exclusivity(self):
-        out=self.run_probe(ReadOnlyDriver(('coder','qwen3')))
+        out=self.run_probe(ReadOnlyDriver(('coder','qwen35')))
         self.assertEqual(out['admission'],'SOURCE_AND_HOST_ONLY')
         self.assertEqual(out['consumer_exclusivity'],'UNKNOWN')
         self.assertFalse(out['production_cutover_approved'])
@@ -52,10 +52,10 @@ class TestHostReadiness(unittest.TestCase):
             self.assertNotIn('api_port', backend)
             self.assertTrue(backend['backend_socket'].endswith('.sock'))
     def test_cgroup_or_owner_mismatch_is_visible(self):
-        out=self.run_probe(ReadOnlyDriver(('coder','qwen3'),('ministral',)))
+        out=self.run_probe(ReadOnlyDriver(('coder','qwen35'),('qwen35',)))
         self.assertEqual(out['admission'],'BLOCKED')
-        self.assertEqual(out['backend_contract_failures'],['ministral'])
-        bad=next(x for x in out['models'] if x['model']=='ministral')
+        self.assertEqual(out['backend_contract_failures'],['qwen35'])
+        bad=next(x for x in out['models'] if x['model']=='qwen35')
         self.assertEqual(bad['error'],'BACKEND_CGROUP_NOT_PROTECTED')
     def test_non_four_model_registration_is_read_from_policy(self):
         # No dependency on Granite/Qwen3/Ministral/Coder in the generic

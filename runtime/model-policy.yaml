@@ -1,19 +1,10 @@
-# AI Core resident-model policy. Existing model tuning/limits remain in compose.runtime.yml.
+# Active model policy: Qwen3.5 and Coder. Existing ports and budgets retained.
 schema: ai-core/model-policy/v1
 max_resident: 2
 max_active: 2
 idle_seconds: 120
 restore_warm: true
 models:
-  granite:
-    gate_port: 18181
-    warm: false
-  qwen3:
-    gate_port: 18182
-    warm: false
-  ministral:
-    gate_port: 18183
-    warm: false
   coder:
     gate_port: 18184
     warm: true
