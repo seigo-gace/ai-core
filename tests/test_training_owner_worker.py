@@ -209,15 +209,23 @@ class StudentPracticeTests(unittest.TestCase):
             case=request["case_id"];observed.append(case)
             return {"case_id":case,"status":states[case],"training_execution_authorized":False}
         value=worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=cycle)
-        self.assertEqual(observed,["a","b","c"])
+        self.assertEqual(observed,["a","b","c","d"])
         self.assertEqual(value["status"],"TEACHING_CASES_PENDING")
-        self.assertEqual(value["registered"],1)
+        self.assertEqual(value["registered"],2)
         self.assertFalse(value["training_execution_authorized"])
         observed.clear();states["c"]="TEACHER_CASE_REGISTERED"
         value=worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=cycle)
         self.assertEqual(observed,["a","b","c","d"])
         self.assertEqual(value["status"],"TEACHING_CASES_PROCESSED")
         self.assertEqual(value["registered"],3)
+        def uncertain(folder,*,request,read_practice):
+            if request["case_id"]=="c":
+                raise AdmissionError(409,"TRAINING_CASE_TEACHER_RECONCILIATION_REQUIRED")
+            return cycle(folder,request=request,read_practice=read_practice)
+        value=worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=uncertain)
+        self.assertEqual(value["results"][2]["status"],"CASE_EFFECT_PENDING")
+        self.assertEqual(value["results"][3]["status"],"TEACHER_CASE_REGISTERED")
+        self.assertEqual(value["registered"],2)
         # A real exception is not falsely classified as a completed lesson.
         def failure(*args,**kwargs):
             raise AdmissionError(503,"TRAINING_OWNER_UNAVAILABLE")

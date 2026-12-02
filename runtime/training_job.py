@@ -46,16 +46,29 @@ def read_job(folder, packet):
     return value
 
 
-def require_teacher_derived_rows(rows):
-    """Master's teacher-only scope; independent evidence and rights still
-    come from the existing authorized reader, not these row labels."""
+def require_teacher_derived_rows(rows,retained_replay_asset_ids=None):
+    """New rows must be teacher-derived; only the authenticated KB reader
+    can identify retained rows of a consumed parent snapshot."""
     if __package__:
         from .qwen_distillation import TEACHER
     else:
         from qwen_distillation import TEACHER
-    require(isinstance(rows,list) and bool(rows)
-            and all(isinstance(row,dict) and row.get("teacher_model")==TEACHER
-                    and row.get("provenance")!="local_independently_verified" for row in rows),
+    require(isinstance(rows,list) and bool(rows) and all(isinstance(row,dict) for row in rows),
+            "TRAINING_FORMAL_TEACHER_ONLY_REQUIRED",403)
+    retained=retained_replay_asset_ids if retained_replay_asset_ids is not None else []
+    require(isinstance(retained,list) and all(identifier(aid) for aid in retained)
+            and len(retained)==len(set(retained)),"TRAINING_FORMAL_REPLAY_BINDING_INVALID",403)
+    if retained:
+        ids=[row.get("source_asset_id") for row in rows]
+        require(all(identifier(aid) for aid in ids) and len(ids)==len(set(ids))
+                and set(retained)<set(ids),"TRAINING_FORMAL_REPLAY_BINDING_INVALID",403)
+    def taught(row):
+        return row.get("teacher_model")==TEACHER and row.get("provenance")!="local_independently_verified"
+    new=[row for row in rows if row.get("source_asset_id") not in retained]
+    require(bool(new) and all(taught(row) for row in new)
+            and all(taught(row) or (row.get("source_asset_id") in retained
+                    and "teacher_model" in row and row["teacher_model"] is None
+                    and row.get("provenance")=="local_independently_verified") for row in rows),
             "TRAINING_FORMAL_TEACHER_ONLY_REQUIRED",403)
 
 
@@ -66,7 +79,8 @@ def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared):
     require(isinstance(prepared,dict) and set(prepared)=={"batch","dev_rows"},
             "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
     b=prepared["batch"];dev=prepared["dev_rows"]
-    require(isinstance(b,dict) and set(b)=={"dataset_version","dataset_digest","rights_receipt_sha256","rows"}
+    fields={"dataset_version","dataset_digest","rights_receipt_sha256","rows"}
+    require(isinstance(b,dict) and set(b) in (fields,fields|{"retained_replay_asset_ids"})
             and b["dataset_version"]==version and sha(b["dataset_digest"]) and sha(b["rights_receipt_sha256"])
             and isinstance(dev,list) and bool(dev),"TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
     model,base=(MODEL,BASE) if model_key=="qwen35" else (CODER_MODEL,CODER_BASE)
@@ -105,7 +119,8 @@ def prepare(folder,*,model_key,run_id,version,dev_digest,reservation,request_id,
     if teacher_only:
         require(isinstance(prepared,dict) and isinstance(prepared.get("batch"),dict),
                 "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
-        require_teacher_derived_rows(prepared["batch"].get("rows"))
+        require_teacher_derived_rows(prepared["batch"].get("rows"),
+                                     prepared["batch"].get("retained_replay_asset_ids"))
     job=build_job(model_key=model_key,run_id=run_id,version=version,dev_digest=dev_digest,
                   reservation=reservation,prepared=prepared)
     current=read_bound_batch(job)

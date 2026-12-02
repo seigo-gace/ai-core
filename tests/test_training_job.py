@@ -44,6 +44,20 @@ class FormalJobTests(unittest.TestCase):
         self.batch["rows"]=[teacher]
         self.assertEqual(self.prepare(teacher_only=True)["packet_digest"],self.job["packet_digest"])
 
+    def test_teacher_replay_allows_only_identified_retained_rows(self):
+        from runtime.qwen_distillation import TEACHER
+        teacher={"source_asset_id":"new","teacher_model":TEACHER,"provenance":"case_teacher_verified"}
+        local={"source_asset_id":"old","teacher_model":None,"provenance":"local_independently_verified"}
+        self.batch["rows"]=[local,teacher]
+        for retained in (["other"],["old","new"],["old","old"],["new"],[]):
+            self.batch["retained_replay_asset_ids"]=retained
+            with self.assertRaisesRegex(AdmissionError,"TEACHER_ONLY_REQUIRED|REPLAY_BINDING_INVALID"):
+                self.prepare(teacher_only=True)
+        self.batch["retained_replay_asset_ids"]=["old"]
+        self.assertEqual(self.prepare(teacher_only=True)["packet_digest"],self.job["packet_digest"])
+        with self.assertRaisesRegex(AdmissionError,"PACKET_OR_RIGHTS_CHANGED"):
+            self.prepare(teacher_only=True,read_bound_batch=lambda _:{**self.batch,"retained_replay_asset_ids":[]})
+
     def test_changed_batch_creates_no_job_or_approval(self):
         with self.assertRaisesRegex(AdmissionError,"PACKET_OR_RIGHTS_CHANGED"):
             self.prepare(read_bound_batch=lambda _:{**self.batch,"dataset_digest":"f"*64})

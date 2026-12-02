@@ -402,8 +402,8 @@ def execute_formal_worker(folder,generation,*,read_job,read_authorized_verified_
         require(version==snapshot["dataset_version"],"TRAINING_FORMAL_DATASET_VERSION_CHANGED",403)
         current=revalidate_job()
         batch=read_authorized_verified_batch(current)
-        require(isinstance(batch,dict) and set(batch)=={
-            "dataset_version","dataset_digest","rights_receipt_sha256","rows"} and
+        fields={"dataset_version","dataset_digest","rights_receipt_sha256","rows"}
+        require(isinstance(batch,dict) and set(batch) in (fields,fields|{"retained_replay_asset_ids"}) and
             batch["dataset_version"]==current["dataset_version"] and
             batch["dataset_digest"]==current["dataset_digest"] and
             batch["rights_receipt_sha256"]==current["rights_receipt_sha256"] and
@@ -414,7 +414,7 @@ def execute_formal_worker(folder,generation,*,read_job,read_authorized_verified_
                 from .training_job import require_teacher_derived_rows
             else:
                 from training_job import require_teacher_derived_rows
-            require_teacher_derived_rows(batch["rows"])
+            require_teacher_derived_rows(batch["rows"],batch.get("retained_replay_asset_ids"))
         revalidate_job()
         return batch["rows"]
     # KB creates and verifies its immutable formal snapshot when supplying

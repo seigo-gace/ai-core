@@ -1143,7 +1143,8 @@ def _validate_cycle_proof(packet,rubric,proof):
 def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
                             read_teacher_input=None,submit=None,read_rubric=None,
                             evaluate=None,read_feedback=None,register=None,
-                            max_reviews=4,wait_seconds=300,clock=time.monotonic,sleep=time.sleep):
+                            max_reviews=4,wait_seconds=300,clock=time.monotonic,sleep=time.sleep,
+                            wait_for_practice=True):
     """Resume one actual KB case through existing owners, not a new scheduler.
 
     Durable student intents and teacher receipts remain the execution fences.
@@ -1158,7 +1159,8 @@ def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
     folder=Path(folder)
     require(isinstance(request,dict) and set(request)=={"run_id","dataset_version","dev_digest","model_key","case_id"}
             and type(max_reviews) is int and 1<=max_reviews<=4
-            and type(wait_seconds) is int and 1<=wait_seconds<=900,
+            and type(wait_seconds) is int and 1<=wait_seconds<=900
+            and type(wait_for_practice) is bool,
             "TRAINING_CASE_CYCLE_REQUEST_INVALID",422)
     # A complete existing baseline is reusable even when its original local
     # right was renewed; a currently authorized practice view is still required.
@@ -1190,7 +1192,7 @@ def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
                 status=client.practice_status(req)
                 if status["state"]=="NOT_REQUESTED":
                     return {"state":"WAIT_LOCAL_RESOURCE","request_digest":status["request_digest"]}
-        while status["state"] in ("ACCEPTED","RUNNING") and clock()-start<wait_seconds:
+        while wait_for_practice and status["state"] in ("ACCEPTED","RUNNING") and clock()-start<wait_seconds:
             sleep(1)
             status=client.practice_status(req)
         return status
@@ -1294,7 +1296,8 @@ def run_selected_teaching_cases(folder,*,request,read_practice,run_cycle=None):
 
     Every case reuses the actual durable student, teacher and verifier records.
     A terminal case failure is not a reason to repeat it or block another case.
-    Pending/unknown shared execution is returned to the existing caller.
+    Pending/unknown case effects are retained in their existing records.
+    A later case may already have a usable baseline or settled teacher.
     This does not authorize a trainer batch or claim weight updates.
     """
     require(isinstance(request,dict) and set(request)=={"run_id","dataset_version","dev_digest","model_key"},
@@ -1306,7 +1309,10 @@ def run_selected_teaching_cases(folder,*,request,read_practice,run_cycle=None):
     cases=[e.get("case_id") if isinstance(e,dict) else None for e in exercises]
     require(all(isinstance(c,str) and bool(c.strip()) for c in cases) and len(set(cases))==len(cases),
             "TRAINING_PRACTICE_CASE_MISSING_OR_DUPLICATE",409)
-    run=run_case_teaching_cycle if run_cycle is None else run_cycle
+    def run(folder,**kwargs):
+        if run_cycle is not None:
+            return run_cycle(folder,**kwargs)
+        return run_case_teaching_cycle(folder,wait_for_practice=False,**kwargs)
     finished={"TEACHER_CASE_REGISTERED","BASELINE_RETRY_LIMIT_REACHED",
               "REVISION_RETRY_LIMIT_REACHED","INDEPENDENT_REVIEW_LIMIT_REACHED"}
     results=[]
@@ -1316,14 +1322,23 @@ def run_selected_teaching_cases(folder,*,request,read_practice,run_cycle=None):
             current=read_practice()
             require(current==practice,"TRAINING_PRACTICE_KB_CHANGED",409)
             return current
-        value=run(folder,request={**request,"case_id":case},read_practice=read_bound)
+        try:
+            value=run(folder,request={**request,"case_id":case},read_practice=read_bound)
+        except AdmissionError as exc:
+            # These exact errors concern an individual teacher effect or a
+            # busy shared inference resource. Never retry an unknown effect.
+            # Configuration, authority and integrity errors still propagate.
+            if exc.code not in ("TRAINING_CASE_TEACHER_RECONCILIATION_REQUIRED",
+                    "TRAINING_CASE_TEACHER_OUTCOME_UNCONFIRMED","REMOTE_BUSY",
+                    "CASE_EVAL_USER_WORK_ACTIVE"):
+                raise
+            value={"status":"CASE_EFFECT_PENDING","case_id":case,"error":exc.code,
+                   "training_execution_authorized":False}
         require(isinstance(value,dict) and value.get("case_id")==case
                 and isinstance(value.get("status"),str) and value.get("training_execution_authorized") is False,
                 "TRAINING_CASE_CYCLE_RESULT_INVALID",409)
         results.append(value)
-        if value["status"] not in finished:
-            break
-    return {"status":"TEACHING_CASES_PROCESSED" if len(results)==len(cases) and results[-1]["status"] in finished
+    return {"status":"TEACHING_CASES_PROCESSED" if all(x["status"] in finished for x in results)
             else "TEACHING_CASES_PENDING","total":len(cases),
             "registered":sum(x["status"]=="TEACHER_CASE_REGISTERED" for x in results),
             "results":results,"training_execution_authorized":False}
