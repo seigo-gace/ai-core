@@ -147,11 +147,15 @@ class KBSession:
                 if set(reply) == {"schema", "id", "ok", "result"} and reply["ok"] is True:
                     return reply["result"]
                 require(set(reply) == {"schema", "id", "ok", "error"}
-                        and reply["ok"] is False and reply["error"] == "OWNER_DENIED",
+                        and reply["ok"] is False and (reply["error"] == "OWNER_DENIED"
+                            or (op == "evaluate_case_teacher_candidate" and reply["error"] == "CASE_EVAL_USER_WORK_ACTIVE")),
                         "TRAINING_KB_RESPONSE_INVALID", 503)
             except (OSError, ValueError, TypeError, AdmissionError) as exc:
                 self._drop(peer)
                 raise AdmissionError(503, "TRAINING_KB_OUTCOME_UNKNOWN") from exc
+            if reply["error"] == "CASE_EVAL_USER_WORK_ACTIVE":
+                # Exact pre-inference busy outcome only. No grant or replay.
+                raise AdmissionError(409, "CASE_EVAL_USER_WORK_ACTIVE")
             raise AdmissionError(403, "TRAINING_KB_OWNER_DENIED")
 
 
