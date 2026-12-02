@@ -29,6 +29,18 @@ class CoderFormats(unittest.TestCase):
             _,_,ids,labels=self.encode(r)
             supervised=self.tok.decode([x for x in labels if x!=-100],skip_special_tokens=False)
             self.assertEqual(supervised,"".join(r["messages"][i]["content"]+"<|im_end|>" for i in r["assistant_targets"]))
+    def test_direct_teacher_recovery_uses_only_exact_answer(self):
+        r=self.row("CODE_PATCH")
+        r.update(record_kind="RECOVERY",dataset_split="recovery",provenance="case_teacher_direct_verified")
+        self.rehash(r)
+        _,_,ids,labels=self.encode(r)
+        supervised=self.tok.decode([x for x in labels if x!=-100],skip_special_tokens=False)
+        self.assertEqual(supervised,r["messages"][2]["content"]+"<|im_end|>")
+        r["provenance"]="case_teacher_verified"
+        self.rehash(r)
+        with self.assertRaisesRegex(DistillationError,"FORMAT_TURNS_INVALID"):
+            self.encode(r)
+
     def test_local_verified_coder_targets(self):
         from runtime.qwen_distillation import LOCAL_VERIFIED_PROVENANCE
         r=self.row("RECOVERY",[4])
