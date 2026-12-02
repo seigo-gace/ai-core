@@ -2,8 +2,8 @@
 
 No external call is authorized by this module alone. Initialization is an
 owner-only initialization with evidence of the historical accounting boundary.
-Unknown legacy totals do not block new independent effects; never create a
-database automatically on Gate startup or represent unknown costs as zero.
+The existing 10 USD budget bounds new paid effects; unknown historical
+cost is not zero. Existing receipts and unpaid work remain available.
 """
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -18,6 +18,7 @@ import stat
 import time
 
 SCALE = 10**12
+TEACHER_BUDGET_UNITS = 10 * SCALE
 HASH = re.compile(r"[0-9a-f]{64}\Z")
 IDENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,191}\Z")
 
@@ -129,8 +130,8 @@ class TeacherLedger:
     def initialize(self, *, lifetime_usage, key_limit, limit_reset,
                    migration_evidence_digest, prior_unsettled):
         # The authenticated existing owner supplies the historical boundary
-        # evidence. A provider-managed balance does not need a completed
-        # lifetime reconciliation before a new independent effect.
+        # evidence. Unknown historical cost remains unknown; only new paid
+        # effects require a known budget balance.
         # The stored numeric zero is only an internal credit baseline;
         # UNKNOWN is exposed as None, not a claimed zero historical spend.
         used,raw=(0,"UNKNOWN") if lifetime_usage is None else money(lifetime_usage)
@@ -165,7 +166,7 @@ class TeacherLedger:
                 effect_id TEXT PRIMARY KEY REFERENCES effects(effect_id),
                 execution_id TEXT UNIQUE, origin TEXT NOT NULL,
                 baseline_credit INTEGER NOT NULL DEFAULT 0)""")
-            closed=None # Provider enforces its actual balance; no independent lifetime cap.
+            closed=None # Preserve historical evidence; enforce current budget at reservation.
             db.execute("INSERT INTO meta VALUES(1,?,?,?,?)",(used,raw,migration_evidence_digest,closed))
             for effect,units,evidence in holds:
                 db.execute("INSERT INTO effects VALUES(?,?,?,?,?,?,?,'UNKNOWN',?,NULL,NULL,NULL,NULL)",
@@ -263,7 +264,7 @@ class TeacherLedger:
         require(0<=credit<=m[0] and credit<=settled,"TEACHER_BASELINE_CREDIT_INVALID")
         settled-=credit
         return {"historical_units":None if m[2]=="UNKNOWN" else m[0],"settled_units":settled,"held_units":held,
-                "remaining_units":None, # No local estimate of provider remaining credit.
+                "remaining_units":None if m[2]=="UNKNOWN" else max(0,TEACHER_BUDGET_UNITS-m[0]-settled-held), # Local budget, not provider balance.
                 "closed":None if m[1]=="TEACHER_CAP_EXCEEDED" else m[1]}
 
     def status(self):
@@ -287,6 +288,8 @@ class TeacherLedger:
                     "TEACHER_EFFECT_ALREADY_RECORDED")
             require(db.execute("SELECT 1 FROM execution_bindings WHERE execution_id=?",(admission.execution_id,)).fetchone() is None,
                     "TEACHER_EXECUTION_ALREADY_RECORDED")
+            require(totals["remaining_units"] is not None,"TEACHER_BUDGET_UNKNOWN")
+            require(maximum<=totals["remaining_units"],"TEACHER_BUDGET_EXHAUSTED")
             db.execute("INSERT INTO effects VALUES(?,?,?,?,?,?,?,'RESERVED',?,NULL,NULL,NULL,NULL)",
                 (effect_id,admission.request_digest,admission.route_digest,admission.rights_digest,
                  admission.model,admission.provider,maximum,int(time.time())))
@@ -295,7 +298,11 @@ class TeacherLedger:
 
     def dispatch(self,effect_id,*,admission=None):
         with self.tx() as db:
-            require(self.totals(db)["closed"] is None,"TEACHER_LEDGER_CLOSED")
+            totals=self.totals(db)
+            require(totals["closed"] is None,"TEACHER_LEDGER_CLOSED")
+            require(totals["historical_units"] is not None,"TEACHER_BUDGET_UNKNOWN")
+            require(totals["historical_units"]+totals["settled_units"]+totals["held_units"]<=TEACHER_BUDGET_UNITS,
+                    "TEACHER_BUDGET_EXHAUSTED")
             if admission is not None:
                 require(isinstance(admission,PaidAdmission) and admission.effect_id==effect_id and
                         admission.expires_at>int(time.time()),"TEACHER_ADMISSION_CHANGED")

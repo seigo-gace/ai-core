@@ -323,6 +323,19 @@ class StudentPracticeTests(unittest.TestCase):
             with self.assertRaises(type(failure)):
                 worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=cycle)
 
+    def test_local_budget_rejection_keeps_smaller_or_settled_cases(self):
+        request={"run_id":None,"dataset_version":"selected","dev_digest":"a"*64,"model_key":"qwen35"}
+        practice={"exercises":[{"case_id":x} for x in ("a","b","c")]}
+        def cycle(folder,*,request,read_practice,submit):
+            case=request["case_id"]
+            if case!="b":submit({"case":case})
+            return {"case_id":case,"status":"TEACHER_CASE_REGISTERED","training_execution_authorized":False}
+        with patch.object(worker,"run_direct_teacher_case",side_effect=cycle), \
+             patch.object(worker,"submit_case_teacher_packet",side_effect=[AdmissionError(402,"TEACHER_BUDGET_EXHAUSTED"),None]) as submit:
+            value=worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice)
+        self.assertEqual(submit.call_count,2)
+        self.assertEqual([r["status"] for r in value["results"]],["CASE_TEACHER_BUDGET_PENDING","TEACHER_CASE_REGISTERED","TEACHER_CASE_REGISTERED"])
+
     def test_provider_credit_exhaustion_keeps_settled_cases_and_stops_new_dispatch(self):
         request={"run_id":None,"dataset_version":"selected","dev_digest":"a"*64,"model_key":"qwen35"}
         practice={"exercises":[{"case_id":x} for x in ("a","b","c","d")]}

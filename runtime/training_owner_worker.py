@@ -1460,7 +1460,8 @@ def run_selected_teaching_cases(folder,*,request,read_practice,run_cycle=None):
         # A genuine provider 402 stops only new paid dispatches in this pass.
         # The existing ledger still owns each effect, including an uncertain
         # result. Saved teacher guidance, local work and verification remain
-        # usable; no new budget, grant, or persistent balance estimate.
+        # usable; local budget rejection remains case-local so a smaller
+        # later reservation can still fit.
         if provider_exhausted:
             raise AdmissionError(402,"REMOTE_PROVIDER_CREDIT_EXHAUSTED")
         return submit_case_teacher_packet(packet)
@@ -1495,6 +1496,9 @@ def run_selected_teaching_cases(folder,*,request,read_practice,run_cycle=None):
                 provider_exhausted=True
                 value={"status":"CASE_TEACHER_PROVIDER_CREDIT_EXHAUSTED",
                        "case_id":case,"error":exc.code,"training_execution_authorized":False}
+            elif exc.status==402 and exc.code in ("TEACHER_BUDGET_UNKNOWN","TEACHER_BUDGET_EXHAUSTED"):
+                value={"status":"CASE_TEACHER_BUDGET_PENDING","case_id":case,
+                       "error":exc.code,"training_execution_authorized":False}
             elif exc.status==422 and exc.code=="TRAINING_CASE_TEACHER_REQUEST_TOO_LARGE":
                 # The local size check runs before any paid submission. Keep
                 # this case pending for a valid input revision, and continue
