@@ -163,6 +163,7 @@ class FixedWorkerTests(unittest.TestCase):
             self.assertEqual(kw["version"],"v5")
             self.assertEqual(kw["run_id"],"v5")
             self.assertEqual(kw["expires_at"],7200)
+            self.assertIs(kw["teacher_only"],True)
             return {"expected_generation":4,"run_id":"v5","request_id":kw["request_id"],
                     "packet_digest":"1"*64,"approval_digest":"2"*64}
         with patch.object(training_control,"writer_status",return_value=state), \

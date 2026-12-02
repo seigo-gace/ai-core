@@ -1666,7 +1666,8 @@ def prepare_next_replay(folder,authority_module,authority_sha256,kb_session,*,cl
     request=prepare(folder,model_key=model,run_id=version,version=version,
                     dev_digest=successor["dev_holdout_digest"],reservation=parent_job["memory_reservation_bytes"],
                     request_id=request_id,expires_at=expires,read_prepared=read_prepared,
-                    read_bound_batch=readers["read_authorized_verified_batch"],read_dev=readers["read_dev_holdout"])
+                    read_bound_batch=readers["read_authorized_verified_batch"],read_dev=readers["read_dev_holdout"],
+                    teacher_only=True)
     require(request["expected_generation"]==record["epoch"] and
             request["run_id"]==version and request["request_id"]==request_id and
             kb_session.invoke("read_next_formal_replay",args)==successor,
