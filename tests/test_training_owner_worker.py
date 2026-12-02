@@ -232,6 +232,31 @@ class StudentPracticeTests(unittest.TestCase):
         with self.assertRaisesRegex(AdmissionError,"TRAINING_OWNER_UNAVAILABLE"):
             worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=failure)
 
+    def test_oversized_teacher_case_does_not_block_independent_cases(self):
+        request={"run_id":None,"dataset_version":"selected","dev_digest":"a"*64,"model_key":"qwen35"}
+        practice={"exercises":[{"case_id":x} for x in ("a","b","c")]}
+        observed=[]
+        def cycle(folder,*,request,read_practice):
+            self.assertEqual(read_practice(),practice)
+            case=request["case_id"];observed.append(case)
+            if case=="b":
+                raise AdmissionError(422,"TRAINING_CASE_TEACHER_REQUEST_TOO_LARGE")
+            return {"case_id":case,"status":"TEACHER_CASE_REGISTERED","training_execution_authorized":False}
+        result=worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=cycle)
+        self.assertEqual(observed,["a","b","c"])
+        self.assertEqual(result["status"],"TEACHING_CASES_PENDING")
+        self.assertEqual(result["registered"],2)
+        self.assertEqual(result["results"][1],{"case_id":"b","status":"CASE_TEACHER_INPUT_TOO_LARGE",
+            "error":"TRAINING_CASE_TEACHER_REQUEST_TOO_LARGE","training_execution_authorized":False})
+        self.assertFalse(result["training_execution_authorized"])
+        # Unexpected or authority failures remain fatal; never turn them into a grant.
+        for status,code in ((403,"TRAINING_KB_OWNER_DENIED"),(409,"TRAINING_PRACTICE_KB_CHANGED"),
+                            (503,"TRAINING_CASE_TEACHER_REQUEST_TOO_LARGE")):
+            def fatal(*args,**kwargs):
+                raise AdmissionError(status,code)
+            with self.assertRaisesRegex(AdmissionError,code):
+                worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=fatal)
+
     def test_provider_credit_exhaustion_keeps_settled_cases_and_stops_new_dispatch(self):
         request={"run_id":None,"dataset_version":"selected","dev_digest":"a"*64,"model_key":"qwen35"}
         practice={"exercises":[{"case_id":x} for x in ("a","b","c","d")]}

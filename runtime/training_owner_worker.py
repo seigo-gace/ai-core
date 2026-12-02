@@ -1467,6 +1467,12 @@ def run_selected_teaching_cases(folder,*,request,read_practice,run_cycle=None):
                 provider_exhausted=True
                 value={"status":"CASE_TEACHER_PROVIDER_CREDIT_EXHAUSTED",
                        "case_id":case,"error":exc.code,"training_execution_authorized":False}
+            elif exc.status==422 and exc.code=="TRAINING_CASE_TEACHER_REQUEST_TOO_LARGE":
+                # The local size check runs before any paid submission. Keep
+                # this case pending for a valid input revision, and continue
+                # independent cases without truncating or relabeling the input.
+                value={"status":"CASE_TEACHER_INPUT_TOO_LARGE",
+                       "case_id":case,"error":exc.code,"training_execution_authorized":False}
             elif exc.code in ("TRAINING_CASE_TEACHER_RECONCILIATION_REQUIRED",
                     "TRAINING_CASE_TEACHER_OUTCOME_UNCONFIRMED","REMOTE_BUSY",
                     "CASE_EVAL_USER_WORK_ACTIVE"):
