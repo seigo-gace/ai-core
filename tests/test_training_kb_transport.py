@@ -157,6 +157,29 @@ assert unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
             kb.call(self.root,self.uid,"read_teacher_case_input","model","asset","digest")
         thread.join(2)
 
+    def test_evaluation_reviewer_unavailable_is_case_local_and_other_denials_stay_closed(self):
+        sock,stream=self.connect()
+        def respond():
+            for error in ("CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE","OWNER_DENIED"):
+                req=kb.read_frame(stream)
+                self.assertEqual(req["op"],"evaluate_case_teacher_candidate")
+                kb.write_frame(stream,{"schema":kb.SCHEMA,"id":req["id"],"ok":False,"error":error})
+            req=kb.read_frame(stream)
+            self.assertEqual(req["op"],"probe")
+            kb.write_frame(stream,{"schema":kb.SCHEMA,"id":req["id"],"ok":True,"result":{"state":"READY"}})
+            req=kb.read_frame(stream)
+            self.assertEqual(req["op"],"read_teacher_case_input")
+            kb.write_frame(stream,{"schema":kb.SCHEMA,"id":req["id"],"ok":False,"error":"CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE"})
+        thread=threading.Thread(target=respond,daemon=True);thread.start()
+        for status,code in ((409,"CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE"),(403,"TRAINING_KB_OWNER_DENIED")):
+            with self.assertRaisesRegex(AdmissionError,code) as cm:
+                kb.call(self.root,self.uid,"evaluate_case_teacher_candidate",{})
+            self.assertEqual(cm.exception.status,status)
+        self.assertEqual(kb.call(self.root,self.uid,"probe"),{"state":"READY"})
+        with self.assertRaisesRegex(AdmissionError,"OUTCOME_UNKNOWN"):
+            kb.call(self.root,self.uid,"read_teacher_case_input","model","asset","digest")
+        thread.join(2)
+
     def test_caller_cannot_supply_training_receipt(self):
         with self.assertRaisesRegex(AdmissionError,"OPERATION_INVALID"):
             kb.call(self.root,self.uid,"record_kb_consumption",{},{"stage":"TRAINED"})

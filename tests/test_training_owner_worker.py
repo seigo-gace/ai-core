@@ -232,6 +232,25 @@ class StudentPracticeTests(unittest.TestCase):
         with self.assertRaisesRegex(AdmissionError,"TRAINING_OWNER_UNAVAILABLE"):
             worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=failure)
 
+    def test_unavailable_independent_reviewer_does_not_block_other_cases(self):
+        request={"run_id":None,"dataset_version":"selected","dev_digest":"a"*64,"model_key":"qwen35"}
+        practice={"exercises":[{"case_id":x} for x in ("a","b")]}
+        calls=[]
+        def cycle(folder,*,request,read_practice):
+            case=request["case_id"];calls.append(case)
+            if case=="a":raise AdmissionError(409,"CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE")
+            return {"case_id":case,"status":"TEACHER_CASE_REGISTERED","training_execution_authorized":False}
+        result=worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=cycle)
+        self.assertEqual(calls,["a","b"])
+        self.assertEqual(result["status"],"TEACHING_CASES_PENDING")
+        self.assertEqual(result["registered"],1)
+        self.assertEqual(result["results"][0]["error"],"CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE")
+        self.assertFalse(result["results"][0]["training_execution_authorized"])
+        def denied(*args,**kwargs):
+            raise AdmissionError(403,"CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE")
+        with self.assertRaises(AdmissionError):
+            worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=denied)
+
     def test_oversized_teacher_case_does_not_block_independent_cases(self):
         request={"run_id":None,"dataset_version":"selected","dev_digest":"a"*64,"model_key":"qwen35"}
         practice={"exercises":[{"case_id":x} for x in ("a","b","c")]}
