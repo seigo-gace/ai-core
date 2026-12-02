@@ -379,6 +379,20 @@ class StudentPracticeTests(unittest.TestCase):
              patch.object(worker,"record_student_practice",side_effect=AssertionError("no student inference")):
             kwargs={"request":request,"read_practice":lambda:practice,"read_teacher_input":lambda *_:packet,
                 "read_rubric":lambda _:rubric,"evaluate":evaluate,"register":register}
+            def denied(*_):
+                raise AdmissionError(403,"TRAINING_KB_OWNER_DENIED")
+            def unavailable(*_):
+                raise AdmissionError(503,"TRAINING_KB_OUTCOME_UNKNOWN")
+            refused=worker.run_direct_teacher_case(Path(tmp),
+                submit=lambda _:self.fail("denied source dispatched"),
+                **{**kwargs,"read_teacher_input":denied})
+            self.assertEqual(refused["status"],"CASE_TEACHER_INPUT_NOT_ADMITTED")
+            self.assertFalse(refused["training_execution_authorized"])
+            self.assertFalse(saved)
+            with self.assertRaisesRegex(AdmissionError,"TRAINING_KB_OUTCOME_UNKNOWN"):
+                worker.run_direct_teacher_case(Path(tmp),
+                    submit=lambda _:self.fail("unknown source dispatched"),
+                    **{**kwargs,"read_teacher_input":unavailable})
             first=worker.run_direct_teacher_case(Path(tmp),submit=submit,**kwargs)
             self.assertEqual(first["status"],"TEACHER_CASE_REGISTERED")
             second=worker.run_direct_teacher_case(Path(tmp),submit=lambda _:self.fail("paid replay"),**kwargs)

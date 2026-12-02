@@ -1183,7 +1183,16 @@ def run_direct_teacher_case(folder,*,request,read_practice,read_teacher_input=No
         reader=read_teacher_input if read_teacher_input is not None else (
             lambda *args:call(folder,os.geteuid(),"read_teacher_case_input",*args))
         args=(binding["target_model"],binding["asset_id"],binding["review_sha256"])
-        packet=reader(*args)
+        try:
+            packet=reader(*args)
+        except AdmissionError as exc:
+            # The authenticated KB explicitly refused this exact source input.
+            # Keep the refusal intact, without any paid dispatch or alternate
+            # rights path. Independent selected cases may still be admitted.
+            # Transport/unknown outcomes and later binding changes stay fatal.
+            if exc.status==403 and exc.code=="TRAINING_KB_OWNER_DENIED":
+                return result("CASE_TEACHER_INPUT_NOT_ADMITTED",error=exc.code)
+            raise
         fields={"schema","source","source_rights_receipt","provider","target_model",
                 "paid_execution_authorized","training_execution_authorized","input_digest"}
         require(isinstance(packet,dict) and set(packet)==fields and packet["schema"]=="gace.kb.teacher-case-input/v1"
