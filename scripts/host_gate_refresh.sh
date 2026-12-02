@@ -101,7 +101,8 @@ idle
 restore() {
   local code=$?
   trap - ERR; set +e
-  release "$old_id" "$old_worker" up -d --no-deps --no-build --pull never --force-recreate gate training-owner >/dev/null
+  # Restore the verified baseline Compose configuration, not an image-ID alias.
+  AI_CORE_TRAINING_WORKER_SHA256="$old_worker" "${args[@]}" up -d --no-deps --no-build --pull never --force-recreate gate training-owner >/dev/null
   if [[ $? == 0 ]] && healthy "$old_id"; then echo AI_CORE_PAIR_ROLLBACK=PASS; else echo AI_CORE_PAIR_ROLLBACK=FAIL; fi
   exit "$code"
 }
