@@ -260,11 +260,13 @@ class StudentPracticeTests(unittest.TestCase):
     def test_unavailable_teacher_output_is_case_local(self):
         from runtime.teacher_accounting import AccountingError
         request={"run_id":None,"dataset_version":"selected","dev_digest":"a"*64,"model_key":"qwen35"}
-        practice={"exercises":[{"case_id":x} for x in ("a","b","c","d","e")]}
+        practice={"exercises":[{"case_id":x} for x in ("a","b","c","d","e","f","g")]}
         failures={"a":AccountingError("TEACHER_COMPLETION_NOT_RECORDED"),
                   "b":AccountingError("TEACHER_DIRECT_ANSWER_INVALID"),
                   "c":AdmissionError(502,"TEACHER_COMPLETION_NOT_RECORDED"),
-                  "d":AdmissionError(409,"TEACHER_DIRECT_ANSWER_INVALID")}
+                  "d":AdmissionError(409,"TEACHER_DIRECT_ANSWER_INVALID"),
+                  "e":AccountingError("TEACHER_COMPLETION_PROJECTION_FAILED"),
+                  "f":AdmissionError(409,"TEACHER_COMPLETION_PROJECTION_FAILED")}
         observed=[]
         def cycle(folder,*,request,read_practice):
             case=request["case_id"];observed.append(case)
@@ -272,10 +274,10 @@ class StudentPracticeTests(unittest.TestCase):
             if case in failures:raise failures[case]
             return {"case_id":case,"status":"TEACHER_CASE_REGISTERED","training_execution_authorized":False}
         result=worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=cycle)
-        self.assertEqual(observed,["a","b","c","d","e"])
+        self.assertEqual(observed,["a","b","c","d","e","f","g"])
         self.assertEqual(result["registered"],1)
         self.assertEqual(result["status"],"TEACHING_CASES_PENDING")
-        self.assertTrue(all(x["status"]=="CASE_TEACHER_OUTPUT_UNAVAILABLE" for x in result["results"][:4]))
+        self.assertTrue(all(x["status"]=="CASE_TEACHER_OUTPUT_UNAVAILABLE" for x in result["results"][:6]))
         self.assertTrue(all(x["training_execution_authorized"] is False for x in result["results"]))
         for failure in (AccountingError("TEACHER_COMPLETION_BINDING_INVALID"),
                         AccountingError("TEACHER_COMPLETION_REQUEST_MISMATCH"),

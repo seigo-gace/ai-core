@@ -346,20 +346,28 @@ class TeacherLedger:
                     **dict(zip(("state","generation","maximum_units","charge_units","receipt_digest","execution_id","origin"),row))}
             # Direct SFT needs an independent binding to the exact answer, not
             # merely a charge receipt. Historical receipt bytes stay unchanged.
-            if effect_id.startswith("case-teacher-direct-") and row[0]=="SETTLED":
+            if (effect_id.startswith("case-teacher-direct-") and row[0]=="SETTLED"
+                    and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='teacher_completions'").fetchone() is not None):
                 saved=db.execute("""SELECT e.request_digest,c.generation,c.receipt_digest,c.output_digest,c.output
                     FROM effects e JOIN teacher_completions c USING(effect_id)
                     WHERE e.effect_id=?""",(effect_id,)).fetchone()
                 if saved is not None:
                     require(saved[1:3]==(row[1],row[4]) and sha(saved[0]),
                             "TEACHER_COMPLETION_BINDING_INVALID")
+                    # Corrupt storage or completion bindings are not semantic
+                    # answer failures; the case loop must never suppress them.
                     try:
                         value=json.loads(saved[4])
                         require(digest(value)==saved[3],"TEACHER_COMPLETION_BINDING_INVALID")
                         choices=value["choices"]
                         require(len(choices)==1 and choices[0]["finish_reason"]=="stop",
                                 "TEACHER_COMPLETION_BINDING_INVALID")
-                        answer=json.loads(choices[0]["message"]["content"])
+                        content=choices[0]["message"]["content"]
+                        require(isinstance(content,str),"TEACHER_COMPLETION_BINDING_INVALID")
+                    except (ValueError,TypeError,KeyError,IndexError) as exc:
+                        raise AccountingError("TEACHER_COMPLETION_BINDING_INVALID") from exc
+                    try:
+                        answer=json.loads(content)
                         require(isinstance(answer,dict) and set(answer)=={"answer"} and
                                 isinstance(answer["answer"],str) and bool(answer["answer"].strip()),
                                 "TEACHER_DIRECT_ANSWER_INVALID")

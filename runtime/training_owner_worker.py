@@ -1463,7 +1463,8 @@ def run_selected_teaching_cases(folder,*,request,read_practice,run_cycle=None):
         except AccountingError as exc:
             # Unavailable settled output remains bound to its existing effect.
             # Integrity and binding failures still propagate.
-            if str(exc) not in ("TEACHER_COMPLETION_NOT_RECORDED","TEACHER_DIRECT_ANSWER_INVALID"):
+            if str(exc) not in ("TEACHER_COMPLETION_NOT_RECORDED","TEACHER_DIRECT_ANSWER_INVALID",
+                                "TEACHER_COMPLETION_PROJECTION_FAILED"):
                 raise
             value={"status":"CASE_TEACHER_OUTPUT_UNAVAILABLE","case_id":case,
                    "error":str(exc),"training_execution_authorized":False}
@@ -1482,7 +1483,7 @@ def run_selected_teaching_cases(folder,*,request,read_practice,run_cycle=None):
                 value={"status":"CASE_TEACHER_INPUT_TOO_LARGE",
                        "case_id":case,"error":exc.code,"training_execution_authorized":False}
             elif (exc.status,exc.code) in ((502,"TEACHER_COMPLETION_NOT_RECORDED"),
-                    (409,"TEACHER_DIRECT_ANSWER_INVALID")):
+                    (409,"TEACHER_DIRECT_ANSWER_INVALID"),(409,"TEACHER_COMPLETION_PROJECTION_FAILED")):
                 value={"status":"CASE_TEACHER_OUTPUT_UNAVAILABLE","case_id":case,
                        "error":exc.code,"training_execution_authorized":False}
             elif exc.code in ("TRAINING_CASE_TEACHER_RECONCILIATION_REQUIRED",

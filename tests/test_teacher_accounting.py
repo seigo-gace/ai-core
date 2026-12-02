@@ -106,6 +106,37 @@ class LedgerTests(unittest.TestCase):
                 owner.execute(effect,self.body,lambda:self.fail("duplicate paid call"))
         self.assertEqual(self.ledger.status()["settled_units"],money("0.0369")[0])
         self.assertEqual(self.ledger.status()["held_units"],0)
+    def test_direct_teacher_missing_output_and_integrity_are_distinct(self):
+        self.initialize("0")
+        missing="case-teacher-direct-missing"
+        self.reserve(missing);self.ledger.dispatch(missing)
+        self.ledger.settle(missing,generation="gen-missing",charge="0.01",
+            provider="fixture-provider",model=self.body["model"],receipt_digest="d"*64)
+        receipt=self.ledger.receipt_readback(missing)
+        self.assertEqual(receipt["state"],"SETTLED")
+        self.assertNotIn("answer_digest",receipt)
+        with self.assertRaisesRegex(AccountingError,"^TEACHER_COMPLETION_NOT_RECORDED$"):
+            self.ledger.read_completion(missing,self.body)
+        effect="case-teacher-direct-present"
+        self.reserve(effect);self.ledger.dispatch(effect)
+        value={"choices":[{"finish_reason":"stop","message":{"content":'{"answer":"ok"}'}}]}
+        self.ledger.settle(effect,generation="gen-present",charge="0.01",
+            provider="fixture-provider",model=self.body["model"],receipt_digest="e"*64,completion=value)
+        self.assertEqual(self.ledger.receipt_readback(effect)["answer_digest"],digest("ok"))
+        self.assertNotIn("answer_digest",self.ledger.receipt_readback(missing))
+        with self.ledger.tx() as db:
+            db.execute("UPDATE teacher_completions SET output_digest=? WHERE effect_id=?",("0"*64,effect))
+        with self.assertRaisesRegex(AccountingError,"^TEACHER_COMPLETION_BINDING_INVALID$"):
+            self.ledger.receipt_readback(effect)
+        import json
+        value["choices"][0]["message"]["content"]="not a JSON answer"
+        with self.ledger.tx() as db:
+            db.execute("UPDATE teacher_completions SET output=?,output_digest=? WHERE effect_id=?",
+                       (json.dumps(value),digest(value),effect))
+        with self.assertRaisesRegex(AccountingError,"^TEACHER_DIRECT_ANSWER_INVALID$"):
+            self.ledger.receipt_readback(effect)
+        self.assertEqual(self.ledger.status()["settled_units"],money("0.02")[0])
+
     def test_lost_response_and_missing_receipt(self):
         self.initialize()
         owner=TeacherPaidOwner(self.ledger,lambda e,b:self.admission(e))
