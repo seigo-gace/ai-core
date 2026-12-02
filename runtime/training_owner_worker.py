@@ -1289,6 +1289,46 @@ def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
                     read_rubric=read_rubric,read_feedback=exact_feedback,read_teacher_input=read_teacher_input,submit=submit)
 
 
+def run_selected_teaching_cases(folder,*,request,read_practice,run_cycle=None):
+    """Advance the existing KB-selected case sequence without a second queue.
+
+    Every case reuses the actual durable student, teacher and verifier records.
+    A terminal case failure is not a reason to repeat it or block another case.
+    Pending/unknown shared execution is returned to the existing caller.
+    This does not authorize a trainer batch or claim weight updates.
+    """
+    require(isinstance(request,dict) and set(request)=={"run_id","dataset_version","dev_digest","model_key"},
+            "TRAINING_CASE_CYCLE_REQUEST_INVALID",422)
+    practice=read_practice()
+    exercises=practice.get("exercises") if isinstance(practice,dict) else None
+    require(isinstance(exercises,list) and bool(exercises),
+            "TRAINING_PRACTICE_KB_BINDING_MISMATCH",409)
+    cases=[e.get("case_id") if isinstance(e,dict) else None for e in exercises]
+    require(all(isinstance(c,str) and bool(c.strip()) for c in cases) and len(set(cases))==len(cases),
+            "TRAINING_PRACTICE_CASE_MISSING_OR_DUPLICATE",409)
+    run=run_case_teaching_cycle if run_cycle is None else run_cycle
+    finished={"TEACHER_CASE_REGISTERED","BASELINE_RETRY_LIMIT_REACHED",
+              "REVISION_RETRY_LIMIT_REACHED","INDEPENDENT_REVIEW_LIMIT_REACHED"}
+    results=[]
+    for case in cases:
+        # Keep the existing selected view bound, including evaluation isolation.
+        def read_bound():
+            current=read_practice()
+            require(current==practice,"TRAINING_PRACTICE_KB_CHANGED",409)
+            return current
+        value=run(folder,request={**request,"case_id":case},read_practice=read_bound)
+        require(isinstance(value,dict) and value.get("case_id")==case
+                and isinstance(value.get("status"),str) and value.get("training_execution_authorized") is False,
+                "TRAINING_CASE_CYCLE_RESULT_INVALID",409)
+        results.append(value)
+        if value["status"] not in finished:
+            break
+    return {"status":"TEACHING_CASES_PROCESSED" if len(results)==len(cases) and results[-1]["status"] in finished
+            else "TEACHING_CASES_PENDING","total":len(cases),
+            "registered":sum(x["status"]=="TEACHER_CASE_REGISTERED" for x in results),
+            "results":results,"training_execution_authorized":False}
+
+
 def read_case_training_dispatch(folder,*,model_key,version,dev_digest,reservation,request_id,expires_at):
     """Recover the exact existing training dispatch without repeating effects.
 
@@ -1755,8 +1795,9 @@ def main(argv=None):
         selected=args.case_teacher_selected is not None
         training_args=(args.dataset_version,args.reservation_bytes,args.request_id,args.expires_at)
         continue_training=any(v is not None for v in training_args)
-        require(args.model_key is not None and isinstance(args.practice_case,str) and bool(args.practice_case.strip())
-                and not args.practice_next
+        require(args.model_key is not None and (
+                    (args.practice_next and args.run_case_teaching_cycle and not continue_training)
+                    or (not args.practice_next and isinstance(args.practice_case,str) and bool(args.practice_case.strip())))
                 and (not continue_training or (args.run_case_teaching_cycle and all(v is not None for v in training_args)))
                 and (sha(args.dev_digest) if selected or continue_training else args.dev_digest is None),
                 "TRAINING_CASE_TEACHER_CONFIG_INVALID",422)
@@ -1764,6 +1805,12 @@ def main(argv=None):
         read_practice=(lambda:read_selected_practice(folder,args.case_teacher_selected,args.model_key,args.dev_digest,*authority)) if selected else (
             lambda:read_completed_practice(folder,args.case_teacher_run,args.model_key,*authority))
         if args.run_case_teaching_cycle:
+            if args.practice_next:
+                request={"run_id":args.case_teacher_run,"dataset_version":args.case_teacher_selected,
+                         "dev_digest":args.dev_digest if selected else None,"model_key":args.model_key}
+                print(json.dumps(run_selected_teaching_cases(folder,request=request,read_practice=read_practice),
+                                 sort_keys=True),flush=True)
+                return 0
             if continue_training:
                 previous=read_case_training_dispatch(folder,model_key=args.model_key,
                     version=args.dataset_version,dev_digest=args.dev_digest,reservation=args.reservation_bytes,

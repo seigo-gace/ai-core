@@ -197,6 +197,32 @@ if __name__=="__main__":
 
 
 class StudentPracticeTests(unittest.TestCase):
+    def test_selected_teaching_cases_advance_without_extra_queue(self):
+        request={"run_id":None,"dataset_version":"selected","dev_digest":"a"*64,"model_key":"qwen35"}
+        practice={"exercises":[{"case_id":x} for x in ("a","b","c","d")]}
+        observed=[]
+        states={"a":"TEACHER_CASE_REGISTERED","b":"INDEPENDENT_REVIEW_LIMIT_REACHED",
+                "c":"REVISION_WAIT_LOCAL_RESOURCE","d":"TEACHER_CASE_REGISTERED"}
+        def cycle(folder,*,request,read_practice):
+            self.assertEqual(read_practice(),practice)
+            case=request["case_id"];observed.append(case)
+            return {"case_id":case,"status":states[case],"training_execution_authorized":False}
+        value=worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=cycle)
+        self.assertEqual(observed,["a","b","c"])
+        self.assertEqual(value["status"],"TEACHING_CASES_PENDING")
+        self.assertEqual(value["registered"],1)
+        self.assertFalse(value["training_execution_authorized"])
+        observed.clear();states["c"]="TEACHER_CASE_REGISTERED"
+        value=worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=cycle)
+        self.assertEqual(observed,["a","b","c","d"])
+        self.assertEqual(value["status"],"TEACHING_CASES_PROCESSED")
+        self.assertEqual(value["registered"],3)
+        # A real exception is not falsely classified as a completed lesson.
+        def failure(*args,**kwargs):
+            raise AdmissionError(503,"TRAINING_OWNER_UNAVAILABLE")
+        with self.assertRaisesRegex(AdmissionError,"TRAINING_OWNER_UNAVAILABLE"):
+            worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=failure)
+
     def test_case_training_resume_recovers_exact_dispatch_without_teacher_or_start(self):
         from runtime import training_job
         from runtime.qwen_distillation import digest
