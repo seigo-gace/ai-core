@@ -1397,24 +1397,43 @@ def start_registered_case_training(folder,*,cycle,model_key,version,dev_digest,r
     """
     from runtime.training_job import prepare
     from runtime.training_control import identifier
-    require(isinstance(cycle,dict) and cycle.get("status")=="TEACHER_CASE_REGISTERED"
-            and sha(cycle.get("candidate_digest")) and sha(cycle.get("verification_receipt_sha256"))
-            and isinstance(cycle.get("registration"),dict),
-            "TRAINING_CASE_DISTILL_REGISTRATION_REQUIRED",409)
-    r=cycle["registration"]
-    require(r.get("schema")=="gace.kb.teacher-candidate-return/v2"
-            and r.get("status") in ("REGISTERED","ALREADY_REGISTERED")
-            and identifier(r.get("asset_id"))
-            and r.get("candidate_digest")==cycle["candidate_digest"]
-            and r.get("verification_receipt_sha256")==cycle["verification_receipt_sha256"]
-            and r.get("training_execution_authorized") is False,
+    require(isinstance(cycle,dict),"TRAINING_CASE_DISTILL_REGISTRATION_REQUIRED",409)
+    if cycle.get("status") in ("TEACHING_CASES_PROCESSED","TEACHING_CASES_PENDING"):
+        results=cycle.get("results")
+        require(isinstance(results,list) and all(isinstance(c,dict) for c in results),
+                "TRAINING_CASE_DISTILL_REGISTRATION_REQUIRED",409)
+        cases=[c for c in results if c.get("status")=="TEACHER_CASE_REGISTERED"]
+        require(cycle.get("registered")==len(cases),"TRAINING_CASE_DISTILL_REGISTRATION_REQUIRED",409)
+    else:
+        cases=[cycle]
+    require(bool(cases),"TRAINING_CASE_DISTILL_REGISTRATION_REQUIRED",409)
+    registrations=[]
+    for item in cases:
+        require(item.get("status")=="TEACHER_CASE_REGISTERED"
+                and sha(item.get("candidate_digest")) and sha(item.get("verification_receipt_sha256"))
+                and isinstance(item.get("registration"),dict),
+                "TRAINING_CASE_DISTILL_REGISTRATION_REQUIRED",409)
+        r=item["registration"]
+        require(r.get("schema")=="gace.kb.teacher-candidate-return/v2"
+                and r.get("status") in ("REGISTERED","ALREADY_REGISTERED")
+                and identifier(r.get("asset_id"))
+                and r.get("candidate_digest")==item["candidate_digest"]
+                and r.get("verification_receipt_sha256")==item["verification_receipt_sha256"]
+                and r.get("training_execution_authorized") is False,
+                "TRAINING_CASE_DISTILL_REGISTRATION_REQUIRED",409)
+        registrations.append(r)
+    require(len({r["asset_id"] for r in registrations})==len(registrations)
+            and len({r["candidate_digest"] for r in registrations})==len(registrations),
             "TRAINING_CASE_DISTILL_REGISTRATION_REQUIRED",409)
     def exact_prepared(*args):
         value=read_prepared(*args)
         rows=value.get("batch",{}).get("rows") if isinstance(value,dict) else None
-        require(isinstance(rows,list) and sum(1 for row in rows if isinstance(row,dict)
+        # The existing KB owner determines this exact batch. A partial
+        # success set can train while another case is pending; a missing or
+        # duplicate registered result cannot be silently dropped.
+        require(isinstance(rows,list) and all(sum(1 for row in rows if isinstance(row,dict)
                     and row.get("source_asset_id")==r["asset_id"]
-                    and row.get("candidate_digest")==r["candidate_digest"])==1,
+                    and row.get("candidate_digest")==r["candidate_digest"])==1 for r in registrations),
                 "TRAINING_CASE_DISTILL_BATCH_MISSING_CANDIDATE",409)
         return value
     req=prepare(folder,model_key=model_key,run_id=version,version=version,dev_digest=dev_digest,
@@ -1812,7 +1831,7 @@ def main(argv=None):
         training_args=(args.dataset_version,args.reservation_bytes,args.request_id,args.expires_at)
         continue_training=any(v is not None for v in training_args)
         require(args.model_key is not None and (
-                    (args.practice_next and args.run_case_teaching_cycle and not continue_training)
+                    (args.practice_next and args.run_case_teaching_cycle)
                     or (not args.practice_next and isinstance(args.practice_case,str) and bool(args.practice_case.strip())))
                 and (not continue_training or (args.run_case_teaching_cycle and all(v is not None for v in training_args)))
                 and (sha(args.dev_digest) if selected or continue_training else args.dev_digest is None),
@@ -1821,12 +1840,6 @@ def main(argv=None):
         read_practice=(lambda:read_selected_practice(folder,args.case_teacher_selected,args.model_key,args.dev_digest,*authority)) if selected else (
             lambda:read_completed_practice(folder,args.case_teacher_run,args.model_key,*authority))
         if args.run_case_teaching_cycle:
-            if args.practice_next:
-                request={"run_id":args.case_teacher_run,"dataset_version":args.case_teacher_selected,
-                         "dev_digest":args.dev_digest if selected else None,"model_key":args.model_key}
-                print(json.dumps(run_selected_teaching_cases(folder,request=request,read_practice=read_practice),
-                                 sort_keys=True),flush=True)
-                return 0
             if continue_training:
                 previous=read_case_training_dispatch(folder,model_key=args.model_key,
                     version=args.dataset_version,dev_digest=args.dev_digest,reservation=args.reservation_bytes,
@@ -1836,9 +1849,13 @@ def main(argv=None):
                     return 0
                 require(args.expires_at>int(time.time()),"TRAINING_CONTROL_ACTION_EXPIRED",403)
             request={"run_id":args.case_teacher_run,"dataset_version":args.case_teacher_selected,
-                     "dev_digest":args.dev_digest if selected else None,"model_key":args.model_key,"case_id":args.practice_case}
-            cycle=run_case_teaching_cycle(folder,request=request,read_practice=read_practice)
-            if continue_training and cycle["status"]=="TEACHER_CASE_REGISTERED":
+                     "dev_digest":args.dev_digest if selected else None,"model_key":args.model_key}
+            if args.practice_next:
+                cycle=run_selected_teaching_cases(folder,request=request,read_practice=read_practice)
+            else:
+                cycle=run_case_teaching_cycle(folder,request={**request,"case_id":args.practice_case},read_practice=read_practice)
+            if continue_training and (cycle["status"]=="TEACHER_CASE_REGISTERED" or
+                                      (args.practice_next and cycle.get("registered",0)>0)):
                 from runtime.training_kb_transport import call
                 readers=configured_authority(*authority)
                 cycle=start_registered_case_training(folder,cycle=cycle,model_key=args.model_key,

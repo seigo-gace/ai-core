@@ -325,6 +325,21 @@ class StudentPracticeTests(unittest.TestCase):
             self.assertEqual(result["status"],"TEACHER_CASE_TRAINING_DISPATCHED")
             self.assertEqual(result["training_dispatch"],ack)
             start.assert_called_once_with("qwen35",req)
+            other={**cycle,"candidate_digest":"5"*64,"registration":{**cycle["registration"],
+                    "asset_id":"other-case","candidate_digest":"5"*64}}
+            aggregate={"status":"TEACHING_CASES_PENDING","registered":2,
+                "results":[cycle,{"status":"REVISION_WAIT_LOCAL_RESOURCE"},other]}
+            with self.assertRaisesRegex(AdmissionError,"BATCH_MISSING_CANDIDATE"):
+                worker.start_registered_case_training(**{**args,"cycle":aggregate})
+            start.assert_called_once_with("qwen35",req)
+            reader.return_value={"batch":{"rows":[row,{**row,"source_asset_id":"other-case",
+                                  "candidate_digest":"5"*64}]},"dev_rows":[{}]}
+            result=worker.start_registered_case_training(**{**args,"cycle":aggregate})
+            self.assertEqual(result["status"],"TEACHER_CASE_TRAINING_DISPATCHED")
+            self.assertEqual(result["training_dispatch"],ack)
+            self.assertEqual(start.call_count,2)
+            with self.assertRaisesRegex(AdmissionError,"REGISTRATION_REQUIRED"):
+                worker.start_registered_case_training(**{**args,"cycle":{**aggregate,"results":[cycle,cycle]}})
 
     def test_pretraining_selection_is_local_and_distinct_from_consumed_practice(self):
         from runtime.qwen_distillation import digest,MODEL
