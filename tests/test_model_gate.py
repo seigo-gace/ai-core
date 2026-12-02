@@ -1482,6 +1482,8 @@ class GateHttpTests(unittest.TestCase):
         status,data=run('too-long','debug-ai')
         self.assertEqual(status,422)
         self.assertEqual(data['error']['code'],'LOCAL_CHAT_CONTEXT_INSUFFICIENT')
+        self.assertEqual(data['token_budget'], {'context_tokens':8192, 'input_tokens':8000,
+                                               'requested_max_tokens':8192, 'effective_max_tokens':0})
         body={'model':'/models/coder.gguf','messages':[{'role':'user','content':'fixture'}],
               'max_tokens':64,'stream':False}
         req=request.Request(self.base+'/v1/chat/completions',data=json.dumps(body).encode(),
@@ -1504,7 +1506,9 @@ class GateHttpTests(unittest.TestCase):
             self.assertEqual(raised.exception.code,400)
             result = json.load(raised.exception)
             if client == 'debug-ai':
-                self.assertEqual(result,{'error':{'code':'LOCAL_CHAT_UPSTREAM_REJECTED'}})
+                self.assertEqual(result,{'error':{'code':'LOCAL_CHAT_UPSTREAM_REJECTED'},
+                                         'token_budget':{'context_tokens':8192,'input_tokens':2000,
+                                                         'requested_max_tokens':64,'effective_max_tokens':64}})
             else:
                 self.assertEqual(result['error']['message'],'PRIVATE_BACKEND_DETAIL')
             self.assertEqual(self.coord.active['coder'],0)

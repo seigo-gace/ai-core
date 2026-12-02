@@ -62,7 +62,7 @@ def backend_http_connection(spec, *, timeout=3, upstream=False):
     return conn_type('127.0.0.1', spec['backend_port'], timeout=timeout)
 
 
-def local_chat_token_budget(spec, payload, *, practice=False):
+def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
     """Measure the actual local chat template and tokenizer under the existing lease.
 
     Reuse the same private backend lease and actual template for normal local
@@ -109,7 +109,12 @@ def local_chat_token_budget(spec, payload, *, practice=False):
     if not isinstance(tokens, list) or not tokens or any(type(t) is not int or t < 0 for t in tokens):
         raise AdmissionError(503, scope + "_TOKEN_COUNT_INVALID")
     budget = context - len(tokens) - 32
-    if budget < min(256, requested):
+    enough = budget >= min(256, requested)
+    if diagnostic is not None:
+        diagnostic.update(context_tokens=context, input_tokens=len(tokens),
+                          requested_max_tokens=requested,
+                          effective_max_tokens=min(requested, budget) if enough else 0)
+    if not enough:
         raise AdmissionError(422, scope + "_CONTEXT_INSUFFICIENT")
     return context, min(requested, budget)
 
@@ -1900,6 +1905,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
             metric_success = False
             metric_first_token_ms = None
             metric_output_tokens = None
+            local_token_diagnostic = {}
             try:
                 length = int(self.headers.get('Content-Length','-1'))
                 if length < 1 or length > MAX_REQUEST_BYTES:
@@ -1940,7 +1946,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                         body = json.dumps(obj,ensure_ascii=False).encode('utf-8')
                     elif (client == 'debug-ai' and model in ('qwen35','coder') and not obj.get('stream',False)
                           and type(obj.get('max_tokens')) is int and obj['max_tokens'] > 0):
-                        local_budget = local_chat_token_budget(spec, obj)
+                        local_budget = local_chat_token_budget(spec, obj, diagnostic=local_token_diagnostic)
                         obj['max_tokens'] = local_budget[1]
                         body = json.dumps(obj,ensure_ascii=False).encode('utf-8')
                     conn = backend_http_connection(spec, timeout=600, upstream=True)
@@ -2109,7 +2115,11 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                         conn.close()
             except AdmissionError as error:
                 if not locals().get('stream_headers_sent', False):
-                    self._send(error.status,{'error':{'code':error.code}})
+                    payload = {'error': {'code': error.code}}
+                    if local_token_diagnostic and error.code in ('LOCAL_CHAT_CONTEXT_INSUFFICIENT', 'LOCAL_CHAT_UPSTREAM_REJECTED'):
+                        # Exact local counts only; never expose backend text or request content.
+                        payload['token_budget'] = local_token_diagnostic
+                    self._send(error.status,payload)
                 else:
                     self.close_connection = True
             except (ValueError,UnicodeDecodeError):
