@@ -152,6 +152,30 @@ class KBSession:
             except (OSError, ValueError, TypeError, AdmissionError) as exc:
                 self._drop(peer)
                 raise AdmissionError(503, "TRAINING_KB_OUTCOME_UNKNOWN") from exc
+            # Only these read-only teaching operations need a bounded denial
+            # classification. Older KB peers reply OWNER_DENIED to the probe.
+            # Never retry the denied operation or return arbitrary error text.
+            if op in ("read_teacher_case_input","read_consumed_student_practice","read_selected_student_practice"):
+                probe_id=uuid.uuid4().hex
+                try:
+                    write_frame(peer[2],{"schema":SCHEMA,"id":probe_id,"op":"probe","args":[ident]})
+                    detail=read_frame(peer[1])
+                    require(detail.get("schema")==SCHEMA and detail.get("id")==probe_id,
+                            "TRAINING_KB_RESPONSE_MISMATCH",503)
+                    if set(detail)=={"schema","id","ok","result"} and detail["ok"] is True:
+                        value=detail["result"]
+                        expected="CASE_RIGHT_UNAVAILABLE" if op=="read_teacher_case_input" else "NO_AUTHORIZED_CASES"
+                        require(value is None or value=={"request_id":ident,"operation":op,"category":expected},
+                                "TRAINING_KB_RESPONSE_INVALID",503)
+                    else:
+                        require(set(detail)=={"schema","id","ok","error"} and detail["ok"] is False
+                                and detail["error"]=="OWNER_DENIED","TRAINING_KB_RESPONSE_INVALID",503)
+                        value=None
+                except (OSError,ValueError,TypeError,AdmissionError) as exc:
+                    self._drop(peer)
+                    raise AdmissionError(403,"TRAINING_KB_OWNER_DENIED") from exc
+                if value is not None:
+                    raise AdmissionError(403,"TRAINING_KB_"+expected)
             raise AdmissionError(403, "TRAINING_KB_OWNER_DENIED")
 
 
