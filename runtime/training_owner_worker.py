@@ -1435,6 +1435,7 @@ def run_selected_teaching_cases(folder,*,request,read_practice,run_cycle=None):
     cases=[e.get("case_id") if isinstance(e,dict) else None for e in exercises]
     require(all(isinstance(c,str) and bool(c.strip()) for c in cases) and len(set(cases))==len(cases),
             "TRAINING_PRACTICE_CASE_MISSING_OR_DUPLICATE",409)
+    from runtime.teacher_accounting import AccountingError
     provider_exhausted=False
     def submit_available(packet):
         # A genuine provider 402 stops only new paid dispatches in this pass.
@@ -1459,6 +1460,13 @@ def run_selected_teaching_cases(folder,*,request,read_practice,run_cycle=None):
             return current
         try:
             value=run(folder,request={**request,"case_id":case},read_practice=read_bound)
+        except AccountingError as exc:
+            # Unavailable settled output remains bound to its existing effect.
+            # Integrity and binding failures still propagate.
+            if str(exc) not in ("TEACHER_COMPLETION_NOT_RECORDED","TEACHER_DIRECT_ANSWER_INVALID"):
+                raise
+            value={"status":"CASE_TEACHER_OUTPUT_UNAVAILABLE","case_id":case,
+                   "error":str(exc),"training_execution_authorized":False}
         except AdmissionError as exc:
             # These exact errors concern an individual teacher effect or a
             # busy shared inference resource. Never retry an unknown effect.
@@ -1473,6 +1481,10 @@ def run_selected_teaching_cases(folder,*,request,read_practice,run_cycle=None):
                 # independent cases without truncating or relabeling the input.
                 value={"status":"CASE_TEACHER_INPUT_TOO_LARGE",
                        "case_id":case,"error":exc.code,"training_execution_authorized":False}
+            elif (exc.status,exc.code) in ((502,"TEACHER_COMPLETION_NOT_RECORDED"),
+                    (409,"TEACHER_DIRECT_ANSWER_INVALID")):
+                value={"status":"CASE_TEACHER_OUTPUT_UNAVAILABLE","case_id":case,
+                       "error":exc.code,"training_execution_authorized":False}
             elif exc.code in ("TRAINING_CASE_TEACHER_RECONCILIATION_REQUIRED",
                     "TRAINING_CASE_TEACHER_OUTCOME_UNCONFIRMED","REMOTE_BUSY",
                     "CASE_EVAL_USER_WORK_ACTIVE"):

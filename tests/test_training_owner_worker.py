@@ -257,6 +257,33 @@ class StudentPracticeTests(unittest.TestCase):
             with self.assertRaisesRegex(AdmissionError,code):
                 worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=fatal)
 
+    def test_unavailable_teacher_output_is_case_local(self):
+        from runtime.teacher_accounting import AccountingError
+        request={"run_id":None,"dataset_version":"selected","dev_digest":"a"*64,"model_key":"qwen35"}
+        practice={"exercises":[{"case_id":x} for x in ("a","b","c","d","e")]}
+        failures={"a":AccountingError("TEACHER_COMPLETION_NOT_RECORDED"),
+                  "b":AccountingError("TEACHER_DIRECT_ANSWER_INVALID"),
+                  "c":AdmissionError(502,"TEACHER_COMPLETION_NOT_RECORDED"),
+                  "d":AdmissionError(409,"TEACHER_DIRECT_ANSWER_INVALID")}
+        observed=[]
+        def cycle(folder,*,request,read_practice):
+            case=request["case_id"];observed.append(case)
+            self.assertEqual(read_practice(),practice)
+            if case in failures:raise failures[case]
+            return {"case_id":case,"status":"TEACHER_CASE_REGISTERED","training_execution_authorized":False}
+        result=worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=cycle)
+        self.assertEqual(observed,["a","b","c","d","e"])
+        self.assertEqual(result["registered"],1)
+        self.assertEqual(result["status"],"TEACHING_CASES_PENDING")
+        self.assertTrue(all(x["status"]=="CASE_TEACHER_OUTPUT_UNAVAILABLE" for x in result["results"][:4]))
+        self.assertTrue(all(x["training_execution_authorized"] is False for x in result["results"]))
+        for failure in (AccountingError("TEACHER_COMPLETION_BINDING_INVALID"),
+                        AccountingError("TEACHER_COMPLETION_REQUEST_MISMATCH"),
+                        AdmissionError(403,"TEACHER_DIRECT_ANSWER_INVALID")):
+            failures["a"]=failure
+            with self.assertRaises(type(failure)):
+                worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=cycle)
+
     def test_provider_credit_exhaustion_keeps_settled_cases_and_stops_new_dispatch(self):
         request={"run_id":None,"dataset_version":"selected","dev_digest":"a"*64,"model_key":"qwen35"}
         practice={"exercises":[{"case_id":x} for x in ("a","b","c","d")]}
