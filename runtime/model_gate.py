@@ -2075,6 +2075,12 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                 if (type(pt) is not int or type(ct) is not int or pt < 1 or ct < 1
                                         or pt + limit > context or ct > limit):
                                     raise AdmissionError(502,'STUDENT_PRACTICE_TOKEN_USAGE_MISMATCH' if practice_budget is not None else 'LOCAL_CHAT_TOKEN_USAGE_MISMATCH')
+                            # Local DQ needs to distinguish a backend rejection from a
+                            # Gate admission/validation failure without exposing raw
+                            # backend diagnostics or treating a rejection as retryable.
+                            if (client == 'debug-ai' and model in ('qwen35','coder')
+                                    and 400 <= response.status <= 599):
+                                raise AdmissionError(response.status,'LOCAL_CHAT_UPSTREAM_REJECTED')
                             self.send_response(response.status)
                             self.send_header('Content-Type','application/json')
                             if response.status == 200 and inference_identity:

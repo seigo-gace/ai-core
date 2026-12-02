@@ -1401,7 +1401,12 @@ class GateHttpTests(unittest.TestCase):
                     output=b'{invalid json'
                 if data.get('messages', [{}])[0].get('content') == 'empty-choices':
                     output=b'{"choices":[]}'
-                self.send_response(200)
+                status = 200
+                if data.get('messages', [{}])[0].get('content') == 'backend-rejection':
+                    status = 400
+                    output = json.dumps({'error': {'code': 400, 'type': 'invalid_request_error',
+                                                   'message': 'PRIVATE_BACKEND_DETAIL'}}).encode()
+                self.send_response(status)
                 self.send_header('Content-Type','application/json')
                 if data.get('messages', [{}])[0].get('content') == 'invalid-length':
                     self.send_header('Content-Length','not-a-number')
@@ -1471,6 +1476,23 @@ class GateHttpTests(unittest.TestCase):
             self.assertEqual(json.loads(response.headers['X-AI-Core-Local-Token-Budget']),
                              {'context_tokens':8192,'effective_max_tokens':64})
             self.assertEqual(json.load(response)['received_max_tokens'],64)
+
+    def test_local_dq_backend_rejection_preserves_status_and_redacts_body(self):
+        body = {'model':'/models/coder.gguf','messages':[{'role':'user','content':'backend-rejection'}],
+                'max_tokens':64,'stream':False}
+        for client in ('debug-ai', 'default'):
+            req = request.Request(self.base+'/v1/chat/completions',data=json.dumps(body).encode(),
+                headers={'Content-Type':'application/json','Authorization':'Bearer EXISTING_TEST_KEY_12345',
+                         'X-AI-Core-Client':client})
+            with self.assertRaises(error.HTTPError) as raised:
+                request.urlopen(req,timeout=3)
+            self.assertEqual(raised.exception.code,400)
+            result = json.load(raised.exception)
+            if client == 'debug-ai':
+                self.assertEqual(result,{'error':{'code':'LOCAL_CHAT_UPSTREAM_REJECTED'}})
+            else:
+                self.assertEqual(result['error']['message'],'PRIVATE_BACKEND_DETAIL')
+            self.assertEqual(self.coord.active['coder'],0)
 
     def test_unauthorized(self):
         status,_=self.req('/v1/models',auth=False)
