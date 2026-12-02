@@ -1309,10 +1309,20 @@ def run_selected_teaching_cases(folder,*,request,read_practice,run_cycle=None):
     cases=[e.get("case_id") if isinstance(e,dict) else None for e in exercises]
     require(all(isinstance(c,str) and bool(c.strip()) for c in cases) and len(set(cases))==len(cases),
             "TRAINING_PRACTICE_CASE_MISSING_OR_DUPLICATE",409)
+    provider_exhausted=False
+    def submit_available(packet):
+        # A genuine provider 402 stops only new paid dispatches in this pass.
+        # The existing ledger still owns each effect, including an uncertain
+        # result. Saved teacher guidance, local work and verification remain
+        # usable; no new budget, grant, or persistent balance estimate.
+        if provider_exhausted:
+            raise AdmissionError(402,"REMOTE_PROVIDER_CREDIT_EXHAUSTED")
+        return submit_case_teacher_packet(packet)
     def run(folder,**kwargs):
         if run_cycle is not None:
             return run_cycle(folder,**kwargs)
-        return run_case_teaching_cycle(folder,wait_for_practice=False,**kwargs)
+        return run_case_teaching_cycle(folder,wait_for_practice=False,
+                                       submit=submit_available,**kwargs)
     finished={"TEACHER_CASE_REGISTERED","BASELINE_RETRY_LIMIT_REACHED",
               "REVISION_RETRY_LIMIT_REACHED","INDEPENDENT_REVIEW_LIMIT_REACHED"}
     results=[]
@@ -1328,12 +1338,17 @@ def run_selected_teaching_cases(folder,*,request,read_practice,run_cycle=None):
             # These exact errors concern an individual teacher effect or a
             # busy shared inference resource. Never retry an unknown effect.
             # Configuration, authority and integrity errors still propagate.
-            if exc.code not in ("TRAINING_CASE_TEACHER_RECONCILIATION_REQUIRED",
+            if exc.status==402 and exc.code=="REMOTE_PROVIDER_CREDIT_EXHAUSTED":
+                provider_exhausted=True
+                value={"status":"CASE_TEACHER_PROVIDER_CREDIT_EXHAUSTED",
+                       "case_id":case,"error":exc.code,"training_execution_authorized":False}
+            elif exc.code in ("TRAINING_CASE_TEACHER_RECONCILIATION_REQUIRED",
                     "TRAINING_CASE_TEACHER_OUTCOME_UNCONFIRMED","REMOTE_BUSY",
                     "CASE_EVAL_USER_WORK_ACTIVE"):
+                value={"status":"CASE_EFFECT_PENDING","case_id":case,"error":exc.code,
+                       "training_execution_authorized":False}
+            else:
                 raise
-            value={"status":"CASE_EFFECT_PENDING","case_id":case,"error":exc.code,
-                   "training_execution_authorized":False}
         require(isinstance(value,dict) and value.get("case_id")==case
                 and isinstance(value.get("status"),str) and value.get("training_execution_authorized") is False,
                 "TRAINING_CASE_CYCLE_RESULT_INVALID",409)

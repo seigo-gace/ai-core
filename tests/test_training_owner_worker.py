@@ -232,6 +232,37 @@ class StudentPracticeTests(unittest.TestCase):
         with self.assertRaisesRegex(AdmissionError,"TRAINING_OWNER_UNAVAILABLE"):
             worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=failure)
 
+    def test_provider_credit_exhaustion_keeps_settled_cases_and_stops_new_dispatch(self):
+        request={"run_id":None,"dataset_version":"selected","dev_digest":"a"*64,"model_key":"qwen35"}
+        practice={"exercises":[{"case_id":x} for x in ("a","b","c","d")]}
+        observed=[]
+        def cycle(folder,*,request,read_practice,wait_for_practice,submit):
+            case=request["case_id"];observed.append(case)
+            self.assertFalse(wait_for_practice)
+            self.assertEqual(read_practice(),practice)
+            if case in ("a","c"):
+                submit({"case":case})
+            return {"case_id":case,"status":"TEACHER_CASE_REGISTERED",
+                    "training_execution_authorized":False}
+        with patch.object(worker,"run_case_teaching_cycle",side_effect=cycle), \
+             patch.object(worker,"submit_case_teacher_packet",
+                          side_effect=AdmissionError(402,"REMOTE_PROVIDER_CREDIT_EXHAUSTED")) as submit:
+            value=worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice)
+            submit.assert_called_once_with({"case":"a"})
+        self.assertEqual(observed,["a","b","c","d"])
+        self.assertEqual([r["status"] for r in value["results"]],
+                         ["CASE_TEACHER_PROVIDER_CREDIT_EXHAUSTED","TEACHER_CASE_REGISTERED",
+                          "CASE_TEACHER_PROVIDER_CREDIT_EXHAUSTED","TEACHER_CASE_REGISTERED"])
+        self.assertEqual(value["registered"],2)
+        self.assertEqual(value["status"],"TEACHING_CASES_PENDING")
+        self.assertFalse(value["training_execution_authorized"])
+        # Other gate failures and authorization denials remain authoritative.
+        with patch.object(worker,"run_case_teaching_cycle",side_effect=cycle), \
+             patch.object(worker,"submit_case_teacher_packet",
+                          side_effect=AdmissionError(502,"REMOTE_PROVIDER_AUTHORIZATION_DENIED")):
+            with self.assertRaisesRegex(AdmissionError,"REMOTE_PROVIDER_AUTHORIZATION_DENIED"):
+                worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice)
+
     def test_case_training_resume_recovers_exact_dispatch_without_teacher_or_start(self):
         from runtime import training_job
         from runtime.qwen_distillation import digest
