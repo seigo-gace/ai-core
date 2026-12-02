@@ -134,30 +134,6 @@ assert unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
         with self.assertRaisesRegex(AdmissionError,"OPERATION_INVALID"):
             kb.call(self.root,self.uid,"read_teacher_case_input",*args,{"decision":"allowed"})
 
-    def test_teacher_denial_probe_legacy_and_bounded_detail(self):
-        sock,stream=self.connect()
-        args=["Qwen/Qwen3.5-4B","fixture-case","a"*64]
-        requests=[]
-        def respond():
-            for mode in ("legacy","bounded","wrong"):
-                req=kb.read_frame(stream);requests.append(req["op"])
-                kb.write_frame(stream,{"schema":kb.SCHEMA,"id":req["id"],"ok":False,"error":"OWNER_DENIED"})
-                probe=kb.read_frame(stream);requests.append(probe["op"])
-                self.assertEqual(probe["args"],[req["id"]])
-                reply={"schema":kb.SCHEMA,"id":probe["id"]}
-                if mode=="legacy":reply.update(ok=False,error="OWNER_DENIED")
-                else:reply.update(ok=True,result={"request_id":req["id"] if mode=="bounded" else "wrong",
-                    "operation":req["op"],"category":"CASE_RIGHT_UNAVAILABLE"})
-                kb.write_frame(stream,reply)
-        thread=threading.Thread(target=respond,daemon=True);thread.start()
-        for expected in ("TRAINING_KB_OWNER_DENIED","TRAINING_KB_CASE_RIGHT_UNAVAILABLE","TRAINING_KB_OWNER_DENIED"):
-            with self.assertRaisesRegex(AdmissionError,expected):
-                kb.call(self.root,self.uid,"read_teacher_case_input",*args)
-        thread.join(2)
-        self.assertEqual(requests,["read_teacher_case_input","probe"]*3)
-        with self.assertRaisesRegex(AdmissionError,"SESSION_UNAVAILABLE"):
-            kb.call(self.root,self.uid,"probe")
-
     def test_caller_cannot_supply_training_receipt(self):
         with self.assertRaisesRegex(AdmissionError,"OPERATION_INVALID"):
             kb.call(self.root,self.uid,"record_kb_consumption",{},{"stage":"TRAINED"})

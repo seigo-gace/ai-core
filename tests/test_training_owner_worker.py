@@ -809,22 +809,6 @@ class StudentPracticeTests(unittest.TestCase):
                     teacher.assert_called_once()
                     evaluate.assert_not_called()
 
-    def test_case_teacher_missing_right_is_case_local_not_system_failure(self):
-        request={"run_id":"fixture-run","dataset_version":None,"dev_digest":None,
-                 "model_key":"qwen35","case_id":"case"}
-        with tempfile.TemporaryDirectory() as tmp:
-            with patch.object(worker,"_read_case_teacher_baseline",return_value=({},None,{},{})), \
-                 patch.object(worker,"execute_case_teacher_request",side_effect=AdmissionError(403,"TRAINING_KB_CASE_RIGHT_UNAVAILABLE")):
-                result=worker.run_case_teaching_cycle(Path(tmp),request=request,read_practice=lambda:{},
-                                                       practice_client=object())
-                self.assertEqual(result,{"status":"TEACHER_CASE_RIGHT_UNAVAILABLE","case_id":"case",
-                                        "round":0,"training_execution_authorized":False})
-            with patch.object(worker,"_read_case_teacher_baseline",return_value=({},None,{},{})), \
-                 patch.object(worker,"execute_case_teacher_request",side_effect=AdmissionError(403,"TRAINING_KB_OWNER_DENIED")):
-                with self.assertRaisesRegex(AdmissionError,"TRAINING_KB_OWNER_DENIED"):
-                    worker.run_case_teaching_cycle(Path(tmp),request=request,read_practice=lambda:{},
-                                                   practice_client=object())
-
     def test_next_practice_resumes_actual_snapshot_and_prevents_duplicate_inflight(self):
         from runtime.qwen_distillation import digest,MODEL
         exercises=[]

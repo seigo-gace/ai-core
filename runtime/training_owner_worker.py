@@ -1225,13 +1225,8 @@ def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
         source,_,_,baseline=_read_case_teacher_baseline(folder,**args,practice=read_practice())
     # The saved baseline and remote teacher use no local model slot.
     # Existing paid admission and effect fences remain authoritative.
-    try:
-        guidance=execute_case_teacher_request(folder,**args,read_practice=read_practice,
-                    read_teacher_input=read_teacher_input,submit=submit)
-    except AdmissionError as exc:
-        if exc.code!="TRAINING_KB_CASE_RIGHT_UNAVAILABLE":
-            raise
-        return pending("TEACHER_CASE_RIGHT_UNAVAILABLE",0)
+    guidance=execute_case_teacher_request(folder,**args,read_practice=read_practice,
+                read_teacher_input=read_teacher_input,submit=submit)
     for round_number in range(1,max_reviews+1):
         req={**request,"case_teacher_effect_id":guidance["case_teacher_effect_id"]}
         # At most one explicit retry of a recorded length-limited revision.
