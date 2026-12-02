@@ -99,7 +99,8 @@ def validate_text_format(row,model_id=MODEL):
             2<=i<len(m) and i%2==0 for i in targets) and targets==sorted(set(targets))
             and targets[-1]==len(m)-1, "DISTILLATION_ASSISTANT_TARGET_INVALID")
     require((kind not in ("NATURAL_DIALOGUE","CODE_PATCH") or len(m)==3) and
-            (kind not in ("MULTI_TURN","RECOVERY") or len(m)>=5) and
+            (kind!="MULTI_TURN" or len(m)>=5) and
+            (kind!="RECOVERY" or len(m)>=5 or (row["provenance"]=="case_teacher_direct_verified" and len(m)==3 and not local)) and
             (kind!="RECOVERY" or targets==[len(m)-1]), "DISTILLATION_FORMAT_TURNS_INVALID")
     require(row.get("prompt_digest")==digest([v for i,v in enumerate(m) if i not in targets])
             and row.get("output_digest")==digest([m[i] for i in targets])
