@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import re
 import time
-from .adapter_receipts import CandidateBinding,check,digest,sha,read_published_trained
+from .adapter_receipts import CandidateBinding,ReceiptError,check,digest,sha,read_published_trained
 from .adapter_evaluation import run_independent_evaluation,publish_runtime_adapter,read_evaluation_receipt
 from .training_control import read_intent,reserve_intent
 from .training_owner import private_directory
@@ -39,6 +39,27 @@ def read_approval(folder,request_id,expected):
     if value["action"]=="prepare-runtime":
         check(sha(value["holdout_receipt_digest"]) and sha(value["base_gguf_sha256"]),"EVAL_OWNER_APPROVAL_REQUIRED")
     return value,binding
+
+def read_completed_evaluation_effect(run, binding, expected_plan_digest, effect_path, effect):
+    """Recover only existing verified ADOPTION evidence, never re-run inference.
+
+    A reserved effect without its complete receipt remains outcome-unknown.
+    FINAL/FAIL evidence is preserved and is not converted into an adoption.
+    """
+    prior=read_intent(effect_path)
+    if prior is None:return None
+    check(prior==effect,"EVAL_OWNER_EFFECT_BINDING_MISMATCH")
+    receipts=[]
+    for path in sorted(Path(run).glob("independent-holdout-*.json")):
+        receipt_digest=path.stem.removeprefix("independent-holdout-")
+        if not sha(receipt_digest):continue
+        try:
+            receipt=read_evaluation_receipt(run,binding,receipt_digest,expected_plan_digest)
+        except ReceiptError:
+            continue
+        receipts.append(receipt)
+    check(len(receipts)==1,"EVAL_OWNER_EFFECT_OUTCOME_UNCONFIRMED")
+    return receipts[0]
 
 def execute(folder,request_id,approval_digest,authority_digest):
     folder=Path(folder)
@@ -78,11 +99,17 @@ def execute(folder,request_id,approval_digest,authority_digest):
                 check(b==old and receipt.previous_digest==prev,"EVAL_REFERENCE_NOT_ACCEPTED")
                 return receipt
             reference=(old_root,old,reader)
+        effect_path=folder/("evaluation-effect-"+request_id+".json")
+        effect={"schema":"gace.ai-core.independent-effect/v1","approval_digest":approval_digest,
+                "binding_digest":binding.binding_digest}
+        recheck()
+        recovered=read_completed_evaluation_effect(run,binding,approval["plan_digest"],effect_path,effect)
+        if recovered is not None:
+            recheck()
+            return recovered
         def reserve_evaluation():
             recheck()
-            reserve_intent(folder/("evaluation-effect-"+request_id+".json"),
-                {"schema":"gace.ai-core.independent-effect/v1","approval_digest":approval_digest,"binding_digest":binding.binding_digest})
-        recheck()
+            reserve_intent(effect_path,effect)
         result=run_independent_evaluation(**common,checkpoint=checkpoint,reference=reference,
                                           before_inference=reserve_evaluation,**readers)
     else:

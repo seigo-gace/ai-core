@@ -212,6 +212,40 @@ class EvaluationExecutionAdmissionTests(unittest.TestCase):
                     with self.assertRaisesRegex(ReceiptError,"FIXTURE_STOP_BEFORE_MODEL"):run_independent_evaluation(**kwargs)
                     self.assertEqual(events,["acquired","fenced","reserved","load"])
 
+class EvaluationEffectReadbackTests(unittest.TestCase):
+    def test_existing_effect_recovers_only_exact_verified_receipt(self):
+        from unittest.mock import patch,Mock
+        from runtime.adapter_evaluation_owner import read_completed_evaluation_effect
+        from runtime.training_control import reserve_intent
+        binding=CandidateBinding("fixture","Qwen/Qwen3.5-4B","rev","v","a"*64,"b"*64)
+        effect={"schema":"gace.ai-core.independent-effect/v1","approval_digest":"c"*64,
+                "binding_digest":binding.binding_digest}
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);path=root/"effect.json";plan="d"*64
+            args=(root,binding,plan,path,effect)
+            with patch("runtime.adapter_evaluation_owner.read_evaluation_receipt") as reader:
+                self.assertIsNone(read_completed_evaluation_effect(*args))
+                reader.assert_not_called()
+                reserve_intent(path,effect)
+                with self.assertRaisesRegex(ReceiptError,"EFFECT_OUTCOME_UNCONFIRMED"):
+                    read_completed_evaluation_effect(*args)
+                reader.assert_not_called()
+                good="e"*64;other="f"*64
+                for key in (good,other):
+                    (root/("independent-holdout-"+key+".json")).write_text("{}")
+                proof=Mock()
+                def verified(run,actual_binding,receipt_digest,plan_digest):
+                    self.assertEqual((run,actual_binding,plan_digest),(root,binding,plan))
+                    if receipt_digest!=good:raise ReceiptError("EVAL_RECEIPT_PLAN_MISMATCH")
+                    return proof
+                reader.side_effect=verified
+                self.assertIs(read_completed_evaluation_effect(*args),proof)
+                with self.assertRaisesRegex(ReceiptError,"EFFECT_BINDING_MISMATCH"):
+                    read_completed_evaluation_effect(root,binding,plan,path,{**effect,"approval_digest":"0"*64})
+                reader.side_effect=None;reader.return_value=proof
+                with self.assertRaisesRegex(ReceiptError,"EFFECT_OUTCOME_UNCONFIRMED"):
+                    read_completed_evaluation_effect(*args)
+
 class RuntimeArtifactReceiptTests(unittest.TestCase):
     def test_runtime_conversion_missing_formal_receipt_is_rejected(self):
         from runtime.adapter_evaluation import read_runtime_conversion
