@@ -62,12 +62,17 @@ def backend_http_connection(spec, *, timeout=3, upstream=False):
     return conn_type('127.0.0.1', spec['backend_port'], timeout=timeout)
 
 
-def student_practice_token_budget(spec, payload):
+def local_chat_token_budget(spec, payload, *, practice=False):
     """Measure the actual local chat template and tokenizer under the existing lease.
 
-    Only the owner practice request opts in; other callers keep their original
-    sampling behavior. No model context, resource or external authority changes.
+    Reuse the same private backend lease and actual template for normal local
+    development. Practice retains its adopted 8192-token ceiling. No global
+    generation cap, model resource or external authority change.
     """
+    scope = "STUDENT_PRACTICE" if practice else "LOCAL_CHAT"
+    requested = payload.get("max_tokens")
+    if type(requested) is not int or requested < 1:
+        raise AdmissionError(422, scope + "_TOKEN_BUDGET_INVALID")
     def read(method, path, body=None):
         conn = backend_http_connection(spec, timeout=15)
         try:
@@ -77,13 +82,13 @@ def student_practice_token_budget(spec, payload):
             response = conn.getresponse()
             raw = response.read(MAX_RESPONSE_BYTES + 1)
             if response.status != 200 or len(raw) > MAX_RESPONSE_BYTES:
-                raise AdmissionError(503, "STUDENT_PRACTICE_TOKEN_BUDGET_UNAVAILABLE")
+                raise AdmissionError(503, scope + "_TOKEN_BUDGET_UNAVAILABLE")
             value = json.loads(raw)
             if not isinstance(value, dict):
-                raise AdmissionError(503, "STUDENT_PRACTICE_TOKEN_BUDGET_INVALID")
+                raise AdmissionError(503, scope + "_TOKEN_BUDGET_INVALID")
             return value
         except (OSError, ValueError, TypeError, UpstreamHTTPException) as exc:
-            raise AdmissionError(503, "STUDENT_PRACTICE_TOKEN_BUDGET_UNAVAILABLE") from exc
+            raise AdmissionError(503, scope + "_TOKEN_BUDGET_UNAVAILABLE") from exc
         finally:
             conn.close()
 
@@ -91,22 +96,27 @@ def student_practice_token_budget(spec, payload):
     settings = props.get("default_generation_settings")
     context = settings.get("n_ctx") if isinstance(settings, dict) else None
     if type(context) is not int or context < 1 or props.get("total_slots") != 1:
-        raise AdmissionError(503, "STUDENT_PRACTICE_CONTEXT_UNVERIFIED")
+        raise AdmissionError(503, scope + "_CONTEXT_UNVERIFIED")
     # Preserve the adopted 8192-token context limit even if the live backend
     # reports a larger context. Allow a small margin for BOS/template variation.
-    context = min(context, 8192)
+    if practice:
+        context = min(context, 8192)
     rendered = read("POST", "/apply-template", payload).get("prompt")
     if not isinstance(rendered, str) or not rendered.strip():
-        raise AdmissionError(503, "STUDENT_PRACTICE_TEMPLATE_INVALID")
+        raise AdmissionError(503, scope + "_TEMPLATE_INVALID")
     tokens = read("POST", "/tokenize", {"content": rendered, "add_special": True,
                                        "parse_special": True}).get("tokens")
     if not isinstance(tokens, list) or not tokens or any(type(t) is not int or t < 0 for t in tokens):
-        raise AdmissionError(503, "STUDENT_PRACTICE_TOKEN_COUNT_INVALID")
+        raise AdmissionError(503, scope + "_TOKEN_COUNT_INVALID")
     budget = context - len(tokens) - 32
-    if budget < 256:
-        raise AdmissionError(422, "STUDENT_PRACTICE_CONTEXT_INSUFFICIENT")
-    return context, min(payload["max_tokens"], budget)
+    if budget < min(256, requested):
+        raise AdmissionError(422, scope + "_CONTEXT_INSUFFICIENT")
+    return context, min(requested, budget)
 
+
+
+def student_practice_token_budget(spec, payload):
+    return local_chat_token_budget(spec, payload, practice=True)
 
 class AdmissionError(Exception):
     def __init__(self, status, code):
@@ -1912,11 +1922,17 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                     if expected_binding is not None and inference_identity.get('binding_digest') != expected_binding:
                         raise AdmissionError(409,'INFERENCE_WEIGHT_BINDING_MISMATCH')
                     practice_budget = None
+                    local_budget = None
                     if client == 'student-practice' and model in ('qwen35','coder') and obj.get('max_tokens') == 8192:
                         if obj.get('stream',False):
                             raise AdmissionError(422,'STUDENT_PRACTICE_STREAM_NOT_SUPPORTED')
                         practice_budget = student_practice_token_budget(spec, obj)
                         obj['max_tokens'] = practice_budget[1]
+                        body = json.dumps(obj,ensure_ascii=False).encode('utf-8')
+                    elif (client == 'debug-ai' and model in ('qwen35','coder') and not obj.get('stream',False)
+                          and type(obj.get('max_tokens')) is int and obj['max_tokens'] > 0):
+                        local_budget = local_chat_token_budget(spec, obj)
+                        obj['max_tokens'] = local_budget[1]
                         body = json.dumps(obj,ensure_ascii=False).encode('utf-8')
                     conn = backend_http_connection(spec, timeout=600, upstream=True)
                     try:
@@ -2051,18 +2067,20 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                     or not all(isinstance(choice,dict)
                                                for choice in decoded['choices'])):
                                 raise AdmissionError(502,'UPSTREAM_COMPLETION_CONTRACT_INVALID')
-                            if response.status == 200 and practice_budget is not None:
+                            if response.status == 200 and (practice_budget is not None or local_budget is not None):
                                 usage = decoded.get('usage')
                                 pt = usage.get('prompt_tokens') if isinstance(usage,dict) else None
                                 ct = usage.get('completion_tokens') if isinstance(usage,dict) else None
-                                context, limit = practice_budget
+                                context, limit = practice_budget if practice_budget is not None else local_budget
                                 if (type(pt) is not int or type(ct) is not int or pt < 1 or ct < 1
                                         or pt + limit > context or ct > limit):
-                                    raise AdmissionError(502,'STUDENT_PRACTICE_TOKEN_USAGE_MISMATCH')
+                                    raise AdmissionError(502,'STUDENT_PRACTICE_TOKEN_USAGE_MISMATCH' if practice_budget is not None else 'LOCAL_CHAT_TOKEN_USAGE_MISMATCH')
                             self.send_response(response.status)
                             self.send_header('Content-Type','application/json')
                             if response.status == 200 and inference_identity:
                                 self.send_header('X-AI-Core-Weight-Identity',json.dumps(inference_identity,separators=(',',':'),ensure_ascii=True))
+                            if response.status == 200 and local_budget is not None:
+                                self.send_header('X-AI-Core-Local-Token-Budget',json.dumps({'context_tokens':local_budget[0],'effective_max_tokens':local_budget[1]},separators=(',',':')))
                             self.send_header('Content-Length',str(len(upstream)))
                             self.end_headers()
                             self.wfile.write(upstream)

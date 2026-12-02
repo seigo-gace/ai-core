@@ -1456,6 +1456,21 @@ class GateHttpTests(unittest.TestCase):
         status,data=run('fixture','default')
         self.assertEqual(status,200)
         self.assertEqual(data['received_max_tokens'],8192)
+        status,data=run('fixture','debug-ai')
+        self.assertEqual(status,200)
+        self.assertEqual(data['received_max_tokens'],6160)
+        status,data=run('too-long','debug-ai')
+        self.assertEqual(status,422)
+        self.assertEqual(data['error']['code'],'LOCAL_CHAT_CONTEXT_INSUFFICIENT')
+        body={'model':'/models/coder.gguf','messages':[{'role':'user','content':'fixture'}],
+              'max_tokens':64,'stream':False}
+        req=request.Request(self.base+'/v1/chat/completions',data=json.dumps(body).encode(),
+            headers={'Content-Type':'application/json','Authorization':'Bearer EXISTING_TEST_KEY_12345',
+                     'X-AI-Core-Client':'debug-ai'})
+        with request.urlopen(req,timeout=3) as response:
+            self.assertEqual(json.loads(response.headers['X-AI-Core-Local-Token-Budget']),
+                             {'context_tokens':8192,'effective_max_tokens':64})
+            self.assertEqual(json.load(response)['received_max_tokens'],64)
 
     def test_unauthorized(self):
         status,_=self.req('/v1/models',auth=False)
