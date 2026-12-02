@@ -342,8 +342,32 @@ class TeacherLedger:
                 b.execution_id,b.origin FROM effects e JOIN execution_bindings b USING(effect_id)
                 WHERE e.effect_id=?""",(effect_id,)).fetchone()
             require(row is not None,"TEACHER_EFFECT_STATE_INVALID")
-            return {"schema":"gace.ai-core.teacher-receipt/v1","effect_id":effect_id,
+            receipt={"schema":"gace.ai-core.teacher-receipt/v1","effect_id":effect_id,
                     **dict(zip(("state","generation","maximum_units","charge_units","receipt_digest","execution_id","origin"),row))}
+            # Direct SFT needs an independent binding to the exact answer, not
+            # merely a charge receipt. Historical receipt bytes stay unchanged.
+            if effect_id.startswith("case-teacher-direct-") and row[0]=="SETTLED":
+                saved=db.execute("""SELECT e.request_digest,c.generation,c.receipt_digest,c.output_digest,c.output
+                    FROM effects e JOIN teacher_completions c USING(effect_id)
+                    WHERE e.effect_id=?""",(effect_id,)).fetchone()
+                if saved is not None:
+                    require(saved[1:3]==(row[1],row[4]) and sha(saved[0]),
+                            "TEACHER_COMPLETION_BINDING_INVALID")
+                    try:
+                        value=json.loads(saved[4])
+                        require(digest(value)==saved[3],"TEACHER_COMPLETION_BINDING_INVALID")
+                        choices=value["choices"]
+                        require(len(choices)==1 and choices[0]["finish_reason"]=="stop",
+                                "TEACHER_COMPLETION_BINDING_INVALID")
+                        answer=json.loads(choices[0]["message"]["content"])
+                        require(isinstance(answer,dict) and set(answer)=={"answer"} and
+                                isinstance(answer["answer"],str) and bool(answer["answer"].strip()),
+                                "TEACHER_DIRECT_ANSWER_INVALID")
+                    except (ValueError,TypeError,KeyError,IndexError) as exc:
+                        raise AccountingError("TEACHER_DIRECT_ANSWER_INVALID") from exc
+                    receipt["request_digest"]=saved[0]
+                    receipt["answer_digest"]=digest(answer["answer"])
+            return receipt
 
     def read_completion(self,effect_id,body):
         """Recover only the exact settled synthetic request, never dispatch.
