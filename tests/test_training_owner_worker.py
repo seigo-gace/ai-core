@@ -251,6 +251,24 @@ class StudentPracticeTests(unittest.TestCase):
         with self.assertRaises(AdmissionError):
             worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=denied)
 
+    def test_missing_independent_rubric_does_not_block_registered_case(self):
+        request={"run_id":None,"dataset_version":"selected","dev_digest":"a"*64,"model_key":"qwen35"}
+        practice={"exercises":[{"case_id":x} for x in ("a","b")]}
+        calls=[]
+        def cycle(folder,*,request,read_practice):
+            case=request["case_id"];calls.append(case)
+            if case=="a":raise AdmissionError(409,"CASE_EVAL_RUBRIC_NOT_AVAILABLE")
+            return {"case_id":case,"status":"TEACHER_CASE_REGISTERED","training_execution_authorized":False}
+        result=worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=cycle)
+        self.assertEqual(calls,["a","b"])
+        self.assertEqual(result["status"],"TEACHING_CASES_PENDING")
+        self.assertEqual(result["registered"],1)
+        self.assertEqual(result["results"][0]["error"],"CASE_EVAL_RUBRIC_NOT_AVAILABLE")
+        for status,code in ((403,"CASE_EVAL_RUBRIC_NOT_AVAILABLE"),(409,"TRAINING_PRACTICE_KB_CHANGED")):
+            def denied(*args,**kwargs):raise AdmissionError(status,code)
+            with self.assertRaisesRegex(AdmissionError,code):
+                worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=denied)
+
     def test_oversized_teacher_case_does_not_block_independent_cases(self):
         request={"run_id":None,"dataset_version":"selected","dev_digest":"a"*64,"model_key":"qwen35"}
         practice={"exercises":[{"case_id":x} for x in ("a","b","c")]}

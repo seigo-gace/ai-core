@@ -180,6 +180,26 @@ assert unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
             kb.call(self.root,self.uid,"read_teacher_case_input","model","asset","digest")
         thread.join(2)
 
+    def test_explicit_missing_case_rubric_preserves_private_session(self):
+        sock,stream=self.connect()
+        def respond():
+            for op,error in (("read_case_teacher_rubric","CASE_EVAL_RUBRIC_NOT_AVAILABLE"),
+                             ("evaluate_case_teacher_candidate","CASE_EVAL_RUBRIC_NOT_AVAILABLE"),
+                             ("read_case_teacher_rubric","OWNER_DENIED"),
+                             ("register_teacher_candidate","CASE_EVAL_RUBRIC_NOT_AVAILABLE")):
+                req=kb.read_frame(stream)
+                self.assertEqual(req["op"],op)
+                kb.write_frame(stream,{"schema":kb.SCHEMA,"id":req["id"],"ok":False,"error":error})
+        thread=threading.Thread(target=respond,daemon=True);thread.start()
+        for op,status,code in (("read_case_teacher_rubric",409,"CASE_EVAL_RUBRIC_NOT_AVAILABLE"),
+                               ("evaluate_case_teacher_candidate",409,"CASE_EVAL_RUBRIC_NOT_AVAILABLE"),
+                               ("read_case_teacher_rubric",403,"TRAINING_KB_OWNER_DENIED"),
+                               ("register_teacher_candidate",503,"TRAINING_KB_OUTCOME_UNKNOWN")):
+            with self.assertRaisesRegex(AdmissionError,code) as cm:
+                kb.call(self.root,self.uid,op,{})
+            self.assertEqual(cm.exception.status,status)
+        thread.join(2)
+
     def test_caller_cannot_supply_training_receipt(self):
         with self.assertRaisesRegex(AdmissionError,"OPERATION_INVALID"):
             kb.call(self.root,self.uid,"record_kb_consumption",{},{"stage":"TRAINED"})

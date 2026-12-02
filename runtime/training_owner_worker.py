@@ -1495,8 +1495,10 @@ def run_selected_teaching_cases(folder,*,request,read_practice,run_cycle=None):
                     (409,"TEACHER_DIRECT_ANSWER_INVALID"),(409,"TEACHER_COMPLETION_PROJECTION_FAILED")):
                 value={"status":"CASE_TEACHER_OUTPUT_UNAVAILABLE","case_id":case,
                        "error":exc.code,"training_execution_authorized":False}
-            elif exc.status==409 and exc.code=="CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE":
-                # Retain the teacher effect; never substitute a student verdict.
+            elif exc.status==409 and exc.code in ("CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE",
+                                                   "CASE_EVAL_RUBRIC_NOT_AVAILABLE"):
+                # Retain the teacher effect; never substitute a student verdict
+                # or invent the missing independent owner's reference.
                 value={"status":"CASE_EFFECT_PENDING","case_id":case,"error":exc.code,
                        "training_execution_authorized":False}
             elif exc.code in ("TRAINING_CASE_TEACHER_RECONCILIATION_REQUIRED",
