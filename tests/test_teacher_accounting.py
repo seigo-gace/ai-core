@@ -25,37 +25,38 @@ class LedgerTests(unittest.TestCase):
         self.initialize("0.02119764")
         self.assertEqual(self.ledger.status()["historical_units"],21197640000)
         with self.assertRaisesRegex(AccountingError,"ALREADY_EXISTS"):self.initialize("0")
-        self.assertEqual(self.ledger.status()["remaining_units"],money("9.97880236")[0])
-    def test_ten_dollar_budget_blocks_new_effect_above_limit(self):
+        self.assertIsNone(self.ledger.status()["remaining_units"])
+    def test_provider_managed_balance_no_local_ten_dollar_gate(self):
         self.ledger.initialize(lifetime_usage="12",key_limit=None,limit_reset=None,
             migration_evidence_digest="a"*64,prior_unsettled=[])
-        with self.assertRaisesRegex(AccountingError,"BUDGET_EXHAUSTED"):self.reserve(max_charge="0.05")
-        self.assertEqual(self.ledger.status()["remaining_units"],0)
+        self.reserve(max_charge="0.05")
+        self.assertIsNone(self.ledger.status()["remaining_units"])
         self.assertEqual(self.ledger.status()["historical_units"],money("12")[0])
-        self.assertEqual(self.ledger.status()["held_units"],0)
-    def test_unknown_historical_total_preserves_holds_and_blocks_new_charge(self):
+        self.assertEqual(self.ledger.status()["held_units"],money("0.05")[0])
+    def test_unknown_historical_total_does_not_block_new_effect(self):
         self.ledger.initialize(lifetime_usage=None,key_limit=None,limit_reset=None,
             migration_evidence_digest="a"*64,prior_unsettled=[
                 {"effect_id":"legacy-known","max_charge":"0.04","evidence_digest":"d"*64}])
         self.assertIsNone(self.ledger.status()["historical_units"])
         self.assertEqual(self.ledger.status()["held_units"],money("0.04")[0])
         owner=TeacherPaidOwner(self.ledger,lambda e,b:self.admission(e))
-        with self.assertRaisesRegex(AccountingError,"BUDGET_UNKNOWN"):
-            owner.execute("e1",self.body,lambda:self.fail("unknown budget dispatched"))
+        owner.execute("e1",self.body,lambda:{"id":"gen1","model":self.body["model"],
+                      "provider":"fixture-provider","usage":{"cost":"0.001"}})
         status=TeacherLedger(self.tmp.name).status()
         self.assertIsNone(status["historical_units"])
-        self.assertEqual(status["settled_units"],0)
+        self.assertEqual(status["settled_units"],money("0.001")[0])
         self.assertEqual(status["held_units"],money("0.04")[0])
         self.assertIsNone(status["remaining_units"])
-        with self.assertRaisesRegex(AccountingError,"BUDGET_UNKNOWN"):
+        with self.assertRaisesRegex(AccountingError,"ALREADY_RECORDED"):
             self.reserve()
         with self.assertRaisesRegex(AccountingError,"ALREADY_EXISTS"):
             self.initialize("0")
-    def test_legacy_cap_closure_does_not_bypass_current_budget(self):
+    def test_legacy_cap_closure_is_not_an_active_provider_denial(self):
         self.initialize("12")
         with self.ledger.tx() as db:
             db.execute("UPDATE meta SET closed='TEACHER_CAP_EXCEEDED' WHERE id=1")
-        with self.assertRaisesRegex(AccountingError,"BUDGET_EXHAUSTED"):self.reserve()
+        self.reserve()
+        self.ledger.dispatch("e1")
         self.assertIsNone(self.ledger.status()["closed"])
     def test_unknown_holds_survive_reopen_and_duplicate_effect(self):
         self.initialize()
@@ -63,9 +64,7 @@ class LedgerTests(unittest.TestCase):
         other=TeacherLedger(self.tmp.name)
         self.assertEqual(other.status()["held_units"],money("0.05")[0])
         with self.assertRaisesRegex(AccountingError,"ALREADY_RECORDED"):self.reserve()
-        with self.assertRaisesRegex(AccountingError,"BUDGET_EXHAUSTED"):self.reserve("e2","0.050000000001")
-        self.reserve("e2","0.05")
-        self.assertEqual(self.ledger.status()["remaining_units"],0)
+        self.reserve("e2","0.050000000001")
     def test_concurrent_reservation(self):
         self.initialize("9.90")
         barrier=threading.Barrier(3);out=[]
@@ -77,7 +76,7 @@ class LedgerTests(unittest.TestCase):
         for t in ts:t.start()
         barrier.wait()
         for t in ts:t.join()
-        self.assertCountEqual(out,["PASS","TEACHER_BUDGET_EXHAUSTED"])
+        self.assertCountEqual(out,["PASS","PASS"])
     def test_settle_failure_billed_before_semantic_result(self):
         self.initialize()
         owner=TeacherPaidOwner(self.ledger,lambda e,b:self.admission(e))
@@ -162,8 +161,7 @@ class LedgerTests(unittest.TestCase):
                     ledger.reserve(self.admission("e2"),self.body,"e2")
     def test_prior_unknown_migration_hold_and_expired_permission(self):
         self.initialize("9.9",[{"effect_id":"previous1","max_charge":"0.08","evidence_digest":"d"*64}])
-        with self.assertRaisesRegex(AccountingError,"BUDGET_EXHAUSTED"):self.reserve()
-        self.reserve(max_charge="0.02")
+        self.reserve()
         a=self.admission(max_charge="0.01")
         from dataclasses import replace
         with self.assertRaisesRegex(AccountingError,"ADMISSION_INVALID"):
@@ -400,7 +398,7 @@ def authorize_paid_teacher(effect_id,body):
         self.assertEqual(calls,[1])
         self.assertEqual(self.ledger.receipt_status("legacy-one")["state"],"UNKNOWN")
         self.assertEqual(self.ledger.status()["held_units"],money("0.05")[0])
-        self.assertEqual(self.ledger.status()["remaining_units"],money("0.049")[0])
+        self.assertIsNone(self.ledger.status()["remaining_units"])
         with self.assertRaises((AccountingError,ValueError)):
             connect_teacher_paid_owner(self.root,"invalid",training_authority_sha256=pin)
         p.write_bytes(b"def read_job(*args): return None\n")

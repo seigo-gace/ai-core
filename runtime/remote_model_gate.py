@@ -452,8 +452,7 @@ def make_remote_handler(api_key, caller_token, transport=vault_completion, *, pa
                                                  project_completion=project_complete_answer,
                                                  case_packet=parsed if is_case else None)
                     except AccountingError as error:
-                        code=str(error)
-                        raise RemoteGateError(402 if code in ("TEACHER_BUDGET_UNKNOWN","TEACHER_BUDGET_EXHAUSTED") else 409,code) from None
+                        raise RemoteGateError(409,str(error)) from None
                     # Return the very same durable projection that recovery
                     # would read. Incomplete answers remain billed but unavailable.
                     try:
