@@ -1179,6 +1179,9 @@ def run_direct_teacher_case(folder,*,request,read_practice,read_teacher_input=No
     except AccountingError as exc:
         if str(exc)!="TEACHER_EFFECT_STATE_INVALID":raise
         receipt=None
+    rubric_reader=(read_rubric if read_rubric is not None else
+                   lambda p:call(folder,os.geteuid(),"read_case_teacher_rubric",p))
+    initial_rubric=None
     if receipt is None:
         reader=read_teacher_input if read_teacher_input is not None else (
             lambda *args:call(folder,os.geteuid(),"read_teacher_case_input",*args))
@@ -1212,6 +1215,12 @@ def run_direct_teacher_case(folder,*,request,read_practice,read_teacher_input=No
                 "TRAINING_CASE_TEACHER_SOURCE_RIGHT_INVALID",409)
         require(read_practice()==practice and reader(*args)==packet and grant["expires_at"]>int(time.time()),
                 "TRAINING_CASE_TEACHER_INPUT_CHANGED",409)
+        # Reuse the existing independent source rubric lookup before spending
+        # on a new effect. No new approval or student answer is required.
+        initial_rubric=rubric_reader({"schema":"gace.kb.case-rubric-source/v1",
+            "asset_id":source["asset_id"],"target_model":binding["target_model"],
+            "source_review_sha256":source["review_sha256"]})
+        _validate_source_case_rubric(source,initial_rubric)
         outbound={"schema":"gace.ai-core.case-teacher-request/v3","effect_id":effect_id,
                   "binding":binding,"source_input_digest":packet["input_digest"],"source_rights_digest":digest(grant),
                   "request_digest":request_digest,"data_class":"LOCAL_ONLY",
@@ -1246,9 +1255,10 @@ def run_direct_teacher_case(folder,*,request,read_practice,read_teacher_input=No
     w=writer_status(folder)
     if w["state"]!="RELEASED" or w["dispatch"] is not None or w["kernel_lock"]!="SHARED_AVAILABLE":
         return result("EVALUATION_WAIT_LOCAL_RESOURCE",case_teacher_effect_id=effect_id)
-    rubric=(read_rubric if read_rubric is not None else
-            lambda p:call(folder,os.geteuid(),"read_case_teacher_rubric",p))(candidate)
+    rubric=rubric_reader(candidate)
     _validate_source_case_rubric(source,rubric)
+    if initial_rubric is not None:
+        require(rubric==initial_rubric,"TRAINING_CASE_VERIFICATION_RUBRIC_CHANGED",409)
     proof=(evaluate if evaluate is not None else
            lambda p:call(folder,os.geteuid(),"evaluate_case_teacher_candidate",p))(candidate)
     # The established proof field binds the assessed answer digest. No

@@ -430,7 +430,18 @@ class StudentPracticeTests(unittest.TestCase):
                 worker.run_direct_teacher_case(Path(tmp),
                     submit=lambda _:self.fail("unknown source dispatched"),
                     **{**kwargs,"read_teacher_input":unavailable})
-            first=worker.run_direct_teacher_case(Path(tmp),submit=submit,**kwargs)
+            missing=Mock(side_effect=AdmissionError(409,"CASE_EVAL_RUBRIC_NOT_AVAILABLE"))
+            with self.assertRaisesRegex(AdmissionError,"CASE_EVAL_RUBRIC_NOT_AVAILABLE"):
+                worker.run_direct_teacher_case(Path(tmp),submit=lambda _:self.fail("unverifiable source dispatched"),
+                    **{**kwargs,"read_rubric":missing})
+            missing.assert_called_once_with({"schema":"gace.kb.case-rubric-source/v1",
+                "asset_id":source["asset_id"],"target_model":MODEL,"source_review_sha256":source["review_sha256"]})
+            self.assertFalse(saved)
+            rubric_read=Mock(return_value=rubric)
+            first=worker.run_direct_teacher_case(Path(tmp),submit=submit,**{**kwargs,"read_rubric":rubric_read})
+            self.assertEqual(rubric_read.call_count,2)
+            self.assertEqual(rubric_read.call_args_list[0].args[0]["schema"],"gace.kb.case-rubric-source/v1")
+            self.assertEqual(rubric_read.call_args_list[1].args[0]["schema"],"gace.dq.teacher-candidate-return/v3")
             self.assertEqual(first["status"],"TEACHER_CASE_REGISTERED")
             second=worker.run_direct_teacher_case(Path(tmp),submit=lambda _:self.fail("paid replay"),**kwargs)
             self.assertEqual(first,second)
