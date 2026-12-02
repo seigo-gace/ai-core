@@ -1256,6 +1256,19 @@ class ExistingContainerTests(unittest.TestCase):
                                                       'HostPort':'20003'}]}}
         }
         self.driver=ExistingContainerDriver(ROOT/'compose.runtime.yml')
+    def test_two_model_policy_never_hides_a_running_retired_backend(self):
+        active={"coder":{},"qwen35":{}}
+        with patch.object(self.driver,"_run",return_value="ai-coder\nai-qwen35") as inventory:
+            self.driver.assert_retired_backends_stopped(active)
+            inventory.assert_called_once_with("ps","--filter","label=com.docker.compose.project=ai-core",
+                                               "--format","{{.Names}}")
+        with patch.object(self.driver,"_run",return_value="ai-coder\nai-granite"):
+            with self.assertRaisesRegex(AdmissionError,"RETIRED_BACKEND_STILL_RUNNING"):
+                self.driver.assert_retired_backends_stopped(active)
+        with patch.object(self.driver,"_run") as inventory:
+            self.driver.assert_retired_backends_stopped({"research":{}})
+            inventory.assert_not_called()
+
     def test_existing_container_start_never_recreates(self):
         calls=[]
         def run(args,**kwargs):

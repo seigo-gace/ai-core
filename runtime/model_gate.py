@@ -354,6 +354,15 @@ class ExistingContainerDriver:
             raise AdmissionError(503, 'EXISTING_CONTAINER_COMMAND_FAILED')
         return result.stdout.strip()
 
+    def assert_retired_backends_stopped(self, specs):
+        """The two-model production policy must not hide legacy residents."""
+        if set(specs) != {"coder","qwen35"}:
+            return
+        running=set(self._run("ps","--filter","label=com.docker.compose.project=ai-core",
+                              "--format","{{.Names}}").splitlines())
+        if running & {"ai-granite","ai-qwen3","ai-ministral"}:
+            raise AdmissionError(409,"RETIRED_BACKEND_STILL_RUNNING")
+
     def _inspect(self, spec):
         try:
             records = json.loads(self._run('inspect', 'ai-'+spec['service']))
@@ -2257,6 +2266,7 @@ def main(argv=None, *, training_owner=None, teacher_paid_owner=None):
     print('MODEL_GATE_PARENT_BUDGET=PASS CPU_CORES='+str(budget['parent_cpu_cores'])+
           ' MAX_BYTES='+str(budget['parent_memory_max']))
     driver = ExistingContainerDriver(args.compose)
+    driver.assert_retired_backends_stopped(specs)
     coordinator = Coordinator(specs,driver,max_loaded=policy['max_resident'],
                               max_active=policy['max_active'],
                               idle_seconds=policy['idle_seconds'],
