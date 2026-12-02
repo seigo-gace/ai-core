@@ -21,7 +21,6 @@ checkout="$(cd "$(dirname "$0")/.." && pwd)"
 [[ "$AI_CORE_TRAINING_WORKER_SHA256" =~ ^[a-f0-9]{64}$ && "$AI_CORE_TRAINING_AUTHORITY_SHA256" =~ ^[a-f0-9]{64}$ ]]
 IFS=: read -r -a files <<< "$COMPOSE_FILE"
 args=(docker compose --project-directory "$root" --env-file "$root/.env" -p ai-core-gate --profile formal-training)
-for f in "${files[@]}"; do [[ -f "$f" ]]; args+=(-f "$f"); done
 gate=ai-core-model-gate; owner=ai-core-training-owner
 for name in "$gate" "$owner"; do
   [[ "$(docker inspect --format '{{.State.Running}}' "$name")" == true ]]
@@ -30,6 +29,56 @@ done
 old_id="$(docker inspect --format '{{.Image}}' "$gate")"
 [[ "$(docker inspect --format '{{.Image}}' "$owner")" == "$old_id" ]]
 new_id="$(docker image inspect --format '{{.Id}}' "$image")"
+old_gate_ref="$(docker inspect --format '{{.Config.Image}}' "$gate")"
+old_owner_ref="$(docker inspect --format '{{.Config.Image}}' "$owner")"
+# Persist only the image-only Compose overlay. No environment or secret
+# values are copied. The existing application state directory must exist.
+state_dir="$root/.ai-core"
+[[ -d "$state_dir" && ! -L "$state_dir" ]]
+image_overlay() {
+  printf 'services:\n  gate:\n    image: "%s"\n  training-owner:\n    image: "%s"\n' "$1" "$2"
+}
+valid_image_ref() {
+  [[ "$1" =~ ^ai-core-model-gate:[a-zA-Z0-9_.-]+$ || "$1" =~ ^sha256:[a-f0-9]{64}$ ]]
+}
+persist_overlay() {
+  local file="$1" gate_ref="$2" owner_ref="$3"
+  valid_image_ref "$gate_ref" && valid_image_ref "$owner_ref"
+  if [[ -e "$file" || -L "$file" ]]; then
+    [[ -f "$file" && ! -L "$file" ]]
+    image_overlay "$gate_ref" "$owner_ref" | cmp -s - "$file"
+  else
+    (umask 077; set -o noclobber; image_overlay "$gate_ref" "$owner_ref" > "$file")
+  fi
+}
+valid_image_ref "$old_gate_ref" && valid_image_ref "$old_owner_ref"
+[[ "$(docker image inspect --format '{{.Id}}' "$old_gate_ref")" == "$old_id" &&
+   "$(docker image inspect --format '{{.Id}}' "$old_owner_ref")" == "$old_id" ]]
+# A prior Compose invocation used -f - for its final image-only overlay.
+# Reconstruct only that known shape and require the exact live hashes below.
+# Any other lost override remains a hard failure, never a guessed config.
+base_args=("${args[@]}")
+baseline_overlay=""
+for ((i=0;i<${#files[@]};i++)); do
+  f="${files[i]}"
+  if [[ "$f" == - || "$f" == /dev/stdin ]]; then
+    [[ "$i" == "$((${#files[@]}-1))" ]]
+    baseline_overlay="$state_dir/pair-compose-baseline-${old_id#sha256:}.yml"
+    persist_overlay "$baseline_overlay" "$old_gate_ref" "$old_owner_ref"
+    args+=(-f "$baseline_overlay")
+  else
+    [[ -f "$f" && ! -L "$f" ]]
+    args+=(-f "$f")
+    if [[ "$i" == "$((${#files[@]}-1))" ]] &&
+       image_overlay "$old_gate_ref" "$old_owner_ref" | cmp -s - "$f"; then
+      baseline_overlay="$f"
+    else
+      base_args+=(-f "$f")
+    fi
+  fi
+done
+candidate_overlay="$state_dir/pair-compose-release-$head.yml"
+persist_overlay "$candidate_overlay" "$image" "$image"
 old_worker="$AI_CORE_TRAINING_WORKER_SHA256"
 new_worker="$(sha256sum "$checkout/runtime/training_owner_worker.py" | cut -d ' ' -f1)"
 [[ "$(docker exec "$owner" sha256sum /app/runtime/training_owner_worker.py | cut -d ' ' -f1)" == "$old_worker" ]]
@@ -82,8 +131,8 @@ finally: c.close()
 # override only for the two images and the existing worker checksum.
 release() {
   local target="$1" worker="$2"; shift 2
-  printf 'services:\n  gate:\n    image: "%s"\n  training-owner:\n    image: "%s"\n' "$target" "$target" |
-    AI_CORE_TRAINING_WORKER_SHA256="$worker" "${args[@]}" -f - "$@"
+  [[ "$target" == "$image" ]]
+  AI_CORE_TRAINING_WORKER_SHA256="$worker" "${base_args[@]}" -f "$candidate_overlay" "$@"
 }
 gate_ready() {
   local expected="$1"
