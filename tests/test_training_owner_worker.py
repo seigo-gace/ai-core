@@ -236,15 +236,14 @@ class StudentPracticeTests(unittest.TestCase):
         request={"run_id":None,"dataset_version":"selected","dev_digest":"a"*64,"model_key":"qwen35"}
         practice={"exercises":[{"case_id":x} for x in ("a","b","c","d")]}
         observed=[]
-        def cycle(folder,*,request,read_practice,wait_for_practice,submit):
+        def cycle(folder,*,request,read_practice,submit):
             case=request["case_id"];observed.append(case)
-            self.assertFalse(wait_for_practice)
             self.assertEqual(read_practice(),practice)
             if case in ("a","c"):
                 submit({"case":case})
             return {"case_id":case,"status":"TEACHER_CASE_REGISTERED",
                     "training_execution_authorized":False}
-        with patch.object(worker,"run_case_teaching_cycle",side_effect=cycle), \
+        with patch.object(worker,"run_direct_teacher_case",side_effect=cycle), \
              patch.object(worker,"submit_case_teacher_packet",
                           side_effect=AdmissionError(402,"REMOTE_PROVIDER_CREDIT_EXHAUSTED")) as submit:
             value=worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice)
@@ -257,11 +256,82 @@ class StudentPracticeTests(unittest.TestCase):
         self.assertEqual(value["status"],"TEACHING_CASES_PENDING")
         self.assertFalse(value["training_execution_authorized"])
         # Other gate failures and authorization denials remain authoritative.
-        with patch.object(worker,"run_case_teaching_cycle",side_effect=cycle), \
+        with patch.object(worker,"run_direct_teacher_case",side_effect=cycle), \
              patch.object(worker,"submit_case_teacher_packet",
                           side_effect=AdmissionError(502,"REMOTE_PROVIDER_AUTHORIZATION_DENIED")):
             with self.assertRaisesRegex(AdmissionError,"REMOTE_PROVIDER_AUTHORIZATION_DENIED"):
                 worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice)
+
+    def test_direct_teacher_answer_uses_exact_settled_result_without_student(self):
+        from runtime.qwen_distillation import digest,MODEL,TEACHER
+        from runtime.remote_model_gate import validate_completion,validate_case_teacher_packet
+        from runtime.teacher_accounting import AccountingError
+        from unittest.mock import Mock
+        import json
+        source={"schema":"gace.kb.original-candidate-review-input.v1","asset_id":"original:case",
+            "case_id":"case","dataset_version":"original-v1","source_sha256":"a"*64,"archive_sha256":"b"*64,
+            "example_group_id":"prompt:"+"c"*64,"kind":"sft","review_input":{"instruction":"Fix cause","context":"fixture"},
+            "authority":"CANDIDATE_REVIEW_ONLY","execution_authorized":False}
+        source["review_sha256"]=digest(source)
+        practice={"schema":"gace.kb.student-practice/v2","scope":"PRE_TRAINING_SELECTED","dataset_version":"formal-v5",
+            "target_model":MODEL,"selection_digest":"d"*64,"rights_receipt_sha256":"f"*64,"data_class":"LOCAL_ONLY",
+            "training_execution_authorized":False,"external_transmission_authorized":False,"exercises":[source]}
+        practice["practice_digest"]=digest(practice)
+        grant={"schema":"gace.rights-confirmation.v1","decision":"allowed","revocation_state":"not_revoked",
+            "expires_at":int(time.time())+3600,"binding":{"asset_id":source["asset_id"],"purpose":"external_teacher_transmission",
+            "provider":TEACHER,"target_model":MODEL}}
+        packet={"schema":"gace.kb.teacher-case-input/v1","source":source,"source_rights_receipt":grant,
+            "provider":TEACHER,"target_model":MODEL,"paid_execution_authorized":False,"training_execution_authorized":False}
+        packet["input_digest"]=digest(packet)
+        answer="Exact independently assessed teacher solution"
+        ledger=Mock()
+        saved={}
+        def read(effect):
+            if not saved:raise AccountingError("TEACHER_EFFECT_STATE_INVALID")
+            self.assertEqual(effect,saved["effect_id"])
+            return saved
+        ledger.receipt_readback.side_effect=read
+        ledger.read_completion.return_value={"model":TEACHER,"choices":[{"finish_reason":"stop",
+            "message":{"content":json.dumps({"answer":answer})}}]}
+        def submit(p):
+            self.assertEqual(p["schema"],"gace.ai-core.case-teacher-request/v3")
+            self.assertNotIn("baseline_result_digest",p)
+            self.assertEqual(json.loads(p["request"]["messages"][1]["content"]),{"exercise":source["review_input"]})
+            self.assertEqual(p["request_digest"],digest(validate_case_teacher_packet(p)))
+            saved.update({"schema":"gace.ai-core.teacher-receipt/v1","effect_id":p["effect_id"],"state":"SETTLED",
+                "generation":"fixture-generation","execution_id":"fixture-execution","receipt_digest":"a"*64,
+                "request_digest":p["request_digest"],"answer_digest":digest(answer)})
+        rubric={"schema":"gace.kb.case-evaluation-rubric/v1","source_review_sha256":source["review_sha256"],
+            "method":"INDEPENDENT_EVALUATION","scope":"TEXT_ONLY","owner_id":"independent-fixture",
+            "criteria":[{"id":"correct","requirement":"Correct the cause"}]}
+        rubric["rubric_digest"]=digest(rubric)
+        def evaluate(p):
+            self.assertEqual(p["teacher_answer"]["answer"],answer)
+            self.assertNotIn("initial",p)
+            self.assertNotIn("revision",p)
+            proof={"schema":"gace.kb.case-teacher-verification/v1","candidate_digest":p["candidate_digest"],
+                "source_review_sha256":source["review_sha256"],"revision_result_digest":p["teacher_answer"]["result_digest"],
+                "owner_id":rubric["owner_id"],"method":rubric["method"],"test_digest":rubric["rubric_digest"],
+                "evidence_sha256":"b"*64,"decision":"PASS"}
+            return {**proof,"receipt_sha256":digest(proof)}
+        def register(p):
+            return {"schema":"gace.kb.teacher-candidate-return/v2","status":"REGISTERED","asset_id":"derived",
+                "candidate_digest":p["candidate_digest"],"source_asset_id":source["asset_id"],"archive_sha256":"c"*64,
+                "verification_receipt_sha256":evaluate(p)["receipt_sha256"],"training_execution_authorized":False,
+                "external_transmission_authorized":False}
+        request={"run_id":None,"dataset_version":"formal-v5","dev_digest":"d"*64,"model_key":"qwen35","case_id":"case"}
+        with tempfile.TemporaryDirectory() as tmp, patch("runtime.teacher_accounting.TeacherLedger",return_value=ledger), \
+             patch.object(tc,"writer_status",return_value={"state":"RELEASED","kernel_lock":"SHARED_AVAILABLE","dispatch":None}), \
+             patch.object(worker,"record_student_practice",side_effect=AssertionError("no student inference")):
+            kwargs={"request":request,"read_practice":lambda:practice,"read_teacher_input":lambda *_:packet,
+                "read_rubric":lambda _:rubric,"evaluate":evaluate,"register":register}
+            first=worker.run_direct_teacher_case(Path(tmp),submit=submit,**kwargs)
+            self.assertEqual(first["status"],"TEACHER_CASE_REGISTERED")
+            second=worker.run_direct_teacher_case(Path(tmp),submit=lambda _:self.fail("paid replay"),**kwargs)
+            self.assertEqual(first,second)
+            saved["answer_digest"]="0"*64
+            with self.assertRaisesRegex(AdmissionError,"TEACHER_RESPONSE_INVALID"):
+                worker.run_direct_teacher_case(Path(tmp),submit=lambda _:self.fail("paid replay"),**kwargs)
 
     def test_case_training_resume_recovers_exact_dispatch_without_teacher_or_start(self):
         from runtime import training_job
