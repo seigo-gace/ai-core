@@ -25,7 +25,7 @@ def identifier(v):
 def sha(v):
     return isinstance(v,str) and bool(HASH.fullmatch(v))
 
-def read_intent(path):
+def read_intent(path,*,max_bytes=16384):
     try:
         fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
     except FileNotFoundError:
@@ -37,22 +37,22 @@ def read_intent(path):
             st=os.fstat(f.fileno())
             require(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_nlink==1
                     and not st.st_mode&0o077,"TRAINING_CONTROL_INTENT_INVALID",503)
-            raw=f.read(16385)
-        require(len(raw)<=16384,"TRAINING_CONTROL_INTENT_INVALID",503)
+            raw=f.read(max_bytes+1)
+        require(len(raw)<=max_bytes,"TRAINING_CONTROL_INTENT_INVALID",503)
         value=json.loads(raw)
         require(isinstance(value,dict),"TRAINING_CONTROL_INTENT_INVALID",503)
         return value
     except (OSError,ValueError,TypeError) as exc:
         raise AdmissionError(503,"TRAINING_CONTROL_INTENT_INVALID") from exc
 
-def reserve_intent(path,value):
+def reserve_intent(path,value,*,max_bytes=16384):
     """Publish complete, durable bytes atomically, never replace an intent.
 
     Linux renameat2 NOREPLACE preserves a single-link inode and prevents a
     polling worker from observing a zero-length or partial stop request.
     """
     raw=json.dumps(value,sort_keys=True,separators=(",",":")).encode("utf-8")
-    require(len(raw)<=16384,"TRAINING_CONTROL_INTENT_INVALID",503)
+    require(len(raw)<=max_bytes,"TRAINING_CONTROL_INTENT_INVALID",503)
     fd,name=tempfile.mkstemp(prefix=".training-intent-",dir=path.parent)
     try:
         with os.fdopen(fd,"wb") as f:

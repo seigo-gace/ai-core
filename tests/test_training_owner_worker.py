@@ -182,6 +182,25 @@ class FixedWorkerTests(unittest.TestCase):
             self.assertEqual(worker.prepare_next_replay(self.root,self.authority,self.hash,kb),{"state":"WAIT"})
             self.assertEqual(prepared.call_count,2)
 
+    def test_native_teacher_education_uses_original_reference(self):
+        import json
+        from runtime.qwen_distillation import digest
+        locator={"repo":"fixture/repo","revision":"a"*40,"file":"train.jsonl",
+                 "file_sha256":"b"*64,"row_index":0,"source_row_sha256":"c"*64,"split":"train"}
+        source={"case_id":"native-"+digest(locator),"review_input":{"instruction":"exact q","context":""}}
+        baseline={"answer":"student attempt","result_digest":"d"*64}
+        reference={"source":locator,"teacher_model":"deepseek","answer":"  exact answer\n"}
+        reference["reference_sha256"]=digest(reference)
+        body,effect=worker._case_teacher_body(source,baseline,reference)
+        payload=json.loads(body["messages"][1]["content"])
+        self.assertEqual(payload["original_teacher_reference"],reference)
+        self.assertEqual(payload["initial_student_answer"],baseline["answer"])
+        self.assertEqual(effect,"case-teacher-"+digest(["case-guidance-v1",baseline["result_digest"]]))
+        with self.assertRaisesRegex(AdmissionError,"REFERENCE_REQUIRED"):
+            worker._case_teacher_body(source,baseline)
+        with self.assertRaisesRegex(AdmissionError,"REFERENCE_INVALID"):
+            worker._case_teacher_body(source,baseline,{**reference,"answer":"modified"})
+
     def test_native_initial_preparation_uses_exact_owner_batch(self):
         from unittest.mock import Mock
         from runtime import training_job,training_control,training_writer
