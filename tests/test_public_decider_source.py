@@ -14,11 +14,14 @@ class PublicDeciderTests(unittest.TestCase):
     def test_decision_only_exact_source_and_soft_provenance(self):
         row=self.row();norm=validate_examples([row]);self.assertTrue(is_teacher_derived(row))
         decisions,skipped=project_rows([row],norm)
-        self.assertEqual(len(decisions),1);self.assertEqual(decisions[0]["row"]["options"],["A","B"])
+        self.assertEqual(len(decisions),2);self.assertEqual(decisions[0]["row"]["options"],["A","B"])
         self.assertAlmostEqual(decisions[0]["row"]["target"][1],.8)
         self.assertEqual(decisions[0]["target_provenance"],"approximate_uniform_remainder")
         self.assertEqual(decisions[0]["row"]["state"]["candidate_descriptions"],row["original"]["questions"][0]["criteria"])
-        self.assertEqual([r["reason"] for r in skipped],["TEACHER_DISAGREED","UNSUPPORTED_ORIGINAL_SCORE_SCALE"])
+        self.assertEqual([r["reason"] for r in skipped],["TEACHER_DISAGREED"])
+        self.assertEqual(decisions[1]["row"]["target"],[0,0,1])
+        self.assertEqual(decisions[1]["row"]["options"],["0","1","2"])
+        self.assertEqual(decisions[1]["row"]["state"]["levels"],["a","b","c"])
         with self.assertRaisesRegex(DistillationError,"DECISION_ONLY_SOURCE"):
             encode_example(None,norm[0],2048,"",{},MODEL)
     def test_modified_original_and_wrong_teacher_rejected(self):

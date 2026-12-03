@@ -148,9 +148,9 @@ def public_decider_questions(original,filename):
                 options=["false","true"];gold=int(q["answer"])
                 if criteria is not None:details={"state":state,"criteria":criteria}
             elif kind=="score":
-                if not isinstance(criteria,list) or len(criteria)!=6 or type(q["answer"]) is not int or not 0<=q["answer"]<6:
+                if not isinstance(criteria,list) or not 2<=len(criteria)<=6 or type(q["answer"]) is not int or not 0<=q["answer"]<len(criteria):
                     yield index,None,"UNSUPPORTED_ORIGINAL_SCORE_SCALE";continue
-                options=list("012345");gold=q["answer"];details={"state":state,"levels":criteria}
+                options=list("012345"[:len(criteria)]);gold=q["answer"];details={"state":state,"levels":criteria}
             else:
                 yield index,None,"UNSUPPORTED_ORIGINAL_KIND";continue
             k=len(options)

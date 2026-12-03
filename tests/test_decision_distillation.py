@@ -86,6 +86,18 @@ class DecisionCPU(unittest.TestCase):
             self.assertAlmostEqual(sum(p), 1., places=6)
 
 
+    def test_original_score_scale_uses_only_its_existing_slots(self):
+        from runtime.third_party.trainjev.losses import pack_targets,kl_rps_batch,kl_rps
+        rows=[{**row("score"),"options":list("012"),"target":[.1,.2,.7],"weight":1.0},
+              {**row("score"),"options":list("01234"),"target":[.1,.1,.1,.2,.5],"weight":1.0}]
+        z=torch.randn(2,24)
+        lo,n,t,score,w=pack_targets(rows)
+        actual=kl_rps_batch(z,lo,n,t,score,.5)
+        expected=torch.stack([kl_rps(z[i,2:2+len(r["options"])],torch.tensor(r["target"]),"score",.5) for i,r in enumerate(rows)])
+        self.assertTrue(torch.allclose(actual,expected,atol=1e-6))
+        self.assertEqual([len(x) for x in predict_cpu(self.body,self.head,self.tok,rows)],[3,5])
+        self.assertEqual(train_cpu_step(self.body,self.head,self.tok,rows,self.optimizer,assert_current=lambda:None)["examples"],2)
+
     def test_existing_writer_checkpoint_resume(self):
         from runtime.training_writer import TrainingWriter
         from runtime.decision_distillation import train_cpu_step as real_step

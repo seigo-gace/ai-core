@@ -29,7 +29,7 @@ def validate_row(row, *, training):
     if len(set(options)) != len(options):
         raise ValueError("DECISION_OPTIONS_DUPLICATE")
     if (kind == "noul" and options != ["false", "true"]) or (
-        kind == "score" and options != list("012345")
+        kind == "score" and (not 2 <= len(options) <= 6 or options != list("012345"[:len(options)]))
     ) or (kind == "choice" and not 2 <= len(options) <= 16):
         raise ValueError("DECISION_OPTIONS_INVALID")
     if training:
