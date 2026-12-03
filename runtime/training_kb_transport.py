@@ -37,6 +37,7 @@ OPS = {
     "read_selected_student_practice": 3,
     "register_teacher_candidate": 1,
     "read_teacher_case_input": 3,
+    "read_direct_teacher_case_input": 5,
     "read_case_teacher_rubric": 1,
     "read_case_teacher_feedback": 1,
     "evaluate_case_teacher_candidate": 1,

@@ -185,6 +185,36 @@ def reconcile_completed_batch(run_id,model_key,authority_module,authority_sha256
     print(json.dumps({"status":"KB_CONSUMPTION_CONFIRMED","consumption_digest":receipt["consumption_digest"]}),flush=True)
     return prior
 
+def direct_original_review(row):
+    """Ephemeral original-source identity; no KB asset is created."""
+    from runtime.qwen_distillation import digest,validate_direct_native_pair
+    model=row["student_model"];case,_,messages,_=validate_direct_native_pair(row,model)
+    source=row["source_locator"]
+    body={"schema":"gace.direct-native-review/v1","asset_id":case,"case_id":case,
+          "dataset_version":row["dataset_version"],"source_sha256":source["source_row_sha256"],
+          "archive_sha256":source["file_sha256"],"example_group_id":"prompt:"+digest(messages[0]["content"]),
+          "kind":"sft","review_input":{"instruction":messages[0]["content"],"context":""},
+          "authority":"DIRECT_ORIGINAL_READ_ONLY","execution_authorized":False}
+    return {**body,"review_sha256":digest(body)}
+
+
+def direct_original_practice(binding,receipt,batch):
+    from runtime.qwen_distillation import digest,validate_examples
+    require(binding.dataset_version.startswith("direct-native-") and
+            batch["dataset_version"]==binding.dataset_version and
+            batch["dataset_digest"]==receipt["owner_binding"]["dataset_digest"] and
+            batch["rights_receipt_sha256"]==receipt["rights_receipt_sha256"] and
+            digest(validate_examples(batch["rows"],binding.model))==batch["dataset_digest"],
+            "TRAINING_DIRECT_PRACTICE_SOURCE_CHANGED",409)
+    body={"schema":"gace.kb.student-practice/v1","dataset_version":binding.dataset_version,
+          "target_model":binding.model,"consumption_digest":receipt["consumption_digest"],
+          "dataset_digest":batch["dataset_digest"],"data_class":"LOCAL_ONLY",
+          "training_execution_authorized":False,"external_transmission_authorized":False,
+          "exercises":[direct_original_review(row) for row in batch["rows"]],
+          "rights_receipt_sha256":batch["rights_receipt_sha256"]}
+    return {**body,"practice_digest":digest(body)}
+
+
 def read_completed_practice(folder,run_id,model_key,authority_module,authority_sha256):
     """Read the actual TRAINED receipt and the KB's current label-free view.
     This is a local practice operation, never a new training authorization.
@@ -211,6 +241,10 @@ def read_completed_practice(folder,run_id,model_key,authority_module,authority_s
             "TRAINING_PRACTICE_MODEL_MISMATCH",409)
     read_published_trained(root,binding,int(time.time()))
     receipt=read_completed_batch(binding,authority_module,authority_sha256)
+    if binding.dataset_version.startswith("direct-native-"):
+        readers=configured_authority(authority_module,authority_sha256)
+        job=readers["read_job"](receipt["owner_binding"]["dispatch_packet_digest"])
+        return direct_original_practice(binding,receipt,readers["read_authorized_verified_batch"](job))
     ack=call(folder,os.geteuid(),"read_kb_consumption",asdict(binding))
     require(ack=={"schema":"gace.kb.training-consumption-ack/v1","binding":asdict(binding),
                  "consumption_digest":receipt["consumption_digest"]},
@@ -276,8 +310,11 @@ def student_practice_messages(practice,case_id,model_key):
     e=selected[0]
     fields={"schema","asset_id","case_id","dataset_version","source_sha256","archive_sha256",
             "example_group_id","kind","review_input","authority","execution_authorized","review_sha256"}
-    require(set(e)==fields and e["schema"]=="gace.kb.original-candidate-review-input.v1"
-            and e["authority"]=="CANDIDATE_REVIEW_ONLY" and e["execution_authorized"] is False
+    direct=practice["dataset_version"].startswith("direct-native-")
+    require(set(e)==fields and
+            (e["schema"],e["authority"])==(("gace.direct-native-review/v1","DIRECT_ORIGINAL_READ_ONLY") if direct else
+                ("gace.kb.original-candidate-review-input.v1","CANDIDATE_REVIEW_ONLY"))
+            and e["execution_authorized"] is False
             and e["kind"] in ("sft","recovery") and all(sha(e[k]) for k in ("source_sha256","archive_sha256","review_sha256"))
             and e["review_sha256"]==digest({k:v for k,v in e.items() if k!="review_sha256"}),
             "TRAINING_PRACTICE_ORIGINAL_BINDING_MISMATCH",409)
@@ -660,6 +697,14 @@ def prepare_case_teacher_request(folder, *, run_id, case_id, model_key, read_pra
     reader=read_teacher_input if read_teacher_input is not None else (
         lambda *args:call(folder,os.geteuid(),"read_teacher_case_input",*args))
     args=(binding["target_model"],binding["asset_id"],binding["review_sha256"])
+    direct=source["schema"]=="gace.direct-native-review/v1"
+    if direct:
+        from runtime.run_teacher_sft_v1 import run_paths
+        require(run_id==source["dataset_version"],"TRAINING_DIRECT_PRACTICE_SOURCE_CHANGED",409)
+        receipt=json.loads((run_paths(run_id,model_key=model_key)[0]/"trained-receipt.json").read_bytes())
+        args=(binding["target_model"],run_id,binding["asset_id"],binding["review_sha256"],receipt["owner_binding"]["holdout_digest"])
+        if read_teacher_input is None:
+            reader=lambda *a:call(folder,os.geteuid(),"read_direct_teacher_case_input",*a)
     packet=reader(*args)
     fields={"schema","source","source_rights_receipt","provider","target_model",
             "paid_execution_authorized","training_execution_authorized","input_digest"}
@@ -676,7 +721,11 @@ def prepare_case_teacher_request(folder, *, run_id, case_id, model_key, read_pra
             and grant.get("decision")=="allowed" and grant.get("revocation_state")=="not_revoked"
             and type(grant.get("expires_at")) is int and grant["expires_at"]>int(time.time())
             and isinstance(grant.get("binding"),dict)
-            and grant["binding"].get("asset_id")==binding["asset_id"]
+            and ((grant["binding"].get("asset_id")==binding["asset_id"] and not direct) or
+                (direct and isinstance(packet.get("teacher_reference"),dict)
+                 and grant["binding"].get("schema")=="gace.native-source-rights-binding/v1"
+                 and grant["binding"].get("source")=={k:packet["teacher_reference"]["source"][k] for k in
+                     ("repo","revision","file","file_sha256")}))
             and grant["binding"].get("purpose")=="external_teacher_transmission"
             and grant["binding"].get("provider")==TEACHER
             and grant["binding"].get("target_model")==binding["target_model"],
