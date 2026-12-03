@@ -123,7 +123,7 @@ def validate_sft_params(folder,model_key,params,*,direct=False):
             "TRAINING_NATIVE_PREDECESSOR_BINDING_INVALID",409)
 
 
-def direct_native_sequence_budget(base,normalized,dev,model):
+def direct_native_sequence_budget(base,normalized,dev,model,*,education=False):
     """Size the existing training job from the original sequences; never truncate.
     Preflight uses only the pinned local tokenizer; no model allocation.
     """
@@ -135,6 +135,12 @@ def direct_native_sequence_budget(base,normalized,dev,model):
     tokenizer=AutoTokenizer.from_pretrained(base,local_files_only=True,trust_remote_code=False)
     longest=2048
     for row in normalized:
+        if education:
+            require(len(row)==4 and not row[3].get("direct_original") and isinstance(row[3].get("targets"),list) and not row[3].get("tools"),
+                    "TRAINING_NATIVE_EDUCATION_REQUIRED",403)
+            ids,_=text_format_tokens(tokenizer,row[2],row[3]["targets"],8192,model)
+            longest=max(longest,len(ids))
+            continue
         require(len(row)==4 and row[3].get("direct_original") is True,
                 "TRAINING_NATIVE_ORIGINAL_REQUIRED",403)
         if "trajectory_completion_start" in row[3]:
@@ -176,7 +182,10 @@ def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=
         params=build_params(base,b["rows"],normalized,dev,**({"previous":params["previous_decision"]} if params is not None else {}))
     else:
         params=dict(INITIAL_SFT_PARAMS if params is None else params)
-    if not decision and version.startswith("direct-native-"):
+    if not decision and version.startswith("native-education-"):
+        require(isinstance(params.get("previous_adapter"),str),"TRAINING_NATIVE_PREDECESSOR_NOT_COMPLETED",409)
+        params["max_length"]=direct_native_sequence_budget(base,normalized,dev,model,education=True)
+    elif not decision and version.startswith("direct-native-"):
         params["max_length"]=direct_native_sequence_budget(base,normalized,dev,model)
     # Keep the exact existing run_teacher_sft_v1 binding contract.
     binding=digest({"model":model.split("/",1)[1],"dataset_version":version,

@@ -1849,6 +1849,13 @@ def native_sft_first_pass_complete(next_entry):
     from runtime.training_control import identifier
     if next_entry is None:
         return True
+    education_fields={"dataset_version","target_model","dev_holdout_digest","memory_reservation_bytes","previous_version"}
+    if isinstance(next_entry,dict) and set(next_entry)==education_fields and identifier(next_entry["dataset_version"]) and next_entry["dataset_version"].startswith("native-education-"):
+        previous=next_entry["previous_version"]
+        return (next_entry["target_model"] in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct")
+                and identifier(previous) and previous.startswith(("direct-native-","native-education-"))
+                and not previous.startswith("direct-native-decision-") and sha(next_entry["dev_holdout_digest"])
+                and type(next_entry["memory_reservation_bytes"]) is int and 0<next_entry["memory_reservation_bytes"]<34*1024**3)
     fields={"dataset_version","target_model","dev_holdout_digest","memory_reservation_bytes","previous_version","objective","run_id"}
     return (isinstance(next_entry,dict) and set(next_entry)==fields
             and next_entry["objective"]=="decision-v1"
@@ -2115,6 +2122,16 @@ def prepare_next_replay(folder,authority_module,authority_sha256,kb_session,*,cl
     return {"state":"READY","model":model,"request":request}
 
 
+def require_native_education_rows(rows,retained,model):
+    """A coaching receipt alone never grants a batch or permits ordinary replay."""
+    require(not retained and isinstance(rows,list) and bool(rows) and all(isinstance(row,dict)
+        and row.get("schema")=="debugai.teacher-training-candidate/v2"
+        and row.get("provenance")=="case_teacher_verified"
+        and row.get("teacher_model")=="deepseek/deepseek-v4.1-flash-1017"
+        and row.get("student_model")==model and sha(row.get("candidate_digest")) for row in rows),
+        "TRAINING_NATIVE_EDUCATION_REQUIRED",403)
+
+
 def prepare_next_native_training(folder,authority_module,authority_sha256,kb_session,*,clock=time.time):
     """Prepare the first/next original-teacher batch through the existing owner.
     No ordinary replay, external teacher call, or caller-created grant.
@@ -2164,6 +2181,10 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
             (not decision and not version.startswith("direct-native-decision-") and "objective" not in selected),
             "TRAINING_NATIVE_QUEUE_INVALID",409)
     previous=selected.get("previous_version")
+    education=version.startswith("native-education-")
+    if education:
+        require(native_sft_first_pass_complete(selected) and previous in completed,
+                "TRAINING_NATIVE_PREDECESSOR_NOT_COMPLETED",409)
     require(previous is None or (identifier(previous) and previous in completed),
             "TRAINING_NATIVE_PREDECESSOR_NOT_COMPLETED",409)
     generation=0 if journal is None else journal["epoch"]
@@ -2180,9 +2201,12 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
         retained=batch.get("retained_replay_asset_ids",[])
         require_teacher_derived_rows(rows,retained)
         allowed=("gace.direct-public-decision/v1",) if decision else ("gace.direct-native-teacher-pair/v1","gace.direct-native-teacher-trajectory/v1")
-        require(not retained and version.startswith("direct-native-") and
-                all(row.get("schema") in allowed for row in rows),
-                "TRAINING_NATIVE_ORIGINAL_REQUIRED",403)
+        if education:
+            require_native_education_rows(rows,retained,selected["target_model"])
+        else:
+            require(not retained and version.startswith("direct-native-") and
+                    all(row.get("schema") in allowed for row in rows),
+                    "TRAINING_NATIVE_ORIGINAL_REQUIRED",403)
         return value
     if writer_status(folder)!=before:
         return {"state":"WAIT"}
