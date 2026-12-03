@@ -101,18 +101,51 @@ def native_prior_params(folder,model_key,prior_run_id):
     return {**INITIAL_SFT_PARAMS,"previous_adapter":str(root),"previous_adapter_sha256":artifacts}
 
 
-def validate_sft_params(folder,model_key,params):
-    if params==INITIAL_SFT_PARAMS:
+def validate_sft_params(folder,model_key,params,*,direct=False):
+    require(isinstance(params,dict),"TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
+    base=dict(INITIAL_SFT_PARAMS)
+    if direct:
+        require(type(params.get("max_length")) is int and 2048<=params["max_length"]<=8192,
+                "TRAINING_DIRECT_NATIVE_SEQUENCE_BUDGET_INVALID",403)
+        base["max_length"]=params["max_length"]
+    if params==base:
         return
-    require(isinstance(params,dict) and set(params)==set(INITIAL_SFT_PARAMS)|{"previous_adapter","previous_adapter_sha256"}
-            and all(params[k]==v for k,v in INITIAL_SFT_PARAMS.items())
+    require(set(params)==set(base)|{"previous_adapter","previous_adapter_sha256"}
+            and all(params[k]==v for k,v in base.items())
             and isinstance(params["previous_adapter"],str),
             "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
     prefix=model_key+"-formal-"
     name=Path(params["previous_adapter"]).name
     require(name.startswith(prefix),"TRAINING_NATIVE_PREDECESSOR_INVALID",409)
-    require(params==native_prior_params(folder,model_key,name[len(prefix):]),
+    expected=native_prior_params(folder,model_key,name[len(prefix):])
+    expected["max_length"]=base["max_length"]
+    require(params==expected,
             "TRAINING_NATIVE_PREDECESSOR_BINDING_INVALID",409)
+
+
+def direct_native_sequence_budget(base,normalized,dev,model):
+    """Size the existing training job from the original sequences; never truncate.
+    Preflight uses only the pinned local tokenizer; no model allocation.
+    """
+    if __package__:
+        from .qwen_distillation import native_pair_tokens,completion_tokens,text_format_tokens
+    else:
+        from qwen_distillation import native_pair_tokens,completion_tokens,text_format_tokens
+    from transformers import AutoTokenizer
+    tokenizer=AutoTokenizer.from_pretrained(base,local_files_only=True,trust_remote_code=False)
+    longest=2048
+    for row in normalized:
+        require(len(row)==4 and row[3].get("direct_original") is True,
+                "TRAINING_NATIVE_ORIGINAL_REQUIRED",403)
+        ids,_=native_pair_tokens(tokenizer,row[2],8192)
+        longest=max(longest,len(ids))
+    for row in dev:
+        if model==MODEL:
+            ids,_=completion_tokens(tokenizer,row[2],8192)
+        else:
+            ids,_=text_format_tokens(tokenizer,row[2],[len(row[2])-1],8192,model)
+        longest=max(longest,len(ids))
+    return min(8192,((longest+255)//256)*256)
 
 
 def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=None):
@@ -133,6 +166,8 @@ def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=
     manifest_raw=base.with_name(base.name+".manifest.json").read_bytes()
     manifest=json.loads(manifest_raw)
     params=dict(INITIAL_SFT_PARAMS if params is None else params)
+    if version.startswith("direct-native-"):
+        params["max_length"]=direct_native_sequence_budget(base,normalized,dev,model)
     # Keep the exact existing run_teacher_sft_v1 binding contract.
     binding=digest({"model":model.split("/",1)[1],"dataset_version":version,
                     "dataset_digest":b["dataset_digest"],"holdout_digest":dev_digest,
