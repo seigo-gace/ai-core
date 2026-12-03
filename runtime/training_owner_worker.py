@@ -642,6 +642,27 @@ def read_case_teacher_guidance(folder,source,baseline,effect_id):
                      "teacher_receipt_digest":digest(receipt),**({"recoach":lineage} if lineage is not None else {})}
 
 
+def validate_native_education_weight(source,record,model_key):
+    """A direct-original second stage may only use its actual trained SFT adapter."""
+    if source.get("schema")!="gace.direct-native-review/v1":
+        return
+    weight=record.get("weight_identity");binding=record.get("binding",{})
+    model={"qwen35":"Qwen/Qwen3.5-4B","coder":"Qwen/Qwen2.5-Coder-7B-Instruct"}.get(model_key)
+    version=source.get("dataset_version")
+    require(model is not None and isinstance(version,str) and version.startswith("direct-native-")
+            and not version.startswith("direct-native-decision-")
+            and binding.get("run_id")==version and binding.get("dataset_version")==version
+            and binding.get("target_model")==model and binding.get("review_sha256")==source.get("review_sha256")
+            and isinstance(weight,dict) and weight.get("schema")=="gace.ai-core.inference-weight/v1"
+            and weight.get("gate_model")==model_key and weight.get("model_id")==model
+            and weight.get("status") in ("NOT_VERIFIED","PROMOTED_VERIFIED")
+            and isinstance(weight.get("training_run_id"),str)
+            and weight["training_run_id"].startswith("direct-native-")
+            and not weight["training_run_id"].startswith("direct-native-decision-")
+            and sha(weight.get("trained_binding_digest")) and sha(weight.get("artifact_sha256")),
+            "TRAINING_DIRECT_EDUCATION_WEIGHT_MISMATCH",409)
+
+
 def _read_case_teacher_baseline(folder,run_id,case_id,model_key,practice):
     from runtime.qwen_distillation import digest
     source,_=student_practice_messages(practice,case_id,model_key)
@@ -684,6 +705,7 @@ def _read_case_teacher_baseline(folder,run_id,case_id,model_key,practice):
     path,binding,baseline=selected
     require(baseline["weight_identity"].get("gate_model")==model_key,
             "TRAINING_CASE_TEACHER_BASELINE_INCOMPLETE",409)
+    validate_native_education_weight(source,baseline,model_key)
     return source,path,binding,baseline
 
 
@@ -999,6 +1021,10 @@ def read_case_teacher_verification_input(folder, request, read_practice):
             and baseline_binding["asset_id"]==revision_binding["asset_id"]
             and baseline_binding["review_sha256"]==revision_binding["review_sha256"],
             "TRAINING_CASE_VERIFICATION_REVISION_INVALID",409)
+    validate_native_education_weight(source,revision,request["model_key"])
+    if source.get("schema")=="gace.direct-native-review/v1":
+        require(revision["weight_identity"]==baseline["weight_identity"],
+                "TRAINING_DIRECT_EDUCATION_WEIGHT_MISMATCH",409)
     require(read_practice()==practice,"TRAINING_CASE_TEACHER_INPUT_CHANGED",409)
     body={"schema":"gace.dq.teacher-candidate-return/v2","source":source,
           "initial":baseline,"teacher_guidance":guidance,"revision":revision,

@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import patch
 from runtime.training_owner_worker import latest_direct_trained_run,native_sft_first_pass_complete
 from runtime.model_gate import AdmissionError
+from runtime.training_owner_worker import validate_native_education_weight
 class DirectEducationWeightsTests(unittest.TestCase):
     def test_latest_same_model_not_old_live_or_other_model(self):
         j={"state":"RELEASED","completed_runs":{"legacy":{"generation":1,"model":"qwen35"},
@@ -24,3 +25,20 @@ class DirectEducationWeightsTests(unittest.TestCase):
         for bad in ({"dataset_version":"direct-native-fixture"},{**decision,"run_id":"direct-native-fixture"},
                     {**decision,"objective":"sft"},{**decision,"dev_holdout_digest":"invalid"}):
             self.assertFalse(native_sft_first_pass_complete(bad))
+
+    def test_direct_education_requires_trained_not_live_or_decision_weights(self):
+        source={"schema":"gace.direct-native-review/v1","dataset_version":"direct-native-first","review_sha256":"a"*64}
+        model="Qwen/Qwen3.5-4B"
+        binding={"run_id":source["dataset_version"],"dataset_version":source["dataset_version"],
+                 "target_model":model,"review_sha256":source["review_sha256"]}
+        weight={"schema":"gace.ai-core.inference-weight/v1","gate_model":"qwen35","model_id":model,
+                "status":"NOT_VERIFIED","training_run_id":"direct-native-last",
+                "trained_binding_digest":"b"*64,"artifact_sha256":"c"*64}
+        record={"binding":binding,"weight_identity":weight}
+        validate_native_education_weight(source,record,"qwen35")
+        for bad in ({**weight,"training_run_id":"legacy"},{**weight,"training_run_id":"direct-native-decision-fixture"},
+                    {**weight,"artifact_sha256":"invalid"},{**weight,"model_id":"Qwen/Qwen2.5-Coder-7B-Instruct"}):
+            with self.assertRaises(AdmissionError):
+                validate_native_education_weight(source,{**record,"weight_identity":bad},"qwen35")
+        with self.assertRaises(AdmissionError):
+            validate_native_education_weight(source,{**record,"binding":{**binding,"run_id":"direct-native-other"}},"qwen35")
