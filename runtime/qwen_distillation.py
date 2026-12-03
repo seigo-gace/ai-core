@@ -51,8 +51,62 @@ def file_digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+PUBLIC_TEACHER_PROVENANCE = "public_teacher_original_verified"
+PUBLIC_PAIR_SOURCES = {
+    "Banaxi-Tech/Deepseek-V4-Reasoning-Code-2500": ("4fe95cc9ffb21c820d22f162f94c232d57e48a62", "train.csv"),
+    "Jackrong/DeepSeek-V4-Distill-8000x": ("25f6ba88065a5add3c34a36b2eb43f55ff709b6f", "data/train.jsonl"),
+}
+
+
+def is_public_teacher_pair(row):
+    source = row.get("native_source")
+    model = row.get("teacher_model")
+    return (row.get("schema") == FORMAT_SCHEMA and row.get("provenance") == PUBLIC_TEACHER_PROVENANCE
+            and isinstance(source, dict) and set(source) == {"repo", "revision", "file", "file_sha256", "row_index", "source_row_sha256", "split"}
+            and isinstance(source.get("repo"), str) and PUBLIC_PAIR_SOURCES.get(source["repo"]) == (source["revision"], source["file"])
+            and source["split"] == "train" and type(source["row_index"]) is int and source["row_index"] >= 0
+            and all(isinstance(source[k], str) and HASH.fullmatch(source[k]) for k in ("file_sha256", "source_row_sha256"))
+            and isinstance(model, str) and bool(re.search(r"(?:^|[/._-])deepseek(?:$|[/._-])", model, re.I)))
+
+
+def is_teacher_derived(row):
+    return ((row.get("teacher_model") == TEACHER and row.get("provenance") not in
+             (LOCAL_VERIFIED_PROVENANCE, PUBLIC_TEACHER_PROVENANCE)) or is_public_teacher_pair(row))
+
+
+def validate_native_teacher_pair(row, model_id):
+    # The authenticated KB reader independently binds the exact local row and
+    # owns rights/verification. This function is only the trainer contract.
+    require(is_public_teacher_pair(row) and model_id in (MODEL, CODER_MODEL)
+            and row.get("student_model") == model_id and row.get("dataset_split") == "sft"
+            and row.get("record_kind") == "NATIVE_TEACHER_PAIR", "DISTILLATION_NATIVE_SOURCE_INVALID")
+    for name in ("case_id", "scenario_group", "source_asset_id", "dataset_version", "rights_decision_ref"):
+        require(isinstance(row.get(name), str) and bool(row[name].strip()), "DISTILLATION_FORMAT_PROVENANCE_INVALID")
+    for name in ("source_sha256", "tokenizer_sha256", "template_sha256", "verifier_digest"):
+        require(isinstance(row.get(name), str) and HASH.fullmatch(row[name]), "DISTILLATION_FORMAT_PROVENANCE_INVALID")
+    require(isinstance(row.get("base_revision"), str) and REV.fullmatch(row["base_revision"])
+            and (model_id != CODER_MODEL or row["base_revision"] == CODER_REVISION)
+            and row.get("purpose") in (tuple("G"+str(i) for i in range(1,8)) if model_id==MODEL
+                  else tuple("C"+str(i) for i in range(1,7))), "DISTILLATION_FORMAT_PROVENANCE_INVALID")
+    m = row.get("messages")
+    require(isinstance(m, list) and len(m) == 2 and all(
+        isinstance(v, dict) and set(v) == {"role", "content"} and v["role"] == role
+        and isinstance(v["content"], str) and v["content"].strip()
+        for v, role in zip(m, ("user", "assistant"))), "DISTILLATION_NATIVE_PAIR_INVALID")
+    require(row.get("assistant_targets") == [1] and row.get("prompt_digest") == digest(m[:1])
+            and row.get("output_digest") == digest(m[1:])
+            and row.get("example_digest") == digest({k:v for k,v in row.items() if k != "example_digest"}),
+            "DISTILLATION_FORMAT_HASH_MISMATCH")
+    return row["case_id"], row["example_digest"], m, {
+        "targets": [1], "native_pair": True, "model_id": model_id,
+        "base_revision": row["base_revision"], "tokenizer_sha256": row["tokenizer_sha256"],
+        "template_sha256": row["template_sha256"]}
+
+
 def validate_text_format(row,model_id=MODEL):
     """Normalize text formats only; never grant learning or transmission rights."""
+    if row.get("provenance") == PUBLIC_TEACHER_PROVENANCE:
+        return validate_native_teacher_pair(row, model_id)
     kind = row.get("record_kind")
     require(kind in ("NATURAL_DIALOGUE", "MULTI_TURN", "RECOVERY", "CODE_PATCH", "TOOL_TRAJECTORY", "COOPERATION"),
             "DISTILLATION_FORMAT_UNSUPPORTED")
@@ -503,6 +557,8 @@ def encode_example(tokenizer,row,max_length,revision,hashes,model_id=MODEL):
             metadata["tokenizer_sha256"]==hashes.get("tokenizer.json") and
             metadata["template_sha256"]==hashlib.sha256(template.encode("utf-8")).hexdigest(),
             "DISTILLATION_FORMAT_TOKENIZER_BINDING_MISMATCH")
+    if metadata.get("native_pair") is True:
+        return case,sha,*native_pair_tokens(tokenizer,m,max_length)
     if "tools" in metadata:
         return case,sha,*tool_trajectory_tokens(tokenizer,m,metadata["targets"],metadata["tools"],max_length,model_id)
     return case,sha,*text_format_tokens(tokenizer,m,metadata["targets"],max_length,model_id)
@@ -850,15 +906,18 @@ def run_sft(*, read_authorized_verified_batch, dataset_version, checkpoint_dir,
     """Offline training only; neither production adoption nor quality approval."""
     require(callable(read_authorized_verified_batch),"DISTILLATION_TRUSTED_KB_READER_NOT_CONNECTED")
     origins=[]
+    teacher_models=set()
     def reader(version):
         raw=read_authorized_verified_batch(version)
         if isinstance(raw,list):
-            origins.extend(r.get("teacher_model")==TEACHER for r in raw if isinstance(r,dict))
+            origins.extend(is_teacher_derived(r) for r in raw if isinstance(r,dict))
+            teacher_models.update(r["teacher_model"] for r in raw if isinstance(r,dict) and is_teacher_derived(r))
         return raw
     rows = read_verified_batch(reader, dataset_version,model_id)
     require(len(origins)==len(rows),"DISTILLATION_FORMAT_PROVENANCE_INVALID")
     return _run_sft_rows(rows=rows, training_scope="VERIFIED_KB_TEACHER",
-                         training_provenance={"deepseek_teacher_examples":sum(origins),"local_verified_examples":len(origins)-sum(origins)},
+                         training_provenance={"deepseek_teacher_examples":sum(origins),"local_verified_examples":len(origins)-sum(origins),
+                                              **({"teacher_models":sorted(teacher_models)} if teacher_models-{TEACHER} else {})},
                          dataset_version=dataset_version, checkpoint_dir=checkpoint_dir,
                          checkpoint_revision=checkpoint_revision, checkpoint_sha256=checkpoint_sha256,
                          output_dir=output_dir, device=device, dtype=dtype, epochs=epochs,
@@ -1057,7 +1116,9 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
             "sequence_tokens_max": lengths[-1]}
         report = {"schema": "gace.qwen-lora-result.v1", "model": model_id,
                   "training_scope": training_scope,
-                  "teacher_model": TEACHER if training_provenance and training_provenance["deepseek_teacher_examples"]>0 else None,
+                  "teacher_model": (next(iter(training_provenance["teacher_models"])) if len(training_provenance.get("teacher_models", [])) == 1
+                                    else None if "teacher_models" in training_provenance else TEACHER)
+                                   if training_provenance and training_provenance["deepseek_teacher_examples"]>0 else None,
                   "training_provenance":training_provenance,
                   "checkpoint_revision": checkpoint_revision, "checkpoint_sha256": checkpoint_sha256,
                   "dataset_version": dataset_version,

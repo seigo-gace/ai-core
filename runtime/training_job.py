@@ -50,9 +50,9 @@ def require_teacher_derived_rows(rows,retained_replay_asset_ids=None):
     """New rows must be teacher-derived; only the authenticated KB reader
     can identify retained rows of a consumed parent snapshot."""
     if __package__:
-        from .qwen_distillation import TEACHER
+        from .qwen_distillation import is_teacher_derived
     else:
-        from qwen_distillation import TEACHER
+        from qwen_distillation import is_teacher_derived
     require(isinstance(rows,list) and bool(rows) and all(isinstance(row,dict) for row in rows),
             "TRAINING_FORMAL_TEACHER_ONLY_REQUIRED",403)
     retained=retained_replay_asset_ids if retained_replay_asset_ids is not None else []
@@ -63,7 +63,7 @@ def require_teacher_derived_rows(rows,retained_replay_asset_ids=None):
         require(all(identifier(aid) for aid in ids) and len(ids)==len(set(ids))
                 and set(retained)<set(ids),"TRAINING_FORMAL_REPLAY_BINDING_INVALID",403)
     def taught(row):
-        return row.get("teacher_model")==TEACHER and row.get("provenance")!="local_independently_verified"
+        return is_teacher_derived(row)
     new=[row for row in rows if row.get("source_asset_id") not in retained]
     require(bool(new) and all(taught(row) for row in new)
             and all(taught(row) or (row.get("source_asset_id") in retained
