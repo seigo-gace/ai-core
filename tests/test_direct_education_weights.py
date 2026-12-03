@@ -115,3 +115,7 @@ class DirectEducationWeightsTests(unittest.TestCase):
             with self.assertRaisesRegex(AdmissionError,"LEGACY_RECEIPT_UNAVAILABLE"):
                 prepare_next_native_training("/unused","/authority","c"*64,kb,clock=lambda:3700)
             reconcile.assert_called_once()
+            record["run_id"]="decision-previous"
+            with self.assertRaisesRegex(AdmissionError,"LEGACY_RECEIPT_UNAVAILABLE"):
+                prepare_next_native_training("/unused","/authority","c"*64,kb,clock=lambda:3700)
+            self.assertEqual(reconcile.call_count,2)
