@@ -163,6 +163,8 @@ def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=
             and isinstance(dev,list) and bool(dev),"TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
     model,base=(MODEL,BASE) if model_key=="qwen35" else (CODER_MODEL,CODER_BASE)
     normalized=read_verified_batch(lambda _:b["rows"],version,model)
+    require(not any(len(row)==4 and row[3].get("decision_only") for row in normalized) or decision,
+            "DECISION_JOB_SCOPE_INVALID",403)
     check_input_binding(normalized,dev,b["dataset_digest"],dev_digest)
     output,_=run_paths(run_id,model_key=model_key)
     manifest_raw=base.with_name(base.name+".manifest.json").read_bytes()

@@ -54,7 +54,10 @@ def file_digest(path):
 PUBLIC_TEACHER_PROVENANCE = "public_teacher_original_verified"
 DIRECT_NATIVE_SCHEMA = "gace.direct-native-teacher-pair/v1"
 DIRECT_TRAJECTORY_SCHEMA = "gace.direct-native-teacher-trajectory/v1"
-DIRECT_SCHEMAS = (DIRECT_NATIVE_SCHEMA,DIRECT_TRAJECTORY_SCHEMA)
+DIRECT_DECISION_SCHEMA = "gace.direct-public-decision/v1"
+DIRECT_SCHEMAS = (DIRECT_NATIVE_SCHEMA,DIRECT_TRAJECTORY_SCHEMA,DIRECT_DECISION_SCHEMA)
+DECIDER_REVISION = "b44b4c9880a67291206499b86aac89004850134a"
+DECIDER_FILES = {"teacher_data/"+name+".jsonl" for name in ("commands","custom_questions","routing_messages","routing_terse","situations")}
 DIRECT_NATIVE_SCOPE = "DIRECT_ORIGINAL_TEACHER"
 PUBLIC_PAIR_SOURCES = {
     "Banaxi-Tech/Deepseek-V4-Reasoning-Code-2500": ("4fe95cc9ffb21c820d22f162f94c232d57e48a62", "train.csv"),
@@ -74,10 +77,34 @@ def is_public_teacher_pair(row):
             and isinstance(model, str) and bool(re.search(r"(?:^|[/._-])deepseek(?:$|[/._-])", model, re.I)))
 
 
+def validate_direct_public_decision(row,model_id):
+    # A source-bound teacher decision, NOT a DeepSeek generation or SFT row.
+    fields={"schema","dataset_version","student_model","source_locator","teacher_model","messages","original"}
+    require(isinstance(row,dict) and set(row)==fields and row["schema"]==DIRECT_DECISION_SCHEMA
+            and row["student_model"]==model_id==MODEL and row["teacher_model"]=="Qwen/Qwen3.5-27B"
+            and row["dataset_version"].startswith("direct-native-decision-"),
+            "DISTILLATION_DECISION_SOURCE_INVALID")
+    source=row["source_locator"]
+    require(isinstance(source,dict) and set(source)=={"repo","revision","file","file_sha256","row_index","source_row_sha256","split"}
+            and source["repo"]=="Mapika/decider" and source["revision"]==DECIDER_REVISION
+            and source["file"] in DECIDER_FILES and source["split"]=="train"
+            and type(source["row_index"]) is int and source["row_index"]>=0
+            and all(isinstance(source[k],str) and HASH.fullmatch(source[k]) for k in ("file_sha256","source_row_sha256"))
+            and isinstance(row["original"],dict) and digest(row["original"])==source["source_row_sha256"],
+            "DISTILLATION_DECISION_SOURCE_INVALID")
+    m=row["messages"]
+    require(isinstance(m,list) and len(m)==2 and all(isinstance(v,dict) and set(v)=={"role","content"}
+            and v["role"]==role and isinstance(v["content"],str) and v["content"].strip()
+            for v,role in zip(m,("user","assistant"))),"DISTILLATION_DECISION_SOURCE_INVALID")
+    return "native-"+digest(source),digest(row),m,{"direct_original":True,"decision_only":True,"model_id":model_id}
+
+
 def validate_direct_native_pair(row,model_id):
     """Source-bound original teacher answer, not a registered/verified KB asset.
     The existing authenticated job reader owns source authorization.
     """
+    if isinstance(row,dict) and row.get("schema")==DIRECT_DECISION_SCHEMA:
+        return validate_direct_public_decision(row,model_id)
     fields={"schema","dataset_version","student_model","source_locator","teacher_model","messages"}
     trajectory=isinstance(row,dict) and row.get("schema")==DIRECT_TRAJECTORY_SCHEMA
     require(isinstance(row,dict) and set(row)==(fields|{"completion_start"} if trajectory else fields) and row["schema"] in DIRECT_SCHEMAS
@@ -638,6 +665,7 @@ def encode_example(tokenizer,row,max_length,revision,hashes,model_id=MODEL):
         return case,sha,*completion_tokens(tokenizer,m,max_length)
     case,sha,m,metadata=row
     require(metadata.get("model_id",MODEL)==model_id,"DISTILLATION_FORMAT_MODEL_SPLIT_INVALID")
+    require(metadata.get("decision_only") is not True,"DISTILLATION_DECISION_ONLY_SOURCE")
     if metadata.get("direct_original") is True:
         # The actual checkpoint/tokenizer hashes are validated by _run_sft_rows.
         if "trajectory_completion_start" in metadata:
@@ -1007,6 +1035,7 @@ def run_sft(*, read_authorized_verified_batch, dataset_version, checkpoint_dir,
             teacher_models.update(r["teacher_model"] for r in raw if isinstance(r,dict) and is_teacher_derived(r))
         return raw
     rows = read_verified_batch(reader, dataset_version,model_id)
+    require(not any(len(row)==4 and row[3].get("decision_only") for row in rows),"DISTILLATION_DECISION_ONLY_SOURCE")
     require(len(origins)==len(rows),"DISTILLATION_FORMAT_PROVENANCE_INVALID")
     return _run_sft_rows(rows=rows, training_scope=DIRECT_NATIVE_SCOPE if all(direct) else "VERIFIED_KB_TEACHER",
                          training_provenance={"deepseek_teacher_examples":sum(origins),"local_verified_examples":len(origins)-sum(origins),
