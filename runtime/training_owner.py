@@ -394,7 +394,7 @@ def execute_formal_worker(folder,generation,*,read_job,read_authorized_verified_
         from .training_job import validate_sft_params
     else:
         from training_job import validate_sft_params
-    validate_sft_params(folder,a["model"],job["params"],direct=job["dataset_version"].startswith("direct-native-"))
+    validate_sft_params(folder,a["model"],job["params"],direct=job["dataset_version"].startswith(("direct-native-","native-education-")))
     # The existing owner is authoritative. Bind the *current* grant to the
     # immutable approved job each time the trainer reads data, including its
     # second read immediately before optimization. Never trust a bare list or

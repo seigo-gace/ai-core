@@ -64,3 +64,15 @@ class DirectEducationWeightsTests(unittest.TestCase):
             session.invoke.side_effect=lambda op,args:invoke(op,args) if op=="probe" or not args[0] else second
             self.assertFalse(runner.run_once())
             self.assertEqual(cycle.call_count,2)
+
+    def test_education_requires_real_prior_and_verified_rows(self):
+        from runtime.training_owner_worker import native_sft_first_pass_complete,require_native_education_rows
+        model="Qwen/Qwen3.5-4B"
+        job={"dataset_version":"native-education-first","target_model":model,"dev_holdout_digest":"a"*64,"memory_reservation_bytes":24*1024**3,"previous_version":"direct-native-last"}
+        self.assertTrue(native_sft_first_pass_complete(job))
+        self.assertFalse(native_sft_first_pass_complete({**job,"previous_version":None}))
+        self.assertFalse(native_sft_first_pass_complete({**job,"previous_version":"direct-native-decision-last"}))
+        row={"schema":"debugai.teacher-training-candidate/v2","provenance":"case_teacher_verified","teacher_model":"deepseek/deepseek-v4.1-flash-1017","student_model":model,"candidate_digest":"b"*64}
+        require_native_education_rows([row],[],model)
+        for bad,replay in (([row],["legacy"]),([{**row,"provenance":"public_teacher_original_verified"}],[]),([{**row,"student_model":"Qwen/Qwen2.5-Coder-7B-Instruct"}],[])):
+            with self.assertRaises(AdmissionError):require_native_education_rows(bad,replay,model)
