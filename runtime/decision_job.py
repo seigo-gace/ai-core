@@ -96,15 +96,29 @@ def partition(tokenizer,items,params):
     return batches
 
 def dev_score(body,head,tok,dev,params,fence):
-    correct=0;nll=0.
-    for item in dev:
+    if not dev:
+        raise ValueError("DECISION_DEV_EMPTY")
+    correct=0;nll=0.;offset=0
+    # Reuse the existing padded-token budget; never pass DEV targets to inference.
+    for batch in partition(tok,dev,params):
+        rows=[{k:r[k] for k in ("kind","state","question","options")} for r in batch]
         fence()
-        p=predict_cpu(body,head,tok,[item["row"]],max_length=params["max_length"],
-                      max_batch_tokens=params["max_batch_tokens"])[0]
-        g=item["gold_index"]
-        correct+=int(p[g]>max(v for i,v in enumerate(p) if i!=g))
-        nll-=math.log(max(p[g],1e-12))
-    fence()
+        predictions=predict_cpu(body,head,tok,rows,max_length=params["max_length"],
+                                max_batch_tokens=params["max_batch_tokens"])
+        fence()
+        if not isinstance(predictions,list) or len(predictions)!=len(rows):
+            raise ValueError("DECISION_DEV_PREDICTION_COUNT_INVALID")
+        for row,p,item in zip(rows,predictions,dev[offset:offset+len(rows)]):
+            g=item["gold_index"]
+            if (not isinstance(p,list) or len(p)!=len(row["options"])
+                    or not all(type(v) in (int,float) and math.isfinite(v) and 0<=v<=1 for v in p)
+                    or not math.isclose(sum(p),1.,abs_tol=1e-5)):
+                raise ValueError("DECISION_DEV_PROBABILITY_INVALID")
+            correct+=int(p[g]>max(v for i,v in enumerate(p) if i!=g))
+            nll-=math.log(max(p[g],1e-12))
+        offset+=len(rows)
+    if offset!=len(dev):
+        raise ValueError("DECISION_DEV_PREDICTION_COUNT_INVALID")
     return {"cases":len(dev),"gold_accuracy":correct/len(dev),"gold_nll":nll/len(dev)}
 
 def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_batch,read_dev_holdout):

@@ -1,7 +1,7 @@
 import json
 import unittest
 from unittest.mock import patch
-from runtime.decision_job import FIXED, dev_projection, validate_params, partition
+from runtime.decision_job import FIXED, dev_projection, validate_params, partition, dev_score
 from runtime.qwen_distillation import digest
 
 def typed():
@@ -37,6 +37,24 @@ class DecisionJobTests(unittest.TestCase):
             result=partition(None,rows,{"max_length":2048,"max_batch_tokens":2048})
         self.assertEqual([r["state"] for batch in result for r in batch],[str(i) for i in range(20)])
         self.assertTrue(all(len(b)==1 for b in result))
+
+    def test_dev_score_batches_and_keeps_gold_out_of_inference(self):
+        dev=[{"row":{**typed(),"state":str(i),"target":[0,1]},"gold_index":1}
+             for i in range(5)]
+        params={"max_length":2048,"max_batch_tokens":2048}
+        calls=[]
+        def predict(body,head,tok,rows,**kwargs):
+            self.assertTrue(all(set(row)=={"kind","state","question","options"} for row in rows))
+            calls.append([row["state"] for row in rows])
+            return [[.25,.75] for row in rows]
+        with patch("runtime.decision_job.prepare_batch",side_effect=lambda tok,rows,**k:(rows,[[1]*1000])), patch("runtime.decision_job.predict_cpu",side_effect=predict):
+            result=dev_score(None,None,None,dev,params,lambda:None)
+        self.assertEqual(calls,[["0","1"],["2","3"],["4"]])
+        self.assertEqual(result["cases"],5)
+        self.assertEqual(result["gold_accuracy"],1.)
+        with patch("runtime.decision_job.prepare_batch",side_effect=lambda tok,rows,**k:(rows,[[1]*1000])), patch("runtime.decision_job.predict_cpu",return_value=[]):
+            with self.assertRaisesRegex(ValueError,"PREDICTION_COUNT"):
+                dev_score(None,None,None,dev,params,lambda:None)
 
 if __name__=="__main__":
     unittest.main()
