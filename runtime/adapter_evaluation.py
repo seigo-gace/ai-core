@@ -213,7 +213,7 @@ def make_qwen_runtime(*,checkpoint,revision,manifest_sha256,fence,max_prompt_tok
               "EVAL_BASE_WEIGHTS_INCOMPLETE")
         fence()
         return model
-    def infer(model,messages,max_new_tokens):
+    def infer(model,messages,max_new_tokens,*,details=False):
         fence()
         check(isinstance(messages,list) and messages and type(max_new_tokens) is int and 1<=max_new_tokens<=4096,
               "EVAL_INFERENCE_INPUT_INVALID")
@@ -223,14 +223,21 @@ def make_qwen_runtime(*,checkpoint,revision,manifest_sha256,fence,max_prompt_tok
         with torch.inference_mode():
             result=model.generate(**ids,do_sample=False,max_new_tokens=max_new_tokens)
         fence()
-        return tokenizer.decode(result[0,ids["input_ids"].shape[-1]:],skip_special_tokens=True)
+        generated=result[0,ids["input_ids"].shape[-1]:]
+        answer=tokenizer.decode(generated,skip_special_tokens=True)
+        if details:
+            eos=model.generation_config.eos_token_id
+            eos_ids=set(eos if isinstance(eos,(list,tuple)) else [eos])
+            complete=bool(len(generated)) and (len(generated)<max_new_tokens or int(generated[-1]) in eos_ids)
+            return {"answer":answer,"finish_reason":"stop" if complete else "length"}
+        return answer
     def smoke(model):
         answer=infer(model,[{"role":"user","content":"Reply with OK."}],min(8,max_new_tokens))
         check(isinstance(answer,str) and bool(answer.strip()),"EVAL_RUNTIME_SMOKE_FAILED")
         return digest({"answer_sha256":hashlib.sha256(answer.encode()).hexdigest()})
     runtime=AdapterRuntime(model_id=model_id,revision=revision,base_manifest_sha256=manifest_sha256,
                            load_base=load_base,smoke=smoke,fence=fence)
-    return runtime,lambda messages,n:infer(runtime.model,messages,n)
+    return runtime,lambda messages,n,**kw:infer(runtime.model,messages,n,**kw)
 
 PLAN_FIELDS={"schema","binding_digest","dataset_digest","holdout_digest","split","oracle_sha256",
              "family_isolation_sha256","power_evidence_sha256","approval_sha256","evaluator_revision",

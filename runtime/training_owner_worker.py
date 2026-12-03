@@ -1794,6 +1794,66 @@ def return_case_teacher_candidate(folder, *, request, read_practice, register=No
     return receipt
 
 
+def latest_direct_trained_run(folder,model_key,source_run):
+    """Use the last completed first-pass weights, never the old live base."""
+    from runtime.training_writer import read_record
+    journal=read_record(Path(folder)/"training-writer-v1.json")
+    require(journal is not None and journal["state"]=="RELEASED",
+            "TRAINING_DIRECT_EDUCATION_WRITER_BUSY",409)
+    history=journal.get("completed_runs",{})
+    source=history.get(source_run)
+    require(source_run.startswith("direct-native-") and isinstance(source,dict) and source["model"]==model_key,
+            "TRAINING_DIRECT_EDUCATION_FIRST_PASS_REQUIRED",409)
+    choices=[(v["generation"],run) for run,v in history.items() if run.startswith("direct-native-") and v["model"]==model_key]
+    require(bool(choices),"TRAINING_DIRECT_EDUCATION_FIRST_PASS_REQUIRED",409)
+    return max(choices)[1]
+
+
+def trained_direct_student_inference(folder,source_run,model_key,messages):
+    """Offline inference on the actual first-pass adapter, using the existing
+    evaluator resource lease; never promote weights merely to teach them.
+    """
+    from runtime.adapter_receipts import CandidateBinding,read_published_trained
+    from runtime.adapter_evaluation import independent_resource,make_qwen_runtime,AdapterTarget
+    from runtime.run_teacher_sft_v1 import run_paths,BASE,CODER_BASE
+    from runtime.qwen_distillation import MODEL,CODER_MODEL
+    from runtime.training_kb_transport import call
+    from runtime.training_writer import read_record
+    folder=Path(folder)
+    journal=read_record(folder/"training-writer-v1.json")
+    require(journal is not None and journal["state"]=="RELEASED",
+            "TRAINING_DIRECT_EDUCATION_WRITER_BUSY",409)
+    completed=sorted(set(journal.get("completed_runs",{}))|{journal["run_id"]})
+    require(call(folder,os.geteuid(),"read_next_native_training",completed) is None,
+            "TRAINING_DIRECT_EDUCATION_FIRST_PASS_INCOMPLETE",409)
+    latest=latest_direct_trained_run(folder,model_key,source_run)
+    root,_=run_paths(latest,model_key=model_key)
+    saved=json.loads((root/"trained-receipt.json").read_bytes())
+    binding=CandidateBinding(**saved["binding"])
+    model,checkpoint,reservation=(MODEL,BASE,24*1024**3) if model_key=="qwen35" else (CODER_MODEL,CODER_BASE,32*1024**3)
+    require(binding.run_id==latest and binding.model==model,
+            "TRAINING_DIRECT_EDUCATION_WEIGHT_MISMATCH",409)
+    read_published_trained(root,binding,int(time.time()))
+    key=os.environ.get("AI_CORE_API_KEY","")
+    require(len(key)>=16,"TRAINING_PRACTICE_GATE_CREDENTIAL_REQUIRED",503)
+    with independent_resource(folder,key,reservation,root,binding,allow_historical=True) as fence:
+        require(latest_direct_trained_run(folder,model_key,source_run)==latest,
+                "TRAINING_DIRECT_EDUCATION_WEIGHT_MISMATCH",409)
+        runtime,infer=make_qwen_runtime(checkpoint=checkpoint,revision=binding.checkpoint_revision,
+              manifest_sha256=saved["owner_binding"]["checkpoint_manifest_sha256"],fence=fence,
+              max_prompt_tokens=8192,max_new_tokens=4096,model_id=model)
+        try:
+            identity=runtime.load(AdapterTarget(root,model,binding.checkpoint_revision,binding.artifact_sha256))
+            response=infer(messages,4096,details=True)
+            require(runtime.readback()==identity and isinstance(response["answer"],str) and response["answer"].strip(),
+                    "TRAINING_DIRECT_EDUCATION_WEIGHT_MISMATCH",409)
+            return {**response,"weight_identity":{"schema":"gace.ai-core.inference-weight/v1",
+                    "gate_model":model_key,"model_id":model,"status":"NOT_VERIFIED",
+                    "training_run_id":latest,"trained_binding_digest":binding.binding_digest,
+                    "artifact_sha256":binding.artifact_sha256}}
+        finally:runtime.close()
+
+
 class StudentPracticeExecution:
     """One existing owner-controlled practice execution, independent of RPC lifetime.
 
@@ -1807,6 +1867,7 @@ class StudentPracticeExecution:
         self.authority_module=authority_module
         self.authority_sha256=authority_sha256
         self.infer=local_student_inference if infer is None else infer
+        self.default_infer=infer is None
         self.thread=None
         self.active=None
         self.mutex=threading.RLock()
@@ -1901,9 +1962,12 @@ class StudentPracticeExecution:
                             actual=self._read_practice(request)
                             require(actual==practice,"TRAINING_PRACTICE_KB_CHANGED",409)
                             return actual
-                        if guided:_record_guided_practice(self.folder,request,read_bound,self.infer)
+                        inference=self.infer
+                        if self.default_infer and isinstance(request["run_id"],str) and request["run_id"].startswith("direct-native-"):
+                            inference=lambda model,messages:trained_direct_student_inference(self.folder,request["run_id"],model,messages)
+                        if guided:_record_guided_practice(self.folder,request,read_bound,inference)
                         else:_record_student_practice(self.folder,run_id=request["run_id"],case_id=request["case_id"],
-                                                 model_key=request["model_key"],read_practice=read_bound,infer=self.infer,
+                                                 model_key=request["model_key"],read_practice=read_bound,infer=inference,
                                                  baseline_retry_of=request.get("baseline_retry_of"))
                     except Exception as exc:
                         from re import fullmatch
