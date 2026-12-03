@@ -240,6 +240,19 @@ def bridge_stdio(folder=Path("/run/ai-core"), *, stdin=None, stdout=None, probe=
     with _socket(folder, uid) as sock, sock.makefile("rwb") as stream:
         write_message(stream, {"op": "kb_session", "schema": SCHEMA})
         ready = read_frame(stream)
+        if (set(ready) == {"status", "error"} and type(ready["status"]) is int
+                and 400 <= ready["status"] <= 599):
+            # Only fixed owner admission codes may cross the handshake. Do
+            # not print tracebacks or expose arbitrary owner error content.
+            code = ready["error"]
+            allowed = ("TRAINING_KB_SESSION_ALREADY_CONNECTED",
+                       "TRAINING_KB_SESSION_NOT_CONFIGURED",
+                       "TRAINING_OWNER_PEER_INVALID",
+                       "TRAINING_OWNER_PROTOCOL_INVALID")
+            if code not in allowed:
+                code = "TRAINING_KB_SESSION_UNAVAILABLE"
+            write_frame(stdout, {"schema": SCHEMA, "state": "REJECTED", "error": code})
+            return 1
         require(ready == {"schema": SCHEMA, "state": "READY"},
                 "TRAINING_KB_SESSION_UNAVAILABLE", 503)
         write_frame(stdout, ready)
@@ -261,6 +274,15 @@ def bridge_stdio(folder=Path("/run/ai-core"), *, stdin=None, stdout=None, probe=
             thread.start()
         try:
             while True:
+                # The SSH caller can disappear while the owner is idle.
+                # Waiting on only the owner socket strands a dead peer until
+                # the next RPC, rejecting a replacement connection. A KB
+                # reply is legal only after a request; idle stdin readiness
+                # therefore means EOF or unsolicited input, neither is a
+                # valid session. Close only this bridge, never another peer.
+                readable, _, _ = select.select([sock, stdin], [], [])
+                if stdin in readable:
+                    return 1
                 value = read_frame(stream)
                 write_frame(stdout, value)
                 write_frame(stream, read_frame(stdin))

@@ -1,0 +1,105 @@
+"""Exercise the existing paired refresh readiness functions with a fake Docker."""
+import os, pathlib, subprocess, tempfile, unittest
+
+class RefreshReadinessTests(unittest.TestCase):
+    def test_baseline_absence_distinct_from_unknown_and_new_ready(self):
+        root=pathlib.Path(__file__).resolve().parents[1]
+        script=(root/"scripts"/"host_gate_refresh.sh").read_text()
+        functions=script[script.index("owner_probe_state() {"):script.index('[[ "$(docker run --rm')]
+        with tempfile.TemporaryDirectory() as d:
+            path=pathlib.Path(d)/"probe.sh"
+            path.write_text(functions)
+            test=r'''
+source "$1"
+owner=owner-fixture
+old_id=old-id
+docker() { if [[ "$1" == inspect ]]; then printf '%s\n' "$IMAGE"; else return 99; fi; }
+timeout() { if [[ "$MODE" == UNKNOWN ]]; then return 1; fi; printf '%s\n' "$MODE"; }
+sleep() { :; }
+IMAGE=old-id MODE=KB_ABSENT
+[[ "$(owner_probe_state old-id idle)" == KB_ABSENT ]] || exit 1
+old_peer_state=KB_ABSENT
+baseline_owner_restored || exit 2
+old_peer_state=KB_READY
+if baseline_owner_restored >/dev/null; then exit 3; fi
+if owner_ready old-id; then exit 4; fi
+MODE=KB_READY
+if owner_ready old-id; then exit 8; fi
+MODE=KB_NATIVE_READY
+owner_ready old-id || exit 5
+MODE=UNKNOWN
+if owner_probe_state old-id idle; then exit 6; fi
+IMAGE=other-id MODE=KB_READY
+if owner_probe_state old-id idle; then exit 7; fi
+'''
+            result=subprocess.run(["bash","-c",test,"bash",str(path)],capture_output=True,text=True,timeout=10)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+    def test_idle_failure_is_not_hidden_by_conditional_function_call(self):
+        root=pathlib.Path(__file__).resolve().parents[1]
+        script=(root/"scripts"/"host_gate_refresh.sh").read_text()
+        source=script[script.index("idle() {"):script.index("# Preserve the exact old images")]
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d)/"idle.sh"
+            p.write_text(source)
+            test=r'''
+source "$1"
+owner=owner-fixture
+gate=gate-fixture
+docker() {
+    if [[ "$1" == exec && "$2" == "$owner" ]]; then
+        [[ "$MODE" != OWNER_FAIL ]]
+    elif [[ "$1" == exec && "$2" == "$gate" ]]; then
+        [[ "$MODE" != GATE_FAIL && ( "$MODE" != SLOTS_FAIL || "${*: -1}" != qwen35 ) ]]
+    elif [[ "$1" == ps ]]; then
+        [[ "$MODE" != PS_FAIL ]] || return 1
+        printf '%s\n' ai-qwen35
+    else return 99
+    fi
+}
+for MODE in OWNER_FAIL GATE_FAIL PS_FAIL SLOTS_FAIL; do
+    if idle; then exit 1; fi
+done
+MODE=OK
+idle || exit 2
+'''
+            result=subprocess.run(["bash","-c",test,"bash",str(p)],capture_output=True,text=True,timeout=10)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+    def test_readonly_probe_retries_unknown_once_and_requires_native_operations(self):
+        from unittest.mock import Mock,patch
+        from runtime.model_gate import AdmissionError
+        root=pathlib.Path(__file__).resolve().parents[1]
+        script=(root/"scripts"/"host_gate_refresh.sh").read_text()
+        start=script.index("import os,sys",script.index("owner_probe_state() {"))
+        end=script.index("\n' \"$require_idle\"",start)
+        probe=compile(script[start:end],"<owner-probe>","exec")
+        unavailable=AdmissionError(503,"TRAINING_KB_SESSION_UNAVAILABLE")
+        unknown=AdmissionError(503,"TRAINING_KB_OUTCOME_UNKNOWN")
+        denied=AdmissionError(403,"TRAINING_KB_OWNER_DENIED")
+        ordinary={"state":"OWNER_READERS_CONFIGURED","operations":["read_teacher_case_input"]}
+        native={"state":"OWNER_READERS_CONFIGURED","operations":["read_teacher_case_input","read_next_native_training",
+            "prepare_formal_batch","read_authorized_verified_batch","read_dev_holdout"]}
+        def run(seq,expected=None):
+            fn=Mock(side_effect=seq)
+            with patch("sys.argv",["probe","idle"]),patch("runtime.training_control.writer_status",
+                    return_value={"state":"RELEASED","dispatch":None,"kernel_lock":"SHARED_AVAILABLE"}), \
+                 patch("runtime.training_kb_transport.call",fn),patch("builtins.print") as output:
+                if expected is None:
+                    with self.assertRaises(AdmissionError):exec(probe,{})
+                    output.assert_not_called()
+                else:
+                    exec(probe,{})
+                    output.assert_called_once_with(expected)
+            self.assertEqual(fn.call_count,len(seq))
+        run([unknown,unavailable],"KB_ABSENT")
+        run([unknown,native],"KB_NATIVE_READY")
+        run([ordinary],"KB_READY")
+        run([unknown,unknown])
+        run([denied])
+    def test_script_syntax_and_rollback_protection(self):
+        path=pathlib.Path(__file__).resolve().parents[1]/"scripts"/"host_gate_refresh.sh"
+        script=path.read_text()
+        self.assertEqual(subprocess.run(["bash","-n",str(path)],capture_output=True).returncode,0)
+        self.assertLess(script.index("if ! idle; then"),script.index("AI_CORE_TRAINING_WORKER_SHA256=\"$old_worker\" \"${args[@]}\" up"))
+        self.assertIn('owner_ready "$new_id"\ntrap - ERR',script)
+
+if __name__=="__main__":unittest.main()
