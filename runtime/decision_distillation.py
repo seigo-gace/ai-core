@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-from .qwen_distillation import MODEL, verify_checkpoint
+from .qwen_distillation import MODEL, OptimizerCheckpoint, adapter_digest, digest, verify_checkpoint
 from .third_party.trainjev.data import prompt
 from .third_party.trainjev.modeling import (
     DecisionHead, LORA_TARGETS, VERBALIZER_IDS, check_verbalizers, last_hidden,
@@ -170,3 +170,72 @@ def predict_cpu(body, head, tokenizer, rows, *, max_length=2048,
     finally:
         body.train(body_was_training)
         head.train(head_was_training)
+
+
+def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root,
+                      resume=False, max_length=2048, max_batch_tokens=2048,
+                      lora_lr=1e-4, head_lr=2e-4):
+    """Reuse existing writer and durable state; caller supplies authorized rows."""
+    import torch
+    from .training_writer import TrainingWriter
+
+    if not isinstance(writer, TrainingWriter) or writer.model != "qwen35":
+        raise ValueError("DECISION_TRAINING_WRITER_REQUIRED")
+    state = writer.checkpoint_state(checkpoint_root)
+    fence = lambda: writer.assert_current(state["writer_id"], state["epoch"])
+    if fence() is not True:
+        raise ValueError("DECISION_STALE_WRITER")
+    if not isinstance(batches, (list, tuple)) or not batches:
+        raise ValueError("DECISION_BATCH_INVALID")
+    prepared = [prepare_batch(tokenizer, rows, max_length=max_length,
+                              max_batch_tokens=max_batch_tokens, training=True)
+                for rows in batches]
+    params = [("body." + n, p) for n, p in body.named_parameters() if p.requires_grad]
+    if not params or not all("lora_" in n for n, _ in params):
+        raise ValueError("DECISION_LORA_TARGET_INVALID")
+    params.extend(("head." + n, p) for n, p in head.named_parameters())
+    binding = {
+        "kind": "decision-distillation/v1",
+        "owner_binding": writer.record["binding_sha256"],
+        "run_id": writer.record["run_id"],
+        "data": digest(prepared),
+        "initial_weights": adapter_digest(params),
+        "parameters": [(n, list(p.shape), str(p.dtype)) for n, p in params],
+        "max_length": max_length, "max_batch_tokens": max_batch_tokens,
+        "lora_lr": lora_lr, "head_lr": head_lr,
+    }
+    cp = OptimizerCheckpoint(binding=binding, **state)
+    optimizer = cpu_optimizer(body, head, lora_lr=lora_lr, head_lr=head_lr)
+    saved = cp.load(resume=resume)
+    start, metrics = 0, []
+    if saved is not None:
+        start, metrics = saved["step"], saved["metrics"]
+        if not 0 < start <= len(prepared) or len(metrics) != start:
+            raise ValueError("DECISION_RESUME_CURSOR_INVALID")
+        if set(saved["parameters"]) != {n for n, _ in params}:
+            raise ValueError("DECISION_RESUME_PARAMETER_MISMATCH")
+        with torch.no_grad():
+            for name, param in params:
+                value = saved["parameters"][name]
+                if (not isinstance(value, torch.Tensor) or value.shape != param.shape
+                        or value.dtype != param.dtype or not torch.isfinite(value).all()):
+                    raise ValueError("DECISION_RESUME_PARAMETER_INVALID")
+                param.copy_(value)
+        if adapter_digest(params) != saved["weights_sha256"]:
+            raise ValueError("DECISION_RESUME_WEIGHT_HASH_MISMATCH")
+        optimizer.load_state_dict(saved["optimizer"])
+        torch.set_rng_state(saved["torch_rng"])
+    for i in range(start, len(prepared)):
+        metric = train_cpu_step(body, head, tokenizer, prepared[i][0], optimizer,
+                               assert_current=fence, max_length=max_length,
+                               max_batch_tokens=max_batch_tokens)
+        metrics.append(metric)
+        cp.save({
+            "step": i + 1, "metrics": list(metrics),
+            "parameters": {n: p.detach().cpu().clone() for n, p in params},
+            "weights_sha256": adapter_digest(params),
+            "optimizer": optimizer.state_dict(), "torch_rng": torch.get_rng_state(),
+        })
+    fence()
+    return {"steps": len(metrics), "metrics": metrics,
+            "weights_sha256": adapter_digest(params)}

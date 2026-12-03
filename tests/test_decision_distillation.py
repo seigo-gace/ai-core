@@ -1,10 +1,14 @@
 import unittest
+import tempfile
+from pathlib import Path
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 import torch
 
 from runtime.decision_distillation import (
     DecisionHead, cpu_optimizer, predict_cpu, prepare_batch, train_cpu_step, validate_row,
+    train_cpu_batches,
 )
 
 
@@ -18,10 +22,10 @@ class Tokenizer:
 class Body(torch.nn.Module):
     def __init__(self):
         super().__init__()
-        self.emb = torch.nn.Embedding(32, 8)
+        self.lora_emb = torch.nn.Embedding(32, 8)
 
     def forward(self, input_ids):
-        return SimpleNamespace(last_hidden_state=self.emb(input_ids))
+        return SimpleNamespace(last_hidden_state=self.lora_emb(input_ids))
 
 
 def row(kind="choice"):
@@ -80,6 +84,51 @@ class DecisionCPU(unittest.TestCase):
         self.assertEqual([len(p) for p in prob], [2, 2, 6])
         for p in prob:
             self.assertAlmostEqual(sum(p), 1., places=6)
+
+
+    def test_existing_writer_checkpoint_resume(self):
+        from runtime.training_writer import TrainingWriter
+        from runtime.decision_distillation import train_cpu_step as real_step
+        writer = Mock(spec=TrainingWriter)
+        writer.model = "qwen35"
+        writer.record = {"binding_sha256": "a"*64, "run_id": "decision-test"}
+        writer.assert_current.return_value = True
+        initial_body = {k: v.clone() for k, v in self.body.state_dict().items()}
+        initial_head = {k: v.clone() for k, v in self.head.state_dict().items()}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "state"
+            writer.checkpoint_state.side_effect = lambda p: {
+                "root": p, "writer_id": "test-writer", "epoch": 1,
+                "assert_current": writer.assert_current,
+            }
+            batches = [[row()], [row()]]
+            calls = []
+            def interrupt(*args, **kwargs):
+                calls.append(1)
+                if len(calls) == 2:
+                    raise RuntimeError("interrupted")
+                return real_step(*args, **kwargs)
+            with patch("runtime.decision_distillation.train_cpu_step", side_effect=interrupt):
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    train_cpu_batches(self.body, self.head, self.tok, batches,
+                                      writer=writer, checkpoint_root=root)
+            self.body.load_state_dict(initial_body)
+            self.head.load_state_dict(initial_head)
+            result = train_cpu_batches(self.body, self.head, self.tok, batches,
+                                       writer=writer, checkpoint_root=root, resume=True)
+            self.assertEqual(result["steps"], 2)
+            self.assertEqual(len(result["metrics"]), 2)
+            self.assertEqual(len(result["weights_sha256"]), 64)
+            self.body.load_state_dict(initial_body)
+            self.head.load_state_dict(initial_head)
+            with self.assertRaisesRegex(ValueError, "BINDING_MISMATCH"):
+                train_cpu_batches(self.body, self.head, self.tok, [[row()]],
+                                  writer=writer, checkpoint_root=root, resume=True)
+
+    def test_batch_driver_requires_existing_writer(self):
+        with self.assertRaisesRegex(ValueError, "WRITER_REQUIRED"):
+            train_cpu_batches(self.body, self.head, self.tok, [[row()]],
+                              writer=object(), checkpoint_root="unused")
 
 
 if __name__ == "__main__":
