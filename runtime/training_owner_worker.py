@@ -651,7 +651,7 @@ def validate_native_education_weight(source,record,model_key):
             and weight.get("gate_model")==model_key and weight.get("model_id")==model
             and weight.get("status") in ("NOT_VERIFIED","PROMOTED_VERIFIED")
             and isinstance(weight.get("training_run_id"),str)
-            and weight["training_run_id"].startswith("direct-native-")
+            and weight["training_run_id"].startswith(("direct-native-","native-education-"))
             and not weight["training_run_id"].startswith("direct-native-decision-")
             and sha(weight.get("trained_binding_digest")) and sha(weight.get("artifact_sha256")),
             "TRAINING_DIRECT_EDUCATION_WEIGHT_MISMATCH",409)
@@ -1823,18 +1823,24 @@ def return_case_teacher_candidate(folder, *, request, read_practice, register=No
     return receipt
 
 
-def latest_direct_trained_run(folder,model_key,source_run):
-    """Use the last completed first-pass weights, never the old live base."""
+def latest_direct_trained_run(folder,model_key,source_run,*,pinned_run=None):
+    """Use the newest completed same-model SFT; a revision may pin its baseline."""
     from runtime.training_writer import read_record
     journal=read_record(Path(folder)/"training-writer-v1.json")
     require(journal is not None and journal["state"]=="RELEASED",
             "TRAINING_DIRECT_EDUCATION_WRITER_BUSY",409)
     history=journal.get("completed_runs",{})
     source=history.get(source_run)
-    require(source_run.startswith("direct-native-") and isinstance(source,dict) and source["model"]==model_key,
+    require(source_run.startswith("direct-native-") and not source_run.startswith("direct-native-decision-")
+            and isinstance(source,dict) and source["model"]==model_key,
             "TRAINING_DIRECT_EDUCATION_FIRST_PASS_REQUIRED",409)
-    choices=[(v["generation"],run) for run,v in history.items() if run.startswith("direct-native-") and v["model"]==model_key]
+    choices=[(v["generation"],run) for run,v in history.items()
+             if run.startswith(("direct-native-","native-education-")) and not run.startswith("direct-native-decision-")
+             and v["model"]==model_key and v["generation"]>=source["generation"]]
     require(bool(choices),"TRAINING_DIRECT_EDUCATION_FIRST_PASS_REQUIRED",409)
+    if pinned_run is not None:
+        require(any(run==pinned_run for _,run in choices),"TRAINING_DIRECT_EDUCATION_WEIGHT_MISMATCH",409)
+        return pinned_run
     return max(choices)[1]
 
 
@@ -1862,7 +1868,7 @@ def native_sft_first_pass_complete(next_entry):
             and (next_entry["previous_version"] is None or (identifier(next_entry["previous_version"]) and next_entry["previous_version"].startswith("decision-"))))
 
 
-def trained_direct_student_inference(folder,source_run,model_key,messages):
+def trained_direct_student_inference(folder,source_run,model_key,messages,*,prior_weight=None):
     """Offline inference on the actual first-pass adapter, using the existing
     evaluator resource lease; never promote weights merely to teach them.
     """
@@ -1879,7 +1885,9 @@ def trained_direct_student_inference(folder,source_run,model_key,messages):
     completed=sorted(set(journal.get("completed_runs",{}))|{journal["run_id"]})
     require(native_sft_first_pass_complete(call(folder,os.geteuid(),"read_next_native_training",completed)),
             "TRAINING_DIRECT_EDUCATION_FIRST_PASS_INCOMPLETE",409)
-    latest=latest_direct_trained_run(folder,model_key,source_run)
+    pinned=None if prior_weight is None else prior_weight.get("training_run_id")
+    require(prior_weight is None or isinstance(pinned,str),"TRAINING_DIRECT_EDUCATION_WEIGHT_MISMATCH",409)
+    latest=latest_direct_trained_run(folder,model_key,source_run,pinned_run=pinned)
     root,_=run_paths(latest,model_key=model_key)
     saved=json.loads((root/"trained-receipt.json").read_bytes())
     binding=CandidateBinding(**saved["binding"])
@@ -1887,10 +1895,14 @@ def trained_direct_student_inference(folder,source_run,model_key,messages):
     require(binding.run_id==latest and binding.model==model,
             "TRAINING_DIRECT_EDUCATION_WEIGHT_MISMATCH",409)
     read_published_trained(root,binding,int(time.time()))
+    identity={"schema":"gace.ai-core.inference-weight/v1","gate_model":model_key,"model_id":model,
+              "status":"NOT_VERIFIED","training_run_id":latest,"trained_binding_digest":binding.binding_digest,
+              "artifact_sha256":binding.artifact_sha256}
+    require(prior_weight is None or prior_weight==identity,"TRAINING_DIRECT_EDUCATION_WEIGHT_MISMATCH",409)
     key=os.environ.get("AI_CORE_API_KEY","")
     require(len(key)>=16,"TRAINING_PRACTICE_GATE_CREDENTIAL_REQUIRED",503)
     with independent_resource(folder,key,reservation,root,binding,allow_historical=True) as fence:
-        require(latest_direct_trained_run(folder,model_key,source_run)==latest,
+        require(latest_direct_trained_run(folder,model_key,source_run,pinned_run=pinned)==latest,
                 "TRAINING_DIRECT_EDUCATION_WEIGHT_MISMATCH",409)
         runtime,infer=make_qwen_runtime(checkpoint=checkpoint,revision=binding.checkpoint_revision,
               manifest_sha256=saved["owner_binding"]["checkpoint_manifest_sha256"],fence=fence,
@@ -2017,7 +2029,11 @@ class StudentPracticeExecution:
                             return actual
                         inference=self.infer
                         if self.default_infer and isinstance(request["run_id"],str) and request["run_id"].startswith("direct-native-"):
-                            inference=lambda model,messages:trained_direct_student_inference(self.folder,request["run_id"],model,messages)
+                            prior_weight=None
+                            if "case_teacher_effect_id" in request:
+                                _,_,_,baseline=_read_case_teacher_baseline(self.folder,request["run_id"],request["case_id"],request["model_key"],practice)
+                                prior_weight=baseline["weight_identity"]
+                            inference=lambda model,messages:trained_direct_student_inference(self.folder,request["run_id"],model,messages,prior_weight=prior_weight)
                         if guided:_record_guided_practice(self.folder,request,read_bound,inference)
                         else:_record_student_practice(self.folder,run_id=request["run_id"],case_id=request["case_id"],
                                                  model_key=request["model_key"],read_practice=read_bound,infer=inference,

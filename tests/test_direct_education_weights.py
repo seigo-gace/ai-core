@@ -76,3 +76,13 @@ class DirectEducationWeightsTests(unittest.TestCase):
         require_native_education_rows([row],[],model)
         for bad,replay in (([row],["legacy"]),([{**row,"provenance":"public_teacher_original_verified"}],[]),([{**row,"student_model":"Qwen/Qwen2.5-Coder-7B-Instruct"}],[])):
             with self.assertRaises(AdmissionError):require_native_education_rows(bad,replay,model)
+
+    def test_education_reuses_latest_updated_weights_and_pins_revision(self):
+        j={"state":"RELEASED","completed_runs":{"direct-native-first":{"generation":1,"model":"qwen35"},
+            "direct-native-last":{"generation":2,"model":"qwen35"},"native-education-first":{"generation":3,"model":"qwen35"},
+            "decision-last":{"generation":4,"model":"qwen35"},"native-education-coder":{"generation":5,"model":"coder"}}}
+        with patch("runtime.training_writer.read_record",return_value=j):
+            self.assertEqual(latest_direct_trained_run("/unused","qwen35","direct-native-first"),"native-education-first")
+            self.assertEqual(latest_direct_trained_run("/unused","qwen35","direct-native-first",pinned_run="direct-native-last"),"direct-native-last")
+            with self.assertRaises(AdmissionError):latest_direct_trained_run("/unused","qwen35","direct-native-first",pinned_run="native-education-coder")
+            with self.assertRaises(AdmissionError):latest_direct_trained_run("/unused","qwen35","direct-native-last",pinned_run="direct-native-first")
