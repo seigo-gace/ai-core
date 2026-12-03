@@ -96,7 +96,7 @@ from pathlib import Path
 from runtime.training_control import writer_status
 w=writer_status(Path("/run/ai-core"))
 assert w["state"] in ("NO_RECORD","RELEASED") and w["dispatch"] is None and w["kernel_lock"]=="SHARED_AVAILABLE"
-'
+' || return 1
   docker exec "$gate" python3 -B -c '
 import json,os,urllib.request
 from runtime.model_gate import backend_http_connection
@@ -106,9 +106,9 @@ for path in ("/internal/handoff/status","/internal/resources/status"):
         v=json.load(f)
     if "active" in v: assert not any(v["active"].values()) and not v["handoff"] and not v["recovery_pending"]
     if "queued" in v: assert v["queued"]==0
-'
+' || return 1
   local running
-  running="$(docker ps --filter label=com.docker.compose.project=ai-core --format '{{.Names}}')"
+  running="$(docker ps --filter label=com.docker.compose.project=ai-core --format '{{.Names}}')" || return 1
   for name in ai-granite ai-qwen3 ai-ministral; do
     if grep -Fxq "$name" <<< "$running"; then echo RETIRED_BACKEND_STILL_RUNNING; return 1; fi
   done
@@ -123,7 +123,7 @@ try:
     slots=json.loads(r.read(65536)) if r.status==200 else None
     assert isinstance(slots,list) and slots and all(x.get("is_processing") is False for x in slots)
 finally: c.close()
-' "$model"
+' "$model" || return 1
     fi
   done
 }

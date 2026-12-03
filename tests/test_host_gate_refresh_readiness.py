@@ -32,6 +32,36 @@ if owner_probe_state old-id idle; then exit 7; fi
 '''
             result=subprocess.run(["bash","-c",test,"bash",str(path)],capture_output=True,text=True,timeout=10)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+    def test_idle_failure_is_not_hidden_by_conditional_function_call(self):
+        root=pathlib.Path(__file__).resolve().parents[1]
+        script=(root/"scripts"/"host_gate_refresh.sh").read_text()
+        source=script[script.index("idle() {"):script.index("# Preserve the exact old images")]
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d)/"idle.sh"
+            p.write_text(source)
+            test=r'''
+source "$1"
+owner=owner-fixture
+gate=gate-fixture
+docker() {
+    if [[ "$1" == exec && "$2" == "$owner" ]]; then
+        [[ "$MODE" != OWNER_FAIL ]]
+    elif [[ "$1" == exec && "$2" == "$gate" ]]; then
+        [[ "$MODE" != GATE_FAIL && ( "$MODE" != SLOTS_FAIL || "${*: -1}" != qwen35 ) ]]
+    elif [[ "$1" == ps ]]; then
+        [[ "$MODE" != PS_FAIL ]] || return 1
+        printf '%s\n' ai-qwen35
+    else return 99
+    fi
+}
+for MODE in OWNER_FAIL GATE_FAIL PS_FAIL SLOTS_FAIL; do
+    if idle; then exit 1; fi
+done
+MODE=OK
+idle || exit 2
+'''
+            result=subprocess.run(["bash","-c",test,"bash",str(p)],capture_output=True,text=True,timeout=10)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
     def test_script_syntax_and_rollback_protection(self):
         path=pathlib.Path(__file__).resolve().parents[1]/"scripts"/"host_gate_refresh.sh"
         script=path.read_text()
