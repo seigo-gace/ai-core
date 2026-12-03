@@ -147,7 +147,7 @@ class LaneEControlReadbackTests(unittest.TestCase):
         with patch.object(mg,"load_policy",return_value=policy), \
              patch.object(mg,"model_specs_from_compose",return_value={}), \
              patch.object(mg,"verify_parent_budget",return_value={"parent_cpu_cores":6,"parent_memory_max":36}), \
-             patch.object(mg,"ExistingContainerDriver"),patch.object(mg,"Coordinator"), \
+             patch.object(mg,"ExistingContainerDriver",autospec=True),patch.object(mg,"Coordinator"), \
              patch.object(mg,"run_servers") as serve, \
              patch.dict(os.environ,{"AI_CORE_API_KEY":"fixture-only-key-12345"}):
             self.assertEqual(mg.main(["--serve","--exclusive-traffic"],training_owner=train,teacher_paid_owner=paid),0)
