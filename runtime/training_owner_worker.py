@@ -1817,6 +1817,23 @@ def latest_direct_trained_run(folder,model_key,source_run):
     return max(choices)[1]
 
 
+def native_sft_first_pass_complete(next_entry):
+    """The owner queue orders all ordinary SFT ranges before optional decision ranges."""
+    from runtime.training_control import identifier
+    if next_entry is None:
+        return True
+    fields={"dataset_version","target_model","dev_holdout_digest","memory_reservation_bytes","previous_version","objective","run_id"}
+    return (isinstance(next_entry,dict) and set(next_entry)==fields
+            and next_entry["objective"]=="decision-v1"
+            and next_entry["target_model"]=="Qwen/Qwen3.5-4B"
+            and identifier(next_entry["dataset_version"]) and next_entry["dataset_version"].startswith("direct-native-decision-")
+            and identifier(next_entry["run_id"]) and next_entry["run_id"].startswith("decision-")
+            and sha(next_entry["dev_holdout_digest"])
+            and type(next_entry["memory_reservation_bytes"]) is int
+            and 0<next_entry["memory_reservation_bytes"]<34*1024**3
+            and (next_entry["previous_version"] is None or (identifier(next_entry["previous_version"]) and next_entry["previous_version"].startswith("decision-"))))
+
+
 def trained_direct_student_inference(folder,source_run,model_key,messages):
     """Offline inference on the actual first-pass adapter, using the existing
     evaluator resource lease; never promote weights merely to teach them.
@@ -1832,7 +1849,7 @@ def trained_direct_student_inference(folder,source_run,model_key,messages):
     require(journal is not None and journal["state"]=="RELEASED",
             "TRAINING_DIRECT_EDUCATION_WRITER_BUSY",409)
     completed=sorted(set(journal.get("completed_runs",{}))|{journal["run_id"]})
-    require(call(folder,os.geteuid(),"read_next_native_training",completed) is None,
+    require(native_sft_first_pass_complete(call(folder,os.geteuid(),"read_next_native_training",completed)),
             "TRAINING_DIRECT_EDUCATION_FIRST_PASS_INCOMPLETE",409)
     latest=latest_direct_trained_run(folder,model_key,source_run)
     root,_=run_paths(latest,model_key=model_key)
