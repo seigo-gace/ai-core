@@ -288,6 +288,47 @@ def read_verified_batch(reader, version,model_id=MODEL):
     return validate_examples(rows,model_id)
 
 
+def native_pair_tokens(tokenizer, messages, max_length):
+    """Native ChatML pair encoding without stripping or inserting a system prompt.
+
+    This is a format adapter, not a grant of learning rights. Keep the
+    original reasoning text (including think markers) and all whitespace.
+    The model's actual special-token IDs provide the role boundaries.
+    """
+    require(isinstance(messages, list) and len(messages) == 2 and all(
+        isinstance(m, dict) and set(m) == {"role", "content"} and
+        m["role"] == role and isinstance(m["content"], str) and
+        bool(m["content"].strip())
+        for m, role in zip(messages, ("user", "assistant"))),
+        "DISTILLATION_NATIVE_PAIR_INVALID")
+    require(not any(re.search(r"<\|[^\n]*?\|>", m["content"]) for m in messages),
+            "DISTILLATION_TEMPLATE_CONTROL_INVALID")
+    start, eos = tokenizer.convert_tokens_to_ids("<|im_start|>"), tokenizer.convert_tokens_to_ids(END)
+    require(type(start) is int and type(eos) is int and start != eos and
+            tokenizer.convert_ids_to_tokens(start) == "<|im_start|>" and
+            tokenizer.convert_ids_to_tokens(eos) == END,
+            "DISTILLATION_CHAT_TEMPLATE_MISMATCH")
+    # Encode the original contents and the framing as separate segments so
+    # assistant supervision never crosses a BPE boundary into its role header.
+    def segment(text):
+        data = tokenizer(text, add_special_tokens=False)
+        ids = list(data["input_ids"])
+        require(all(type(i) is int for i in ids), "DISTILLATION_NATIVE_TOKEN_INVALID")
+        # Reject lossy tokenizers, rather than silently training altered text.
+        require(tokenizer.decode(ids, skip_special_tokens=False,
+                                 clean_up_tokenization_spaces=False) == text,
+                "DISTILLATION_NATIVE_TOKEN_ROUNDTRIP")
+        return ids
+    prefix = [start] + segment("user\n") + segment(messages[0]["content"]) + [eos] + segment("\n") + [start] + segment("assistant\n")
+    answer = segment(messages[1]["content"]) + [eos]
+    tail = segment("\n")
+    ids = prefix + answer + tail
+    require(1 < len(ids) <= max_length, "DISTILLATION_SEQUENCE_BUDGET_EXCEEDED")
+    require(start not in answer and answer.count(eos) == 1,
+            "DISTILLATION_TEMPLATE_CONTROL_INVALID")
+    return ids, [-100] * len(prefix) + answer + [-100] * len(tail)
+
+
 def completion_tokens(tokenizer, messages, max_length):
     """Official non-thinking template, completion-only labels, no truncation."""
     prefix = tokenizer.apply_chat_template(messages[:2], tokenize=False,
