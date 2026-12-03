@@ -274,6 +274,15 @@ def bridge_stdio(folder=Path("/run/ai-core"), *, stdin=None, stdout=None, probe=
             thread.start()
         try:
             while True:
+                # The SSH caller can disappear while the owner is idle.
+                # Waiting on only the owner socket strands a dead peer until
+                # the next RPC, rejecting a replacement connection. A KB
+                # reply is legal only after a request; idle stdin readiness
+                # therefore means EOF or unsolicited input, neither is a
+                # valid session. Close only this bridge, never another peer.
+                readable, _, _ = select.select([sock, stdin], [], [])
+                if stdin in readable:
+                    return 1
                 value = read_frame(stream)
                 write_frame(stdout, value)
                 write_frame(stream, read_frame(stdin))

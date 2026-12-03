@@ -47,6 +47,29 @@ class KBTransportTests(unittest.TestCase):
         self.assertEqual(kb.call(self.root,self.uid,"probe"),{"state":"READY"})
         thread.join(2)
 
+    def test_idle_bridge_releases_peer_when_ssh_input_closes(self):
+        import time
+        read_fd,write_fd=os.pipe()
+        out_read,out_write=os.pipe()
+        with os.fdopen(read_fd,"rb") as source, os.fdopen(write_fd,"wb") as remote, \
+             os.fdopen(out_read,"rb") as replies, os.fdopen(out_write,"wb") as sink:
+            result=[]
+            thread=threading.Thread(target=lambda:result.append(
+                kb.bridge_stdio(self.root,stdin=source,stdout=sink)),daemon=True)
+            thread.start()
+            self.assertEqual(kb.read_frame(replies),{"schema":kb.SCHEMA,"state":"READY"})
+            remote.close()
+            thread.join(2)
+            self.assertFalse(thread.is_alive(),"idle SSH EOF must release the bridge")
+            self.assertEqual(result,[1])
+            deadline=time.monotonic()+2
+            while self.session.peer is not None and time.monotonic()<deadline:
+                time.sleep(.02)
+            self.assertIsNone(self.session.peer)
+            # A replacement must be able to attach without any dummy RPC
+            # or forcefully taking ownership from a still-live peer.
+            self.connect()
+
     def test_actual_socket_roundtrip_and_denial(self):
         sock,stream=self.connect()
         def respond():
