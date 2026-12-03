@@ -2166,10 +2166,14 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
     completed=set() if journal is None else set(journal.get("completed_runs",{}))|{journal["run_id"]}
     if journal is not None:
         record=before["record"]
-        expected={"generation":record["epoch"],"binding_sha256":record["binding_sha256"],"model":record["model"]}
-        # Never advance past an unconfirmed training/holdout/save handoff.
-        reconcile_completed_batch(record["run_id"],record["model"],authority_module,
-                                  authority_sha256,expected_owner=expected)
+        # A released unrelated historical run is not the predecessor of
+        # the new bare-model first pass. Its existing reconciliation owner
+        # continues independently. Never skip a current native handoff.
+        native_history=any(run.startswith(("direct-native-","native-education-")) for run in completed)
+        if native_history:
+            expected={"generation":record["epoch"],"binding_sha256":record["binding_sha256"],"model":record["model"]}
+            reconcile_completed_batch(record["run_id"],record["model"],authority_module,
+                                      authority_sha256,expected_owner=expected)
     args=[sorted(completed)]
     selected=kb_session.invoke("read_next_native_training",args)
     if selected is None:
