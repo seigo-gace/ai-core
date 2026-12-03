@@ -48,6 +48,7 @@ def check_input_binding(normalized,holdout_rows,expected_dataset_digest,expected
         raise DistillationError("TEACHER_SFT_PACKET_DIGEST_MISMATCH")
     train_cases={r[0] for r in normalized}
     train_prompts={digest([m for m in r[2] if m["role"] in ("system","user")]) for r in normalized}
+    direct_prompts={digest(m["content"]) for r in normalized if len(r)==4 and r[3].get("direct_original") for m in r[2] if m["role"]=="user"}
     holdout_cases=set()
     holdout_prompts=set()
     for row in holdout_rows:
@@ -63,6 +64,8 @@ def check_input_binding(normalized,holdout_rows,expected_dataset_digest,expected
         prompt=digest(messages[:2])
         if case in train_cases or case in holdout_cases or prompt in train_prompts or prompt in holdout_prompts:
             raise DistillationError("TEACHER_SFT_HOLDOUT_LEAKAGE")
+        if digest(messages[1]["content"]) in direct_prompts:
+            raise DistillationError("TEACHER_SFT_HOLDOUT_LEAKED")
         holdout_cases.add(case);holdout_prompts.add(prompt)
     return expected_dataset_digest
 

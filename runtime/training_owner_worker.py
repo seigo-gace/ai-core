@@ -151,6 +151,13 @@ def reconcile_completed_batch(run_id,model_key,authority_module,authority_sha256
                 receipt["owner_binding"]["generation"]==expected_owner["generation"] and
                 receipt["owner_binding"]["binding_sha256"]==expected_owner["binding_sha256"],
                 "TRAINING_KB_COMPLETED_WRITER_MISMATCH",409)
+    report=json.loads((root/"training-result.json").read_bytes())
+    if report.get("training_scope")=="DIRECT_ORIGINAL_TEACHER":
+        require(binding.dataset_version.startswith("direct-native-") and binding.dataset_version==run_id,
+                "TRAINING_DIRECT_NATIVE_RECEIPT_INVALID",409)
+        # Direct source learning uses the existing writer-issued receipt.
+        # There is no KB asset to register or mark consumed.
+        return receipt
     module=load_pinned_authority_module(authority_module,authority_sha256)
     read_ack=getattr(module,"read_kb_consumption",None)
     record=getattr(module,"record_kb_consumption",None)
@@ -2000,9 +2007,8 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
         rows=batch["rows"]
         retained=batch.get("retained_replay_asset_ids",[])
         require_teacher_derived_rows(rows,retained)
-        require(all(row.get("record_kind")=="NATIVE_TEACHER_PAIR" and
-                    row.get("provenance")=="public_teacher_original_verified"
-                    for row in rows if row.get("source_asset_id") not in retained),
+        require(not retained and version.startswith("direct-native-") and
+                all(row.get("schema")=="gace.direct-native-teacher-pair/v1" for row in rows),
                 "TRAINING_NATIVE_ORIGINAL_REQUIRED",403)
         return value
     if writer_status(folder)!=before:

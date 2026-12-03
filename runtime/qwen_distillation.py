@@ -52,6 +52,8 @@ def file_digest(path):
 
 
 PUBLIC_TEACHER_PROVENANCE = "public_teacher_original_verified"
+DIRECT_NATIVE_SCHEMA = "gace.direct-native-teacher-pair/v1"
+DIRECT_NATIVE_SCOPE = "DIRECT_ORIGINAL_TEACHER"
 PUBLIC_PAIR_SOURCES = {
     "Banaxi-Tech/Deepseek-V4-Reasoning-Code-2500": ("4fe95cc9ffb21c820d22f162f94c232d57e48a62", "train.csv"),
     "Jackrong/DeepSeek-V4-Distill-8000x": ("25f6ba88065a5add3c34a36b2eb43f55ff709b6f", "data/train.jsonl"),
@@ -69,7 +71,34 @@ def is_public_teacher_pair(row):
             and isinstance(model, str) and bool(re.search(r"(?:^|[/._-])deepseek(?:$|[/._-])", model, re.I)))
 
 
+def validate_direct_native_pair(row,model_id):
+    """Source-bound original teacher answer, not a registered/verified KB asset.
+    The existing authenticated job reader owns source authorization.
+    """
+    fields={"schema","dataset_version","student_model","source_locator","teacher_model","messages"}
+    require(isinstance(row,dict) and set(row)==fields and row["schema"]==DIRECT_NATIVE_SCHEMA
+            and model_id in (MODEL,CODER_MODEL) and row["student_model"]==model_id
+            and isinstance(row["dataset_version"],str) and row["dataset_version"].startswith("direct-native-"),
+            "DISTILLATION_DIRECT_NATIVE_INVALID")
+    # Reuse exact source/teacher identity validation without manufacturing
+    # an independent-verification receipt or KB asset.
+    source=row["source_locator"]
+    require(is_public_teacher_pair({"schema":FORMAT_SCHEMA,"provenance":PUBLIC_TEACHER_PROVENANCE,
+                "native_source":source,"teacher_model":row["teacher_model"]}),
+            "DISTILLATION_DIRECT_NATIVE_SOURCE_INVALID")
+    m=row["messages"]
+    require(isinstance(m,list) and len(m)==2 and all(
+        isinstance(v,dict) and set(v)=={"role","content"} and v["role"]==role
+        and isinstance(v["content"],str) and v["content"].strip()
+        for v,role in zip(m,("user","assistant"))),"DISTILLATION_NATIVE_PAIR_INVALID")
+    return "native-"+digest(source),digest(row),m,{"targets":[1],"native_pair":True,
+             "direct_original":True,"model_id":model_id}
+
+
 def is_teacher_derived(row):
+    if row.get("schema")==DIRECT_NATIVE_SCHEMA:
+        validate_direct_native_pair(row,row.get("student_model"))
+        return True
     return ((row.get("teacher_model") == TEACHER and row.get("provenance") not in
              (LOCAL_VERIFIED_PROVENANCE, PUBLIC_TEACHER_PROVENANCE)) or is_public_teacher_pair(row))
 
@@ -290,7 +319,15 @@ def validate_examples(rows,model_id=MODEL):
     require(model_id in (MODEL,CODER_MODEL),"DISTILLATION_MODEL_INVALID")
     require(isinstance(rows, list) and rows, "DISTILLATION_EMPTY_BATCH")
     seen, result = set(), []
+    direct=[isinstance(row,dict) and row.get("schema")==DIRECT_NATIVE_SCHEMA for row in rows]
+    require(not any(direct) or all(direct),"DISTILLATION_DIRECT_NATIVE_MIXED_BATCH")
     for row in rows:
+        if isinstance(row,dict) and row.get("schema")==DIRECT_NATIVE_SCHEMA:
+            normalized=validate_direct_native_pair(row,model_id)
+            require(normalized[0] not in seen,"DISTILLATION_CASE_INVALID")
+            seen.add(normalized[0])
+            result.append(normalized)
+            continue
         if isinstance(row,dict) and row.get("schema")==FORMAT_SCHEMA:
             normalized=validate_text_format(row,model_id)
             require(normalized[0] not in seen,"DISTILLATION_CASE_INVALID")
@@ -336,7 +373,7 @@ def read_verified_batch(reader, version,model_id=MODEL):
     # split isolation and source/teacher artifact binding. Exceptions propagate.
     rows=reader(version)
     require(isinstance(rows,list),"DISTILLATION_EMPTY_BATCH")
-    require(all(not isinstance(row,dict) or row.get("schema")!=FORMAT_SCHEMA or
+    require(all(not isinstance(row,dict) or row.get("schema") not in (FORMAT_SCHEMA,DIRECT_NATIVE_SCHEMA) or
                 row.get("dataset_version")==version for row in rows),
             "DISTILLATION_DATASET_VERSION_INVALID")
     return validate_examples(rows,model_id)
@@ -552,6 +589,9 @@ def encode_example(tokenizer,row,max_length,revision,hashes,model_id=MODEL):
         return case,sha,*completion_tokens(tokenizer,m,max_length)
     case,sha,m,metadata=row
     require(metadata.get("model_id",MODEL)==model_id,"DISTILLATION_FORMAT_MODEL_SPLIT_INVALID")
+    if metadata.get("direct_original") is True:
+        # The actual checkpoint/tokenizer hashes are validated by _run_sft_rows.
+        return case,sha,*native_pair_tokens(tokenizer,m,max_length)
     template=tokenizer.chat_template
     require(isinstance(template,str) and metadata["base_revision"]==revision and
             metadata["tokenizer_sha256"]==hashes.get("tokenizer.json") and
@@ -906,16 +946,18 @@ def run_sft(*, read_authorized_verified_batch, dataset_version, checkpoint_dir,
     """Offline training only; neither production adoption nor quality approval."""
     require(callable(read_authorized_verified_batch),"DISTILLATION_TRUSTED_KB_READER_NOT_CONNECTED")
     origins=[]
+    direct=[]
     teacher_models=set()
     def reader(version):
         raw=read_authorized_verified_batch(version)
         if isinstance(raw,list):
             origins.extend(is_teacher_derived(r) for r in raw if isinstance(r,dict))
+            direct.extend(r.get("schema")==DIRECT_NATIVE_SCHEMA for r in raw if isinstance(r,dict))
             teacher_models.update(r["teacher_model"] for r in raw if isinstance(r,dict) and is_teacher_derived(r))
         return raw
     rows = read_verified_batch(reader, dataset_version,model_id)
     require(len(origins)==len(rows),"DISTILLATION_FORMAT_PROVENANCE_INVALID")
-    return _run_sft_rows(rows=rows, training_scope="VERIFIED_KB_TEACHER",
+    return _run_sft_rows(rows=rows, training_scope=DIRECT_NATIVE_SCOPE if all(direct) else "VERIFIED_KB_TEACHER",
                          training_provenance={"deepseek_teacher_examples":sum(origins),"local_verified_examples":len(origins)-sum(origins),
                                               **({"teacher_models":sorted(teacher_models)} if teacher_models-{TEACHER} else {})},
                          dataset_version=dataset_version, checkpoint_dir=checkpoint_dir,
@@ -1046,7 +1088,7 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
                 "DISTILLATION_PRIOR_ADAPTER_HASH_MISMATCH")
         cfg = json.loads((prior / "adapter_config.json").read_text(encoding="utf-8"))
         prior_receipt = json.loads((prior / "training-result.json").read_text(encoding="utf-8"))
-        require(prior_receipt.get("training_scope") in ("VERIFIED_KB_TEACHER", "INDEPENDENT_SYNTHETIC_TEACHER")
+        require(prior_receipt.get("training_scope") in ("VERIFIED_KB_TEACHER", "INDEPENDENT_SYNTHETIC_TEACHER", DIRECT_NATIVE_SCOPE)
                 and prior_receipt.get("artifact_sha256") == previous_adapter_sha256
                 and prior_receipt.get("checkpoint_revision") == checkpoint_revision
                 and (model_id==MODEL or prior_receipt.get("model")==model_id),
@@ -1132,7 +1174,7 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
                       else "HOLDOUT_LOSS_NOT_REDUCED" if holdout else "NOT_EVALUATED"),
                   "production_adopted": False}
         if receipt_context is not None:
-            require(training_scope=="VERIFIED_KB_TEACHER" and checkpoint is not None,
+            require(training_scope in ("VERIFIED_KB_TEACHER",DIRECT_NATIVE_SCOPE) and checkpoint is not None,
                     "DISTILLATION_RECEIPT_WRITER_REQUIRED")
             report["owner_run_binding"]=receipt_context
         (stage / "training-result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

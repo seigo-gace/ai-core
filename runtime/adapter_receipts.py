@@ -94,7 +94,7 @@ def read_trained(run_dir,binding,now):
         if isinstance(exc,ReceiptError):raise
         raise ReceiptError("ADAPTER_MANIFEST_INVALID") from exc
     check(isinstance(m,dict) and m.get("schema")=="gace.qwen-lora-result.v1"
-          and m.get("training_scope")=="VERIFIED_KB_TEACHER"
+          and m.get("training_scope") in ("VERIFIED_KB_TEACHER","DIRECT_ORIGINAL_TEACHER")
           and (m.get("model"),m.get("checkpoint_revision"),m.get("dataset_version"))==
               (binding.model,binding.checkpoint_revision,binding.dataset_version)
           and type(m.get("optimizer_steps")) is int and m["optimizer_steps"]>0

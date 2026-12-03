@@ -206,10 +206,9 @@ class FixedWorkerTests(unittest.TestCase):
         from runtime import training_job,training_control,training_writer
         from runtime.qwen_distillation import MODEL
         state={"state":"NO_RECORD","kernel_lock":"SHARED_AVAILABLE","dispatch":None,"record":None}
-        selected={"dataset_version":"native-first","target_model":MODEL,
+        selected={"dataset_version":"direct-native-first","target_model":MODEL,
                   "dev_holdout_digest":"a"*64,"memory_reservation_bytes":24*1024**3}
-        original={"source_asset_id":"asset","record_kind":"NATIVE_TEACHER_PAIR",
-                  "provenance":"public_teacher_original_verified"}
+        original={"schema":"gace.direct-native-teacher-pair/v1"}
         prepared={"batch":{"rows":[original]},"dev_rows":[]}
         kb=Mock()
         def invoke(op,args):
@@ -217,13 +216,13 @@ class FixedWorkerTests(unittest.TestCase):
             if op=="read_next_native_training":
                 self.assertEqual(args,[[]]);return selected
             self.assertEqual(op,"prepare_formal_batch")
-            self.assertEqual(args,["native-first",MODEL,"a"*64])
+            self.assertEqual(args,["direct-native-first",MODEL,"a"*64])
             return prepared
         kb.invoke.side_effect=invoke
         def prep(folder,**kw):
-            self.assertEqual(kw["read_prepared"]("native-first",MODEL,"a"*64),prepared)
+            self.assertEqual(kw["read_prepared"]("direct-native-first",MODEL,"a"*64),prepared)
             self.assertTrue(kw["teacher_only"])
-            return {"expected_generation":0,"run_id":"native-first","request_id":kw["request_id"]}
+            return {"expected_generation":0,"run_id":"direct-native-first","request_id":kw["request_id"]}
         with patch.object(training_control,"writer_status",return_value=state), \
              patch.object(training_writer,"read_record",return_value=None), \
              patch.object(training_job,"prepare",side_effect=prep), \
@@ -233,7 +232,7 @@ class FixedWorkerTests(unittest.TestCase):
             self.assertEqual(result["state"],"NATIVE_READY")
             self.assertEqual(result["model"],"qwen35")
             reconcile.assert_not_called()
-            original["record_kind"]="REWRITTEN"
+            original["schema"]="REWRITTEN"
             with self.assertRaisesRegex(AdmissionError,"NATIVE_ORIGINAL_REQUIRED"):
                 worker.prepare_next_native_training(self.root,self.authority,self.hash,kb,clock=lambda:3700)
 
