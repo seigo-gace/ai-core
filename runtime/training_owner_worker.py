@@ -1565,7 +1565,7 @@ def run_case_teaching_cycle(folder,*,request,read_practice,practice_client=None,
                     read_rubric=read_rubric,read_feedback=exact_feedback,read_teacher_input=read_teacher_input,submit=submit)
 
 
-def run_selected_teaching_cases(folder,*,request,read_practice,run_cycle=None):
+def run_selected_teaching_cases(folder,*,request,read_practice,run_cycle=None,allow_new_paid=True):
     """Advance the existing KB-selected case sequence without a second queue.
 
     Every case reuses the actual durable student, teacher and verifier records.
@@ -1584,7 +1584,8 @@ def run_selected_teaching_cases(folder,*,request,read_practice,run_cycle=None):
     require(all(isinstance(c,str) and bool(c.strip()) for c in cases) and len(set(cases))==len(cases),
             "TRAINING_PRACTICE_CASE_MISSING_OR_DUPLICATE",409)
     from runtime.teacher_accounting import AccountingError
-    provider_exhausted=False
+    require(type(allow_new_paid) is bool,"TRAINING_CASE_CYCLE_REQUEST_INVALID",422)
+    provider_exhausted=not allow_new_paid
     def submit_available(packet):
         # A genuine provider 402 stops only new paid dispatches in this pass.
         # The existing ledger still owns each effect, including an uncertain
@@ -1837,6 +1838,23 @@ def latest_direct_trained_run(folder,model_key,source_run):
     return max(choices)[1]
 
 
+def native_sft_first_pass_complete(next_entry):
+    """The owner queue orders all ordinary SFT ranges before optional decision ranges."""
+    from runtime.training_control import identifier
+    if next_entry is None:
+        return True
+    fields={"dataset_version","target_model","dev_holdout_digest","memory_reservation_bytes","previous_version","objective","run_id"}
+    return (isinstance(next_entry,dict) and set(next_entry)==fields
+            and next_entry["objective"]=="decision-v1"
+            and next_entry["target_model"]=="Qwen/Qwen3.5-4B"
+            and identifier(next_entry["dataset_version"]) and next_entry["dataset_version"].startswith("direct-native-decision-")
+            and identifier(next_entry["run_id"]) and next_entry["run_id"].startswith("decision-")
+            and sha(next_entry["dev_holdout_digest"])
+            and type(next_entry["memory_reservation_bytes"]) is int
+            and 0<next_entry["memory_reservation_bytes"]<34*1024**3
+            and (next_entry["previous_version"] is None or (identifier(next_entry["previous_version"]) and next_entry["previous_version"].startswith("decision-"))))
+
+
 def trained_direct_student_inference(folder,source_run,model_key,messages):
     """Offline inference on the actual first-pass adapter, using the existing
     evaluator resource lease; never promote weights merely to teach them.
@@ -1852,7 +1870,7 @@ def trained_direct_student_inference(folder,source_run,model_key,messages):
     require(journal is not None and journal["state"]=="RELEASED",
             "TRAINING_DIRECT_EDUCATION_WRITER_BUSY",409)
     completed=sorted(set(journal.get("completed_runs",{}))|{journal["run_id"]})
-    require(call(folder,os.geteuid(),"read_next_native_training",completed) is None,
+    require(native_sft_first_pass_complete(call(folder,os.geteuid(),"read_next_native_training",completed)),
             "TRAINING_DIRECT_EDUCATION_FIRST_PASS_INCOMPLETE",409)
     latest=latest_direct_trained_run(folder,model_key,source_run)
     root,_=run_paths(latest,model_key=model_key)
@@ -2166,6 +2184,90 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
     if writer_status(folder)!=before:
         return {"state":"WAIT"}
     return {"state":"NATIVE_READY","model":model,"request":request}
+
+
+class NativeEducationContinuation:
+    """Advance the configured first-pass originals through the existing case loop.
+
+    Uses completed writer receipts and the same pinned KB owner, practice
+    intents, teacher ledger and independent verifier. No additional queue,
+    provider grant, training permission or adopted weight is created.
+    """
+    def __init__(self,folder,authority_module,authority_sha256,kb_session,*,interval=30,clock=time.monotonic):
+        self.folder=Path(folder)
+        self.authority=(authority_module,authority_sha256)
+        self.kb_session=kb_session
+        self.interval=interval
+        self.clock=clock
+        self.next_poll=0
+        self.thread=None
+        self.confirmed=set()
+        self.attempted={}
+        self.credit_exhausted=False
+
+    def run_once(self):
+        from runtime.training_control import writer_status
+        from runtime.training_writer import read_record
+        before=writer_status(self.folder)
+        if (before["state"]!="RELEASED" or before["kernel_lock"]!="SHARED_AVAILABLE"
+                or before["dispatch"] is not None):
+            return False
+        journal=read_record(self.folder/"training-writer-v1.json")
+        if journal is None or journal["state"]!="RELEASED":
+            return False
+        history=journal.get("completed_runs",{})
+        pending=[(run,owner) for run,owner in history.items()
+                 if run.startswith("direct-native-") and not run.startswith("direct-native-decision-")
+                 and owner["model"] in ("qwen35","coder") and run not in self.confirmed]
+        if not pending:
+            return False
+        required={"read_next_native_training","read_direct_teacher_case_input",
+                  "read_case_teacher_rubric","evaluate_case_teacher_candidate","register_teacher_candidate"}
+        if not required<=set(self.kb_session.invoke("probe",[]).get("operations",[])):
+            return False
+        first=self.kb_session.invoke("read_next_native_training",[[]])
+        if (not isinstance(first,dict) or not isinstance(first.get("dataset_version"),str)
+                or not first["dataset_version"].startswith("direct-native-")
+                or first.get("objective")=="decision-v1" or first["dataset_version"] not in history):
+            return False
+        if not native_sft_first_pass_complete(self.kb_session.invoke("read_next_native_training",[sorted(history)])):
+            return False
+        if writer_status(self.folder)!=before:
+            return False
+        run,owner=min(pending,key=lambda item:(self.attempted.get(item[0],-1),item[1]["generation"],item[0]))
+        self.attempted[run]=self.clock()
+        model=owner["model"]
+        def read_practice():
+            return read_completed_practice(self.folder,run,model,*self.authority)
+        result=run_selected_teaching_cases(self.folder,
+            request={"run_id":run,"dataset_version":None,"dev_digest":None,"model_key":model},
+            read_practice=read_practice,allow_new_paid=not self.credit_exhausted)
+        require(isinstance(result,dict) and result.get("status") in ("TEACHING_CASES_PROCESSED","TEACHING_CASES_PENDING")
+                and isinstance(result.get("results"),list) and result.get("training_execution_authorized") is False,
+                "TRAINING_CASE_CYCLE_RESULT_INVALID",409)
+        if any(x.get("status")=="CASE_TEACHER_PROVIDER_CREDIT_EXHAUSTED" for x in result["results"]):
+            self.credit_exhausted=True
+        # Terminal here is only this education attempt sequence. It is not
+        # proof that registered candidates have been trained or adopted.
+        if result["status"]=="TEACHING_CASES_PROCESSED":
+            self.confirmed.add(run)
+            self.attempted.pop(run,None)
+        print(json.dumps({"status":"NATIVE_EDUCATION_PASS","run_id":run,"cycle_state":result["status"],
+                          "registered":result["registered"],"training_execution_authorized":False}),flush=True)
+        return True
+
+    def _maintain(self):
+        try:self.run_once()
+        except Exception as exc:
+            print(json.dumps({"status":"NATIVE_EDUCATION_PENDING","error":getattr(exc,"code",type(exc).__name__)}),flush=True)
+
+    def poll(self):
+        if self.thread is not None and self.thread.is_alive():return
+        now=self.clock()
+        if now<self.next_poll:return
+        self.next_poll=now+self.interval
+        self.thread=threading.Thread(target=self._maintain,daemon=True,name="native-education")
+        self.thread.start()
 
 
 class CompletedBatchReconciler:
