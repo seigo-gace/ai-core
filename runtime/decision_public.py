@@ -80,8 +80,14 @@ def load_public_comparison(root, *, expected_manifest_sha256, expected_revision,
     with torch.no_grad():
         head.weight.copy_(w);head.bias.copy_(b)
     body=model.model;body.config.use_cache=False;del model
-    body=PeftModel.from_pretrained(body,root,is_trainable=False,autocast_adapter_dtype=False,local_files_only=True)
     saved=load_file(str(root/"adapter_model.safetensors"),device="cpu")
+    # Match the actual saved adapter precision, rather than silently casting
+    # fp32 LoRA tensors to the lower-memory bf16 backbone.
+    dtypes={v.dtype for v in saved.values()}
+    if dtypes not in ({torch.float32},{torch.bfloat16},{torch.float16}):
+        raise ValueError("PUBLIC_DECISION_LORA_DTYPE_UNSUPPORTED")
+    body=PeftModel.from_pretrained(body,root,is_trainable=False,
+        autocast_adapter_dtype=dtypes=={torch.float32},local_files_only=True)
     actual=get_peft_model_state_dict(body,adapter_name="default")
     if not saved or set(saved)!=set(actual) or any(
         saved[k].dtype!=actual[k].dtype or saved[k].shape!=actual[k].shape

@@ -28,7 +28,7 @@ from runtime.decision_distillation import predict_cpu
 folder=Path("/run/ai-core")
 preflight_formal_owner(folder,os.geteuid())
 key=os.environ["AI_CORE_API_KEY"]
-reservation=24*GIB
+reservation=14*GIB
 base=Path("/home/admin1/projects/ai-core/models/Qwen3.5-4B-hf-851bf6e8")
 manifest=json.loads(base.with_name(base.name+".manifest.json").read_bytes())
 public=stage/"public"
@@ -59,7 +59,7 @@ with model_resource_lock(folder,exclusive=True) as fd:
     tok,body,head,temps,identity=load_public_comparison(
         public,expected_manifest_sha256=file_digest(meta_path),expected_revision=meta["revision"],
         checkpoint_dir=base,checkpoint_revision=manifest["revision"],checkpoint_sha256=manifest["sha256"],
-        fence=fence)
+        fence=fence,dtype="bfloat16")
     load_ms=(time.perf_counter()-t)*1000
     rows=[{"kind":"noul","state":"All required tests passed, but production deployment has not occurred.",
            "question":"Has production deployment been verified?","options":["false","true"]},
@@ -82,4 +82,4 @@ with model_resource_lock(folder,exclusive=True) as fd:
     fence()
     print(json.dumps({"status":"REAL_4B_PUBLIC_COMPARISON_SMOKE_PASS","identity":identity,
                       "load_ms":load_ms,"measurements":measurements,
-                      "scope":"SMOKE_NOT_QUALITY_ACCEPTANCE"}),flush=True)
+                      "dtype":"bfloat16","reservation_bytes":reservation,"scope":"SMOKE_NOT_QUALITY_ACCEPTANCE"}),flush=True)
