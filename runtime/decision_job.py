@@ -35,15 +35,36 @@ def dev_projection(dev):
     return out
 
 def validate_params(params):
-    if (not isinstance(params,dict) or set(params)!=set(FIXED)|{
-            "projection_digest","dev_projection_digest","max_length","max_batch_tokens"}
-            or any(params.get(k)!=v for k,v in FIXED.items())
+    fields=set(FIXED)|{"projection_digest","dev_projection_digest","max_length","max_batch_tokens"}
+    if (not isinstance(params,dict) or set(params) not in (fields,fields|{"previous_decision"}) or any(params.get(k)!=v for k,v in FIXED.items())
             or not _sha(params["projection_digest"]) or not _sha(params["dev_projection_digest"])
             or type(params["max_length"]) is not int or not 2048<=params["max_length"]<=8192
             or params["max_length"]!=params["max_batch_tokens"]):
         raise ValueError("DECISION_JOB_PARAMS_INVALID")
+    if "previous_decision" in params:
+        from .training_control import identifier
+        prior=params["previous_decision"]
+        if (not isinstance(prior,dict) or set(prior)!={"run_id","manifest_sha256"}
+                or not identifier(prior["run_id"]) or not prior["run_id"].startswith("decision-")
+                or not _sha(prior["manifest_sha256"])):
+            raise ValueError("DECISION_PREDECESSOR_INVALID")
 
-def build_params(base,raw,normalized,dev):
+
+def previous_reference(folder,run_id,expected_sha256=None):
+    """Only a completed existing writer generation can initialize continuation."""
+    from .training_control import identifier
+    from .training_job import read_job
+    if not identifier(run_id) or not run_id.startswith("decision-"):
+        raise ValueError("DECISION_PREDECESSOR_INVALID")
+    root,_=run_paths(run_id,model_key="qwen35")
+    result=reconcile_completed(root,run_id,read_job=lambda packet:read_job(folder,packet),folder=folder)
+    actual=result["manifest_sha256"]
+    if expected_sha256 is not None and actual!=expected_sha256:
+        raise ValueError("DECISION_PREDECESSOR_MANIFEST_CHANGED")
+    return {"run_id":run_id,"manifest_sha256":actual}
+
+
+def build_params(base,raw,normalized,dev,previous=None):
     decisions,_=project_rows(raw,normalized)
     holdout=dev_projection(dev)
     if not decisions or not holdout:
@@ -57,6 +78,7 @@ def build_params(base,raw,normalized,dev):
     limit=((longest+255)//256)*256
     result={**FIXED,"projection_digest":digest(decisions),"dev_projection_digest":digest(holdout),
             "max_length":limit,"max_batch_tokens":limit}
+    if previous is not None:result["previous_decision"]=previous
     validate_params(result)
     return result
 
@@ -104,6 +126,10 @@ def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_b
             raise ValueError("DECISION_PROJECTION_CHANGED")
         return selected["decisions"],dev
     selected,dev=source()
+    predecessor=params.get("previous_decision")
+    if predecessor is not None:
+        if predecessor["run_id"]==run_id or previous_reference(folder,predecessor["run_id"],predecessor["manifest_sha256"])!=predecessor:
+            raise ValueError("DECISION_PREDECESSOR_INVALID")
     raw=BASE.with_name(BASE.name+".manifest.json").read_bytes()
     if hashlib.sha256(raw).hexdigest()!=job["checkpoint_manifest_sha256"]:
         raise ValueError("DECISION_BASE_MANIFEST_CHANGED")
@@ -136,8 +162,15 @@ def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_b
             return writer.assert_current(writer.record["writer_id"],writer.record["epoch"])
         import torch
         torch.manual_seed(params["seed"])
+        previous_candidate=None
+        if predecessor is not None:
+            prior_root,_=run_paths(predecessor["run_id"],model_key="qwen35")
+            prior_manifest,prior_target=read_candidate(prior_root,expected_manifest_sha256=predecessor["manifest_sha256"],
+                   revision=manifest["revision"],base_manifest_sha256=job["checkpoint_manifest_sha256"])
+            previous_candidate=(prior_root,prior_manifest,prior_target)
         tok,body,head=load_cpu_candidate(BASE,revision=manifest["revision"],checkpoint_sha256=manifest["sha256"],
-            assert_current=fence,cpu_threads=params["cpu_threads"],dtype=params["dtype"],lora_rank=params["lora_rank"])
+            assert_current=fence,cpu_threads=params["cpu_threads"],dtype=params["dtype"],lora_rank=params["lora_rank"],
+            **({"previous_candidate":previous_candidate} if previous_candidate is not None else {}))
         before=dev_score(body,head,tok,dev,params,fence)
         if source()!=(selected,dev):
             raise ValueError("DECISION_PROJECTION_CHANGED")

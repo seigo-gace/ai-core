@@ -170,10 +170,10 @@ def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=
     manifest_raw=base.with_name(base.name+".manifest.json").read_bytes()
     manifest=json.loads(manifest_raw)
     if decision:
-        require(model_key=="qwen35" and params is None and run_id.startswith("decision-")
+        require(model_key=="qwen35" and (params is None or isinstance(params,dict) and set(params)=={"previous_decision"}) and run_id.startswith("decision-")
                 and run_id!=version,"DECISION_JOB_SCOPE_INVALID",403)
         from runtime.decision_job import build_params
-        params=build_params(base,b["rows"],normalized,dev)
+        params=build_params(base,b["rows"],normalized,dev,**({"previous":params["previous_decision"]} if params is not None else {}))
     else:
         params=dict(INITIAL_SFT_PARAMS if params is None else params)
     if not decision and version.startswith("direct-native-"):
@@ -209,9 +209,12 @@ def prepare(folder,*,model_key,run_id,version,dev_digest,reservation,request_id,
                 "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
         require_teacher_derived_rows(prepared["batch"].get("rows"),
                                      prepared["batch"].get("retained_replay_asset_ids"))
-    require(not decision or (teacher_only and prior_run_id is None and model_key=="qwen35"),
+    require(not decision or (teacher_only and model_key=="qwen35"),
             "DECISION_JOB_SCOPE_INVALID",403)
-    params=None if prior_run_id is None else native_prior_params(folder,model_key,prior_run_id)
+    if decision and prior_run_id is not None:
+        from runtime.decision_job import previous_reference
+        params={"previous_decision":previous_reference(folder,prior_run_id)}
+    else:params=None if prior_run_id is None else native_prior_params(folder,model_key,prior_run_id)
     job=build_job(model_key=model_key,run_id=run_id,version=version,dev_digest=dev_digest,
                   reservation=reservation,prepared=prepared,params=params,**({"decision":True} if decision else {}))
     current=read_bound_batch(job)

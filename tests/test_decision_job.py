@@ -23,6 +23,14 @@ class DecisionJobTests(unittest.TestCase):
         validate_params(p)
         for bad in ({**p,"objective":"sft"},{**p,"max_batch_tokens":8192},{**p,"cpu_threads":12}):
             with self.assertRaises(ValueError):validate_params(bad)
+    def test_predecessor_identity_is_bound_to_decision_params(self):
+        p={**FIXED,"projection_digest":"a"*64,"dev_projection_digest":"b"*64,
+           "max_length":2048,"max_batch_tokens":2048,
+           "previous_decision":{"run_id":"decision-first","manifest_sha256":"c"*64}}
+        validate_params(p)
+        with self.assertRaisesRegex(ValueError,"PREDECESSOR_INVALID"):
+            validate_params({**p,"previous_decision":{"run_id":"direct-native-sft","manifest_sha256":"c"*64}})
+
     def test_partition_keeps_order_and_budget(self):
         rows=[{"row":{**typed(),"state":str(i),"target":[0,1]}} for i in range(20)]
         with patch("runtime.decision_job.prepare_batch",side_effect=lambda tok,rows,**k:(rows,[[1]*1100])):

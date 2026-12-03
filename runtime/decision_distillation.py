@@ -65,7 +65,7 @@ def prepare_batch(tokenizer, rows, *, max_length, max_batch_tokens, training):
 
 def load_cpu_candidate(checkpoint_dir, *, revision, checkpoint_sha256,
                        assert_current, cpu_threads=6, dtype="float32", lora_rank=16,
-                       base_adapter=None):
+                       base_adapter=None, previous_candidate=None):
     """Load a separate, verified local Qwen checkpoint; never mutate a resident model."""
     import torch
     from transformers import AutoTokenizer, Qwen3_5ForCausalLM
@@ -93,9 +93,22 @@ def load_cpu_candidate(checkpoint_dir, *, revision, checkpoint_sha256,
     body = model.model
     body.config.use_cache = False
     del model
-    body = get_peft_model(body, LoraConfig(
-        r=lora_rank, lora_alpha=2*lora_rank, lora_dropout=0.05,
-        target_modules=LORA_TARGETS, bias="none"))
+    if previous_candidate is None:
+        body = get_peft_model(body, LoraConfig(
+            r=lora_rank, lora_alpha=2*lora_rank, lora_dropout=0.05,
+            target_modules=LORA_TARGETS, bias="none"))
+    else:
+        from peft import PeftModel
+        from .adapter_evaluation import verify_loaded_adapter
+        from .decision_artifacts import load_decision_head
+        prior_root,prior_manifest,target=previous_candidate
+        if prior_manifest.get("base_manifest_sha256") is None or target.revision!=revision:
+            raise ValueError("DECISION_PREDECESSOR_IDENTITY_INVALID")
+        body=PeftModel.from_pretrained(body,prior_root,is_trainable=True,autocast_adapter_dtype=False)
+        if verify_loaded_adapter(body,target)!=target.artifact_sha256:
+            raise ValueError("DECISION_PREDECESSOR_ARTIFACT_INVALID")
+        load_decision_head(head,prior_root,prior_manifest)
+        assert_current()
     body.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     body.enable_input_require_grads()
     assert_current()
