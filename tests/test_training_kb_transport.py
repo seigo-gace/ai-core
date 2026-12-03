@@ -32,6 +32,21 @@ class KBTransportTests(unittest.TestCase):
         self.addCleanup(sock.close);self.addCleanup(stream.close)
         return sock,stream
 
+    def test_bridge_reports_duplicate_peer_without_displacing_it(self):
+        import io
+        sock, stream = self.connect()
+        sink = io.BytesIO()
+        self.assertEqual(kb.bridge_stdio(self.root, stdin=io.BytesIO(), stdout=sink), 1)
+        sink.seek(0)
+        self.assertEqual(kb.read_frame(sink), {"schema":kb.SCHEMA,"state":"REJECTED",
+            "error":"TRAINING_KB_SESSION_ALREADY_CONNECTED"})
+        def respond():
+            req=kb.read_frame(stream)
+            kb.write_frame(stream,{"schema":kb.SCHEMA,"id":req["id"],"ok":True,"result":{"state":"READY"}})
+        thread=threading.Thread(target=respond,daemon=True);thread.start()
+        self.assertEqual(kb.call(self.root,self.uid,"probe"),{"state":"READY"})
+        thread.join(2)
+
     def test_actual_socket_roundtrip_and_denial(self):
         sock,stream=self.connect()
         def respond():
