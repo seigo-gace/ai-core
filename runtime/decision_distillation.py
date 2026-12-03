@@ -1,0 +1,172 @@
+"""CPU decision distillation primitives; called only by the existing admitted training owner.
+
+Reuse train-jev's pinned Apache-2.0 head, verbalizers, prompt and KL/RPS loss.
+This module has no API, independent worker, data download or production activation.
+"""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+from .qwen_distillation import MODEL, verify_checkpoint
+from .third_party.trainjev.data import prompt
+from .third_party.trainjev.modeling import (
+    DecisionHead, LORA_TARGETS, VERBALIZER_IDS, check_verbalizers, last_hidden,
+)
+from .third_party.trainjev.losses import pack_targets, kl_rps_batch
+
+
+def validate_row(row, *, training):
+    if not isinstance(row, dict):
+        raise ValueError("DECISION_ROW_INVALID")
+    kind, state, question, options = (row.get(k) for k in ("kind", "state", "question", "options"))
+    if kind not in ("noul", "score", "choice") or not isinstance(state, (str, dict, list)):
+        raise ValueError("DECISION_KIND_OR_STATE_INVALID")
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError("DECISION_QUESTION_INVALID")
+    if not isinstance(options, list) or not all(isinstance(x, str) and x.strip() for x in options):
+        raise ValueError("DECISION_OPTIONS_INVALID")
+    if len(set(options)) != len(options):
+        raise ValueError("DECISION_OPTIONS_DUPLICATE")
+    if (kind == "noul" and options != ["false", "true"]) or (
+        kind == "score" and options != list("012345")
+    ) or (kind == "choice" and not 2 <= len(options) <= 16):
+        raise ValueError("DECISION_OPTIONS_INVALID")
+    if training:
+        target, weight = row.get("target"), row.get("weight", 1.0)
+        if not isinstance(target, list) or len(target) != len(options) or not all(
+            type(x) in (int, float) and math.isfinite(x) and 0 <= x <= 1 for x in target
+        ) or not math.isclose(sum(target), 1.0, abs_tol=1e-5):
+            raise ValueError("DECISION_TARGET_INVALID")
+        if type(weight) not in (int, float) or not math.isfinite(weight) or weight <= 0:
+            raise ValueError("DECISION_WEIGHT_INVALID")
+        return {**row, "weight": weight}
+    return row
+
+
+def prepare_batch(tokenizer, rows, *, max_length, max_batch_tokens, training):
+    """Use upstream prompt verbatim; never its optional truncating encoder."""
+    if type(max_length) is not int or not 1 <= max_length <= 8192 or (
+        type(max_batch_tokens) is not int or max_batch_tokens < 1
+    ) or not rows:
+        raise ValueError("DECISION_BATCH_INVALID")
+    rows = [validate_row(row, training=training) for row in rows]
+    ids = [
+        tokenizer.encode(prompt(r["kind"], r["state"], r["question"], r["options"]),
+                         add_special_tokens=False)
+        for r in rows
+    ]
+    if any(not seq or len(seq) > max_length for seq in ids):
+        raise ValueError("DECISION_FULL_CONTEXT_REQUIRED")
+    if len(ids) * max(map(len, ids)) > max_batch_tokens:
+        raise ValueError("DECISION_BATCH_RESOURCE_LIMIT")
+    return rows, ids
+
+
+def load_cpu_candidate(checkpoint_dir, *, revision, checkpoint_sha256,
+                       assert_current, cpu_threads=6, dtype="bfloat16", lora_rank=16):
+    """Load a separate, verified local Qwen checkpoint; never mutate a resident model."""
+    import torch
+    from transformers import AutoTokenizer, Qwen3_5ForCausalLM
+    from peft import LoraConfig, get_peft_model
+
+    if type(cpu_threads) is not int or not 1 <= cpu_threads <= 6 or dtype not in (
+        "bfloat16", "float32"
+    ) or type(lora_rank) is not int or not 1 <= lora_rank <= 32:
+        raise ValueError("DECISION_CPU_CONFIG_INVALID")
+    assert_current()
+    root = Path(checkpoint_dir)
+    verify_checkpoint(root, revision, checkpoint_sha256, model_id=MODEL)
+    torch.set_num_threads(cpu_threads)
+    tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True, trust_remote_code=False)
+    check_verbalizers(tokenizer)
+    model, info = Qwen3_5ForCausalLM.from_pretrained(
+        root, local_files_only=True, use_safetensors=True, dtype=getattr(torch, dtype),
+        output_loading_info=True,
+    )
+    if info.get("missing_keys") or info.get("mismatched_keys") or info.get("error_msgs"):
+        raise ValueError("DECISION_BASE_WEIGHTS_INCOMPLETE")
+    head = DecisionHead(model.get_output_embeddings().weight[VERBALIZER_IDS])
+    body = model.model
+    body.config.use_cache = False
+    del model
+    body = get_peft_model(body, LoraConfig(
+        r=lora_rank, lora_alpha=2*lora_rank, lora_dropout=0.05,
+        target_modules=LORA_TARGETS, bias="none"))
+    body.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    body.enable_input_require_grads()
+    assert_current()
+    return tokenizer, body.to("cpu"), head.to("cpu")
+
+
+def cpu_optimizer(body, head, *, lora_lr=1e-4, head_lr=2e-4):
+    import torch
+
+    for lr in (lora_lr, head_lr):
+        if type(lr) not in (int, float) or not math.isfinite(lr) or not 0 < lr <= .001:
+            raise ValueError("DECISION_LEARNING_RATE_INVALID")
+    return torch.optim.AdamW(
+        [{"params": [p for p in body.parameters() if p.requires_grad], "lr": lora_lr},
+         {"params": list(head.parameters()), "lr": head_lr}],
+        betas=(.9, .98), weight_decay=0.0,
+    )
+
+
+def train_cpu_step(body, head, tokenizer, rows, optimizer, *, assert_current,
+                   max_length=2048, max_batch_tokens=2048):
+    """Actual optimizer update. Caller owns the existing resource and writer lease.
+
+    Deliberately not an independent checkpoint/activation authority.
+    """
+    import torch
+
+    assert_current()
+    rows, ids = prepare_batch(tokenizer, rows, max_length=max_length,
+                              max_batch_tokens=max_batch_tokens, training=True)
+    body.train()
+    head.train()
+    optimizer.zero_grad(set_to_none=True)
+    pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+    h = last_hidden(body, ids, pad, "cpu")
+    lo, n, target, score, weight = pack_targets(rows)
+    losses = kl_rps_batch(head.slot_logits(h), lo, n, target, score, .5)
+    loss = (losses * weight).sum() / weight.sum()
+    if not torch.isfinite(loss):
+        raise ValueError("DECISION_NONFINITE_LOSS")
+    loss.backward()
+    params = [p for group in optimizer.param_groups for p in group["params"]]
+    torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
+    assert_current()
+    optimizer.step()
+    return {"loss": float(loss.detach()), "examples": len(rows), "tokens": sum(map(len, ids))}
+
+
+def predict_cpu(body, head, tokenizer, rows, *, max_length=2048,
+                max_batch_tokens=2048, temperatures=None):
+    """One forward, no generation; return distributions in the original option order."""
+    import torch
+
+    rows, ids = prepare_batch(tokenizer, rows, max_length=max_length,
+                              max_batch_tokens=max_batch_tokens, training=False)
+    pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+    temps = temperatures or {}
+    for value in temps.values():
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError("DECISION_TEMPERATURE_INVALID")
+    body_was_training, head_was_training = body.training, head.training
+    try:
+        body.eval()
+        head.eval()
+        with torch.no_grad():
+            h = last_hidden(body, ids, pad, "cpu")
+            out = []
+            for i, row in enumerate(rows):
+                logits = head.logits(h[i], row["kind"], len(row["options"]))
+                probabilities = (logits / temps.get(row["kind"], 1.0)).softmax(-1)
+                if not torch.isfinite(probabilities).all():
+                    raise ValueError("DECISION_NONFINITE_PREDICTION")
+                out.append(probabilities.tolist())
+            return out
+    finally:
+        body.train(body_was_training)
+        head.train(head_was_training)
