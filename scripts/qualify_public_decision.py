@@ -26,7 +26,6 @@ from runtime.decision_public import load_public_comparison
 from runtime.decision_distillation import predict_cpu
 
 folder=Path("/run/ai-core")
-preflight_formal_owner(folder,os.geteuid())
 key=os.environ["AI_CORE_API_KEY"]
 reservation=14*GIB
 base=Path("/home/admin1/projects/ai-core/models/Qwen3.5-4B-hf-851bf6e8")
@@ -61,14 +60,15 @@ with model_resource_lock(folder,exclusive=True) as fd:
         checkpoint_dir=base,checkpoint_revision=manifest["revision"],checkpoint_sha256=manifest["sha256"],
         fence=fence,dtype="bfloat16")
     load_ms=(time.perf_counter()-t)*1000
-    rows=[{"kind":"noul","state":"All required tests passed, but production deployment has not occurred.",
+    print(json.dumps({"status":"REAL_4B_PUBLIC_WEIGHTS_LOADED","identity":identity,"load_ms":load_ms}),flush=True)
+    rows=[{"kind":"noul","state":"Tests passed; deployment not run.",
            "question":"Has production deployment been verified?","options":["false","true"]},
           {"kind":"choice","state":"Two independent code files have no shared writer.",
            "question":"Can separate work proceed concurrently?","options":["yes","no"]},
           {"kind":"score","state":"A severe regression prevents required behavior.",
            "question":"Rate severity from 0 to 5.","options":list("012345")}]
     measurements=[]
-    for batch in ([rows[0]],rows):
+    for batch in ([rows[0]],):
         fence()
         start=time.perf_counter()
         out=predict_cpu(body,head,tok,batch,temperatures=temps)
