@@ -33,6 +33,7 @@ OPS = {
     "read_auto_coverage": 1,
     "read_next_formal_replay": 3,
     "read_next_native_training": 1,
+    "read_next_native_training_interleaved": 1,
     "read_consumed_student_practice": 3,
     "read_selected_student_practice": 3,
     "register_teacher_candidate": 1,

@@ -119,3 +119,25 @@ class DirectEducationWeightsTests(unittest.TestCase):
             with self.assertRaisesRegex(AdmissionError,"LEGACY_RECEIPT_UNAVAILABLE"):
                 prepare_next_native_training("/unused","/authority","c"*64,kb,clock=lambda:3700)
             self.assertEqual(reconcile.call_count,2)
+
+    def test_native_dispatch_negotiates_new_queue_without_changing_legacy_observers(self):
+        from runtime.training_owner_worker import prepare_next_native_training
+        from unittest.mock import Mock
+        state={"state":"NO_RECORD","kernel_lock":"SHARED_AVAILABLE","dispatch":None}
+        selected={"dataset_version":"direct-native-first","target_model":"Qwen/Qwen3.5-4B",
+                  "dev_holdout_digest":"b"*64,"memory_reservation_bytes":24*1024**3}
+        for supported in (False,True):
+            with self.subTest(supported=supported):
+                kb=Mock()
+                ops=["read_next_native_training"]+ (["read_next_native_training_interleaved"] if supported else [])
+                expected=ops[-1]
+                def invoke(op,args):
+                    if op=="probe":return {"operations":ops}
+                    self.assertEqual(op,expected)
+                    return selected
+                kb.invoke.side_effect=invoke
+                def prep(folder,**kw):
+                    return {"expected_generation":0,"run_id":selected["dataset_version"],"request_id":kw["request_id"]}
+                with patch("runtime.training_control.writer_status",return_value=state),patch("runtime.training_writer.read_record",return_value=None),patch("runtime.training_owner_worker.configured_authority",return_value={"read_authorized_verified_batch":None,"read_dev_holdout":None}),patch("runtime.training_job.prepare",side_effect=prep):
+                    self.assertEqual(prepare_next_native_training("/unused","/authority","c"*64,kb,clock=lambda:3700)["state"],"NATIVE_READY")
+                self.assertEqual([c.args[0] for c in kb.invoke.call_args_list],["probe",expected,expected])

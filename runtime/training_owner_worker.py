@@ -1851,7 +1851,7 @@ def latest_direct_trained_run(folder,model_key,source_run,*,pinned_run=None):
 
 
 def native_sft_first_pass_complete(next_entry):
-    """The owner queue orders all ordinary SFT ranges before optional decision ranges."""
+    """Use the legacy SFT-first observation, never the interleaved dispatch result."""
     from runtime.training_control import identifier
     if next_entry is None:
         return True
@@ -2164,8 +2164,11 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
     before=writer_status(folder)
     if before["state"] not in ("NO_RECORD","RELEASED") or before["kernel_lock"]!="SHARED_AVAILABLE" or before["dispatch"] is not None:
         return {"state":"WAIT"}
-    if "read_next_native_training" not in kb_session.invoke("probe",[]).get("operations",[]):
+    operations=kb_session.invoke("probe",[]).get("operations",[])
+    if "read_next_native_training" not in operations:
         return {"state":"DISABLED"}
+    queue_op=("read_next_native_training_interleaved" if "read_next_native_training_interleaved" in operations
+              else "read_next_native_training")
     journal=read_record(folder/"training-writer-v1.json")
     if writer_status(folder)!=before:
         return {"state":"WAIT"}
@@ -2181,7 +2184,7 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
             reconcile_completed_batch(record["run_id"],record["model"],authority_module,
                                       authority_sha256,expected_owner=expected)
     args=[sorted(completed)]
-    selected=kb_session.invoke("read_next_native_training",args)
+    selected=kb_session.invoke(queue_op,args)
     if selected is None:
         return {"state":"NO_NEXT"}
     fields={"dataset_version","target_model","dev_holdout_digest","memory_reservation_bytes"}
@@ -2213,7 +2216,7 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
         [generation,selected,expires],sort_keys=True,separators=(",",":")).encode()).hexdigest()[:32]
     readers=configured_authority(authority_module,authority_sha256)
     def read_prepared(*params):
-        require(kb_session.invoke("read_next_native_training",args)==selected,
+        require(kb_session.invoke(queue_op,args)==selected,
                 "TRAINING_NATIVE_QUEUE_CHANGED",409)
         value=kb_session.invoke("prepare_formal_batch",list(params))
         batch=value["batch"]
@@ -2238,7 +2241,7 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
                     **({"prior_run_id":previous} if previous is not None else {}),
                     **({"decision":True} if decision else {}))
     require(request["expected_generation"]==generation and request["run_id"]==run_id and
-            request["request_id"]==request_id and kb_session.invoke("read_next_native_training",args)==selected,
+            request["request_id"]==request_id and kb_session.invoke(queue_op,args)==selected,
             "TRAINING_NATIVE_QUEUE_CHANGED",409)
     if writer_status(folder)!=before:
         return {"state":"WAIT"}
