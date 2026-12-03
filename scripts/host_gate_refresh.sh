@@ -159,11 +159,24 @@ if sys.argv[1]=="idle":
 try:
     p=call(folder,os.geteuid(),"probe")
 except AdmissionError as exc:
-    if exc.status!=503 or exc.code!="TRAINING_KB_SESSION_UNAVAILABLE":raise
+    # An unknown outcome of a read-only probe may have released a broken
+    # peer. Read once again; never infer absence from the first error, and
+    # never repeat a training RPC or relax owner authentication.
+    if exc.status!=503 or exc.code!="TRAINING_KB_OUTCOME_UNKNOWN":
+        if exc.status!=503 or exc.code!="TRAINING_KB_SESSION_UNAVAILABLE":raise
+        p=None
+    else:
+        try:
+            p=call(folder,os.geteuid(),"probe")
+        except AdmissionError as followup:
+            if followup.status!=503 or followup.code!="TRAINING_KB_SESSION_UNAVAILABLE":raise
+            p=None
+if p is None:
     print("KB_ABSENT")
 else:
     assert p["state"]=="OWNER_READERS_CONFIGURED" and "read_teacher_case_input" in p["operations"]
-    print("KB_READY")
+    ops=set(p["operations"])
+    print("KB_NATIVE_READY" if {"read_next_native_training","prepare_formal_batch","read_authorized_verified_batch","read_dev_holdout"}<=ops else "KB_READY")
 ' "$require_idle"
 }
 owner_ready() {
@@ -172,7 +185,7 @@ owner_ready() {
   # mistake valid active training after cutover for a failed deployment.
   for _ in {1..60}; do
     if state="$(owner_probe_state "$expected" any 2>/dev/null)" &&
-      [[ "$state" == KB_READY ]]; then return 0; fi
+      [[ "$state" == KB_NATIVE_READY ]]; then return 0; fi
     sleep 2
   done
   return 1
@@ -181,7 +194,7 @@ baseline_owner_restored() {
   local state
   for _ in {1..60}; do
     if state="$(owner_probe_state "$old_id" idle 2>/dev/null)" &&
-      { [[ "$state" == KB_READY ]] || [[ "$old_peer_state" == KB_ABSENT && "$state" == KB_ABSENT ]]; }; then
+      { [[ "$state" == KB_READY || "$state" == KB_NATIVE_READY ]] || [[ "$old_peer_state" == KB_ABSENT && "$state" == KB_ABSENT ]]; }; then
       echo "AI_CORE_ROLLBACK_KB_STATE=$state"
       return 0
     fi
@@ -195,7 +208,7 @@ release "$image" "$new_worker" config -q
 # release. Only the exact unavailable code is accepted, never an unknown
 # protocol/permission error. Local writer and Gate idleness stay mandatory.
 old_peer_state="$(owner_probe_state "$old_id" idle)"
-[[ "$old_peer_state" == KB_READY || "$old_peer_state" == KB_ABSENT ]]
+[[ "$old_peer_state" == KB_READY || "$old_peer_state" == KB_NATIVE_READY || "$old_peer_state" == KB_ABSENT ]]
 echo "AI_CORE_BASELINE_KB_STATE=$old_peer_state"
 idle
 restore() {

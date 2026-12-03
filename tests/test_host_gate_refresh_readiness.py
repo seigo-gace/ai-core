@@ -24,6 +24,8 @@ old_peer_state=KB_READY
 if baseline_owner_restored >/dev/null; then exit 3; fi
 if owner_ready old-id; then exit 4; fi
 MODE=KB_READY
+if owner_ready old-id; then exit 8; fi
+MODE=KB_NATIVE_READY
 owner_ready old-id || exit 5
 MODE=UNKNOWN
 if owner_probe_state old-id idle; then exit 6; fi
@@ -62,6 +64,37 @@ idle || exit 2
 '''
             result=subprocess.run(["bash","-c",test,"bash",str(p)],capture_output=True,text=True,timeout=10)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+    def test_readonly_probe_retries_unknown_once_and_requires_native_operations(self):
+        from unittest.mock import Mock,patch
+        from runtime.model_gate import AdmissionError
+        root=pathlib.Path(__file__).resolve().parents[1]
+        script=(root/"scripts"/"host_gate_refresh.sh").read_text()
+        start=script.index("import os,sys",script.index("owner_probe_state() {"))
+        end=script.index("\n' \"$require_idle\"",start)
+        probe=compile(script[start:end],"<owner-probe>","exec")
+        unavailable=AdmissionError(503,"TRAINING_KB_SESSION_UNAVAILABLE")
+        unknown=AdmissionError(503,"TRAINING_KB_OUTCOME_UNKNOWN")
+        denied=AdmissionError(403,"TRAINING_KB_OWNER_DENIED")
+        ordinary={"state":"OWNER_READERS_CONFIGURED","operations":["read_teacher_case_input"]}
+        native={"state":"OWNER_READERS_CONFIGURED","operations":["read_teacher_case_input","read_next_native_training",
+            "prepare_formal_batch","read_authorized_verified_batch","read_dev_holdout"]}
+        def run(seq,expected=None):
+            fn=Mock(side_effect=seq)
+            with patch("sys.argv",["probe","idle"]),patch("runtime.training_control.writer_status",
+                    return_value={"state":"RELEASED","dispatch":None,"kernel_lock":"SHARED_AVAILABLE"}), \
+                 patch("runtime.training_kb_transport.call",fn),patch("builtins.print") as output:
+                if expected is None:
+                    with self.assertRaises(AdmissionError):exec(probe,{})
+                    output.assert_not_called()
+                else:
+                    exec(probe,{})
+                    output.assert_called_once_with(expected)
+            self.assertEqual(fn.call_count,len(seq))
+        run([unknown,unavailable],"KB_ABSENT")
+        run([unknown,native],"KB_NATIVE_READY")
+        run([ordinary],"KB_READY")
+        run([unknown,unknown])
+        run([denied])
     def test_script_syntax_and_rollback_protection(self):
         path=pathlib.Path(__file__).resolve().parents[1]/"scripts"/"host_gate_refresh.sh"
         script=path.read_text()
