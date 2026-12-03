@@ -190,10 +190,12 @@ def direct_original_review(row):
     from runtime.qwen_distillation import digest,validate_direct_native_pair
     model=row["student_model"];case,_,messages,_=validate_direct_native_pair(row,model)
     source=row["source_locator"]
+    instruction=(json.dumps(messages[:row["completion_start"]],ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False)
+                 if "completion_start" in row else messages[0]["content"])
     body={"schema":"gace.direct-native-review/v1","asset_id":case,"case_id":case,
           "dataset_version":row["dataset_version"],"source_sha256":source["source_row_sha256"],
-          "archive_sha256":source["file_sha256"],"example_group_id":"prompt:"+digest(messages[0]["content"]),
-          "kind":"sft","review_input":{"instruction":messages[0]["content"],"context":""},
+          "archive_sha256":source["file_sha256"],"example_group_id":"prompt:"+digest(instruction),
+          "kind":"sft","review_input":{"instruction":instruction,"context":""},
           "authority":"DIRECT_ORIGINAL_READ_ONLY","execution_authorized":False}
     return {**body,"review_sha256":digest(body)}
 
@@ -2121,7 +2123,7 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
         retained=batch.get("retained_replay_asset_ids",[])
         require_teacher_derived_rows(rows,retained)
         require(not retained and version.startswith("direct-native-") and
-                all(row.get("schema")=="gace.direct-native-teacher-pair/v1" for row in rows),
+                all(row.get("schema") in ("gace.direct-native-teacher-pair/v1","gace.direct-native-teacher-trajectory/v1") for row in rows),
                 "TRAINING_NATIVE_ORIGINAL_REQUIRED",403)
         return value
     if writer_status(folder)!=before:

@@ -53,10 +53,13 @@ def file_digest(path):
 
 PUBLIC_TEACHER_PROVENANCE = "public_teacher_original_verified"
 DIRECT_NATIVE_SCHEMA = "gace.direct-native-teacher-pair/v1"
+DIRECT_TRAJECTORY_SCHEMA = "gace.direct-native-teacher-trajectory/v1"
+DIRECT_SCHEMAS = (DIRECT_NATIVE_SCHEMA,DIRECT_TRAJECTORY_SCHEMA)
 DIRECT_NATIVE_SCOPE = "DIRECT_ORIGINAL_TEACHER"
 PUBLIC_PAIR_SOURCES = {
     "Banaxi-Tech/Deepseek-V4-Reasoning-Code-2500": ("4fe95cc9ffb21c820d22f162f94c232d57e48a62", "train.csv"),
     "Jackrong/DeepSeek-V4-Distill-8000x": ("25f6ba88065a5add3c34a36b2eb43f55ff709b6f", "data/train.jsonl"),
+    "biscet/CodeThinker-DeepSeek-Agentic": ("4ee67ef1dae0bd32de0eb3d7a15c1cdacd345783", "jsonl/sft/train.jsonl.gz"),
 }
 
 
@@ -76,7 +79,8 @@ def validate_direct_native_pair(row,model_id):
     The existing authenticated job reader owns source authorization.
     """
     fields={"schema","dataset_version","student_model","source_locator","teacher_model","messages"}
-    require(isinstance(row,dict) and set(row)==fields and row["schema"]==DIRECT_NATIVE_SCHEMA
+    trajectory=isinstance(row,dict) and row.get("schema")==DIRECT_TRAJECTORY_SCHEMA
+    require(isinstance(row,dict) and set(row)==(fields|{"completion_start"} if trajectory else fields) and row["schema"] in DIRECT_SCHEMAS
             and model_id in (MODEL,CODER_MODEL) and row["student_model"]==model_id
             and isinstance(row["dataset_version"],str) and row["dataset_version"].startswith("direct-native-"),
             "DISTILLATION_DIRECT_NATIVE_INVALID")
@@ -87,6 +91,18 @@ def validate_direct_native_pair(row,model_id):
                 "native_source":source,"teacher_model":row["teacher_model"]}),
             "DISTILLATION_DIRECT_NATIVE_SOURCE_INVALID")
     m=row["messages"]
+    if trajectory:
+        require(source["repo"]=="biscet/CodeThinker-DeepSeek-Agentic" and isinstance(m,list) and
+                type(row["completion_start"]) is int and 1<=row["completion_start"]==len(m)-1 and
+                all(isinstance(v,dict) and set(v)=={"role","content","name","reasoning_content","tool_call_id","tool_calls"}
+                    and v["role"] in ("system","user","assistant","tool") for v in m)
+                and m[-1]["role"]=="assistant","DISTILLATION_DIRECT_TRAJECTORY_INVALID")
+        # Validate JSON without changing any field value. Historical calls are
+        # training text, not executable tools or new authorization.
+        digest(m)
+        return "native-"+digest(source),digest(row),m,{"targets":[len(m)-1],
+                 "direct_original":True,"trajectory_completion_start":row["completion_start"],"model_id":model_id}
+    require(source["repo"]!="biscet/CodeThinker-DeepSeek-Agentic","DISTILLATION_NATIVE_PAIR_INVALID")
     require(isinstance(m,list) and len(m)==2 and all(
         isinstance(v,dict) and set(v)=={"role","content"} and v["role"]==role
         and isinstance(v["content"],str) and v["content"].strip()
@@ -96,7 +112,7 @@ def validate_direct_native_pair(row,model_id):
 
 
 def is_teacher_derived(row):
-    if row.get("schema")==DIRECT_NATIVE_SCHEMA:
+    if row.get("schema") in DIRECT_SCHEMAS:
         validate_direct_native_pair(row,row.get("student_model"))
         return True
     return ((row.get("teacher_model") == TEACHER and row.get("provenance") not in
@@ -319,10 +335,10 @@ def validate_examples(rows,model_id=MODEL):
     require(model_id in (MODEL,CODER_MODEL),"DISTILLATION_MODEL_INVALID")
     require(isinstance(rows, list) and rows, "DISTILLATION_EMPTY_BATCH")
     seen, result = set(), []
-    direct=[isinstance(row,dict) and row.get("schema")==DIRECT_NATIVE_SCHEMA for row in rows]
+    direct=[isinstance(row,dict) and row.get("schema") in DIRECT_SCHEMAS for row in rows]
     require(not any(direct) or all(direct),"DISTILLATION_DIRECT_NATIVE_MIXED_BATCH")
     for row in rows:
-        if isinstance(row,dict) and row.get("schema")==DIRECT_NATIVE_SCHEMA:
+        if isinstance(row,dict) and row.get("schema") in DIRECT_SCHEMAS:
             normalized=validate_direct_native_pair(row,model_id)
             require(normalized[0] not in seen,"DISTILLATION_CASE_INVALID")
             seen.add(normalized[0])
@@ -373,10 +389,43 @@ def read_verified_batch(reader, version,model_id=MODEL):
     # split isolation and source/teacher artifact binding. Exceptions propagate.
     rows=reader(version)
     require(isinstance(rows,list),"DISTILLATION_EMPTY_BATCH")
-    require(all(not isinstance(row,dict) or row.get("schema") not in (FORMAT_SCHEMA,DIRECT_NATIVE_SCHEMA) or
+    require(all(not isinstance(row,dict) or row.get("schema") not in (FORMAT_SCHEMA,*DIRECT_SCHEMAS) or
                 row.get("dataset_version")==version for row in rows),
             "DISTILLATION_DATASET_VERSION_INVALID")
     return validate_examples(rows,model_id)
+
+
+def native_trajectory_tokens(tokenizer,messages,completion_start,max_length):
+    """Lossless JSON framing for original structured teacher trajectories.
+    Each message retains every original field, including nulls, tool IDs,
+    reasoning and arguments. Supervise the original assistant completion
+    only. This is structured-text SFT, not native tool execution.
+    """
+    require(isinstance(messages,list) and 1<=completion_start==len(messages)-1
+            and messages[-1]["role"]=="assistant","DISTILLATION_DIRECT_TRAJECTORY_INVALID")
+    start,eos=tokenizer.convert_tokens_to_ids("<|im_start|>"),tokenizer.convert_tokens_to_ids(END)
+    require(type(start) is int and type(eos) is int and start!=eos and
+            tokenizer.convert_ids_to_tokens(start)=="<|im_start|>" and tokenizer.convert_ids_to_tokens(eos)==END,
+            "DISTILLATION_CHAT_TEMPLATE_MISMATCH")
+    def segment(value):
+        ids=list(tokenizer(value,add_special_tokens=False)["input_ids"])
+        require(tokenizer.decode(ids,skip_special_tokens=False,clean_up_tokenization_spaces=False)==value,
+                "DISTILLATION_NATIVE_TOKEN_ROUNDTRIP")
+        require(start not in ids and eos not in ids,"DISTILLATION_TEMPLATE_CONTROL_INVALID")
+        return ids
+    ids=[];labels=[]
+    for i,message in enumerate(messages):
+        # Escape role delimiters reversibly in JSON; no content is removed.
+        value=json.dumps(message,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False)
+        value=value.replace("<",r"\u003c").replace(">",r"\u003e")
+        require(json.loads(value)==message,"DISTILLATION_DIRECT_TRAJECTORY_INVALID")
+        header=[start]+segment(message["role"]+"\n")
+        body=segment(value)+[eos];tail=segment("\n")
+        ids.extend(header+body+tail)
+        labels.extend([-100]*len(header)+(body if i==completion_start else [-100]*len(body))+[-100]*len(tail))
+    require(1<len(ids)<=max_length,"DISTILLATION_SEQUENCE_BUDGET_EXCEEDED")
+    require(sum(x!=-100 for x in labels)>1 and labels.count(eos)==1,"DISTILLATION_ASSISTANT_MASK_INVALID")
+    return ids,labels
 
 
 def native_pair_tokens(tokenizer, messages, max_length):
@@ -591,6 +640,8 @@ def encode_example(tokenizer,row,max_length,revision,hashes,model_id=MODEL):
     require(metadata.get("model_id",MODEL)==model_id,"DISTILLATION_FORMAT_MODEL_SPLIT_INVALID")
     if metadata.get("direct_original") is True:
         # The actual checkpoint/tokenizer hashes are validated by _run_sft_rows.
+        if "trajectory_completion_start" in metadata:
+            return case,sha,*native_trajectory_tokens(tokenizer,m,metadata["trajectory_completion_start"],max_length)
         return case,sha,*native_pair_tokens(tokenizer,m,max_length)
     template=tokenizer.chat_template
     require(isinstance(template,str) and metadata["base_revision"]==revision and
@@ -952,7 +1003,7 @@ def run_sft(*, read_authorized_verified_batch, dataset_version, checkpoint_dir,
         raw=read_authorized_verified_batch(version)
         if isinstance(raw,list):
             origins.extend(is_teacher_derived(r) for r in raw if isinstance(r,dict))
-            direct.extend(r.get("schema")==DIRECT_NATIVE_SCHEMA for r in raw if isinstance(r,dict))
+            direct.extend(r.get("schema") in DIRECT_SCHEMAS for r in raw if isinstance(r,dict))
             teacher_models.update(r["teacher_model"] for r in raw if isinstance(r,dict) and is_teacher_derived(r))
         return raw
     rows = read_verified_batch(reader, dataset_version,model_id)

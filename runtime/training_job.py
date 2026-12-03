@@ -128,16 +128,18 @@ def direct_native_sequence_budget(base,normalized,dev,model):
     Preflight uses only the pinned local tokenizer; no model allocation.
     """
     if __package__:
-        from .qwen_distillation import native_pair_tokens,completion_tokens,text_format_tokens
+        from .qwen_distillation import native_pair_tokens,native_trajectory_tokens,completion_tokens,text_format_tokens
     else:
-        from qwen_distillation import native_pair_tokens,completion_tokens,text_format_tokens
+        from qwen_distillation import native_pair_tokens,native_trajectory_tokens,completion_tokens,text_format_tokens
     from transformers import AutoTokenizer
     tokenizer=AutoTokenizer.from_pretrained(base,local_files_only=True,trust_remote_code=False)
     longest=2048
     for row in normalized:
         require(len(row)==4 and row[3].get("direct_original") is True,
                 "TRAINING_NATIVE_ORIGINAL_REQUIRED",403)
-        ids,_=native_pair_tokens(tokenizer,row[2],8192)
+        if "trajectory_completion_start" in row[3]:
+            ids,_=native_trajectory_tokens(tokenizer,row[2],row[3]["trajectory_completion_start"],8192)
+        else:ids,_=native_pair_tokens(tokenizer,row[2],8192)
         longest=max(longest,len(ids))
     for row in dev:
         if model==MODEL:

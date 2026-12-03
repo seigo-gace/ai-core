@@ -48,7 +48,7 @@ def check_input_binding(normalized,holdout_rows,expected_dataset_digest,expected
         raise DistillationError("TEACHER_SFT_PACKET_DIGEST_MISMATCH")
     train_cases={r[0] for r in normalized}
     train_prompts={digest([m for m in r[2] if m["role"] in ("system","user")]) for r in normalized}
-    direct_prompts={digest(m["content"]) for r in normalized if len(r)==4 and r[3].get("direct_original") for m in r[2] if m["role"]=="user"}
+    direct_prompts={digest(m["content"]) for r in normalized if len(r)==4 and r[3].get("direct_original") for m in r[2] if m["role"]=="user" and isinstance(m.get("content"),str)}
     holdout_cases=set()
     holdout_prompts=set()
     for row in holdout_rows:
