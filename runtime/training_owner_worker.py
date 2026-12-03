@@ -2187,65 +2187,94 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
     selected=kb_session.invoke(queue_op,args)
     if selected is None:
         return {"state":"NO_NEXT"}
-    fields={"dataset_version","target_model","dev_holdout_digest","memory_reservation_bytes"}
-    decision=isinstance(selected,dict) and selected.get("objective")=="decision-v1"
-    decision_fields=fields|{"previous_version","objective","run_id"}
-    require(isinstance(selected,dict) and set(selected) in (fields,fields|{"previous_version"},decision_fields) and
-            identifier(selected["dataset_version"]) and selected["dataset_version"] not in completed and
-            selected["target_model"] in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct") and
-            sha(selected["dev_holdout_digest"]) and type(selected["memory_reservation_bytes"]) is int and
-            0<selected["memory_reservation_bytes"]<34*1024**3,
-            "TRAINING_NATIVE_QUEUE_INVALID",409)
-    model="qwen35" if selected["target_model"]=="Qwen/Qwen3.5-4B" else "coder"
-    version=selected["dataset_version"]
-    run_id=selected["run_id"] if decision else version
-    require((decision and model=="qwen35" and version.startswith("direct-native-decision-") and
-             identifier(run_id) and run_id.startswith("decision-") and run_id not in completed) or
-            (not decision and not version.startswith("direct-native-decision-") and "objective" not in selected),
-            "TRAINING_NATIVE_QUEUE_INVALID",409)
-    previous=selected.get("previous_version")
-    education=version.startswith("native-education-")
-    if education:
-        require(native_sft_first_pass_complete(selected) and previous in completed,
-                "TRAINING_NATIVE_PREDECESSOR_NOT_COMPLETED",409)
-    require(previous is None or (identifier(previous) and previous in completed),
-            "TRAINING_NATIVE_PREDECESSOR_NOT_COMPLETED",409)
-    generation=0 if journal is None else journal["epoch"]
-    expires=(int(clock())//3600+1)*3600
-    request_id="auto-native-"+hashlib.sha256(json.dumps(
-        [generation,selected,expires],sort_keys=True,separators=(",",":")).encode()).hexdigest()[:32]
-    readers=configured_authority(authority_module,authority_sha256)
-    def read_prepared(*params):
-        require(kb_session.invoke(queue_op,args)==selected,
-                "TRAINING_NATIVE_QUEUE_CHANGED",409)
-        value=kb_session.invoke("prepare_formal_batch",list(params))
-        batch=value["batch"]
-        rows=batch["rows"]
-        retained=batch.get("retained_replay_asset_ids",[])
-        require_teacher_derived_rows(rows,retained)
-        allowed=("gace.direct-public-decision/v1",) if decision else ("gace.direct-native-teacher-pair/v1","gace.direct-native-teacher-trajectory/v1")
+    def prepare_selected(selected,queue_op,args):
+        fields={"dataset_version","target_model","dev_holdout_digest","memory_reservation_bytes"}
+        decision=isinstance(selected,dict) and selected.get("objective")=="decision-v1"
+        decision_fields=fields|{"previous_version","objective","run_id"}
+        require(isinstance(selected,dict) and set(selected) in (fields,fields|{"previous_version"},decision_fields) and
+                identifier(selected["dataset_version"]) and selected["dataset_version"] not in completed and
+                selected["target_model"] in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct") and
+                sha(selected["dev_holdout_digest"]) and type(selected["memory_reservation_bytes"]) is int and
+                0<selected["memory_reservation_bytes"]<34*1024**3,
+                "TRAINING_NATIVE_QUEUE_INVALID",409)
+        model="qwen35" if selected["target_model"]=="Qwen/Qwen3.5-4B" else "coder"
+        version=selected["dataset_version"]
+        run_id=selected["run_id"] if decision else version
+        require((decision and model=="qwen35" and version.startswith("direct-native-decision-") and
+                 identifier(run_id) and run_id.startswith("decision-") and run_id not in completed) or
+                (not decision and not version.startswith("direct-native-decision-") and "objective" not in selected),
+                "TRAINING_NATIVE_QUEUE_INVALID",409)
+        previous=selected.get("previous_version")
+        education=version.startswith("native-education-")
         if education:
-            require_native_education_rows(rows,retained,selected["target_model"])
-        else:
-            require(not retained and version.startswith("direct-native-") and
-                    all(row.get("schema") in allowed for row in rows),
-                    "TRAINING_NATIVE_ORIGINAL_REQUIRED",403)
-        return value
-    if writer_status(folder)!=before:
-        return {"state":"WAIT"}
-    request=prepare(folder,model_key=model,run_id=run_id,version=version,
-                    dev_digest=selected["dev_holdout_digest"],reservation=selected["memory_reservation_bytes"],
-                    request_id=request_id,expires_at=expires,read_prepared=read_prepared,
-                    read_bound_batch=readers["read_authorized_verified_batch"],
-                    read_dev=readers["read_dev_holdout"],teacher_only=True,
-                    **({"prior_run_id":previous} if previous is not None else {}),
-                    **({"decision":True} if decision else {}))
-    require(request["expected_generation"]==generation and request["run_id"]==run_id and
-            request["request_id"]==request_id and kb_session.invoke(queue_op,args)==selected,
-            "TRAINING_NATIVE_QUEUE_CHANGED",409)
-    if writer_status(folder)!=before:
-        return {"state":"WAIT"}
-    return {"state":"NATIVE_READY","model":model,"request":request}
+            require(native_sft_first_pass_complete(selected) and previous in completed,
+                    "TRAINING_NATIVE_PREDECESSOR_NOT_COMPLETED",409)
+        require(previous is None or (identifier(previous) and previous in completed),
+                "TRAINING_NATIVE_PREDECESSOR_NOT_COMPLETED",409)
+        generation=0 if journal is None else journal["epoch"]
+        expires=(int(clock())//3600+1)*3600
+        request_id="auto-native-"+hashlib.sha256(json.dumps(
+            [generation,selected,expires],sort_keys=True,separators=(",",":")).encode()).hexdigest()[:32]
+        readers=configured_authority(authority_module,authority_sha256)
+        def read_prepared(*params):
+            require(kb_session.invoke(queue_op,args)==selected,
+                    "TRAINING_NATIVE_QUEUE_CHANGED",409)
+            try:
+                value=kb_session.invoke("prepare_formal_batch",list(params))
+            except AdmissionError as exc:
+                # Only a confirmed refusal of this first preparation; no job or
+                # approval has yet been published by training_job.prepare.
+                if exc.status==403 and exc.code=="TRAINING_KB_OWNER_DENIED":
+                    raise _NativeBatchNotAdmitted() from exc
+                raise
+            batch=value["batch"]
+            rows=batch["rows"]
+            retained=batch.get("retained_replay_asset_ids",[])
+            require_teacher_derived_rows(rows,retained)
+            allowed=("gace.direct-public-decision/v1",) if decision else ("gace.direct-native-teacher-pair/v1","gace.direct-native-teacher-trajectory/v1")
+            if education:
+                require_native_education_rows(rows,retained,selected["target_model"])
+            else:
+                require(not retained and version.startswith("direct-native-") and
+                        all(row.get("schema") in allowed for row in rows),
+                        "TRAINING_NATIVE_ORIGINAL_REQUIRED",403)
+            return value
+        if writer_status(folder)!=before:
+            return {"state":"WAIT"}
+        request=prepare(folder,model_key=model,run_id=run_id,version=version,
+                        dev_digest=selected["dev_holdout_digest"],reservation=selected["memory_reservation_bytes"],
+                        request_id=request_id,expires_at=expires,read_prepared=read_prepared,
+                        read_bound_batch=readers["read_authorized_verified_batch"],
+                        read_dev=readers["read_dev_holdout"],teacher_only=True,
+                        **({"prior_run_id":previous} if previous is not None else {}),
+                        **({"decision":True} if decision else {}))
+        require(request["expected_generation"]==generation and request["run_id"]==run_id and
+                request["request_id"]==request_id and kb_session.invoke(queue_op,args)==selected,
+                "TRAINING_NATIVE_QUEUE_CHANGED",409)
+        if writer_status(folder)!=before:
+            return {"state":"WAIT"}
+        return {"state":"NATIVE_READY","model":model,"request":request}
+    class _NativeBatchNotAdmitted(Exception):
+        pass
+    try:
+        return prepare_selected(selected,queue_op,args)
+    except _NativeBatchNotAdmitted:
+        print(json.dumps({"status":"NATIVE_BATCH_NOT_ADMITTED","dataset_version":selected["dataset_version"]}),flush=True)
+        if ("read_next_native_training_alternate" not in operations
+                or queue_op!="read_next_native_training_interleaved" or writer_status(folder)!=before):
+            return {"state":"WAIT"}
+        alternate_op="read_next_native_training_alternate"
+        alternate_args=[args[0],selected["dataset_version"]]
+        alternate=kb_session.invoke(alternate_op,alternate_args)
+        if alternate is None:return {"state":"WAIT"}
+        require(isinstance(alternate,dict) and
+                (alternate.get("objective")=="decision-v1")!=(selected.get("objective")=="decision-v1"),
+                "TRAINING_NATIVE_QUEUE_INVALID",409)
+        try:
+            return prepare_selected(alternate,alternate_op,alternate_args)
+        except _NativeBatchNotAdmitted:
+            print(json.dumps({"status":"NATIVE_BATCH_NOT_ADMITTED","dataset_version":alternate["dataset_version"]}),flush=True)
+            return {"state":"WAIT"}
 
 
 class NativeEducationContinuation:

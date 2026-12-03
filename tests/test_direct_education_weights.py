@@ -141,3 +141,38 @@ class DirectEducationWeightsTests(unittest.TestCase):
                 with patch("runtime.training_control.writer_status",return_value=state),patch("runtime.training_writer.read_record",return_value=None),patch("runtime.training_owner_worker.configured_authority",return_value={"read_authorized_verified_batch":None,"read_dev_holdout":None}),patch("runtime.training_job.prepare",side_effect=prep):
                     self.assertEqual(prepare_next_native_training("/unused","/authority","c"*64,kb,clock=lambda:3700)["state"],"NATIVE_READY")
                 self.assertEqual([c.args[0] for c in kb.invoke.call_args_list],["probe",expected,expected])
+
+    def test_explicit_first_preparation_denial_isolated_but_unknown_is_not(self):
+        from runtime.training_owner_worker import prepare_next_native_training
+        from unittest.mock import Mock
+        state={"state":"NO_RECORD","kernel_lock":"SHARED_AVAILABLE","dispatch":None}
+        sft={"dataset_version":"direct-native-first","target_model":"Qwen/Qwen3.5-4B",
+             "dev_holdout_digest":"b"*64,"memory_reservation_bytes":24*1024**3}
+        decision={**sft,"dataset_version":"direct-native-decision-first",
+                  "previous_version":None,"objective":"decision-v1","run_id":"decision-first"}
+        ops=["read_next_native_training","read_next_native_training_interleaved","read_next_native_training_alternate"]
+        for first,other in ((sft,decision),(decision,sft)):
+            for known in (True,False):
+                with self.subTest(first=first["dataset_version"],known=known):
+                    kb=Mock()
+                    def invoke(op,args):
+                        if op=="probe":return {"operations":ops}
+                        if op==ops[1]:return first
+                        if op==ops[2]:
+                            self.assertEqual(args,[[],first["dataset_version"]])
+                            return other
+                        if op=="prepare_formal_batch" and args[0]==first["dataset_version"]:
+                            raise AdmissionError(403,"TRAINING_KB_OWNER_DENIED") if known else AdmissionError(503,"TRAINING_KB_OUTCOME_UNKNOWN")
+                        return {"batch":{"rows":[{"schema":"gace.direct-public-decision/v1" if other is decision else "gace.direct-native-teacher-pair/v1"}],"retained_replay_asset_ids":[]}}
+                    kb.invoke.side_effect=invoke
+                    def prep(folder,**kw):
+                        kw["read_prepared"](kw["version"],"Qwen/Qwen3.5-4B","b"*64)
+                        return {"expected_generation":0,"run_id":kw["run_id"],"request_id":kw["request_id"]}
+                    with patch("runtime.training_control.writer_status",return_value=state),patch("runtime.training_writer.read_record",return_value=None),patch("runtime.training_owner_worker.configured_authority",return_value={"read_authorized_verified_batch":None,"read_dev_holdout":None}),patch("runtime.training_job.require_teacher_derived_rows"),patch("runtime.training_job.prepare",side_effect=prep):
+                        if known:
+                            result=prepare_next_native_training("/unused","/authority","c"*64,kb,clock=lambda:3700)
+                            self.assertEqual(result["request"]["run_id"],other.get("run_id",other["dataset_version"]))
+                        else:
+                            with self.assertRaisesRegex(AdmissionError,"TRAINING_KB_OUTCOME_UNKNOWN"):
+                                prepare_next_native_training("/unused","/authority","c"*64,kb,clock=lambda:3700)
+                            self.assertNotIn(ops[2],[c.args[0] for c in kb.invoke.call_args_list])
