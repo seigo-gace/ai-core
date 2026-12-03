@@ -584,11 +584,14 @@ def main(argv=None):
                 from .training_owner_worker import StudentPracticeExecution
             else:
                 from training_owner_worker import StudentPracticeExecution
-            # Master 2026-12-01: ordinary teacher-free replay must not
-            # prepare or start a successor automatically. Retain the existing
-            # approved explicit training/control path and completed evidence.
-            # Wire automatic continuation only when the teacher-derived
-            # admission and evaluation cycle is verified end to end.
+            # Only the explicitly configured native-teacher queue is automatic.
+            # Legacy teacher-free replay remains disabled.
+            if __package__:
+                from .training_owner_worker import prepare_next_native_training
+            else:
+                from training_owner_worker import prepare_next_native_training
+            next_replay=lambda:prepare_next_native_training(folder,args.authority_module,
+                                                           args.authority_sha256,kb_session)
             practice_execution=StudentPracticeExecution(folder,args.authority_module,args.authority_sha256)
     server=owner_server(folder,args.gate_uid,reader,dispatcher,read_consumption=consumption_reader,
                         kb_session=kb_session,completed_reconciler=completed_reconciler,prepare_next_replay=next_replay,

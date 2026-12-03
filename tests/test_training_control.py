@@ -201,3 +201,23 @@ class AutomaticReplayTests(unittest.TestCase):
                 gate.continue_replay_once()
             execute.assert_not_called()
 
+
+    def test_native_initial_and_cross_model_use_same_gate(self):
+        from unittest.mock import Mock,patch
+        request={"expected_generation":0}
+        prepare=Mock(return_value={"state":"NATIVE_READY","model":"coder","request":request})
+        gate=tc.TrainingControl(".",lambda *_:None,lambda *_:None,prepare_next_replay=prepare)
+        status={"state":"NO_RECORD","kernel_lock":"SHARED_AVAILABLE","dispatch":None,"record":None}
+        with patch.object(tc,"writer_status",return_value=status),patch.object(gate,"execute") as execute:
+            gate.continue_replay_once()
+            execute.assert_called_once_with("start","coder",request)
+            execute.reset_mock()
+            status.update(state="RELEASED",record={"epoch":3,"model":"qwen35"})
+            request["expected_generation"]=3
+            gate.continue_replay_once()
+            execute.assert_called_once_with("start","coder",request)
+            execute.reset_mock()
+            prepare.return_value["state"]="READY"
+            with self.assertRaisesRegex(Exception,"AUTO_REPLAY_RESPONSE_INVALID"):
+                gate.continue_replay_once()
+            execute.assert_not_called()

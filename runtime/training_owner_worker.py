@@ -1902,6 +1902,80 @@ def prepare_next_replay(folder,authority_module,authority_sha256,kb_session,*,cl
     return {"state":"READY","model":model,"request":request}
 
 
+def prepare_next_native_training(folder,authority_module,authority_sha256,kb_session,*,clock=time.time):
+    """Prepare the first/next original-teacher batch through the existing owner.
+    No ordinary replay, external teacher call, or caller-created grant.
+    """
+    if __package__:
+        from .training_control import writer_status,identifier
+        from .training_writer import read_record
+        from .training_job import prepare,require_teacher_derived_rows
+    else:
+        from training_control import writer_status,identifier
+        from training_writer import read_record
+        from training_job import prepare,require_teacher_derived_rows
+    folder=Path(folder)
+    before=writer_status(folder)
+    if before["state"] not in ("NO_RECORD","RELEASED") or before["kernel_lock"]!="SHARED_AVAILABLE" or before["dispatch"] is not None:
+        return {"state":"WAIT"}
+    if "read_next_native_training" not in kb_session.invoke("probe",[]).get("operations",[]):
+        return {"state":"DISABLED"}
+    journal=read_record(folder/"training-writer-v1.json")
+    if writer_status(folder)!=before:
+        return {"state":"WAIT"}
+    completed=set() if journal is None else set(journal.get("completed_runs",{}))|{journal["run_id"]}
+    if journal is not None:
+        record=before["record"]
+        expected={"generation":record["epoch"],"binding_sha256":record["binding_sha256"],"model":record["model"]}
+        # Never advance past an unconfirmed training/holdout/save handoff.
+        reconcile_completed_batch(record["run_id"],record["model"],authority_module,
+                                  authority_sha256,expected_owner=expected)
+    args=[sorted(completed)]
+    selected=kb_session.invoke("read_next_native_training",args)
+    if selected is None:
+        return {"state":"NO_NEXT"}
+    fields={"dataset_version","target_model","dev_holdout_digest","memory_reservation_bytes"}
+    require(isinstance(selected,dict) and set(selected)==fields and
+            identifier(selected["dataset_version"]) and selected["dataset_version"] not in completed and
+            selected["target_model"] in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct") and
+            sha(selected["dev_holdout_digest"]) and type(selected["memory_reservation_bytes"]) is int and
+            0<selected["memory_reservation_bytes"]<34*1024**3,
+            "TRAINING_NATIVE_QUEUE_INVALID",409)
+    model="qwen35" if selected["target_model"]=="Qwen/Qwen3.5-4B" else "coder"
+    version=selected["dataset_version"]
+    generation=0 if journal is None else journal["epoch"]
+    expires=(int(clock())//3600+1)*3600
+    request_id="auto-native-"+hashlib.sha256(json.dumps(
+        [generation,selected,expires],sort_keys=True,separators=(",",":")).encode()).hexdigest()[:32]
+    readers=configured_authority(authority_module,authority_sha256)
+    def read_prepared(*params):
+        require(kb_session.invoke("read_next_native_training",args)==selected,
+                "TRAINING_NATIVE_QUEUE_CHANGED",409)
+        value=kb_session.invoke("prepare_formal_batch",list(params))
+        batch=value["batch"]
+        rows=batch["rows"]
+        retained=batch.get("retained_replay_asset_ids",[])
+        require_teacher_derived_rows(rows,retained)
+        require(all(row.get("record_kind")=="NATIVE_TEACHER_PAIR" and
+                    row.get("provenance")=="public_teacher_original_verified"
+                    for row in rows if row.get("source_asset_id") not in retained),
+                "TRAINING_NATIVE_ORIGINAL_REQUIRED",403)
+        return value
+    if writer_status(folder)!=before:
+        return {"state":"WAIT"}
+    request=prepare(folder,model_key=model,run_id=version,version=version,
+                    dev_digest=selected["dev_holdout_digest"],reservation=selected["memory_reservation_bytes"],
+                    request_id=request_id,expires_at=expires,read_prepared=read_prepared,
+                    read_bound_batch=readers["read_authorized_verified_batch"],
+                    read_dev=readers["read_dev_holdout"],teacher_only=True)
+    require(request["expected_generation"]==generation and request["run_id"]==version and
+            request["request_id"]==request_id and kb_session.invoke("read_next_native_training",args)==selected,
+            "TRAINING_NATIVE_QUEUE_CHANGED",409)
+    if writer_status(folder)!=before:
+        return {"state":"WAIT"}
+    return {"state":"NATIVE_READY","model":model,"request":request}
+
+
 class CompletedBatchReconciler:
     """Reuse the existing durable writer history and KB consumption reader.
     Only the receipt handoff is retried. No optimizer, dispatch, approval,

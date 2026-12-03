@@ -187,16 +187,20 @@ class TrainingControl:
     def continue_replay_once(self):
         if self.prepare_next_replay is None:return None
         status=writer_status(self.folder)
-        if status["state"]!="RELEASED" or status["kernel_lock"]!="SHARED_AVAILABLE" or status["dispatch"] is not None:
+        if status["state"] not in ("NO_RECORD","RELEASED") or status["kernel_lock"]!="SHARED_AVAILABLE" or status["dispatch"] is not None:
             return None
         result=self.prepare_next_replay()
         require(isinstance(result,dict),"TRAINING_AUTO_REPLAY_RESPONSE_INVALID",503)
         if result.get("state") in ("WAIT","DISABLED","NO_NEXT"):
             require(set(result)=={"state"},"TRAINING_AUTO_REPLAY_RESPONSE_INVALID",503)
             return None
-        require(set(result)=={"state","model","request"} and result["state"]=="READY" and
-                result["model"]==status["record"]["model"] and isinstance(result["request"],dict) and
-                result["request"].get("expected_generation")==status["record"]["epoch"],
+        record=status["record"]
+        native=result.get("state")=="NATIVE_READY"
+        require(set(result)=={"state","model","request"} and
+                ((native and result["model"] in ("qwen35","coder")) or
+                 (result["state"]=="READY" and record is not None and result["model"]==record["model"])) and
+                isinstance(result["request"],dict) and
+                result["request"].get("expected_generation")== (record["epoch"] if record is not None else 0),
                 "TRAINING_AUTO_REPLAY_RESPONSE_INVALID",503)
         # Recheck the exact writer and pending dispatch before the same
         # ordinary Gate admission/lease/reservation/dispatch path.
