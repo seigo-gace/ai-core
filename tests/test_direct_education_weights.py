@@ -42,3 +42,35 @@ class DirectEducationWeightsTests(unittest.TestCase):
                 validate_native_education_weight(source,{**record,"weight_identity":bad},"qwen35")
         with self.assertRaises(AdmissionError):
             validate_native_education_weight(source,{**record,"binding":{**binding,"run_id":"direct-native-other"}},"qwen35")
+
+    def test_owner_continues_completed_originals_without_new_queue_or_paid_grant(self):
+        from runtime.training_owner_worker import NativeEducationContinuation
+        from unittest.mock import Mock
+        first={"dataset_version":"direct-native-first","target_model":"Qwen/Qwen3.5-4B",
+               "dev_holdout_digest":"a"*64,"memory_reservation_bytes":24*1024**3}
+        second={"dataset_version":"direct-native-second","target_model":"Qwen/Qwen2.5-Coder-7B-Instruct",
+                "dev_holdout_digest":"a"*64,"memory_reservation_bytes":32*1024**3}
+        history={first["dataset_version"]:{"generation":1,"model":"qwen35"},second["dataset_version"]:{"generation":2,"model":"coder"}}
+        journal={"state":"RELEASED","completed_runs":history}
+        status={"state":"RELEASED","kernel_lock":"SHARED_AVAILABLE","dispatch":None}
+        session=Mock()
+        def invoke(op,args):
+            if op=="probe":return {"operations":["read_next_native_training","read_direct_teacher_case_input",
+                "read_case_teacher_rubric","evaluate_case_teacher_candidate","register_teacher_candidate"]}
+            if not args[0]:return first
+            return None
+        session.invoke.side_effect=invoke
+        runner=NativeEducationContinuation("/unused","/authority","b"*64,session,clock=lambda:100)
+        result={"status":"TEACHING_CASES_PENDING","registered":0,
+                "results":[{"status":"CASE_TEACHER_PROVIDER_CREDIT_EXHAUSTED"}],"training_execution_authorized":False}
+        with patch("runtime.training_control.writer_status",return_value=status),patch("runtime.training_writer.read_record",return_value=journal),patch(
+                "runtime.training_owner_worker.run_selected_teaching_cases",return_value=result) as cycle:
+            self.assertTrue(runner.run_once())
+            self.assertEqual(cycle.call_args.kwargs["request"]["run_id"],first["dataset_version"])
+            self.assertTrue(cycle.call_args.kwargs["allow_new_paid"])
+            self.assertTrue(runner.run_once())
+            self.assertEqual(cycle.call_args.kwargs["request"]["run_id"],second["dataset_version"])
+            self.assertFalse(cycle.call_args.kwargs["allow_new_paid"])
+            session.invoke.side_effect=lambda op,args:invoke(op,args) if op=="probe" or not args[0] else second
+            self.assertFalse(runner.run_once())
+            self.assertEqual(cycle.call_count,2)

@@ -229,7 +229,7 @@ class ProcessDispatcher:
         for pid,proc in list(self.children.items()):
             if proc.poll() is not None:self.children.pop(pid)
 
-def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_consumption=None,kb_session=None,completed_reconciler=None,prepare_next_replay=None,practice_execution=None):
+def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_consumption=None,kb_session=None,completed_reconciler=None,prepare_next_replay=None,practice_execution=None,native_education=None):
     """Owner process entrypoint. Caller must compose a real worker/rights
     authority, not infer approval from local file names. No implicit launch.
     """
@@ -341,8 +341,9 @@ def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_co
                     if callable(reap):reap()
                     # Never race the live worker's own final receipt handoff.
                     # The maintenance thread is bounded and does not block RPC.
-                    if completed_reconciler is not None and not getattr(dispatch_worker,"children",{}):
-                        completed_reconciler.poll()
+                    if not getattr(dispatch_worker,"children",{}):
+                        if completed_reconciler is not None:completed_reconciler.poll()
+                        if native_education is not None:native_education.poll()
                 finally:operation_lock.release()
         def server_close(self):
             super().server_close()
@@ -583,6 +584,7 @@ def main(argv=None):
     kb_session=None
     next_replay=None
     practice_execution=None
+    native_education=None
     if formal:
         if __package__:
             from .training_kb_transport import KBSession
@@ -591,9 +593,9 @@ def main(argv=None):
         kb_session=KBSession()
         if args.authority_sha256:
             if __package__:
-                from .training_owner_worker import StudentPracticeExecution
+                from .training_owner_worker import StudentPracticeExecution,NativeEducationContinuation
             else:
-                from training_owner_worker import StudentPracticeExecution
+                from training_owner_worker import StudentPracticeExecution,NativeEducationContinuation
             # Only the explicitly configured native-teacher queue is automatic.
             # Legacy teacher-free replay remains disabled.
             if __package__:
@@ -603,9 +605,10 @@ def main(argv=None):
             next_replay=lambda:prepare_next_native_training(folder,args.authority_module,
                                                            args.authority_sha256,kb_session)
             practice_execution=StudentPracticeExecution(folder,args.authority_module,args.authority_sha256)
+            native_education=NativeEducationContinuation(folder,args.authority_module,args.authority_sha256,kb_session)
     server=owner_server(folder,args.gate_uid,reader,dispatcher,read_consumption=consumption_reader,
                         kb_session=kb_session,completed_reconciler=completed_reconciler,prepare_next_replay=next_replay,
-                        practice_execution=practice_execution)
+                        practice_execution=practice_execution,native_education=native_education)
     # Compose's ordinary SIGTERM must close the existing Unix socket, so
     # a controlled owner restart does not leave a stale endpoint behind.
     old_term=signal.getsignal(signal.SIGTERM)
