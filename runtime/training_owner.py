@@ -385,10 +385,15 @@ def execute_formal_worker(folder,generation,*,read_job,read_authorized_verified_
     fields={"packet_digest","binding_sha256","dataset_version","dataset_digest","dev_holdout_digest",
             "checkpoint_manifest_sha256","memory_reservation_bytes","params","rights_receipt_sha256"}
     require(isinstance(job,dict) and set(job)==fields and job["packet_digest"]==a["packet_digest"] and
-            job["binding_sha256"]==a["binding_sha256"] and job["params"]==INITIAL_SFT_PARAMS and
+            job["binding_sha256"]==a["binding_sha256"] and
             all(sha(job[k]) for k in ("dataset_digest","dev_holdout_digest","checkpoint_manifest_sha256","rights_receipt_sha256")) and
             type(job["memory_reservation_bytes"]) is int and job["memory_reservation_bytes"]>0,
             "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
+    if __package__:
+        from .training_job import validate_sft_params
+    else:
+        from training_job import validate_sft_params
+    validate_sft_params(folder,a["model"],job["params"])
     # The existing owner is authoritative. Bind the *current* grant to the
     # immutable approved job each time the trainer reads data, including its
     # second read immediately before optimization. Never trust a bare list or
@@ -439,7 +444,8 @@ def execute_formal_worker(folder,generation,*,read_job,read_authorized_verified_
         dataset_version=job["dataset_version"],expected_dataset_digest=job["dataset_digest"],
         expected_holdout_digest=job["dev_holdout_digest"],expected_checkpoint_manifest_sha256=job["checkpoint_manifest_sha256"],
         expected_previous_generation=generation,dispatch_request_id=a["request_id"],dispatch_packet_digest=a["packet_digest"],
-        owner_gate_state_dir=folder,**({"model_key":"coder"} if a["model"]=="coder" else {}))
+        owner_gate_state_dir=folder,**({"model_key":"coder"} if a["model"]=="coder" else {}),
+        **({"approved_params":job["params"]} if job["params"]!=INITIAL_SFT_PARAMS else {}))
 
 
 def preflight_model_assets(model):

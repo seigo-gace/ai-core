@@ -1976,7 +1976,7 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
     if selected is None:
         return {"state":"NO_NEXT"}
     fields={"dataset_version","target_model","dev_holdout_digest","memory_reservation_bytes"}
-    require(isinstance(selected,dict) and set(selected)==fields and
+    require(isinstance(selected,dict) and set(selected) in (fields,fields|{"previous_version"}) and
             identifier(selected["dataset_version"]) and selected["dataset_version"] not in completed and
             selected["target_model"] in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct") and
             sha(selected["dev_holdout_digest"]) and type(selected["memory_reservation_bytes"]) is int and
@@ -1984,6 +1984,9 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
             "TRAINING_NATIVE_QUEUE_INVALID",409)
     model="qwen35" if selected["target_model"]=="Qwen/Qwen3.5-4B" else "coder"
     version=selected["dataset_version"]
+    previous=selected.get("previous_version")
+    require(previous is None or (identifier(previous) and previous in completed),
+            "TRAINING_NATIVE_PREDECESSOR_NOT_COMPLETED",409)
     generation=0 if journal is None else journal["epoch"]
     expires=(int(clock())//3600+1)*3600
     request_id="auto-native-"+hashlib.sha256(json.dumps(
@@ -2008,7 +2011,8 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
                     dev_digest=selected["dev_holdout_digest"],reservation=selected["memory_reservation_bytes"],
                     request_id=request_id,expires_at=expires,read_prepared=read_prepared,
                     read_bound_batch=readers["read_authorized_verified_batch"],
-                    read_dev=readers["read_dev_holdout"],teacher_only=True)
+                    read_dev=readers["read_dev_holdout"],teacher_only=True,
+                    **({"prior_run_id":previous} if previous is not None else {}))
     require(request["expected_generation"]==generation and request["run_id"]==version and
             request["request_id"]==request_id and kb_session.invoke("read_next_native_training",args)==selected,
             "TRAINING_NATIVE_QUEUE_CHANGED",409)

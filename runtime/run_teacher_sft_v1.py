@@ -71,7 +71,7 @@ def main(*, read_authorized_verified_batch=None, holdout_rows=None,
          owner_run_id=None, memory_reservation_bytes=None, recover=False,
          dataset_version=None, expected_dataset_digest=None, expected_holdout_digest=None,
          expected_checkpoint_manifest_sha256=None, expected_previous_generation=None,
-         dispatch_request_id=None, dispatch_packet_digest=None, owner_gate_state_dir=None,model_key="qwen35"):
+         dispatch_request_id=None, dispatch_packet_digest=None, owner_gate_state_dir=None,model_key="qwen35",approved_params=None):
     # Owner-side entrypoint only. Never load the historical raw JSONL or
     # accept a caller-created checkpoint fence. The rights reader and
     # independent holdout must be composed by the existing owners.
@@ -106,7 +106,7 @@ def main(*, read_authorized_verified_batch=None, holdout_rows=None,
     if hashlib.sha256(manifest_bytes).hexdigest()!=expected_checkpoint_manifest_sha256:
         raise DistillationError("TEACHER_SFT_BASE_MANIFEST_CHANGED")
     manifest=json.loads(manifest_bytes)
-    params=dict(INITIAL_SFT_PARAMS)
+    params=dict(INITIAL_SFT_PARAMS if approved_params is None else approved_params)
     binding=digest({"model":model_id.split("/",1)[1],"dataset_version":version,
                     "dataset_digest":dataset_digest,"holdout_digest":digest(holdout_rows),
                     "revision":manifest["revision"],"checkpoint_sha256":manifest["sha256"],

@@ -237,6 +237,13 @@ class FixedWorkerTests(unittest.TestCase):
             with self.assertRaisesRegex(AdmissionError,"NATIVE_ORIGINAL_REQUIRED"):
                 worker.prepare_next_native_training(self.root,self.authority,self.hash,kb,clock=lambda:3700)
 
+    def test_native_predecessor_must_be_completed(self):
+        from runtime import training_job
+        from unittest.mock import patch
+        with patch.object(training_job,"read_record",return_value={"completed_runs":{}}):
+            with self.assertRaisesRegex(AdmissionError,"PREDECESSOR_NOT_COMPLETED"):
+                training_job.native_prior_params(self.root,"qwen35","native-first")
+
     def test_auto_replay_without_owner_queue_is_disabled(self):
         from runtime import training_control
         from unittest.mock import Mock
