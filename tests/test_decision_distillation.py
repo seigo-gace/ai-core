@@ -100,7 +100,7 @@ class DecisionCPU(unittest.TestCase):
 
     def test_existing_writer_checkpoint_resume(self):
         from runtime.training_writer import TrainingWriter
-        from runtime.decision_distillation import train_cpu_step as real_step
+        from runtime.decision_distillation import _train_prepared_cpu_step as real_step
         writer = Mock(spec=TrainingWriter)
         writer.model = "qwen35"
         writer.record = {"binding_sha256": "a"*64, "run_id": "decision-test"}
@@ -120,7 +120,7 @@ class DecisionCPU(unittest.TestCase):
                 if len(calls) == 2:
                     raise RuntimeError("interrupted")
                 return real_step(*args, **kwargs)
-            with patch("runtime.decision_distillation.train_cpu_step", side_effect=interrupt):
+            with patch("runtime.decision_distillation._train_prepared_cpu_step", side_effect=interrupt):
                 with self.assertRaisesRegex(RuntimeError, "interrupted"):
                     train_cpu_batches(self.body, self.head, self.tok, batches,
                                       writer=writer, checkpoint_root=root)
@@ -136,6 +136,34 @@ class DecisionCPU(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "BINDING_MISMATCH"):
                 train_cpu_batches(self.body, self.head, self.tok, [[row()]],
                                   writer=writer, checkpoint_root=root, resume=True)
+
+    def test_prepared_batch_tokens_reused_and_update_matches_public_step(self):
+        from runtime.training_writer import TrainingWriter
+        initial_body = {k: v.clone() for k, v in self.body.state_dict().items()}
+        initial_head = {k: v.clone() for k, v in self.head.state_dict().items()}
+        rows = [[row()], [{**row(), "state": "second original"}]]
+        reference_optimizer = cpu_optimizer(self.body, self.head)
+        ref = [train_cpu_step(self.body, self.head, self.tok, batch, reference_optimizer,
+                              assert_current=lambda: True) for batch in rows]
+        expected = {k: v.clone() for k, v in self.head.state_dict().items()}
+        expected_body = {k: v.clone() for k, v in self.body.state_dict().items()}
+        self.body.load_state_dict(initial_body)
+        self.head.load_state_dict(initial_head)
+        writer = Mock(spec=TrainingWriter)
+        writer.model = "qwen35"
+        writer.record = {"binding_sha256": "a"*64, "run_id": "decision-test"}
+        writer.assert_current.return_value = True
+        writer.checkpoint_state.side_effect = lambda p: {"root": p, "writer_id": "test-writer",
+            "epoch": 1, "assert_current": writer.assert_current}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self.tok, "encode", wraps=self.tok.encode) as encode:
+            result = train_cpu_batches(self.body, self.head, self.tok, rows, writer=writer,
+                                       checkpoint_root=Path(tmp)/"state")
+            self.assertEqual(encode.call_count, 2)
+        self.assertEqual(result["metrics"], ref)
+        for k, v in self.head.state_dict().items():
+            self.assertTrue(torch.equal(v, expected[k]))
+        for k, v in self.body.state_dict().items():
+            self.assertTrue(torch.equal(v, expected_body[k]))
 
     def test_batch_driver_requires_existing_writer(self):
         with self.assertRaisesRegex(ValueError, "WRITER_REQUIRED"):

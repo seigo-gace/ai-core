@@ -139,6 +139,14 @@ def train_cpu_step(body, head, tokenizer, rows, optimizer, *, assert_current,
     assert_current()
     rows, ids = prepare_batch(tokenizer, rows, max_length=max_length,
                               max_batch_tokens=max_batch_tokens, training=True)
+    return _train_prepared_cpu_step(body, head, tokenizer, rows, ids, optimizer,
+                                    assert_current=assert_current)
+
+
+def _train_prepared_cpu_step(body, head, tokenizer, rows, ids, optimizer, *, assert_current):
+    """Only internal, validated and checkpoint-bound token batches reach this path."""
+    import torch
+    assert_current()
     body.train()
     head.train()
     optimizer.zero_grad(set_to_none=True)
@@ -242,9 +250,9 @@ def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root
         optimizer.load_state_dict(saved["optimizer"])
         torch.set_rng_state(saved["torch_rng"])
     for i in range(start, len(prepared)):
-        metric = train_cpu_step(body, head, tokenizer, prepared[i][0], optimizer,
-                               assert_current=fence, max_length=max_length,
-                               max_batch_tokens=max_batch_tokens)
+        rows, ids = prepared[i]
+        metric = _train_prepared_cpu_step(body, head, tokenizer, rows, ids, optimizer,
+                                          assert_current=fence)
         metrics.append(metric)
         cp.save({
             "step": i + 1, "metrics": list(metrics),
