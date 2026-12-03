@@ -64,11 +64,13 @@ def prepare_batch(tokenizer, rows, *, max_length, max_batch_tokens, training):
 
 
 def load_cpu_candidate(checkpoint_dir, *, revision, checkpoint_sha256,
-                       assert_current, cpu_threads=6, dtype="bfloat16", lora_rank=16):
+                       assert_current, cpu_threads=6, dtype="float32", lora_rank=16,
+                       base_adapter=None):
     """Load a separate, verified local Qwen checkpoint; never mutate a resident model."""
     import torch
     from transformers import AutoTokenizer, Qwen3_5ForCausalLM
     from peft import LoraConfig, get_peft_model
+    from .decision_artifacts import apply_base_adapter
 
     if type(cpu_threads) is not int or not 1 <= cpu_threads <= 6 or dtype not in (
         "bfloat16", "float32"
@@ -86,6 +88,7 @@ def load_cpu_candidate(checkpoint_dir, *, revision, checkpoint_sha256,
     )
     if info.get("missing_keys") or info.get("mismatched_keys") or info.get("error_msgs"):
         raise ValueError("DECISION_BASE_WEIGHTS_INCOMPLETE")
+    model = apply_base_adapter(model, base_adapter, revision=revision, fence=assert_current)
     head = DecisionHead(model.get_output_embeddings().weight[VERBALIZER_IDS])
     body = model.model
     body.config.use_cache = False
