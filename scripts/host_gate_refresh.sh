@@ -3,6 +3,11 @@
 # Use the already authorized Compose files and environment; no credential
 # extraction, registry changes, new service, backend stop or new deployment path.
 set -Eeuo pipefail
+preflight=false
+if [[ $# == 3 && "$3" == --preflight ]]; then
+  preflight=true
+  set -- "$1" "$2"
+fi
 if [[ $# != 2 || ! "$1" =~ ^[0-9a-f]{40}$ || ! "$2" =~ ^ai-core-model-gate:offline-[0-9a-f]{7,40}$ ]]; then
   echo AI_CORE_GATE_REFRESH_INVALID_SHA; exit 64
 fi
@@ -35,6 +40,13 @@ old_owner_ref="$(docker inspect --format '{{.Config.Image}}' "$owner")"
 # values are copied. The existing application state directory must exist.
 state_dir="$root/.ai-core"
 [[ -d "$state_dir" && ! -L "$state_dir" ]]
+# A preflight must never leave a production Compose overlay behind. Only
+# image-only scratch files are created, with no secret/config value copied.
+overlay_dir="$state_dir"
+if $preflight; then
+  overlay_dir="$(mktemp -d)"
+  trap 'rm -rf -- "$overlay_dir"' EXIT
+fi
 image_overlay() {
   printf 'services:\n  gate:\n    image: "%s"\n  training-owner:\n    image: "%s"\n' "$1" "$2"
 }
@@ -63,7 +75,7 @@ for ((i=0;i<${#files[@]};i++)); do
   f="${files[i]}"
   if [[ "$f" == - || "$f" == /dev/stdin ]]; then
     [[ "$i" == "$((${#files[@]}-1))" ]]
-    baseline_overlay="$state_dir/pair-compose-baseline-${old_id#sha256:}.yml"
+    baseline_overlay="$overlay_dir/pair-compose-baseline-${old_id#sha256:}.yml"
     persist_overlay "$baseline_overlay" "$old_gate_ref" "$old_owner_ref"
     args+=(-f "$baseline_overlay")
   else
@@ -77,7 +89,7 @@ for ((i=0;i<${#files[@]};i++)); do
     fi
   fi
 done
-candidate_overlay="$state_dir/pair-compose-release-$head.yml"
+candidate_overlay="$overlay_dir/pair-compose-release-$head.yml"
 persist_overlay "$candidate_overlay" "$image" "$image"
 old_worker="$AI_CORE_TRAINING_WORKER_SHA256"
 new_worker="$(sha256sum "$checkout/runtime/training_owner_worker.py" | cut -d ' ' -f1)"
@@ -211,6 +223,12 @@ old_peer_state="$(owner_probe_state "$old_id" idle)"
 [[ "$old_peer_state" == KB_READY || "$old_peer_state" == KB_NATIVE_READY || "$old_peer_state" == KB_ABSENT ]]
 echo "AI_CORE_BASELINE_KB_STATE=$old_peer_state"
 idle
+if $preflight; then
+  # This is compatibility/idleness evidence, not deploy authorization or
+  # proof that the newly connected KB will supply a batch.
+  echo "AI_CORE_PAIR_PREFLIGHT=PASS SOURCE_HEAD=$head MUTATION_PERFORMED=false"
+  exit 0
+fi
 restore() {
   local code=$?
   trap - ERR; set +e

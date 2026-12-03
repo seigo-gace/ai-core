@@ -102,4 +102,22 @@ idle || exit 2
         self.assertLess(script.index("if ! idle; then"),script.index("AI_CORE_TRAINING_WORKER_SHA256=\"$old_worker\" \"${args[@]}\" up"))
         self.assertIn('owner_ready "$new_id"\ntrap - ERR',script)
 
+    def test_preflight_uses_scratch_overlays_and_exits_before_recreate(self):
+        path=pathlib.Path(__file__).resolve().parents[1]/"scripts"/"host_gate_refresh.sh"
+        script=path.read_text()
+        self.assertIn('overlay_dir="$(mktemp -d)"',script)
+        self.assertIn('baseline_overlay="$overlay_dir/',script)
+        self.assertIn('candidate_overlay="$overlay_dir/',script)
+        start=script.index('echo "AI_CORE_BASELINE_KB_STATE=')
+        end=script.index('restore() {',start)
+        fragment=script[start:end]
+        for preflight,idle_ok,expected in (("true","true",0),("true","false",1),("false","true",42)):
+            proc=subprocess.run(["bash","-ec",
+                'preflight="$1"; old_peer_state=KB_ABSENT; head=fixture; idle_ok="$2"; idle() { "$idle_ok"; }; '+fragment+'\nexit 42',
+                "bash",preflight,idle_ok],capture_output=True,text=True,timeout=5)
+            # The fragment's idle function uses the fixture's second argument,
+            # not a function argument. See corrected binding below.
+            self.assertEqual(proc.returncode,expected,proc.stdout+proc.stderr)
+            self.assertEqual("AI_CORE_PAIR_PREFLIGHT=PASS" in proc.stdout,preflight=="true" and idle_ok=="true")
+
 if __name__=="__main__":unittest.main()
