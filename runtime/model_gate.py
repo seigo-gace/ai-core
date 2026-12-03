@@ -62,6 +62,67 @@ def backend_http_connection(spec, *, timeout=3, upstream=False):
     return conn_type('127.0.0.1', spec['backend_port'], timeout=timeout)
 
 
+def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
+    """Measure the actual local chat template and tokenizer under the existing lease.
+
+    Reuse the same private backend lease and actual template for normal local
+    development. Practice retains its adopted 8192-token ceiling. No global
+    generation cap, model resource or external authority change.
+    """
+    scope = "STUDENT_PRACTICE" if practice else "LOCAL_CHAT"
+    requested = payload.get("max_tokens")
+    if type(requested) is not int or requested < 1:
+        raise AdmissionError(422, scope + "_TOKEN_BUDGET_INVALID")
+    def read(method, path, body=None):
+        conn = backend_http_connection(spec, timeout=15)
+        try:
+            conn.request(method, path, body=None if body is None else
+                         json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                         headers={"Content-Type": "application/json"})
+            response = conn.getresponse()
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+            if response.status != 200 or len(raw) > MAX_RESPONSE_BYTES:
+                raise AdmissionError(503, scope + "_TOKEN_BUDGET_UNAVAILABLE")
+            value = json.loads(raw)
+            if not isinstance(value, dict):
+                raise AdmissionError(503, scope + "_TOKEN_BUDGET_INVALID")
+            return value
+        except (OSError, ValueError, TypeError, UpstreamHTTPException) as exc:
+            raise AdmissionError(503, scope + "_TOKEN_BUDGET_UNAVAILABLE") from exc
+        finally:
+            conn.close()
+
+    props = read("GET", "/props")
+    settings = props.get("default_generation_settings")
+    context = settings.get("n_ctx") if isinstance(settings, dict) else None
+    if type(context) is not int or context < 1 or props.get("total_slots") != 1:
+        raise AdmissionError(503, scope + "_CONTEXT_UNVERIFIED")
+    # Preserve the adopted 8192-token context limit even if the live backend
+    # reports a larger context. Allow a small margin for BOS/template variation.
+    if practice:
+        context = min(context, 8192)
+    rendered = read("POST", "/apply-template", payload).get("prompt")
+    if not isinstance(rendered, str) or not rendered.strip():
+        raise AdmissionError(503, scope + "_TEMPLATE_INVALID")
+    tokens = read("POST", "/tokenize", {"content": rendered, "add_special": True,
+                                       "parse_special": True}).get("tokens")
+    if not isinstance(tokens, list) or not tokens or any(type(t) is not int or t < 0 for t in tokens):
+        raise AdmissionError(503, scope + "_TOKEN_COUNT_INVALID")
+    budget = context - len(tokens) - 32
+    enough = budget >= min(256, requested)
+    if diagnostic is not None:
+        diagnostic.update(context_tokens=context, input_tokens=len(tokens),
+                          requested_max_tokens=requested,
+                          effective_max_tokens=min(requested, budget) if enough else 0)
+    if not enough:
+        raise AdmissionError(422, scope + "_CONTEXT_INSUFFICIENT")
+    return context, min(requested, budget)
+
+
+
+def student_practice_token_budget(spec, payload):
+    return local_chat_token_budget(spec, payload, practice=True)
+
 class AdmissionError(Exception):
     def __init__(self, status, code):
         self.status, self.code = status, code
@@ -93,6 +154,10 @@ def load_policy(path):
     idle = policy.get('idle_seconds')
     if type(idle) is not int or not (10 <= idle <= 3600):
         raise ValueError('INVALID_IDLE_SECONDS')
+    if type(policy.get("restore_warm",False)) is not bool:
+        raise ValueError("INVALID_WARM_RESTORE_POLICY")
+    if policy.get("restore_warm") and sum(x["warm"] for x in models.values())>max_loaded:
+        raise ValueError("WARM_RESIDENCY_EXCEEDS_POLICY")
     return policy
 
 
@@ -209,6 +274,72 @@ def verify_parent_budget(specs, policy, *, cgroup_root=Path('/sys/fs/cgroup'),
             'selected_cpu_ceiling':maximum_cpu}
 
 
+
+def read_adapter_route(folder,model):
+    if model not in ("qwen35","coder"):return None
+    if __package__:
+        from .training_control import read_intent
+    else:
+        from training_control import read_intent
+    value=read_intent(Path(folder)/("runtime-adapter-"+model+".json"))
+    if value is None:return None
+    if value.get("schema")!="gace.ai-core.runtime-route/v1" or value.get("model")!=model:
+        raise AdmissionError(503,"ADAPTER_ROUTE_INVALID")
+    if value.get("state")=="SWITCHING":
+        raise AdmissionError(503,"ADAPTER_SWITCH_RECOVERY_REQUIRED")
+    fields={"schema","state","model","binding_digest","conversion_digest","peft_artifact_sha256",
+            "gguf_sha256","base_gguf_sha256","source_path","backend_path","promotion_receipt_digest",
+            "authorization_digest","rollback_digest","runtime_id"}
+    if set(value)!=fields or value["state"]!="PROMOTED" or any(
+            not isinstance(value[k],str) or not re.fullmatch(r"[a-f0-9]{64}",value[k])
+            for k in fields-{"schema","state","model","source_path","backend_path"}):
+        raise AdmissionError(503,"ADAPTER_ROUTE_INVALID")
+    path=Path(value["source_path"])
+    expected_root=Path("/home/admin1/projects/ai-core/.ai-core/runs")
+    if (path.parent.parent!=expected_root or path.name!="runtime-"+value["binding_digest"]+".gguf"
+            or not re.fullmatch(model+r"-formal-[A-Za-z0-9][A-Za-z0-9._-]{0,100}",path.parent.name)
+            or value["backend_path"]!="/runtime-adapter-"+value["binding_digest"]+".gguf"):
+        raise AdmissionError(503,"ADAPTER_ROUTE_PATH_INVALID")
+    # A private route pointer alone is not a promotion proof. Re-read the
+    # separately issued durable stage chain and actual activation evidence.
+    if __package__:
+        from .adapter_receipts import StageReceipt,file_hash,ReceiptError
+    else:
+        from adapter_receipts import StageReceipt,file_hash,ReceiptError
+    def proof(prefix,h):
+        path=Path(folder)/(prefix+h+".json")
+        if file_hash(path)!=h:raise ValueError("proof hash")
+        return read_intent(path)
+    try:
+        h=value["promotion_receipt_digest"]
+        promoted=StageReceipt(**proof("runtime-stage-",h))
+        active=StageReceipt(**proof("runtime-stage-",promoted.previous_digest))
+        loaded=StageReceipt(**proof("runtime-stage-",active.previous_digest))
+        for receipt,stage,owner in ((loaded,"LOADED","model-loader"),(active,"ACTIVE","runtime-owner"),
+                                    (promoted,"PROMOTED","promotion-owner")):
+            if (receipt.stage,receipt.owner,receipt.result,receipt.binding_digest,
+                receipt.runtime_id,receipt.runtime_artifact_sha256)!=(stage,owner,"PASS",value["binding_digest"],
+                    value["runtime_id"],value["peft_artifact_sha256"]):
+                raise ValueError("receipt binding")
+        if (promoted.authorization_digest,promoted.rollback_digest)!=(value["authorization_digest"],value["rollback_digest"]):
+            raise ValueError("promotion binding")
+        load=proof("runtime-activation-",loaded.evidence_digest)
+        act=proof("runtime-active-",active.evidence_digest)
+        rollback=proof("runtime-rollback-",value["rollback_digest"])
+        if (load["binding_digest"]!=value["binding_digest"] or load["conversion_digest"]!=value["conversion_digest"]
+                or load["authorization_digest"]!=value["authorization_digest"]
+                or load["snapshot"]["runtime_id"]!=value["runtime_id"]
+                or load["snapshot"]["adapter_sha256"]!=value["gguf_sha256"]
+                or load["snapshot"]["base_gguf_sha256"]!=value["base_gguf_sha256"]
+                or act["loaded_receipt_digest"]!=loaded.receipt_digest or act["snapshot"]!=load["snapshot"]
+                or rollback["binding_digest"]!=value["binding_digest"]
+                or rollback["previous"]["smoke_sha256"]!=rollback["restored"]["smoke_sha256"]):
+            raise ValueError("runtime evidence binding")
+    except (OSError,ValueError,TypeError,KeyError,ReceiptError) as exc:
+        raise AdmissionError(503,"ADAPTER_PROMOTION_EVIDENCE_INVALID") from exc
+    return value
+
+
 class ExistingContainerDriver:
     """Operate only already provisioned, Compose-owned, admitted containers.
 
@@ -218,6 +349,8 @@ class ExistingContainerDriver:
     def __init__(self, compose_file, timeout=45):
         self.compose_file = str(Path(compose_file).resolve())
         self.timeout = timeout
+        self.adapter_boots={}
+        self.adapter_folder=None
 
     def _run(self, *args):
         result = subprocess.run(['docker', *args], capture_output=True, text=True,
@@ -225,6 +358,15 @@ class ExistingContainerDriver:
         if result.returncode:
             raise AdmissionError(503, 'EXISTING_CONTAINER_COMMAND_FAILED')
         return result.stdout.strip()
+
+    def assert_retired_backends_stopped(self, specs):
+        """The two-model production policy must not hide legacy residents."""
+        if set(specs) != {"coder","qwen35"}:
+            return
+        running=set(self._run("ps","--filter","label=com.docker.compose.project=ai-core",
+                              "--format","{{.Names}}").splitlines())
+        if running & {"ai-granite","ai-qwen3","ai-ministral"}:
+            raise AdmissionError(409,"RETIRED_BACKEND_STILL_RUNNING")
 
     def _inspect(self, spec):
         try:
@@ -272,7 +414,19 @@ class ExistingContainerDriver:
         return container
 
     def running(self, spec):
-        return self._inspect(spec).get('State',{}).get('Running') is True
+        try:
+            return self._inspect(spec).get('State',{}).get('Running') is True
+        except AdmissionError:
+            # A crash between Compose stop/create can leave just the target
+            # absent. Only a real SWITCHING marker and a positive Docker
+            # absence observation allow the other models/Gate to recover.
+            if self.adapter_folder is not None and spec["service"] in ("qwen35","coder"):
+                try:read_adapter_route(self.adapter_folder,spec["service"])
+                except AdmissionError as route_error:
+                    if route_error.code=="ADAPTER_SWITCH_RECOVERY_REQUIRED":
+                        existing=self._run("ps","-a","--filter","name=^/ai-"+spec["service"]+"$","--format","{{.ID}}")
+                        if existing=="":return False
+            raise
 
     def _clear_stale_private_socket(self, spec):
         """Remove only an orphan Unix listener left by a stopped backend.
@@ -320,6 +474,8 @@ class ExistingContainerDriver:
             raise AdmissionError(503, 'BACKEND_UNIX_SOCKET_REMOVE_FAILED') from error
 
     def start(self, spec):
+        if self.adapter_folder is not None:
+            read_adapter_route(self.adapter_folder,spec['service'])
         if not self.running(spec):
             self._clear_stale_private_socket(spec)
             self._run('start', 'ai-'+spec['service'])
@@ -350,6 +506,102 @@ class ExistingContainerDriver:
         finally:
             connection.close()
 
+
+
+    def verify_adapter_route(self,spec,folder):
+        """Called under the existing inference lease, including after restart."""
+        route=read_adapter_route(folder,spec["service"])
+        if spec["service"] not in ("qwen35","coder"):return
+        container=self._inspect(spec)
+        cmd=container["Config"]["Cmd"]
+        flags={"--lora","--lora-scaled","--lora-init-without-apply"}
+        if route is None:
+            if any(v.split("=")[0] in flags for v in cmd):
+                raise AdmissionError(503,"ADAPTER_UNAPPROVED_BACKEND")
+            return
+        if cmd[-2:]!=["--lora",route["backend_path"]] or any(v.split("=")[0] in flags for v in cmd[:-2]):
+            raise AdmissionError(503,"ADAPTER_BACKEND_COMMAND_MISMATCH")
+        matches=[m for m in container.get("Mounts",[]) if m.get("Destination")==route["backend_path"]]
+        if len(matches)!=1 or matches[0].get("Source")!=route["source_path"] or matches[0].get("RW") is not False:
+            raise AdmissionError(503,"ADAPTER_BACKEND_MOUNT_MISMATCH")
+        state=self.adapter_state(spec)
+        if len(state)!=1 or state[0]["path"]!=route["backend_path"] or state[0]["scale"]!=1.0:
+            raise AdmissionError(503,"ADAPTER_RUNTIME_NOT_ACTIVE")
+        try:
+            st=os.stat(route["source_path"],follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode):raise OSError("not regular")
+        except OSError as exc:
+            raise AdmissionError(503,"ADAPTER_RUNTIME_ARTIFACT_UNAVAILABLE") from exc
+        boot=(container["Id"],container["State"]["StartedAt"],st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns,route["gguf_sha256"])
+        if self.adapter_boots.get(spec["service"])!=boot:
+            actual=self._run("exec",container["Id"],"sha256sum",route["backend_path"]).split()
+            if not actual or actual[0]!=route["gguf_sha256"]:
+                raise AdmissionError(503,"ADAPTER_RUNTIME_ARTIFACT_MISMATCH")
+            self.adapter_boots[spec["service"]]=boot
+        return route
+
+    def adapter_state(self, spec):
+        """Actual loaded paths and scales from the existing private llama-server."""
+        if not self.running(spec):
+            raise AdmissionError(503, "ADAPTER_BACKEND_NOT_RUNNING")
+        result=self._adapter_request(spec,"GET","/lora-adapters")
+        if not isinstance(result,list) or any(not isinstance(v,dict) or
+                type(v.get("id")) is not int or v["id"]<0 or
+                not isinstance(v.get("path"),str) or not v["path"].startswith("/") or
+                type(v.get("scale")) not in (int,float) or not math.isfinite(v["scale"])
+                for v in result):
+            raise AdmissionError(503,"ADAPTER_BACKEND_READBACK_INVALID")
+        state=[{"id":v["id"],"path":v["path"],"scale":float(v["scale"])} for v in result]
+        if len({v["id"] for v in state})!=len(state) or len({v["path"] for v in state})!=len(state):
+            raise AdmissionError(503,"ADAPTER_BACKEND_READBACK_INVALID")
+        return sorted(state,key=lambda v:v["id"])
+
+    def _adapter_request(self,spec,method,path,body=None,timeout=30):
+        connection=backend_http_connection(spec,timeout=timeout)
+        try:
+            connection.request(method,path,body=None if body is None else json.dumps(body).encode(),
+                               headers={"Content-Type":"application/json"})
+            response=connection.getresponse()
+            raw=response.read(MAX_RESPONSE_BYTES+1)
+            if response.status!=200 or len(raw)>MAX_RESPONSE_BYTES:
+                raise AdmissionError(503,"ADAPTER_BACKEND_REQUEST_FAILED")
+            return json.loads(raw)
+        except (OSError,ValueError,TypeError,UpstreamHTTPException) as exc:
+            raise AdmissionError(503,"ADAPTER_BACKEND_OUTCOME_UNKNOWN") from exc
+        finally:connection.close()
+
+    def apply_adapter_state(self,spec,expected,scales):
+        """Apply only already loaded paths, while the existing owner holds the exclusive lock."""
+        before=self.adapter_state(spec)
+        if before!=expected or not self._backend_slots_idle(spec):
+            raise AdmissionError(409,"ADAPTER_BACKEND_CHANGED_OR_BUSY")
+        if not isinstance(scales,dict) or set(scales)!={v["id"] for v in before} or any(
+                type(s) not in (int,float) or s not in (0,1) for s in scales.values()):
+            raise AdmissionError(422,"ADAPTER_SCALE_INVALID")
+        target=[{**v,"scale":float(scales[v["id"]])} for v in before]
+        if target!=before:
+            self._adapter_request(spec,"POST","/lora-adapters",[{"id":v["id"],"scale":v["scale"]} for v in target])
+        if self.adapter_state(spec)!=target:
+            raise AdmissionError(503,"ADAPTER_SCALE_READBACK_MISMATCH")
+        return target
+
+    def adapter_smoke(self,spec):
+        # Existing real inference endpoint, no training data or caller input.
+        request={"model":spec["model_id"],"messages":[{"role":"user","content":"Reply OK."}],
+                 "max_tokens":8,"temperature":0,"stream":False}
+        if spec["service"]=="qwen35":
+            request["max_tokens"]=64
+            request["chat_template_kwargs"]={"enable_thinking":False}
+        result=self._adapter_request(spec,"POST","/v1/chat/completions",request,timeout=60)
+        try:
+            answer=result["choices"][0]["message"]["content"]
+            tokens=result["usage"]["completion_tokens"]
+            if not isinstance(answer,str) or not answer.strip() or type(tokens) is not int or tokens<=0:
+                raise ValueError("invalid smoke")
+        except (KeyError,IndexError,TypeError,ValueError) as exc:
+            raise AdmissionError(503,"ADAPTER_INFERENCE_NOT_VERIFIED") from exc
+        return hashlib.sha256(answer.encode()).hexdigest()
+
     def stop(self, spec):
         if self.running(spec):
             # Fail closed if direct bypass traffic is still processing or
@@ -371,14 +623,50 @@ class ExistingContainerDriver:
             return False
 
 
+@contextlib.contextmanager
+def model_resource_lock(folder, *, exclusive=False, initialize=False):
+    """Kernel exclusion in the existing private Gate state volume.
+
+    A shared holder covers an inference or lifecycle effect. An exclusive
+    holder prevents new model effects while held. This primitive is not
+    training authorization; the owner must also validate rights, durable
+    orphan state, physical resources and the executing trainer.
+    """
+    if exclusive and initialize:
+        raise AdmissionError(422, 'TRAINING_RESOURCE_LOCK_INITIALIZATION_DENIED')
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    if initialize:
+        flags |= os.O_CREAT
+    try:
+        fd = os.open(Path(folder) / 'model-resource-v1.lock', flags, 0o600)
+    except OSError as error:
+        raise AdmissionError(503, 'MODEL_RESOURCE_LOCK_UNAVAILABLE') from error
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or
+                st.st_mode & 0o077 or st.st_nlink != 1):
+            raise AdmissionError(503, 'MODEL_RESOURCE_LOCK_INVALID')
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+                        | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise AdmissionError(429, 'MODEL_RESOURCE_LEASE_BUSY') from error
+        except OSError as error:
+            raise AdmissionError(503, 'MODEL_RESOURCE_LOCK_UNAVAILABLE') from error
+        yield fd
+    finally:
+        os.close(fd)
+
+
 class Coordinator:
     """All model-specific API listeners share one lease/capacity owner."""
     def __init__(self, specs, driver, max_loaded=2, max_active=2, idle_seconds=120,
                  start_timeout=180, clock=time.monotonic,
-                 handoff_budget_check=None):
+                 handoff_budget_check=None, restore_warm=False):
         if not (1 <= max_loaded <= len(specs) and 1 <= max_active <= max_loaded):
             raise ValueError('INVALID_ADMISSION_LIMITS')
         self.specs, self.driver = specs, driver
+        self.restore_warm = restore_warm
         self.max_loaded, self.max_active = max_loaded, max_active
         self.transitioning = set()  # cold-loading model; prohibit another cold transition
         self.idle_seconds, self.start_timeout, self.clock = idle_seconds, start_timeout, clock
@@ -394,6 +682,10 @@ class Coordinator:
         self.handoff = None  # bounded, single temporary third-model slot
         self.handoff_budget_check = handoff_budget_check or self._verify_handoff_budget
         self.lease_journal = None
+        self.resource_folder = None
+        self.resource_instance = None
+        self.resource_source = None
+        self.resource_leases = {}
         self.handoff_journal = None
         self.orphaned = set()
         self.orphan_idle_samples = {}
@@ -607,7 +899,139 @@ class Coordinator:
                 raise AdmissionError(503, 'HANDOFF_JOURNAL_CORRUPT') from error
         self.handoff_journal = path
 
+    @contextlib.contextmanager
+    def _resource_guard(self):
+        if self.resource_folder is None:
+            yield
+            return
+        with model_resource_lock(self.resource_folder):
+            if __package__:
+                from .training_control import pending_training_dispatch
+            else:
+                from training_control import pending_training_dispatch
+            if pending_training_dispatch(self.resource_folder):
+                raise AdmissionError(429,"TRAINING_DISPATCH_PENDING")
+            yield
+
+    def prepare_training(self):
+        """Called only by TrainingControl inside its existing exclusive lock.
+        Refuse active, queued, orphaned or transitioning work; driver.stop
+        independently verifies backend slots before any actual Docker effect.
+        """
+        with self.lock:
+            if (any(self.active.values()) or self.waiters or self.orphaned or
+                    self.transitioning or self.handoff is not None):
+                raise AdmissionError(429,"TRAINING_GATE_NOT_DRAINED")
+            for model in sorted(self.running()):
+                self.driver.stop(self.specs[model])
+                if self.driver.running(self.specs[model]):
+                    raise AdmissionError(503,"TRAINING_DRAIN_NOT_CONFIRMED")
+            if self.running():
+                raise AdmissionError(503,"TRAINING_DRAIN_NOT_CONFIRMED")
+
     def configure_recovery(self, folder):
+        # Initialize only from the existing coordinator owner. A trainer
+        # cannot create a substitute lock or start against an old Gate.
+        with model_resource_lock(folder, initialize=True):
+            self._configure_recovery(folder)
+            self.resource_folder = Path(folder)
+            if isinstance(self.driver,ExistingContainerDriver):self.driver.adapter_folder=self.resource_folder
+            self.resource_instance = secrets.token_hex(16)
+            self.resource_source = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+    def adapter_receipt_status(self, model):
+        """Authenticated, on-demand readback. No training/load/activation effect."""
+        if model not in ("qwen35","coder") or self.resource_folder is None:
+            raise AdmissionError(503,"ADAPTER_READBACK_UNAVAILABLE")
+        folder=self.resource_folder
+        # Use the existing exclusion boundary; never load or evict a model
+        # simply to answer a status query.
+        with model_resource_lock(folder,exclusive=True):
+            route=read_adapter_route(folder,model)
+            result={"schema":"gace.ai-core.adapter-status/v1","gate_model":model,
+                    "model_id":self.specs[model]["model_id"],"observed_at":int(time.time()),
+                    "binding":None,"receipts":[],"live_status":"NOT_VERIFIED","weight_identity":None}
+            if route is None:return result
+            try:
+                from runtime.adapter_receipts import CandidateBinding,StageReceipt,file_hash,read_published_trained,digest
+                from runtime.adapter_evaluation import read_evaluation_receipt
+                root=Path(route["source_path"]).parent
+                raw=json.loads((root/"trained-receipt.json").read_bytes())
+                binding=CandidateBinding(**raw["binding"])
+                if binding.binding_digest!=route["binding_digest"] or binding.artifact_sha256!=route["peft_artifact_sha256"]:
+                    raise ValueError("binding")
+                trained=read_published_trained(root,binding,int(time.time()))
+                def stage(receipt_digest):
+                    p=Path(folder)/("runtime-stage-"+receipt_digest+".json")
+                    if file_hash(p)!=receipt_digest:raise ValueError("stage")
+                    value=StageReceipt(**json.loads(p.read_bytes()))
+                    if value.receipt_digest!=receipt_digest:raise ValueError("stage digest")
+                    return value
+                promoted=stage(route["promotion_receipt_digest"])
+                active=stage(promoted.previous_digest)
+                loaded=stage(active.previous_digest)
+                p=root/("independent-holdout-"+loaded.previous_digest+".json")
+                if file_hash(p)!=loaded.previous_digest:raise ValueError("holdout")
+                holdout=StageReceipt(**json.loads(p.read_bytes()))
+                ep=root/("independent-eval-"+holdout.evidence_digest+".json")
+                if file_hash(ep)!=holdout.evidence_digest:raise ValueError("evaluation")
+                plan_digest=json.loads(ep.read_bytes())["plan_digest"]
+                holdout=read_evaluation_receipt(root,binding,loaded.previous_digest,plan_digest)
+                chain=[trained,holdout,loaded,active,promoted]
+                if any(x.binding_digest!=binding.binding_digest or x.result!="PASS" or
+                       (i and x.previous_digest!=chain[i-1].receipt_digest) or
+                       (i and x.observed_at<chain[i-1].observed_at) or
+                       x.observed_at>int(time.time()) for i,x in enumerate(chain)):
+                    raise ValueError("chain")
+                if read_adapter_route(folder,model)!=route:raise ValueError("route changed")
+                from dataclasses import asdict
+                result["binding"]=asdict(binding)
+                result["receipts"]=[{"receipt":asdict(x),"receipt_digest":x.receipt_digest} for x in chain]
+                if isinstance(self.driver,ExistingContainerDriver) and self.driver.running(self.specs[model]):
+                    self.driver.verify_adapter_route(self.specs[model],folder)
+                    if read_adapter_route(folder,model)!=route:raise ValueError("route changed")
+                    result["live_status"]="LOADED_READBACK_PASS"
+                    result["weight_identity"]={"binding_digest":binding.binding_digest,"gguf_sha256":route["gguf_sha256"],
+                                               "base_gguf_sha256":route["base_gguf_sha256"],
+                                               "promotion_receipt_digest":promoted.receipt_digest}
+                else:result["live_status"]="NOT_RESIDENT"
+                result["observed_at"]=int(time.time())
+                return result
+            except AdmissionError:raise
+            except (OSError,ValueError,TypeError,KeyError,ImportError) as exc:
+                raise AdmissionError(503,"ADAPTER_RECEIPT_READBACK_INVALID") from exc
+
+    def training_status(self):
+        """Readback only. Not a writer lease or an authorization grant."""
+        with self.lock:
+            if self.resource_folder is None or self.resource_instance is None:
+                raise AdmissionError(503, 'TRAINING_RESOURCE_NOT_INITIALIZED')
+            try:
+                st = os.stat(self.resource_folder / 'model-resource-v1.lock', follow_symlinks=False)
+                if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or
+                st.st_mode & 0o077 or st.st_nlink != 1):
+                    raise ValueError('INVALID_LOCK')
+            except (OSError, ValueError) as error:
+                raise AdmissionError(503, 'MODEL_RESOURCE_LOCK_INVALID') from error
+            result = {'schema': 1, 'instance': self.resource_instance,
+                      'source_sha256': self.resource_source,
+                      'lock_device': st.st_dev, 'lock_inode': st.st_ino,
+                      'active': dict(self.active), 'handoff': self.handoff is not None,
+                      'pending': sorted(self.orphaned), 'transitioning': sorted(self.transitioning),
+                      'queued': len(self.waiters)}
+        result['resident'] = sorted(self.running())
+        try:
+            if __package__:
+                from .training_control import writer_status
+            else:
+                from training_control import writer_status
+            result['writer'] = writer_status(self.resource_folder)
+        except Exception as error:
+            # A failed or corrupt writer readback never implies an empty lease.
+            raise AdmissionError(503,'TRAINING_WRITER_READBACK_UNAVAILABLE') from error
+        return result
+
+    def _configure_recovery(self, folder):
         """Journal leases in the existing Gate volume; fail closed on corruption."""
         with self.lock:
             path = Path(folder) / 'active-leases.json'
@@ -647,6 +1071,10 @@ class Coordinator:
             return False
 
     def recover_orphans(self):
+        with self._resource_guard():
+            return self._recover_orphans()
+
+    def _recover_orphans(self):
         # Do not infer idle status from /health. Require two independent
         # /slots observations; lack of a supported slots API fails closed.
         with self.lock:
@@ -678,6 +1106,14 @@ class Coordinator:
         return {name for name,spec in self.specs.items() if self.driver.running(spec)}
 
     def preflight(self):
+        # Startup inspection is not a model effect; a reserved dispatch must
+        # not prevent Gate status from becoming available after a restart.
+        guard = (contextlib.nullcontext() if self.resource_folder is None
+                 else model_resource_lock(self.resource_folder))
+        with guard:
+            return self._preflight()
+
+    def _preflight(self):
         """Reject over-capacity inherited residents; never evict them on startup."""
         with self.lock:
             loaded = self.running()
@@ -736,12 +1172,29 @@ class Coordinator:
                 raise AdmissionError(503, 'ROLLBACK_RESIDENT_NOT_RUNNING')
 
     def acquire(self, model):
+        guard = self._resource_guard()
+        guard.__enter__()
+        try:
+            acquired = self._acquire(model)
+            with self.lock:
+                self.resource_leases[acquired] = guard
+            return acquired
+        except BaseException:
+            guard.__exit__(None, None, None)
+            raise
+
+    def _acquire(self, model, *, warm_only=False):
         if model not in self.specs:
             raise AdmissionError(404, 'UNKNOWN_MODEL')
+        if self.resource_folder is not None:
+            read_adapter_route(self.resource_folder,model)
         spec = self.specs[model]
         previous = None
         semaphore_acquired = False
         with self.lock:
+            if warm_only and (self.waiters or self.transitioning or self.handoff
+                    or model in self.running() or len(self.running())>=self.max_loaded):
+                raise AdmissionError(429,"WARM_RESTORE_DEFERRED")
             if model in self.orphaned:
                 raise AdmissionError(503, 'ORPHANED_LEASE_RECOVERY_PENDING')
             if self.active[model]:
@@ -813,6 +1266,17 @@ class Coordinator:
                 self.transitioning.discard(model)
 
     def release(self, model):
+        with self.lock:
+            if self.active[model] <= 0:
+                raise RuntimeError('DOUBLE_RELEASE')
+            guard = self.resource_leases.pop(model, None)
+            try:
+                return self._release(model)
+            finally:
+                if guard is not None:
+                    guard.__exit__(None, None, None)
+
+    def _release(self, model):
         # Keep the model lease count and global inference slot in sync.
         # Releasing outside the lock briefly exposed an idle model while the
         # global slot was still unavailable to the next request.
@@ -872,11 +1336,14 @@ class Coordinator:
             raise AdmissionError(404, 'UNKNOWN_MODEL')
         deadline = self.clock() + wait_seconds
         ticket = object()
-        with self.wait_condition:
-            if len(self.waiters) >= 64:
-                raise AdmissionError(429, 'ADMISSION_QUEUE_FULL')
-            self.waiters.append(ticket)
-            self.waiter_clients[ticket] = client
+        # Serialize new queue registration with exclusive training admission.
+        # The shared lock is released before waiting, not held for its duration.
+        with self._resource_guard():
+            with self.wait_condition:
+                if len(self.waiters) >= 64:
+                    raise AdmissionError(429, 'ADMISSION_QUEUE_FULL')
+                self.waiters.append(ticket)
+                self.waiter_clients[ticket] = client
         try:
             while True:
                 with self.wait_condition:
@@ -924,9 +1391,28 @@ class Coordinator:
                 self.wait_condition.notify_all()
 
     @contextlib.contextmanager
-    def lease(self, model, wait_seconds=0, client='default'):
+    def lease(self, model, wait_seconds=0, client='default', inference_identity=None):
         self.acquire_wait(model, wait_seconds, client=client)
         try:
+            route = None
+            if self.resource_folder is not None and isinstance(self.driver,ExistingContainerDriver):
+                route = self.driver.verify_adapter_route(self.specs[model],self.resource_folder)
+            if inference_identity is not None and model in ('qwen35','coder'):
+                # Identity is captured from the backend verified under this
+                # inference lease, never from a separate status request.
+                inference_identity.update({'schema':'gace.ai-core.inference-weight/v1',
+                    'gate_model':model,'model_id':self.specs[model]['model_id'],
+                    'status':'NOT_VERIFIED'})
+                if route is not None:
+                    boot = self.driver.adapter_boots.get(model)
+                    if not boot or boot[-1] != route['gguf_sha256']:
+                        raise AdmissionError(503,'ADAPTER_RUNTIME_IDENTITY_UNAVAILABLE')
+                    inference_identity.update({'status':'PROMOTED_VERIFIED',
+                        'binding_digest':route['binding_digest'],
+                        'gguf_sha256':route['gguf_sha256'],
+                        'base_gguf_sha256':route['base_gguf_sha256'],
+                        'promotion_receipt_digest':route['promotion_receipt_digest'],
+                        'backend_instance_sha256':hashlib.sha256(json.dumps(boot[:2],separators=(',',':')).encode()).hexdigest()})
             yield self.specs[model]
         finally:
             self.release(model)
@@ -984,6 +1470,10 @@ class Coordinator:
                 'estimated_clean_cache_allowance': cache_allowance}
 
     def handoff_begin(self, previous, target, owner, ttl=120):
+        with self._resource_guard():
+            return self._handoff_begin(previous, target, owner, ttl)
+
+    def _handoff_begin(self, previous, target, owner, ttl=120):
         """Reserve one temporary third resident; no HTTP/public API implied.
 
         The existing ready model remains usable. A handoff reservation is
@@ -1085,6 +1575,10 @@ class Coordinator:
                     self.transitioning.discard(target)
 
     def handoff_finish(self, owner, *, completed=True, ticket=None):
+        with self._resource_guard():
+            return self._handoff_finish(owner, completed=completed, ticket=ticket)
+
+    def _handoff_finish(self, owner, *, completed=True, ticket=None):
         """Finish or cancel; a busy model is never stopped."""
         with self.lock:
             state = self.handoff
@@ -1165,7 +1659,11 @@ class Coordinator:
         return True
 
     def reap(self):
-        """Reclaim any idle backend without automatically restoring a fixed warm pair.
+        with self._resource_guard():
+            return self._reap()
+
+    def _reap(self):
+        """Reclaim idle backends and restore explicitly configured warm models.
 
         A transition is reserved under the lock, but slow Docker stop/start
         runs outside it. Acquiring the transitioning model fails closed; an
@@ -1185,33 +1683,40 @@ class Coordinator:
                         choice = ('stop', victim)
                 else:
                     for model in loaded:
-                        if self.active[model] or model in self.orphaned:
+                        if (self.active[model] or model in self.orphaned or
+                                (self.restore_warm and self.specs[model]["warm"])):
                             continue
                         last = self.used[model]
                         if last is not None and self.clock() - last >= self.idle_seconds:
                             choice = ('stop', model)
                             break
                 if choice is None:
-                    return
+                    preferred = sorted(m for m in self.specs if self.specs[m]["warm"]
+                                       and m not in loaded and m not in self.orphaned)
+                    if (not self.restore_warm or not preferred or self.waiters
+                            or len(loaded)>=self.max_loaded):
+                        return
+                    choice = ("start",preferred[0])
                 action, model = choice
-                self.transitioning.add(model)
+                if action == "stop":
+                    self.transitioning.add(model)
+            if action == "start":
+                # Reuse the same ready check, rollback, capacity and lease
+                # accounting as a cold inference; never evict for warm restore.
+                self._acquire(model,warm_only=True)
+                self._release(model)
+                continue
             try:
-                spec = self.specs[model]
-                if action == 'stop':
-                    self.driver.stop(spec)
-                    if self.driver.running(spec):
-                        raise AdmissionError(503, 'IDLE_STOP_NOT_CONFIRMED')
-                else:
-                    self.driver.start(spec)
-                    if not self.driver.running(spec):
-                        raise AdmissionError(503, 'WARM_RESTORE_NOT_CONFIRMED')
+                self.driver.stop(self.specs[model])
+                if self.driver.running(self.specs[model]):
+                    raise AdmissionError(503, 'IDLE_STOP_NOT_CONFIRMED')
             finally:
                 with self.lock:
                     self.transitioning.discard(model)
         raise AdmissionError(503, 'REAPER_TRANSITION_LIMIT')
 
 
-def make_handler(coordinator, model, api_key):
+def make_handler(coordinator, model, api_key, *, training_owner=None):
     class Handler(BaseHTTPRequestHandler):
         server_version = 'AICoreModelGate/1'
         def log_message(self, fmt, *args):
@@ -1242,6 +1747,20 @@ def make_handler(coordinator, model, api_key):
                     return
                 self._send(200, {'source_sha256': digest,
                                  'gate_model': model})
+                return
+            if self.path == '/internal/adapter/status':
+                try:self._send(200,coordinator.adapter_receipt_status(model))
+                except AdmissionError as error:self._send(error.status,{'error':{'code':error.code}})
+                except (OSError,subprocess.TimeoutExpired):self._send(503,{'error':{'code':'ADAPTER_READBACK_UNAVAILABLE'}})
+                return
+            if self.path == '/internal/training/status':
+                try:
+                    self._send(200, {**coordinator.training_status(),
+                                     'owner_configured': training_owner is not None})
+                except AdmissionError as error:
+                    self._send(error.status, {'error': {'code': error.code}})
+                except (OSError, subprocess.TimeoutExpired):
+                    self._send(503, {'error': {'code': 'TRAINING_STATUS_UNAVAILABLE'}})
                 return
             if self.path == '/internal/handoff/status':
                 with coordinator.lock:
@@ -1323,6 +1842,33 @@ def make_handler(coordinator, model, api_key):
             if not self._auth():
                 self._send(401,{'error':{'code':'UNAUTHORIZED'}})
                 return
+            if self.path in ('/internal/training/start','/internal/training/stop','/internal/training/recovery'):
+                if training_owner is None:
+                    self._send(503,{'error':{'code':'TRAINING_CONTROL_OWNER_NOT_CONNECTED'}})
+                    return
+                try:
+                    raw_len=self.headers.get('Content-Length','')
+                    if self.headers.get('Transfer-Encoding') or not raw_len.isascii() or not raw_len.isdecimal() or not 1<=int(raw_len)<=4096:
+                        raise AdmissionError(413,'INVALID_REQUEST_SIZE')
+                    self.connection.settimeout(8)
+                    raw=self.rfile.read(int(raw_len))
+                    if len(raw)!=int(raw_len):raise ValueError('SHORT_BODY')
+                    obj=json.loads(raw.decode('utf-8'))
+                    result=training_owner.execute(self.path.rsplit('/',1)[1],model,obj)
+                    self._send(202,result)
+                except AdmissionError as error:
+                    self._send(error.status,{'error':{'code':error.code}})
+                except (ValueError,UnicodeError,TypeError):
+                    self._send(400,{'error':{'code':'BAD_REQUEST'}})
+                except Exception as error:
+                    # A separately imported owner may use the same typed
+                    # AdmissionError from the package. Never expose raw text.
+                    code=getattr(error,'code',None)
+                    status=getattr(error,'status',None)
+                    if type(status) is int and 400<=status<=599 and isinstance(code,str) and re.fullmatch(r'[A-Z0-9_]{1,100}',code):
+                        self._send(status,{'error':{'code':code}})
+                    else:self._send(503,{'error':{'code':'TRAINING_CONTROL_OUTCOME_UNKNOWN'}})
+                return
             if self.path in ('/internal/handoff/begin', '/internal/handoff/complete',
                              '/internal/handoff/abort'):
                 try:
@@ -1359,6 +1905,7 @@ def make_handler(coordinator, model, api_key):
             metric_success = False
             metric_first_token_ms = None
             metric_output_tokens = None
+            local_token_diagnostic = {}
             try:
                 length = int(self.headers.get('Content-Length','-1'))
                 if length < 1 or length > MAX_REQUEST_BYTES:
@@ -1369,6 +1916,8 @@ def make_handler(coordinator, model, api_key):
                 target_id = coordinator.specs[model]['model_id']
                 if obj.get('model') not in (target_id,model+'/'+target_id):
                     raise AdmissionError(422,'WRONG_MODEL_FOR_ENDPOINT')
+                if model in ('qwen35','coder') and 'lora' in obj:
+                    raise AdmissionError(422,'ADAPTER_OVERRIDE_NOT_AUTHORIZED')
                 obj['model'] = target_id
                 metric_model = model
                 body = json.dumps(obj,ensure_ascii=False).encode('utf-8')
@@ -1380,7 +1929,26 @@ def make_handler(coordinator, model, api_key):
                 if wait_ms > 30000:
                     raise AdmissionError(422, 'INVALID_WAIT_DEADLINE')
                 client = self.headers.get('X-AI-Core-Client', 'default')
-                with coordinator.lease(model, wait_seconds=wait_ms / 1000, client=client) as spec:
+                inference_identity = {}
+                expected_binding = self.headers.get('X-AI-Core-Expected-Weight-Binding')
+                if expected_binding is not None and (model not in ('qwen35','coder') or not re.fullmatch(r'[a-f0-9]{64}',expected_binding)):
+                    raise AdmissionError(422,'INVALID_EXPECTED_WEIGHT_BINDING')
+                with coordinator.lease(model, wait_seconds=wait_ms / 1000, client=client, inference_identity=inference_identity) as spec:
+                    if expected_binding is not None and inference_identity.get('binding_digest') != expected_binding:
+                        raise AdmissionError(409,'INFERENCE_WEIGHT_BINDING_MISMATCH')
+                    practice_budget = None
+                    local_budget = None
+                    if client == 'student-practice' and model in ('qwen35','coder') and obj.get('max_tokens') == 8192:
+                        if obj.get('stream',False):
+                            raise AdmissionError(422,'STUDENT_PRACTICE_STREAM_NOT_SUPPORTED')
+                        practice_budget = student_practice_token_budget(spec, obj)
+                        obj['max_tokens'] = practice_budget[1]
+                        body = json.dumps(obj,ensure_ascii=False).encode('utf-8')
+                    elif (client == 'debug-ai' and model in ('qwen35','coder') and not obj.get('stream',False)
+                          and type(obj.get('max_tokens')) is int and obj['max_tokens'] > 0):
+                        local_budget = local_chat_token_budget(spec, obj, diagnostic=local_token_diagnostic)
+                        obj['max_tokens'] = local_budget[1]
+                        body = json.dumps(obj,ensure_ascii=False).encode('utf-8')
                     conn = backend_http_connection(spec, timeout=600, upstream=True)
                     try:
                         conn.request('POST','/v1/chat/completions',body=body,
@@ -1393,6 +1961,8 @@ def make_handler(coordinator, model, api_key):
                             # stream terminates (including client disconnect).
                             self.send_response(200)
                             self.send_header('Content-Type','text/event-stream')
+                            if inference_identity:
+                                self.send_header('X-AI-Core-Weight-Identity',json.dumps(inference_identity,separators=(',',':'),ensure_ascii=True))
                             self.send_header('Cache-Control','no-cache')
                             self.send_header('Connection','close')
                             self.end_headers()
@@ -1512,8 +2082,26 @@ def make_handler(coordinator, model, api_key):
                                     or not all(isinstance(choice,dict)
                                                for choice in decoded['choices'])):
                                 raise AdmissionError(502,'UPSTREAM_COMPLETION_CONTRACT_INVALID')
+                            if response.status == 200 and (practice_budget is not None or local_budget is not None):
+                                usage = decoded.get('usage')
+                                pt = usage.get('prompt_tokens') if isinstance(usage,dict) else None
+                                ct = usage.get('completion_tokens') if isinstance(usage,dict) else None
+                                context, limit = practice_budget if practice_budget is not None else local_budget
+                                if (type(pt) is not int or type(ct) is not int or pt < 1 or ct < 1
+                                        or pt + limit > context or ct > limit):
+                                    raise AdmissionError(502,'STUDENT_PRACTICE_TOKEN_USAGE_MISMATCH' if practice_budget is not None else 'LOCAL_CHAT_TOKEN_USAGE_MISMATCH')
+                            # Local DQ needs to distinguish a backend rejection from a
+                            # Gate admission/validation failure without exposing raw
+                            # backend diagnostics or treating a rejection as retryable.
+                            if (client == 'debug-ai' and model in ('qwen35','coder')
+                                    and 400 <= response.status <= 599):
+                                raise AdmissionError(response.status,'LOCAL_CHAT_UPSTREAM_REJECTED')
                             self.send_response(response.status)
                             self.send_header('Content-Type','application/json')
+                            if response.status == 200 and inference_identity:
+                                self.send_header('X-AI-Core-Weight-Identity',json.dumps(inference_identity,separators=(',',':'),ensure_ascii=True))
+                            if response.status == 200 and local_budget is not None:
+                                self.send_header('X-AI-Core-Local-Token-Budget',json.dumps({'context_tokens':local_budget[0],'effective_max_tokens':local_budget[1]},separators=(',',':')))
                             self.send_header('Content-Length',str(len(upstream)))
                             self.end_headers()
                             self.wfile.write(upstream)
@@ -1527,7 +2115,11 @@ def make_handler(coordinator, model, api_key):
                         conn.close()
             except AdmissionError as error:
                 if not locals().get('stream_headers_sent', False):
-                    self._send(error.status,{'error':{'code':error.code}})
+                    payload = {'error': {'code': error.code}}
+                    if local_token_diagnostic and error.code in ('LOCAL_CHAT_CONTEXT_INSUFFICIENT', 'LOCAL_CHAT_UPSTREAM_REJECTED'):
+                        # Exact local counts only; never expose backend text or request content.
+                        payload['token_budget'] = local_token_diagnostic
+                    self._send(error.status,payload)
                 else:
                     self.close_connection = True
             except (ValueError,UnicodeDecodeError):
@@ -1551,7 +2143,7 @@ def make_handler(coordinator, model, api_key):
     return Handler
 
 
-def run_servers(coordinator, token, state_dir):
+def run_servers(coordinator, token, state_dir, *, training_owner=None, teacher_paid_owner=None):
     if not token:
         raise ValueError('EXISTING_API_KEY_REQUIRED')
     if any(spec.get('backend_socket') for spec in coordinator.specs.values()):
@@ -1569,20 +2161,74 @@ def run_servers(coordinator, token, state_dir):
         coordinator.configure_metrics(folder)
         coordinator.preflight()
         servers = []
+        started_servers = []
+        teacher_reconciler=None
         try:
             for model,spec in coordinator.specs.items():
                 server = ThreadingHTTPServer(('127.0.0.1',spec['gate_port']),
-                                             make_handler(coordinator,model,token))
+                                             make_handler(coordinator,model,token,training_owner=training_owner))
                 server.daemon_threads = True
                 servers.append(server)
+            # External inference does not own a Docker lease or resident slot.
+            # It shares this same Gate process and existing API credential.
+            token_file = os.environ.get('AI_CORE_OPENROUTER_TOKEN_FILE')
+            if token_file:
+                if __package__:
+                    from .remote_model_gate import make_remote_handler, read_caller_token, REMOTE_PORT, TeacherReconciliation
+                else:
+                    from remote_model_gate import make_remote_handler, read_caller_token, REMOTE_PORT, TeacherReconciliation
+                if REMOTE_PORT in {s['gate_port'] for s in coordinator.specs.values()}:
+                    raise AdmissionError(503, 'REMOTE_GATE_PORT_COLLISION')
+                try:
+                    remote_caller = read_caller_token(token_file)
+                except (OSError, ValueError) as error:
+                    raise AdmissionError(503, 'REMOTE_GATE_CALLER_NOT_READY') from error
+                if teacher_paid_owner is None:
+                    if __package__:
+                        from .teacher_accounting import connect_teacher_paid_owner,AccountingError
+                    else:
+                        from teacher_accounting import connect_teacher_paid_owner,AccountingError
+                    try:
+                        teacher_paid_owner=connect_teacher_paid_owner(
+                            folder,os.environ.get("AI_CORE_TEACHER_AUTHORITY_SHA256"),
+                            training_authority_sha256=os.environ.get("AI_CORE_TRAINING_AUTHORITY_SHA256"))
+                    except (AccountingError,AdmissionError,OSError,ValueError):
+                        # Missing/corrupt owner or migration blocks paid calls,
+                        # not unrelated local inference or health endpoints.
+                        print("AI_CORE_PAID_OWNER=UNAVAILABLE",file=sys.stderr)
+                if teacher_paid_owner is not None:
+                    teacher_reconciler=TeacherReconciliation(teacher_paid_owner,remote_caller)
+                kb_coverage_reader=None
+                if training_owner is not None:
+                    if __package__:
+                        from .training_kb_transport import call as read_kb_owner
+                    else:
+                        from training_kb_transport import call as read_kb_owner
+                    def kb_coverage_reader(need):
+                        try:
+                            return read_kb_owner(folder,os.geteuid(),"read_auto_coverage",need)
+                        except (AdmissionError,OSError,ValueError,TypeError) as error:
+                            # No fallback to search rank, caller-provided data,
+                            # external inference, or a newly issued decision.
+                            raise ValueError("TEACHER_COVERAGE_OWNER_UNAVAILABLE") from error
+                remote = ThreadingHTTPServer(('127.0.0.1', REMOTE_PORT),
+                                             make_remote_handler(token, remote_caller,paid_owner=teacher_paid_owner,
+                                                                 kb_coverage_reader=kb_coverage_reader))
+                remote.daemon_threads = True
+                servers.append(remote)
             for server in servers:
                 threading.Thread(target=server.serve_forever,daemon=True).start()
+                started_servers.append(server)
             stop = threading.Event()
             def on_signal(*_):
                 stop.set()
             signal.signal(signal.SIGINT,on_signal)
             signal.signal(signal.SIGTERM,on_signal)
             while not stop.wait(2):
+                if teacher_reconciler is not None:
+                    teacher_reconciler.poll()
+                if training_owner is not None and callable(getattr(training_owner,"poll_next_replay",None)):
+                    training_owner.poll_next_replay()
                 try:
                     coordinator.handoff_expire()
                 except AdmissionError:
@@ -1598,12 +2244,13 @@ def run_servers(coordinator, token, state_dir):
                     # The next maintenance cycle retries eligible models.
                     pass
         finally:
-            for server in servers:
+            for server in started_servers:
                 server.shutdown()
+            for server in servers:
                 server.server_close()
 
 
-def main(argv=None):
+def main(argv=None, *, training_owner=None, teacher_paid_owner=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--compose',default=str(Path(__file__).resolve().parents[1]/'compose.runtime.yml'))
     parser.add_argument('--policy',default=str(DEFAULT_POLICY))
@@ -1629,11 +2276,21 @@ def main(argv=None):
     print('MODEL_GATE_PARENT_BUDGET=PASS CPU_CORES='+str(budget['parent_cpu_cores'])+
           ' MAX_BYTES='+str(budget['parent_memory_max']))
     driver = ExistingContainerDriver(args.compose)
+    driver.assert_retired_backends_stopped(specs)
     coordinator = Coordinator(specs,driver,max_loaded=policy['max_resident'],
                               max_active=policy['max_active'],
-                              idle_seconds=policy['idle_seconds'])
+                              idle_seconds=policy['idle_seconds'],
+                              restore_warm=policy.get('restore_warm',False))
     print('MODEL_GATE_MODE=EXCLUSIVE_RESIDENCY')
-    run_servers(coordinator,key,args.state_dir)
+    if training_owner is None:
+        if __package__:
+            from .training_owner import connect_training_owner
+        else:
+            from training_owner import connect_training_owner
+        training_owner=connect_training_owner(args.state_dir,os.environ.get("AI_CORE_TRAINING_OWNER_UID"),
+                                              prepare_training=coordinator.prepare_training)
+    run_servers(coordinator,key,args.state_dir,training_owner=training_owner,
+                teacher_paid_owner=teacher_paid_owner)
     return 0
 
 

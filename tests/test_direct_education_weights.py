@@ -1,0 +1,107 @@
+import unittest
+from unittest.mock import patch
+from runtime.training_owner_worker import latest_direct_trained_run
+from runtime.model_gate import AdmissionError
+from runtime.training_owner_worker import validate_native_education_weight
+class DirectEducationWeightsTests(unittest.TestCase):
+    def test_latest_same_model_not_old_live_or_other_model(self):
+        j={"state":"RELEASED","completed_runs":{"legacy":{"generation":1,"model":"qwen35"},
+             "direct-native-first":{"generation":2,"model":"qwen35"},
+             "direct-native-last":{"generation":3,"model":"qwen35"},
+             "direct-native-coder":{"generation":4,"model":"coder"}}}
+        with patch("runtime.training_writer.read_record",return_value=j):
+            self.assertEqual(latest_direct_trained_run("/unused","qwen35","direct-native-first"),"direct-native-last")
+            with self.assertRaises(AdmissionError):
+                latest_direct_trained_run("/unused","qwen35","legacy")
+            with self.assertRaises(AdmissionError):
+                latest_direct_trained_run("/unused","coder","direct-native-first")
+
+    def test_direct_education_requires_trained_not_live_or_decision_weights(self):
+        source={"schema":"gace.direct-native-review/v1","dataset_version":"direct-native-first","review_sha256":"a"*64}
+        model="Qwen/Qwen3.5-4B"
+        binding={"run_id":source["dataset_version"],"dataset_version":source["dataset_version"],
+                 "target_model":model,"review_sha256":source["review_sha256"]}
+        weight={"schema":"gace.ai-core.inference-weight/v1","gate_model":"qwen35","model_id":model,
+                "status":"NOT_VERIFIED","training_run_id":"direct-native-last",
+                "trained_binding_digest":"b"*64,"artifact_sha256":"c"*64}
+        record={"binding":binding,"weight_identity":weight}
+        validate_native_education_weight(source,record,"qwen35")
+        for bad in ({**weight,"training_run_id":"legacy"},{**weight,"training_run_id":"direct-native-decision-fixture"},
+                    {**weight,"artifact_sha256":"invalid"},{**weight,"model_id":"Qwen/Qwen2.5-Coder-7B-Instruct"}):
+            with self.assertRaises(AdmissionError):
+                validate_native_education_weight(source,{**record,"weight_identity":bad},"qwen35")
+        with self.assertRaises(AdmissionError):
+            validate_native_education_weight(source,{**record,"binding":{**binding,"run_id":"direct-native-other"}},"qwen35")
+
+    def test_owner_continues_completed_originals_without_new_queue_or_paid_grant(self):
+        from runtime.training_owner_worker import NativeEducationContinuation
+        from unittest.mock import Mock
+        first={"dataset_version":"direct-native-first","target_model":"Qwen/Qwen3.5-4B",
+               "dev_holdout_digest":"a"*64,"memory_reservation_bytes":24*1024**3}
+        second={"dataset_version":"direct-native-second","target_model":"Qwen/Qwen2.5-Coder-7B-Instruct",
+                "dev_holdout_digest":"a"*64,"memory_reservation_bytes":32*1024**3}
+        history={first["dataset_version"]:{"generation":1,"model":"qwen35"},second["dataset_version"]:{"generation":2,"model":"coder"}}
+        journal={"state":"RELEASED","completed_runs":history}
+        status={"state":"RELEASED","kernel_lock":"SHARED_AVAILABLE","dispatch":None}
+        session=Mock()
+        def invoke(op,args):
+            if op=="probe":return {"operations":["read_next_native_training","read_direct_teacher_case_input",
+                "read_case_teacher_rubric","evaluate_case_teacher_candidate","register_teacher_candidate"]}
+            if not args[0]:return first
+            return None
+        session.invoke.side_effect=invoke
+        runner=NativeEducationContinuation("/unused","/authority","b"*64,session,clock=lambda:100)
+        result={"status":"TEACHING_CASES_PENDING","registered":0,
+                "results":[{"status":"CASE_TEACHER_PROVIDER_CREDIT_EXHAUSTED"}],"training_execution_authorized":False}
+        with patch("runtime.training_control.writer_status",return_value=status),patch("runtime.training_writer.read_record",return_value=journal),patch(
+                "runtime.training_owner_worker.run_selected_teaching_cases",return_value=result) as cycle:
+            self.assertTrue(runner.run_once())
+            self.assertEqual(cycle.call_args.kwargs["request"]["run_id"],first["dataset_version"])
+            self.assertTrue(cycle.call_args.kwargs["allow_new_paid"])
+            self.assertTrue(runner.run_once())
+            self.assertEqual(cycle.call_args.kwargs["request"]["run_id"],second["dataset_version"])
+            self.assertFalse(cycle.call_args.kwargs["allow_new_paid"])
+            session.invoke.side_effect=lambda op,args:invoke(op,args) if op=="probe" or not args[0] else second
+            self.assertFalse(runner.run_once())
+            self.assertEqual(cycle.call_count,2)
+
+    def test_education_requires_real_prior_and_verified_rows(self):
+        from runtime.training_owner_worker import native_sft_first_pass_complete,require_native_education_rows
+        model="Qwen/Qwen3.5-4B"
+        job={"dataset_version":"native-education-first","target_model":model,"dev_holdout_digest":"a"*64,"memory_reservation_bytes":24*1024**3,"previous_version":"direct-native-last"}
+        self.assertTrue(native_sft_first_pass_complete(job))
+        self.assertFalse(native_sft_first_pass_complete({**job,"previous_version":None}))
+        self.assertFalse(native_sft_first_pass_complete({**job,"previous_version":"direct-native-decision-last"}))
+        row={"schema":"debugai.teacher-training-candidate/v2","provenance":"case_teacher_verified","teacher_model":"deepseek/deepseek-v4.1-flash-1017","student_model":model,"candidate_digest":"b"*64}
+        require_native_education_rows([row],[],model)
+        for bad,replay in (([row],["legacy"]),([{**row,"provenance":"public_teacher_original_verified"}],[]),([{**row,"student_model":"Qwen/Qwen2.5-Coder-7B-Instruct"}],[])):
+            with self.assertRaises(AdmissionError):require_native_education_rows(bad,replay,model)
+
+    def test_education_reuses_latest_updated_weights_and_pins_revision(self):
+        j={"state":"RELEASED","completed_runs":{"direct-native-first":{"generation":1,"model":"qwen35"},
+            "direct-native-last":{"generation":2,"model":"qwen35"},"native-education-first":{"generation":3,"model":"qwen35"},
+            "decision-last":{"generation":4,"model":"qwen35"},"native-education-coder":{"generation":5,"model":"coder"}}}
+        with patch("runtime.training_writer.read_record",return_value=j):
+            self.assertEqual(latest_direct_trained_run("/unused","qwen35","direct-native-first"),"native-education-first")
+            self.assertEqual(latest_direct_trained_run("/unused","qwen35","direct-native-first",pinned_run="direct-native-last"),"direct-native-last")
+            with self.assertRaises(AdmissionError):latest_direct_trained_run("/unused","qwen35","direct-native-first",pinned_run="native-education-coder")
+            with self.assertRaises(AdmissionError):latest_direct_trained_run("/unused","qwen35","direct-native-last",pinned_run="direct-native-first")
+
+    def test_first_native_pass_does_not_depend_on_unrelated_legacy_receipt(self):
+        from runtime.training_owner_worker import prepare_next_native_training
+        from unittest.mock import Mock
+        record={"state":"RELEASED","run_id":"legacy-qualified","epoch":3,"model":"qwen35","binding_sha256":"a"*64,"completed_runs":{}}
+        state={"state":"RELEASED","kernel_lock":"SHARED_AVAILABLE","dispatch":None,"record":record}
+        selected={"dataset_version":"direct-native-first","target_model":"Qwen/Qwen3.5-4B","dev_holdout_digest":"b"*64,"memory_reservation_bytes":24*1024**3}
+        kb=Mock()
+        kb.invoke.side_effect=lambda op,args:{"operations":["read_next_native_training"]} if op=="probe" else selected
+        def prep(folder,**kw):
+            self.assertNotIn("prior_run_id",kw)
+            return {"expected_generation":3,"run_id":selected["dataset_version"],"request_id":kw["request_id"]}
+        with patch("runtime.training_control.writer_status",return_value=state),patch("runtime.training_writer.read_record",return_value=record),patch("runtime.training_owner_worker.configured_authority",return_value={"read_authorized_verified_batch":None,"read_dev_holdout":None}),patch("runtime.training_job.prepare",side_effect=prep),patch("runtime.training_owner_worker.reconcile_completed_batch",side_effect=AdmissionError(503,"LEGACY_RECEIPT_UNAVAILABLE")) as reconcile:
+            self.assertEqual(prepare_next_native_training("/unused","/authority","c"*64,kb,clock=lambda:3700)["state"],"NATIVE_READY")
+            reconcile.assert_not_called()
+            record["run_id"]="direct-native-previous"
+            with self.assertRaisesRegex(AdmissionError,"LEGACY_RECEIPT_UNAVAILABLE"):
+                prepare_next_native_training("/unused","/authority","c"*64,kb,clock=lambda:3700)
+            reconcile.assert_called_once()

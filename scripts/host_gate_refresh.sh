@@ -1,113 +1,238 @@
 #!/usr/bin/env bash
-# Reversible exact-source Gate refresh, using the existing authorized Host.
-# Never creates a new API credential, service, project, or model.
+# Existing Core deployment-owner entry: refresh Gate + formal Owner together.
+# Use the already authorized Compose files and environment; no credential
+# extraction, registry changes, new service, backend stop or new deployment path.
 set -Eeuo pipefail
-
-if [[ $# != 2 || ! "$1" =~ ^[0-9a-f]{40}$ || ! "$2" =~ ^ai-core-model-gate:offline-[0-9a-f]{8}$ ]]; then
-  echo AI_CORE_GATE_REFRESH_INVALID_SHA
-  exit 64
+if [[ $# != 2 || ! "$1" =~ ^[0-9a-f]{40}$ || ! "$2" =~ ^ai-core-model-gate:offline-[0-9a-f]{7,40}$ ]]; then
+  echo AI_CORE_GATE_REFRESH_INVALID_SHA; exit 64
 fi
-expected_head="$1"
+head="$1"; image="$2"; suffix="${image##*-}"
+[[ "$head" == "$suffix"* ]]
 root=/home/admin1/projects/ai-core
-worktree="$root/.worktrees/pr3-verification-20261015"
-new_image="$2"
-old_image="ai-core-model-gate:rollback-before-${new_image##*-}"
-compose="$worktree/compose.gate.yml"
-
-[[ "$(git -C "$worktree" rev-parse HEAD)" == "$expected_head" ]]
-[[ -z "$(git -C "$worktree" status --porcelain --untracked-files=all)" ]]
-[[ -f "$root/.env" && -f "$compose" ]]
-docker image inspect "$new_image" >/dev/null
-docker inspect ai-core-model-gate >/dev/null
-
-# No destructive back-end stop is permitted. Idle inherited residents
-# remain running across this Gate refresh and are re-admitted by preflight.
-for model in granite qwen3 ministral coder; do
-  if [[ "$(docker inspect -f '{{.State.Running}}' "ai-$model")" == true ]]; then
-    docker exec ai-core-model-gate python3 -c '
+checkout="$(cd "$(dirname "$0")/.." && pwd)"
+[[ "$(git -C "$checkout" rev-parse HEAD)" == "$head" ]]
+[[ -z "$(git -C "$checkout" status --porcelain --untracked-files=all)" ]]
+[[ "$(docker image inspect --format '{{index .Config.Labels "org.gace.ai-core.head"}}' "$image")" == "$head" ]]
+# The existing deployment owner supplies its exact Compose configuration;
+# do not reconstruct private overrides or read secret values from containers.
+: "${COMPOSE_FILE:?Existing owner Compose configuration required}"
+: "${AI_CORE_TRAINING_WORKER_SHA256:?Existing owner worker binding required}"
+: "${AI_CORE_TRAINING_AUTHORITY_SHA256:?Existing owner authority binding required}"
+[[ "$AI_CORE_TRAINING_WORKER_SHA256" =~ ^[a-f0-9]{64}$ && "$AI_CORE_TRAINING_AUTHORITY_SHA256" =~ ^[a-f0-9]{64}$ ]]
+IFS=: read -r -a files <<< "$COMPOSE_FILE"
+args=(docker compose --project-directory "$root" --env-file "$root/.env" -p ai-core-gate --profile formal-training)
+gate=ai-core-model-gate; owner=ai-core-training-owner
+for name in "$gate" "$owner"; do
+  [[ "$(docker inspect --format '{{.State.Running}}' "$name")" == true ]]
+  [[ "$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$name")" == ai-core-gate ]]
+done
+old_id="$(docker inspect --format '{{.Image}}' "$gate")"
+[[ "$(docker inspect --format '{{.Image}}' "$owner")" == "$old_id" ]]
+new_id="$(docker image inspect --format '{{.Id}}' "$image")"
+old_gate_ref="$(docker inspect --format '{{.Config.Image}}' "$gate")"
+old_owner_ref="$(docker inspect --format '{{.Config.Image}}' "$owner")"
+# Persist only the image-only Compose overlay. No environment or secret
+# values are copied. The existing application state directory must exist.
+state_dir="$root/.ai-core"
+[[ -d "$state_dir" && ! -L "$state_dir" ]]
+image_overlay() {
+  printf 'services:\n  gate:\n    image: "%s"\n  training-owner:\n    image: "%s"\n' "$1" "$2"
+}
+valid_image_ref() {
+  [[ "$1" =~ ^ai-core-model-gate:[a-zA-Z0-9_.-]+$ || "$1" =~ ^sha256:[a-f0-9]{64}$ ]]
+}
+persist_overlay() {
+  local file="$1" gate_ref="$2" owner_ref="$3"
+  valid_image_ref "$gate_ref" && valid_image_ref "$owner_ref" || return 1
+  if [[ -e "$file" || -L "$file" ]]; then
+    [[ -f "$file" && ! -L "$file" ]] || return 1
+    image_overlay "$gate_ref" "$owner_ref" | cmp -s - "$file"
+  else
+    (umask 077; set -o noclobber; image_overlay "$gate_ref" "$owner_ref" > "$file")
+  fi
+}
+valid_image_ref "$old_gate_ref" && valid_image_ref "$old_owner_ref" || exit 64
+[[ "$(docker image inspect --format '{{.Id}}' "$old_gate_ref")" == "$old_id" &&
+   "$(docker image inspect --format '{{.Id}}' "$old_owner_ref")" == "$old_id" ]]
+# A prior Compose invocation used -f - for its final image-only overlay.
+# Reconstruct only that known shape and require the exact live hashes below.
+# Any other lost override remains a hard failure, never a guessed config.
+base_args=("${args[@]}")
+baseline_overlay=""
+for ((i=0;i<${#files[@]};i++)); do
+  f="${files[i]}"
+  if [[ "$f" == - || "$f" == /dev/stdin ]]; then
+    [[ "$i" == "$((${#files[@]}-1))" ]]
+    baseline_overlay="$state_dir/pair-compose-baseline-${old_id#sha256:}.yml"
+    persist_overlay "$baseline_overlay" "$old_gate_ref" "$old_owner_ref"
+    args+=(-f "$baseline_overlay")
+  else
+    [[ -f "$f" && ! -L "$f" ]]
+    args+=(-f "$f")
+    if [[ "$i" == "$((${#files[@]}-1))" ]] &&
+       image_overlay "$old_gate_ref" "$old_owner_ref" | cmp -s - "$f"; then
+      baseline_overlay="$f"
+    else
+      base_args+=(-f "$f")
+    fi
+  fi
+done
+candidate_overlay="$state_dir/pair-compose-release-$head.yml"
+persist_overlay "$candidate_overlay" "$image" "$image"
+old_worker="$AI_CORE_TRAINING_WORKER_SHA256"
+new_worker="$(sha256sum "$checkout/runtime/training_owner_worker.py" | cut -d ' ' -f1)"
+[[ "$(docker exec "$owner" sha256sum /app/runtime/training_owner_worker.py | cut -d ' ' -f1)" == "$old_worker" ]]
+[[ "$(docker exec "$owner" sha256sum /run/ai-core/training-owner/authority.py | cut -d ' ' -f1)" == "$AI_CORE_TRAINING_AUTHORITY_SHA256" ]]
+# The baseline must be the exact existing deployment configuration, including
+# private overrides. No update is allowed to replace an unrelated live config.
+for entry in "gate:$gate" "training-owner:$owner"; do
+  service="${entry%%:*}"; name="${entry#*:}"
+  live_hash="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$name")"
+  [[ -n "$live_hash" && "$("${args[@]}" config --hash "$service" | awk '{print $NF}')" == "$live_hash" ]]
+done
+idle() {
+  docker exec "$owner" python3 -B -c '
+from pathlib import Path
+from runtime.training_control import writer_status
+w=writer_status(Path("/run/ai-core"))
+assert w["state"] in ("NO_RECORD","RELEASED") and w["dispatch"] is None and w["kernel_lock"]=="SHARED_AVAILABLE"
+' || return 1
+  docker exec "$gate" python3 -B -c '
+import json,os,urllib.request
+from runtime.model_gate import backend_http_connection
+h={"Authorization":"Bearer "+os.environ["AI_CORE_API_KEY"]}
+for path in ("/internal/handoff/status","/internal/resources/status"):
+    with urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:18184"+path,headers=h),timeout=8) as f:
+        v=json.load(f)
+    if "active" in v: assert not any(v["active"].values()) and not v["handoff"] and not v["recovery_pending"]
+    if "queued" in v: assert v["queued"]==0
+' || return 1
+  local running
+  running="$(docker ps --filter label=com.docker.compose.project=ai-core --format '{{.Names}}')" || return 1
+  for name in ai-granite ai-qwen3 ai-ministral; do
+    if grep -Fxq "$name" <<< "$running"; then echo RETIRED_BACKEND_STILL_RUNNING; return 1; fi
+  done
+  for model in coder qwen35; do
+    if grep -Fxq "ai-$model" <<< "$running"; then
+      docker exec "$gate" python3 -B -c '
 import json,sys
 from runtime.model_gate import backend_http_connection
 c=backend_http_connection({"backend_socket":"/run/ai-core-backend/"+sys.argv[1]+".sock"},timeout=5)
 try:
-    c.request("GET","/slots")
-    r=c.getresponse()
+    c.request("GET","/slots"); r=c.getresponse()
     slots=json.loads(r.read(65536)) if r.status==200 else None
-    assert isinstance(slots,list) and slots
-    assert all(isinstance(x,dict) and x.get("is_processing") is False for x in slots)
-finally:
-    c.close()
-' "$model"
+    assert isinstance(slots,list) and slots and all(x.get("is_processing") is False for x in slots)
+finally: c.close()
+' "$model" || return 1
+    fi
+  done
+}
+# Preserve the exact old images via their immutable IDs; use a Compose
+# override only for the two images and the existing worker checksum.
+release() {
+  local target="$1" worker="$2"; shift 2
+  [[ "$target" == "$image" ]]
+  AI_CORE_TRAINING_WORKER_SHA256="$worker" "${base_args[@]}" -f "$candidate_overlay" "$@"
+}
+gate_ready() {
+  local expected="$1"
+  for _ in {1..40}; do
+    if [[ "$(docker inspect --format '{{.Image}}' "$gate")" == "$expected" ]] &&
+      docker exec "$gate" python3 -B -c 'import yaml,urllib.request; p=yaml.safe_load(open("/app/runtime/model-policy.yaml")); [urllib.request.urlopen("http://127.0.0.1:%d/health"%v["gate_port"],timeout=2).close() for v in p["models"].values()]' >/dev/null 2>&1; then return 0; fi
+    sleep 2
+  done
+  return 1
+}
+owner_probe_state() {
+  local expected="$1" require_idle="$2"
+  [[ "$(docker inspect --format '{{.Image}}' "$owner")" == "$expected" ]] || return 1
+  timeout 8 docker exec "$owner" python3 -B -c '
+import os,sys
+from pathlib import Path
+from runtime.model_gate import AdmissionError
+from runtime.training_control import writer_status
+from runtime.training_kb_transport import call
+folder=Path("/run/ai-core")
+w=writer_status(folder)
+if sys.argv[1]=="idle":
+    assert w["state"] in ("NO_RECORD","RELEASED") and w["dispatch"] is None and w["kernel_lock"]=="SHARED_AVAILABLE"
+try:
+    p=call(folder,os.geteuid(),"probe")
+except AdmissionError as exc:
+    # An unknown outcome of a read-only probe may have released a broken
+    # peer. Read once again; never infer absence from the first error, and
+    # never repeat a training RPC or relax owner authentication.
+    if exc.status!=503 or exc.code!="TRAINING_KB_OUTCOME_UNKNOWN":
+        if exc.status!=503 or exc.code!="TRAINING_KB_SESSION_UNAVAILABLE":raise
+        p=None
+    else:
+        try:
+            p=call(folder,os.geteuid(),"probe")
+        except AdmissionError as followup:
+            if followup.status!=503 or followup.code!="TRAINING_KB_SESSION_UNAVAILABLE":raise
+            p=None
+if p is None:
+    print("KB_ABSENT")
+else:
+    assert p["state"]=="OWNER_READERS_CONFIGURED" and "read_teacher_case_input" in p["operations"]
+    ops=set(p["operations"])
+    print("KB_NATIVE_READY" if {"read_next_native_training","prepare_formal_batch","read_authorized_verified_batch","read_dev_holdout"}<=ops else "KB_READY")
+' "$require_idle"
+}
+owner_ready() {
+  local expected="$1" state
+  # A newly attached peer may start native learning immediately. Do not
+  # mistake valid active training after cutover for a failed deployment.
+  for _ in {1..60}; do
+    if state="$(owner_probe_state "$expected" any 2>/dev/null)" &&
+      [[ "$state" == KB_NATIVE_READY ]]; then return 0; fi
+    sleep 2
+  done
+  return 1
+}
+baseline_owner_restored() {
+  local state
+  for _ in {1..60}; do
+    if state="$(owner_probe_state "$old_id" idle 2>/dev/null)" &&
+      { [[ "$state" == KB_READY || "$state" == KB_NATIVE_READY ]] || [[ "$old_peer_state" == KB_ABSENT && "$state" == KB_ABSENT ]]; }; then
+      echo "AI_CORE_ROLLBACK_KB_STATE=$state"
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+[[ "$(docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint sha256sum "$image" /app/runtime/training_owner_worker.py | cut -d ' ' -f1)" == "$new_worker" ]]
+release "$image" "$new_worker" config -q
+# A previously unavailable KB peer must not prevent repairing the old
+# release. Only the exact unavailable code is accepted, never an unknown
+# protocol/permission error. Local writer and Gate idleness stay mandatory.
+old_peer_state="$(owner_probe_state "$old_id" idle)"
+[[ "$old_peer_state" == KB_READY || "$old_peer_state" == KB_NATIVE_READY || "$old_peer_state" == KB_ABSENT ]]
+echo "AI_CORE_BASELINE_KB_STATE=$old_peer_state"
+idle
+restore() {
+  local code=$?
+  trap - ERR; set +e
+  # Never interrupt learning or inference that started after the switch.
+  # Unknown state is not an idle state; leave it for the existing owner.
+  if ! idle; then
+    echo AI_CORE_PAIR_ROLLBACK=BLOCKED_ACTIVE_OR_UNKNOWN
+    exit "$code"
   fi
-done
-
-# Fail closed if any other AI product is currently using the Coordinator.
-docker exec ai-core-model-gate python3 -c '
-import json,os,urllib.request
-h={"Authorization":"Bearer "+os.environ["AI_CORE_API_KEY"]}
-for path in ("/internal/handoff/status","/internal/resources/status"):
-    u=urllib.request.Request("http://127.0.0.1:18184"+path,headers=h)
-    with urllib.request.urlopen(u,timeout=8) as response:
-        data=json.load(response)
-    if path.endswith("/status") and "resident" in data:
-        assert len(data["resident"]) <= 2
-        assert not any(data["active"].values())
-        assert not data["handoff"] and not data["recovery_pending"]
-    elif "queued" in data:
-        assert data["queued"] == 0
-'
-expected_digest="$(sha256sum "$worktree/runtime/model_gate.py" | cut -d ' ' -f1)"
-image_digest="$(docker run --rm --network none --entrypoint sha256sum "$new_image" /app/runtime/model_gate.py | cut -d ' ' -f1)"
-[[ "$image_digest" == "$expected_digest" ]]
-
-# Only reuse the active Gate's already provisioned credential; never log it.
-export AI_CORE_API_KEY="$(docker exec ai-core-model-gate sh -c 'printf "%s" "$AI_CORE_API_KEY"')"
-[[ ${#AI_CORE_API_KEY} -ge 16 ]]
-docker compose -p ai-core-gate -f "$compose" --project-directory "$root" --env-file "$root/.env" config -q
-if docker image inspect "$old_image" >/dev/null 2>&1; then
-  # A prior refresh can fail *after* it switched the tag and rolled back.
-  # Safely reuse only the exact saved image currently active; never overwrite
-  # a rollback tag which belongs to a different deployment.
-  active_id="$(docker inspect -f '{{.Image}}' ai-core-model-gate)"
-  saved_id="$(docker image inspect -f '{{.Id}}' "$old_image")"
-  if [[ "$active_id" != "$saved_id" ]]; then
-    echo AI_CORE_GATE_ROLLBACK_IMAGE_MISMATCH
-    exit 75
-  fi
-else
-  docker image tag ai-core-model-gate:local "$old_image"
-fi
-
-restore_previous() {
-  code="$?"
-  trap - ERR
-  set +e
-  docker image tag "$old_image" ai-core-model-gate:local
-  docker compose -p ai-core-gate -f "$compose" --project-directory "$root" --env-file "$root/.env" up -d --no-build --force-recreate gate >/dev/null
-  restore_code="$?"
-  echo "AI_CORE_GATE_REFRESH=FAIL_ROLLBACK_REQUESTED ORIGINAL_EXIT=$code RESTORE_EXIT=$restore_code"
+  # Restore the verified baseline Compose configuration, not an image-ID alias.
+  if AI_CORE_TRAINING_WORKER_SHA256="$old_worker" "${args[@]}" up -d --no-deps --no-build --pull never --force-recreate gate >/dev/null &&
+     gate_ready "$old_id" &&
+     AI_CORE_TRAINING_WORKER_SHA256="$old_worker" "${args[@]}" up -d --no-deps --no-build --pull never --force-recreate training-owner >/dev/null &&
+     baseline_owner_restored; then echo AI_CORE_PAIR_ROLLBACK=PASS; else echo AI_CORE_PAIR_ROLLBACK=FAIL; fi
   exit "$code"
 }
-trap restore_previous ERR
-
-docker image tag "$new_image" ai-core-model-gate:local
-docker compose -p ai-core-gate -f "$compose" --project-directory "$root" --env-file "$root/.env" up -d --no-build --force-recreate gate >/dev/null
-# Container restart and socket binding are asynchronous. Do not mark a
-# successful Compose recreate as failure merely because readiness needs seconds.
-# Poll only bounded liveness and exact Source hash; no model inference.
-healthy=NO
-for attempt in 1 2 3 4 5 6 7 8 9 10; do
-  if docker exec ai-core-model-gate python3 -c '
-import urllib.request
-for port in (18181,18182,18183,18184):
-    urllib.request.urlopen("http://127.0.0.1:%d/health"%port,timeout=2).close()
-' >/dev/null 2>&1; then
-    healthy=YES
-    break
-  fi
-  sleep 2
-done
-[[ "$healthy" == YES ]]
-actual_digest="$(docker exec ai-core-model-gate sha256sum /app/runtime/model_gate.py | cut -d ' ' -f1)"
-[[ "$actual_digest" == "$expected_digest" ]]
+trap restore ERR
+# The new owner checks the live Gate source during startup. With --no-deps,
+# starting both together can launch it before Gate readiness and strand it.
+release "$image" "$new_worker" up -d --no-deps --no-build --pull never --force-recreate gate >/dev/null
+gate_ready "$new_id"
+release "$image" "$new_worker" up -d --no-deps --no-build --pull never --force-recreate training-owner >/dev/null
+owner_ready "$new_id"
 trap - ERR
-echo "AI_CORE_GATE_REFRESH=PASS SOURCE_HEAD=$expected_head SOURCE_PARITY=PASS HEALTH=4/4 OLD_IMAGE_RETAINED=YES"
+echo "AI_CORE_PAIR_REFRESH=PASS SOURCE_HEAD=$head"

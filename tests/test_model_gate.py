@@ -41,18 +41,44 @@ def specs():
 
 
 class SourceTests(unittest.TestCase):
-    def test_policy_and_four_model_contract(self):
+    def test_policy_and_candidate_model_contract(self):
         policy=load_policy(ROOT/'runtime/model-policy.yaml')
         self.assertEqual((policy['max_resident'],policy['max_active']),(2,2))
         self.assertEqual({m for m,x in policy['models'].items() if x['warm']},
-                         set())
+                         {'coder','qwen35'})
+        self.assertTrue(policy['restore_warm'])
         items=model_specs_from_compose(ROOT/'compose.runtime.yml',policy)
-        self.assertEqual(set(items),set(specs()))
-        self.assertEqual(items['ministral']['backend_socket'],
-                         '/run/ai-core-backend/ministral.sock')
+        self.assertEqual(set(items), {'coder','qwen35'})
+        self.assertEqual(items['qwen35']['backend_socket'],
+                         '/run/ai-core-backend/qwen35.sock')
+        import yaml
+        self.assertEqual(set(yaml.safe_load((ROOT/'compose.runtime.yml').read_text())['services']),set(items))
         self.assertEqual(items['coder']['model_id'],
                          '/models/qwen2.5-coder-7b-instruct-q4_k_m.gguf')
-        self.assertEqual(items['qwen3']['memory_limit_bytes'],9216*(1024**2))
+        self.assertEqual(items['qwen35']['memory_limit_bytes'],9216*(1024**2))
+    def test_qwen35_candidate_preserves_shared_budget_and_private_socket(self):
+        policy = load_policy(ROOT/'runtime/model-policy.yaml')
+        items = model_specs_from_compose(ROOT/'compose.runtime.yml', policy)
+        candidate = items['qwen35']
+        self.assertEqual(candidate['model_id'], '/models/Qwen3.5-4B-Q4_K_M.gguf')
+        self.assertEqual(candidate['gate_port'], 18185)
+        self.assertEqual(candidate['backend_socket'], '/run/ai-core-backend/qwen35.sock')
+        self.assertNotIn('backend_port', candidate)
+        self.assertTrue(candidate['warm'])
+        self.assertEqual((policy['max_resident'], policy['max_active'], policy['idle_seconds']),
+                         (2, 2, 120))
+        driver = FakeDriver(('coder',))
+        coordinator = Coordinator(items, driver, max_loaded=policy['max_resident'],
+                                  max_active=policy['max_active'])
+        with coordinator.lease('qwen35'):
+            self.assertIn('qwen35', driver.loaded)
+            self.assertLessEqual(len(driver.loaded), 2)
+            self.assertEqual(coordinator.active['qwen35'], 1)
+        self.assertEqual(coordinator.active['qwen35'], 0)
+        with coordinator.lease('coder'):
+            self.assertIn('coder', driver.loaded)
+            self.assertLessEqual(len(driver.loaded), 2)
+
     def test_policy_rejects_boolean_numeric_fields(self):
         import copy
         import yaml
@@ -95,7 +121,7 @@ class SourceTests(unittest.TestCase):
         text=(ROOT/'runtime/model-policy.yaml').read_text()
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'policy.yaml'
-            path.write_text(text.replace('gate_port: 18182','gate_port: 18181'))
+            path.write_text(text.replace('gate_port: 18185','gate_port: 18184'))
             with self.assertRaisesRegex(ValueError,'DUPLICATE_GATE_PORT'):
                 load_policy(path)
     def test_memory_input_rejects_invalid_values(self):
@@ -139,7 +165,7 @@ class SourceTests(unittest.TestCase):
             self.assertEqual(resolver.call_count, 2)
             self.assertEqual(budget['parent_memory_current'], 14*1024**3)
             self.assertEqual(budget['selected_memory_ceiling'],
-                             3*9216*(1024**2))
+                             2*9216*(1024**2))
 
     def test_existing_parent_budget_preserved(self):
         policy=load_policy(ROOT/'runtime/model-policy.yaml')
@@ -1230,6 +1256,19 @@ class ExistingContainerTests(unittest.TestCase):
                                                       'HostPort':'20003'}]}}
         }
         self.driver=ExistingContainerDriver(ROOT/'compose.runtime.yml')
+    def test_two_model_policy_never_hides_a_running_retired_backend(self):
+        active={"coder":{},"qwen35":{}}
+        with patch.object(self.driver,"_run",return_value="ai-coder\nai-qwen35") as inventory:
+            self.driver.assert_retired_backends_stopped(active)
+            inventory.assert_called_once_with("ps","--filter","label=com.docker.compose.project=ai-core",
+                                               "--format","{{.Names}}")
+        with patch.object(self.driver,"_run",return_value="ai-coder\nai-granite"):
+            with self.assertRaisesRegex(AdmissionError,"RETIRED_BACKEND_STILL_RUNNING"):
+                self.driver.assert_retired_backends_stopped(active)
+        with patch.object(self.driver,"_run") as inventory:
+            self.driver.assert_retired_backends_stopped({"research":{}})
+            inventory.assert_not_called()
+
     def test_existing_container_start_never_recreates(self):
         calls=[]
         def run(args,**kwargs):
@@ -1339,9 +1378,24 @@ class GateHttpTests(unittest.TestCase):
             def do_GET(self):
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(b'{}')
+                self.wfile.write(json.dumps({'default_generation_settings':{'n_ctx':8192},'total_slots':1}).encode() if self.path=='/props' else b'{}')
             def do_POST(self):
                 data=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                if self.path == '/apply-template':
+                    output=json.dumps({'prompt': data['messages'][0]['content']}).encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type','application/json')
+                    self.end_headers()
+                    self.wfile.write(output)
+                    return
+                if self.path == '/tokenize':
+                    count=8000 if data['content']=='too-long' else 2000
+                    output=json.dumps({'tokens':[1]*count}).encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type','application/json')
+                    self.end_headers()
+                    self.wfile.write(output)
+                    return
                 if data.get('stream') is True:
                     output=(b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
                             b'data: [DONE]\n\n')
@@ -1355,12 +1409,19 @@ class GateHttpTests(unittest.TestCase):
                     self.end_headers()
                     self.wfile.write(output)
                     return
-                output=json.dumps({'choices':[{'message':{'content':data['model']}}]}).encode()
+                output=json.dumps({'choices':[{'message':{'content':data['model']}}],
+                    'usage':{'prompt_tokens':2000,'completion_tokens':20},
+                    'received_max_tokens':data.get('max_tokens')}).encode()
                 if data.get('messages', [{}])[0].get('content') == 'invalid-json':
                     output=b'{invalid json'
                 if data.get('messages', [{}])[0].get('content') == 'empty-choices':
                     output=b'{"choices":[]}'
-                self.send_response(200)
+                status = 200
+                if data.get('messages', [{}])[0].get('content') == 'backend-rejection':
+                    status = 400
+                    output = json.dumps({'error': {'code': 400, 'type': 'invalid_request_error',
+                                                   'message': 'PRIVATE_BACKEND_DETAIL'}}).encode()
+                self.send_response(status)
                 self.send_header('Content-Type','application/json')
                 if data.get('messages', [{}])[0].get('content') == 'invalid-length':
                     self.send_header('Content-Length','not-a-number')
@@ -1394,6 +1455,64 @@ class GateHttpTests(unittest.TestCase):
                 return resp.status,json.load(resp)
         except error.HTTPError as exc:
             return exc.code,json.loads(exc.read())
+    def test_student_practice_budget_uses_local_template_and_token_count(self):
+        def run(content, client):
+            body={'model':'/models/coder.gguf','messages':[{'role':'user','content':content}],
+                  'max_tokens':8192,'stream':False}
+            req=request.Request(self.base+'/v1/chat/completions',
+                data=json.dumps(body).encode(),headers={'Content-Type':'application/json',
+                'Authorization':'Bearer EXISTING_TEST_KEY_12345','X-AI-Core-Client':client})
+            try:
+                with request.urlopen(req,timeout=3) as response:
+                    return response.status,json.load(response)
+            except error.HTTPError as exc:
+                return exc.code,json.load(exc)
+        status,data=run('fixture','student-practice')
+        self.assertEqual(status,200)
+        self.assertEqual(data['received_max_tokens'],6160)
+        status,data=run('too-long','student-practice')
+        self.assertEqual(status,422)
+        self.assertEqual(data['error']['code'],'STUDENT_PRACTICE_CONTEXT_INSUFFICIENT')
+        status,data=run('fixture','default')
+        self.assertEqual(status,200)
+        self.assertEqual(data['received_max_tokens'],8192)
+        status,data=run('fixture','debug-ai')
+        self.assertEqual(status,200)
+        self.assertEqual(data['received_max_tokens'],6160)
+        status,data=run('too-long','debug-ai')
+        self.assertEqual(status,422)
+        self.assertEqual(data['error']['code'],'LOCAL_CHAT_CONTEXT_INSUFFICIENT')
+        self.assertEqual(data['token_budget'], {'context_tokens':8192, 'input_tokens':8000,
+                                               'requested_max_tokens':8192, 'effective_max_tokens':0})
+        body={'model':'/models/coder.gguf','messages':[{'role':'user','content':'fixture'}],
+              'max_tokens':64,'stream':False}
+        req=request.Request(self.base+'/v1/chat/completions',data=json.dumps(body).encode(),
+            headers={'Content-Type':'application/json','Authorization':'Bearer EXISTING_TEST_KEY_12345',
+                     'X-AI-Core-Client':'debug-ai'})
+        with request.urlopen(req,timeout=3) as response:
+            self.assertEqual(json.loads(response.headers['X-AI-Core-Local-Token-Budget']),
+                             {'context_tokens':8192,'effective_max_tokens':64})
+            self.assertEqual(json.load(response)['received_max_tokens'],64)
+
+    def test_local_dq_backend_rejection_preserves_status_and_redacts_body(self):
+        body = {'model':'/models/coder.gguf','messages':[{'role':'user','content':'backend-rejection'}],
+                'max_tokens':64,'stream':False}
+        for client in ('debug-ai', 'default'):
+            req = request.Request(self.base+'/v1/chat/completions',data=json.dumps(body).encode(),
+                headers={'Content-Type':'application/json','Authorization':'Bearer EXISTING_TEST_KEY_12345',
+                         'X-AI-Core-Client':client})
+            with self.assertRaises(error.HTTPError) as raised:
+                request.urlopen(req,timeout=3)
+            self.assertEqual(raised.exception.code,400)
+            result = json.load(raised.exception)
+            if client == 'debug-ai':
+                self.assertEqual(result,{'error':{'code':'LOCAL_CHAT_UPSTREAM_REJECTED'},
+                                         'token_budget':{'context_tokens':8192,'input_tokens':2000,
+                                                         'requested_max_tokens':64,'effective_max_tokens':64}})
+            else:
+                self.assertEqual(result['error']['message'],'PRIVATE_BACKEND_DETAIL')
+            self.assertEqual(self.coord.active['coder'],0)
+
     def test_unauthorized(self):
         status,_=self.req('/v1/models',auth=False)
         self.assertEqual(status,401)
