@@ -877,8 +877,29 @@ class OptimizerCheckpoint:
                 shutil.rmtree(staging)
 
 
+def supervised_causal_loss(model, inputs, targets):
+    """Candidate: evaluate the causal vocabulary head only at supervised positions.
+
+    Batch-size-one contract matches the existing optimizer. The transformer
+    still processes the entire original input; only ignored label logits are
+    skipped. No truncation, token masking change, or fallback on API mismatch.
+    """
+    import torch
+    require(inputs.ndim == 2 and inputs.shape == targets.shape and inputs.shape[0] == 1,
+            "DISTILLATION_SELECTIVE_LOGITS_SHAPE_INVALID")
+    shifted = targets[0, 1:]
+    positions = torch.nonzero(shifted != -100, as_tuple=False).flatten()
+    require(positions.numel() > 0, "DISTILLATION_NO_SUPERVISION")
+    output = model(input_ids=inputs, attention_mask=torch.ones_like(inputs),
+                   use_cache=False, logits_to_keep=positions)
+    logits = output.logits
+    require(logits.ndim == 3 and logits.shape[:2] == (1, positions.numel()),
+            "DISTILLATION_SELECTIVE_LOGITS_UNSUPPORTED")
+    return torch.nn.functional.cross_entropy(logits[0].float(), shifted.index_select(0, positions))
+
+
 def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rate, on_step=None,
-             checkpoint=None, resume_checkpoint=False, step_observer=None):
+             checkpoint=None, resume_checkpoint=False, step_observer=None, selective_logits=False):
     """Actual optimizer steps; durable resume only at committed accumulation boundaries."""
     import torch
     params = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
@@ -886,6 +907,8 @@ def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rat
     require(encoded and type(epochs) is int and epochs > 0 and type(accumulation) is int and accumulation > 0,
             "DISTILLATION_OPTIMIZER_CONFIG_INVALID")
     require(not resume_checkpoint or isinstance(checkpoint, OptimizerCheckpoint), "DISTILLATION_RESUME_STATE_REQUIRED")
+    require(type(selective_logits) is bool and (not selective_logits or device == "cpu"),
+            "DISTILLATION_SELECTIVE_LOGITS_CONFIG_INVALID")
     before = adapter_digest(params)
     optimizer = torch.optim.AdamW([p for _, p in params], lr=learning_rate)
     order, rng = list(range(len(encoded))), random.Random(seed)
@@ -893,7 +916,8 @@ def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rat
     optimizer_binding = digest({"encoded": encoded, "device": device, "epochs": epochs,
                                 "accumulation": accumulation, "seed": seed, "learning_rate": learning_rate,
                                 "parameters": [(name, list(p.shape), str(p.dtype)) for name, p in params],
-                                "initial_adapter": before})
+                                "initial_adapter": before,
+                                **({"loss_mode": "supervised_logits_v1"} if selective_logits else {})})
     if checkpoint is not None:
         require(isinstance(checkpoint, OptimizerCheckpoint), "DISTILLATION_CHECKPOINT_OWNER_REQUIRED")
         saved = checkpoint.load(resume=resume_checkpoint)
@@ -946,8 +970,9 @@ def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rat
                 require(n > 0, "DISTILLATION_NO_SUPERVISION")
                 inputs = torch.tensor([ids], dtype=torch.long, device=device)
                 targets = torch.tensor([labels], dtype=torch.long, device=device)
-                loss = model(input_ids=inputs, attention_mask=torch.ones_like(inputs),
-                             labels=targets, use_cache=False).loss
+                loss = (supervised_causal_loss(model, inputs, targets) if selective_logits else
+                        model(input_ids=inputs, attention_mask=torch.ones_like(inputs),
+                              labels=targets, use_cache=False).loss)
                 value = float(loss.detach().cpu())
                 require(math.isfinite(value), "DISTILLATION_NONFINITE_LOSS")
                 (loss * (n / count)).backward()
