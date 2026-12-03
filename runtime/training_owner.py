@@ -393,6 +393,10 @@ def execute_formal_worker(folder,generation,*,read_job,read_authorized_verified_
         from .training_job import validate_sft_params
     else:
         from training_job import validate_sft_params
+    if isinstance(job["params"],dict) and job["params"].get("objective")=="decision-v1":
+        from runtime.decision_job import execute
+        return execute(folder,generation,dispatch=a,job=job,read_job=read_job,
+            read_authorized_verified_batch=read_authorized_verified_batch,read_dev_holdout=read_dev_holdout)
     validate_sft_params(folder,a["model"],job["params"],direct=job["dataset_version"].startswith("direct-native-"))
     # The existing owner is authoritative. Bind the *current* grant to the
     # immutable approved job each time the trainer reads data, including its

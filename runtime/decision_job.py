@@ -1,0 +1,174 @@
+"""Decision objective of the existing formal owner; not a second worker."""
+from __future__ import annotations
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+from .qwen_distillation import MODEL, digest, file_digest, HASH
+from .decision_data import explicit_decision, project_rows, read_bound_decisions
+from .decision_distillation import load_cpu_candidate, prepare_batch, predict_cpu, train_cpu_batches
+from .decision_artifacts import publish_candidate, read_candidate
+from .training_control import verify_dispatch
+from .training_writer import acquire_training_writer, read_record
+from .run_teacher_sft_v1 import BASE, run_paths
+
+FIXED={"objective":"decision-v1","dtype":"float32","cpu_threads":6,"seed":42,
+       "lora_rank":16,"lora_lr":1e-4,"head_lr":2e-4}
+
+def _sha(v):
+    return isinstance(v,str) and HASH.fullmatch(v) is not None
+
+def dev_projection(dev):
+    """Owner-provided independent hard gold; preserve original system context."""
+    out=[]
+    for case,sha,messages in dev:
+        if (len(messages)!=3 or [m["role"] for m in messages]!=["system","user","assistant"]
+                or sha!=digest(messages)):
+            raise ValueError("DECISION_DEV_BINDING_INVALID")
+        row=explicit_decision(messages[1:])
+        if row is None or sorted(row["target"])!=[0]*(len(row["target"])-1)+[1]:
+            continue
+        out.append({"case_id":case,"source_example_digest":sha,
+                    "row":{**row,"state":{"system":messages[0]["content"],"state":row["state"]}},
+                    "gold_index":row["target"].index(1)})
+    return out
+
+def validate_params(params):
+    if (not isinstance(params,dict) or set(params)!=set(FIXED)|{
+            "projection_digest","dev_projection_digest","max_length","max_batch_tokens"}
+            or any(params.get(k)!=v for k,v in FIXED.items())
+            or not _sha(params["projection_digest"]) or not _sha(params["dev_projection_digest"])
+            or type(params["max_length"]) is not int or not 2048<=params["max_length"]<=8192
+            or params["max_length"]!=params["max_batch_tokens"]):
+        raise ValueError("DECISION_JOB_PARAMS_INVALID")
+
+def build_params(base,raw,normalized,dev):
+    decisions,_=project_rows(raw,normalized)
+    holdout=dev_projection(dev)
+    if not decisions or not holdout:
+        raise ValueError("DECISION_EXPLICIT_TRAIN_OR_DEV_LABELS_UNAVAILABLE")
+    from transformers import AutoTokenizer
+    tok=AutoTokenizer.from_pretrained(base,local_files_only=True,trust_remote_code=False)
+    longest=2048
+    for item in decisions+holdout:
+        _,ids=prepare_batch(tok,[item["row"]],max_length=8192,max_batch_tokens=8192,training=True)
+        longest=max(longest,len(ids[0]))
+    limit=((longest+255)//256)*256
+    result={**FIXED,"projection_digest":digest(decisions),"dev_projection_digest":digest(holdout),
+            "max_length":limit,"max_batch_tokens":limit}
+    validate_params(result)
+    return result
+
+def partition(tokenizer,items,params):
+    batches=[];current=[];longest=0
+    for item in items:
+        row=item["row"]
+        _,ids=prepare_batch(tokenizer,[row],max_length=params["max_length"],
+                            max_batch_tokens=params["max_batch_tokens"],training=True)
+        size=len(ids[0])
+        if current and (len(current)==16 or (len(current)+1)*max(longest,size)>params["max_batch_tokens"]):
+            batches.append(current);current=[];longest=0
+        current.append(row);longest=max(longest,size)
+    if current:batches.append(current)
+    return batches
+
+def dev_score(body,head,tok,dev,params,fence):
+    correct=0;nll=0.
+    for item in dev:
+        fence()
+        p=predict_cpu(body,head,tok,[item["row"]],max_length=params["max_length"],
+                      max_batch_tokens=params["max_batch_tokens"])[0]
+        g=item["gold_index"]
+        correct+=int(p[g]>max(v for i,v in enumerate(p) if i!=g))
+        nll-=math.log(max(p[g],1e-12))
+    fence()
+    return {"cases":len(dev),"gold_accuracy":correct/len(dev),"gold_nll":nll/len(dev)}
+
+def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_batch,read_dev_holdout):
+    params=job["params"];validate_params(params)
+    run_id=dispatch["run_id"];version=job["dataset_version"]
+    if dispatch["model"]!="qwen35" or not run_id.startswith("decision-") or run_id==version:
+        raise ValueError("DECISION_JOB_SCOPE_INVALID")
+    def source():
+        if read_job(job["packet_digest"])!=job:
+            raise ValueError("DECISION_SOURCE_RIGHTS_CHANGED")
+        selected=read_bound_decisions(read_job=read_job,
+            read_authorized_verified_batch=read_authorized_verified_batch,packet_digest=job["packet_digest"])
+        raw_dev=read_dev_holdout(version,job["dev_holdout_digest"])
+        if digest(raw_dev)!=job["dev_holdout_digest"]:
+            raise ValueError("DECISION_DEV_BINDING_INVALID")
+        dev=dev_projection(raw_dev)
+        if (not selected["decisions"] or not dev or selected["projection_digest"]!=params["projection_digest"]
+                or digest(dev)!=params["dev_projection_digest"]):
+            raise ValueError("DECISION_PROJECTION_CHANGED")
+        return selected["decisions"],dev
+    selected,dev=source()
+    raw=BASE.with_name(BASE.name+".manifest.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=job["checkpoint_manifest_sha256"]:
+        raise ValueError("DECISION_BASE_MANIFEST_CHANGED")
+    manifest=json.loads(raw)
+    output,_=run_paths(run_id,model_key="qwen35")
+    binding=digest({"model":MODEL.split("/",1)[1],"dataset_version":version,
+        "dataset_digest":job["dataset_digest"],"holdout_digest":job["dev_holdout_digest"],
+        "revision":manifest["revision"],"checkpoint_sha256":manifest["sha256"],
+        "params":params,"output":str(output),"run_id":run_id})
+    if binding!=job["binding_sha256"]:
+        raise ValueError("DECISION_JOB_BINDING_INVALID")
+    recover=dispatch["action"]=="recovery"
+    def verify():
+        return verify_dispatch(folder,request_id=dispatch["request_id"],
+            packet_digest=job["packet_digest"],run_id=run_id,model="qwen35",
+            binding_sha256=binding,previous_generation=generation,recover=recover)
+    verify()
+    key=os.environ.get("AI_CORE_API_KEY","")
+    if len(key)<16:raise ValueError("DECISION_GATE_CREDENTIAL_REQUIRED")
+    if output.exists() or output.is_symlink():
+        raise ValueError("DECISION_EXISTING_CANDIDATE_RECONCILIATION_REQUIRED")
+    checkpoint=output.with_name(output.name+".optimizer")
+    if checkpoint.is_symlink() or (checkpoint.exists() and not recover):
+        raise ValueError("DECISION_CHECKPOINT_RECOVERY_REQUIRED")
+    with acquire_training_writer(gate_state_dir=folder,model="qwen35",api_key=key,
+          run_id=run_id,binding_sha256=binding,reservation_bytes=job["memory_reservation_bytes"],
+          recover=recover,expected_previous_generation=generation) as writer:
+        verify()
+        def fence():
+            return writer.assert_current(writer.record["writer_id"],writer.record["epoch"])
+        import torch
+        torch.manual_seed(params["seed"])
+        tok,body,head=load_cpu_candidate(BASE,revision=manifest["revision"],checkpoint_sha256=manifest["sha256"],
+            assert_current=fence,cpu_threads=params["cpu_threads"],dtype=params["dtype"],lora_rank=params["lora_rank"])
+        before=dev_score(body,head,tok,dev,params,fence)
+        if source()!=(selected,dev):
+            raise ValueError("DECISION_PROJECTION_CHANGED")
+        result=train_cpu_batches(body,head,tok,partition(tok,selected,params),writer=writer,
+            checkpoint_root=checkpoint,resume=recover,max_length=params["max_length"],
+            max_batch_tokens=params["max_batch_tokens"],lora_lr=params["lora_lr"],head_lr=params["head_lr"])
+        after=dev_score(body,head,tok,dev,params,fence)
+        fence()
+        published=publish_candidate(body,head,writer=writer,train_result=result,output_dir=output,
+            revision=manifest["revision"],base_manifest_sha256=job["checkpoint_manifest_sha256"],
+            projection_digest=params["projection_digest"],dispatch_packet_digest=job["packet_digest"],
+            dev_report={"before":before,"after":after,"scope":"INDEPENDENT_DEV_NOT_ADOPTION"})
+        print(json.dumps({"status":"DECISION_CANDIDATE_SAVED","steps":published["steps"],
+            "manifest_sha256":published["manifest_sha256"],"dev":published["dev_report"]}),flush=True)
+    return 0
+
+def reconcile_completed(root,run_id,*,read_job,folder,expected_owner=None):
+    root=Path(root);path=root/"decision-result.json"
+    if not path.is_file() or path.is_symlink():
+        raise ValueError("DECISION_RESULT_UNAVAILABLE")
+    m=json.loads(path.read_bytes())
+    job=read_job(m["dispatch_packet_digest"]);validate_params(job["params"])
+    record=read_record(Path(folder)/"training-writer-v1.json")
+    if record is None or record["state"]!="RELEASED":
+        raise ValueError("DECISION_WRITER_NOT_RELEASED")
+    owner={"generation":m["generation"],"binding_sha256":m["owner_binding_sha256"],"model":"qwen35"}
+    if (record.get("completed_runs",{}).get(run_id)!=owner
+            or (expected_owner is not None and expected_owner!=owner)
+            or m["owner_run_id"]!=run_id or job["binding_sha256"]!=owner["binding_sha256"]
+            or m["projection_digest"]!=job["params"]["projection_digest"]):
+        raise ValueError("DECISION_COMPLETION_BINDING_INVALID")
+    read_candidate(root,expected_manifest_sha256=file_digest(path),revision=m["revision"],
+                   base_manifest_sha256=job["checkpoint_manifest_sha256"])
+    return {"state":"DECISION_CANDIDATE","run_id":run_id,"manifest_sha256":file_digest(path)}

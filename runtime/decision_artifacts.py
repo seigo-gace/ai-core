@@ -68,7 +68,8 @@ def _candidate_files(root):
 
 
 def publish_candidate(body, head, *, writer, train_result, output_dir, revision,
-                      base_manifest_sha256, base_adapter=None, projection_digest):
+                      base_manifest_sha256, base_adapter=None, projection_digest,
+                      dispatch_packet_digest=None, dev_report=None):
     """Publish only after actual optimizer steps, under the existing writer.
 
     The reserved run path is the existing owner run path. No TRAINED/ACTIVE
@@ -116,6 +117,7 @@ def publish_candidate(body, head, *, writer, train_result, output_dir, revision,
         manifest = {"schema": SCHEMA, "model": MODEL, "revision": revision,
                     "base_manifest_sha256": base_manifest_sha256, "base_adapter_sha256": prior,
                     "projection_digest": projection_digest, "owner_run_id": record["run_id"],
+                    "dispatch_packet_digest": dispatch_packet_digest, "dev_report": dev_report,
                     "owner_binding_sha256": record["binding_sha256"], "generation": record["epoch"],
                     "artifact_sha256": hashes, "weights_sha256": train_result["weights_sha256"],
                     "steps": train_result["steps"], "verbalizer_ids": VERBALIZER_IDS,

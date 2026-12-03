@@ -150,7 +150,7 @@ def direct_native_sequence_budget(base,normalized,dev,model):
     return min(8192,((longest+255)//256)*256)
 
 
-def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=None):
+def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=None,decision=False):
     require(model_key in ("qwen35","coder") and identifier(run_id) and identifier(version)
             and sha(dev_digest) and type(reservation) is int and 0<reservation<34*1024**3,
             "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
@@ -167,8 +167,14 @@ def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=
     output,_=run_paths(run_id,model_key=model_key)
     manifest_raw=base.with_name(base.name+".manifest.json").read_bytes()
     manifest=json.loads(manifest_raw)
-    params=dict(INITIAL_SFT_PARAMS if params is None else params)
-    if version.startswith("direct-native-"):
+    if decision:
+        require(model_key=="qwen35" and params is None and run_id.startswith("decision-")
+                and run_id!=version,"DECISION_JOB_SCOPE_INVALID",403)
+        from runtime.decision_job import build_params
+        params=build_params(base,b["rows"],normalized,dev)
+    else:
+        params=dict(INITIAL_SFT_PARAMS if params is None else params)
+    if not decision and version.startswith("direct-native-"):
         params["max_length"]=direct_native_sequence_budget(base,normalized,dev,model)
     # Keep the exact existing run_teacher_sft_v1 binding contract.
     binding=digest({"model":model.split("/",1)[1],"dataset_version":version,
@@ -181,7 +187,7 @@ def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=
     return {"packet_digest":job_digest(body),**body}
 
 
-def prepare(folder,*,model_key,run_id,version,dev_digest,reservation,request_id,expires_at,read_prepared,read_bound_batch,read_dev,teacher_only=False,prior_run_id=None):
+def prepare(folder,*,model_key,run_id,version,dev_digest,reservation,request_id,expires_at,read_prepared,read_bound_batch,read_dev,teacher_only=False,prior_run_id=None,decision=False):
     """Create the existing immutable job/approval only after real owner readback.
 
     Re-read the final job-bound batch and DEV before publishing either file.
@@ -201,9 +207,11 @@ def prepare(folder,*,model_key,run_id,version,dev_digest,reservation,request_id,
                 "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
         require_teacher_derived_rows(prepared["batch"].get("rows"),
                                      prepared["batch"].get("retained_replay_asset_ids"))
+    require(not decision or (teacher_only and prior_run_id is None and model_key=="qwen35"),
+            "DECISION_JOB_SCOPE_INVALID",403)
     params=None if prior_run_id is None else native_prior_params(folder,model_key,prior_run_id)
     job=build_job(model_key=model_key,run_id=run_id,version=version,dev_digest=dev_digest,
-                  reservation=reservation,prepared=prepared,params=params)
+                  reservation=reservation,prepared=prepared,params=params,**({"decision":True} if decision else {}))
     current=read_bound_batch(job)
     require(current==prepared["batch"] and read_dev(version,dev_digest)==prepared["dev_rows"],
             "TRAINING_FORMAL_PACKET_OR_RIGHTS_CHANGED",403)

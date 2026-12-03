@@ -95,8 +95,21 @@ def read_bound_decisions(*, read_job, read_authorized_verified_batch, packet_dig
     normalized = read_verified_batch(lambda _: batch["rows"], version, MODEL)
     if digest(normalized) != snapshot["dataset_digest"] or len(normalized) != len(batch["rows"]):
         raise ValueError("DECISION_SOURCE_DIGEST_MISMATCH")
+    decisions, skipped = project_rows(batch["rows"], normalized)
+    if read_job(packet_digest) != snapshot:
+        raise ValueError("DECISION_SOURCE_RIGHTS_CHANGED")
+    return {"source_packet_digest": packet_digest, "dataset_version": version,
+            "dataset_digest": snapshot["dataset_digest"],
+            "rights_receipt_sha256": snapshot["rights_receipt_sha256"],
+            "projection_digest": digest(decisions), "decisions": decisions,
+            "skipped": skipped}
+
+
+def project_rows(raw_rows, normalized):
+    if len(raw_rows) != len(normalized):
+        raise ValueError("DECISION_SOURCE_DIGEST_MISMATCH")
     decisions, skipped = [], []
-    for raw, norm in zip(batch["rows"], normalized):
+    for raw, norm in zip(raw_rows, normalized):
         case_id, example_digest, messages = norm[:3]
         # Legacy/local or ambiguous labels are not promoted to teacher data.
         if not is_teacher_derived(raw):
@@ -108,10 +121,4 @@ def read_bound_decisions(*, read_job, read_authorized_verified_batch, packet_dig
             continue
         decisions.append({"case_id": case_id, "source_example_digest": example_digest,
                           "teacher_model": raw["teacher_model"], "row": row})
-    if read_job(packet_digest) != snapshot:
-        raise ValueError("DECISION_SOURCE_RIGHTS_CHANGED")
-    return {"source_packet_digest": packet_digest, "dataset_version": version,
-            "dataset_digest": snapshot["dataset_digest"],
-            "rights_receipt_sha256": snapshot["rights_receipt_sha256"],
-            "projection_digest": digest(decisions), "decisions": decisions,
-            "skipped": skipped}
+    return decisions, skipped

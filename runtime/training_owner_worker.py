@@ -133,6 +133,12 @@ def reconcile_completed_batch(run_id,model_key,authority_module,authority_sha256
     else:
         from qwen_distillation import MODEL,CODER_MODEL
     root=run_paths(run_id,model_key=model_key)[0]
+    if model_key=="qwen35" and run_id.startswith("decision-") and (root/"decision-result.json").is_file():
+        from runtime.decision_job import reconcile_completed
+        readers=configured_authority(authority_module,authority_sha256)
+        return reconcile_completed(root,run_id,read_job=readers["read_job"],
+            folder=Path(os.environ.get("AI_CORE_TRAINING_STATE_DIR","/run/ai-core")),
+            expected_owner=expected_owner)
     path=root/"trained-receipt.json"
     require(path.is_file() and not path.is_symlink() and path.stat().st_size<=16384,
             "TRAINING_CONSUMPTION_RECEIPT_UNAVAILABLE",409)
@@ -2221,6 +2227,7 @@ def main(argv=None):
     group.add_argument("--generation",type=int)
     group.add_argument("--reconcile-run")
     group.add_argument("--prepare-run")
+    parser.add_argument("--decision",action="store_true",help="Prepare a distinct decision-only job through the existing owner")
     group.add_argument("--practice-run")
     group.add_argument("--practice-selected")
     group.add_argument("--case-teacher-run")
@@ -2348,6 +2355,7 @@ def main(argv=None):
         print(json.dumps(result,sort_keys=True),flush=True)
         return 0
     require(args.practice_case is None and not args.practice_next,"TRAINING_PRACTICE_CONFIG_INVALID",422)
+    require(not args.decision or args.prepare_run is not None,"DECISION_JOB_SCOPE_INVALID",422)
     if args.prepare_run is not None:
         from runtime.training_job import prepare
         from runtime.training_kb_transport import call
@@ -2359,7 +2367,8 @@ def main(argv=None):
             version=args.dataset_version,dev_digest=args.dev_digest,
             reservation=args.reservation_bytes,request_id=args.request_id,expires_at=args.expires_at,
             read_prepared=lambda *a:call(folder,os.geteuid(),"prepare_formal_batch",*a),
-            read_bound_batch=readers["read_authorized_verified_batch"],read_dev=readers["read_dev_holdout"],teacher_only=True)
+            read_bound_batch=readers["read_authorized_verified_batch"],read_dev=readers["read_dev_holdout"],teacher_only=True,
+            **({"decision":True} if args.decision else {}))
         print(json.dumps(result,sort_keys=True),flush=True)
         return 0
     require(all(getattr(args,k) is None for k in ("dataset_version","dev_digest","reservation_bytes","request_id","expires_at")),
