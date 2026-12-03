@@ -143,40 +143,75 @@ gate_ready() {
   done
   return 1
 }
-owner_ready() {
-  local expected="$1"
-  # The owner has restart:no and preflights the live Gate source before
-  # binding its socket. Allow the existing 90s import preflight to finish.
-  for _ in {1..60}; do
-    if [[ "$(docker inspect --format '{{.Image}}' "$owner")" == "$expected" ]] &&
-      timeout 8 docker exec "$owner" python3 -B -c '
-import os
+owner_probe_state() {
+  local expected="$1" require_idle="$2"
+  [[ "$(docker inspect --format '{{.Image}}' "$owner")" == "$expected" ]] || return 1
+  timeout 8 docker exec "$owner" python3 -B -c '
+import os,sys
 from pathlib import Path
+from runtime.model_gate import AdmissionError
 from runtime.training_control import writer_status
 from runtime.training_kb_transport import call
 folder=Path("/run/ai-core")
 w=writer_status(folder)
-assert w["state"] in ("NO_RECORD","RELEASED") and w["dispatch"] is None and w["kernel_lock"]=="SHARED_AVAILABLE"
-p=call(folder,os.geteuid(),"probe")
-assert p["state"]=="OWNER_READERS_CONFIGURED" and "read_teacher_case_input" in p["operations"]
-' >/dev/null 2>&1; then return 0; fi
+if sys.argv[1]=="idle":
+    assert w["state"] in ("NO_RECORD","RELEASED") and w["dispatch"] is None and w["kernel_lock"]=="SHARED_AVAILABLE"
+try:
+    p=call(folder,os.geteuid(),"probe")
+except AdmissionError as exc:
+    if exc.status!=503 or exc.code!="TRAINING_KB_SESSION_UNAVAILABLE":raise
+    print("KB_ABSENT")
+else:
+    assert p["state"]=="OWNER_READERS_CONFIGURED" and "read_teacher_case_input" in p["operations"]
+    print("KB_READY")
+' "$require_idle"
+}
+owner_ready() {
+  local expected="$1" state
+  # A newly attached peer may start native learning immediately. Do not
+  # mistake valid active training after cutover for a failed deployment.
+  for _ in {1..60}; do
+    if state="$(owner_probe_state "$expected" any 2>/dev/null)" &&
+      [[ "$state" == KB_READY ]]; then return 0; fi
+    sleep 2
+  done
+  return 1
+}
+baseline_owner_restored() {
+  local state
+  for _ in {1..60}; do
+    if state="$(owner_probe_state "$old_id" idle 2>/dev/null)" &&
+      { [[ "$state" == KB_READY ]] || [[ "$old_peer_state" == KB_ABSENT && "$state" == KB_ABSENT ]]; }; then
+      echo "AI_CORE_ROLLBACK_KB_STATE=$state"
+      return 0
+    fi
     sleep 2
   done
   return 1
 }
 [[ "$(docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint sha256sum "$image" /app/runtime/training_owner_worker.py | cut -d ' ' -f1)" == "$new_worker" ]]
 release "$image" "$new_worker" config -q
-# Preserve the currently connected KB peer as a deployment acceptance condition.
-owner_ready "$old_id"
+# A previously unavailable KB peer must not prevent repairing the old
+# release. Only the exact unavailable code is accepted, never an unknown
+# protocol/permission error. Local writer and Gate idleness stay mandatory.
+old_peer_state="$(owner_probe_state "$old_id" idle)"
+[[ "$old_peer_state" == KB_READY || "$old_peer_state" == KB_ABSENT ]]
+echo "AI_CORE_BASELINE_KB_STATE=$old_peer_state"
 idle
 restore() {
   local code=$?
   trap - ERR; set +e
+  # Never interrupt learning or inference that started after the switch.
+  # Unknown state is not an idle state; leave it for the existing owner.
+  if ! idle; then
+    echo AI_CORE_PAIR_ROLLBACK=BLOCKED_ACTIVE_OR_UNKNOWN
+    exit "$code"
+  fi
   # Restore the verified baseline Compose configuration, not an image-ID alias.
   if AI_CORE_TRAINING_WORKER_SHA256="$old_worker" "${args[@]}" up -d --no-deps --no-build --pull never --force-recreate gate >/dev/null &&
      gate_ready "$old_id" &&
      AI_CORE_TRAINING_WORKER_SHA256="$old_worker" "${args[@]}" up -d --no-deps --no-build --pull never --force-recreate training-owner >/dev/null &&
-     owner_ready "$old_id"; then echo AI_CORE_PAIR_ROLLBACK=PASS; else echo AI_CORE_PAIR_ROLLBACK=FAIL; fi
+     baseline_owner_restored; then echo AI_CORE_PAIR_ROLLBACK=PASS; else echo AI_CORE_PAIR_ROLLBACK=FAIL; fi
   exit "$code"
 }
 trap restore ERR
