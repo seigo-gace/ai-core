@@ -2252,6 +2252,7 @@ def main(argv=None):
     parser.add_argument("--request-id")
     parser.add_argument("--expires-at",type=int)
     args=parser.parse_args(argv)
+    require(not args.decision or args.prepare_run is not None,"DECISION_JOB_SCOPE_INVALID",422)
     folder=os.environ.get("AI_CORE_TRAINING_STATE_DIR")
     require(bool(folder),"TRAINING_FORMAL_STATE_DIR_REQUIRED",503)
     selected_action=(args.return_case_teacher or args.case_teacher_evaluation_input or args.case_teacher_feedback_input or args.dispatch_case_teacher_recoach)
@@ -2355,7 +2356,6 @@ def main(argv=None):
         print(json.dumps(result,sort_keys=True),flush=True)
         return 0
     require(args.practice_case is None and not args.practice_next,"TRAINING_PRACTICE_CONFIG_INVALID",422)
-    require(not args.decision or args.prepare_run is not None,"DECISION_JOB_SCOPE_INVALID",422)
     if args.prepare_run is not None:
         from runtime.training_job import prepare
         from runtime.training_kb_transport import call
