@@ -242,7 +242,9 @@ def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root
         prior_root, prior = previous_checkpoint
         reference = prior.get("optimizer_checkpoint")
         if (not isinstance(reference, dict) or reference.get("step") != prior.get("steps")
-                or reference.get("epoch") != prior.get("generation")
+                or type(reference.get("epoch")) is not int
+                or type(prior.get("generation")) is not int
+                or not 0 < reference["epoch"] <= prior["generation"]
                 or prior.get("weights_sha256") != adapter_digest(params)):
             raise ValueError("DECISION_PREDECESSOR_OPTIMIZER_BINDING_INVALID")
         inherited = OptimizerCheckpoint.read_completed(prior_root, reference, fence=fence)

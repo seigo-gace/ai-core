@@ -875,8 +875,7 @@ class OptimizerCheckpoint:
         """Exact committed pointer, bound into the existing candidate manifest."""
         self._fence()
         row = self._latest()
-        require(row is not None and row["epoch"] == self.epoch
-                and row["writer_id"] == self.writer_id, "DISTILLATION_RESUME_STATE_REQUIRED")
+        require(row is not None, "DISTILLATION_RESUME_STATE_REQUIRED")
         return row
 
     @classmethod

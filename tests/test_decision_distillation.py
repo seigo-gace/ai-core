@@ -146,6 +146,16 @@ class DecisionCPU(unittest.TestCase):
                                        writer=writer, checkpoint_root=root, resume=True)
             self.assertEqual(result["steps"], 2)
             self.assertEqual(len(result["metrics"]), 2)
+            writer.checkpoint_state.side_effect = lambda p: {
+                "root": p, "writer_id": "test-recovery-writer", "epoch": 2,
+                "assert_current": writer.assert_current,
+            }
+            self.body.load_state_dict(initial_body)
+            self.head.load_state_dict(initial_head)
+            recovered = train_cpu_batches(self.body, self.head, self.tok, batches,
+                                           writer=writer, checkpoint_root=root, resume=True)
+            self.assertEqual(recovered["optimizer_checkpoint"]["epoch"], 1)
+            self.assertEqual(recovered["weights_sha256"], result["weights_sha256"])
             self.assertEqual(len(result["weights_sha256"]), 64)
             self.body.load_state_dict(initial_body)
             self.head.load_state_dict(initial_head)

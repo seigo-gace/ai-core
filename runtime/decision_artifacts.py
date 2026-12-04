@@ -125,8 +125,9 @@ def publish_candidate(body, head, *, writer, train_result, output_dir, revision,
         if "optimizer_checkpoint" in train_result:
             reference = train_result["optimizer_checkpoint"]
             if (not isinstance(reference, dict) or reference.get("step") != train_result["steps"]
-                    or reference.get("epoch") != record["epoch"]
-                    or reference.get("writer_id") != record["writer_id"]):
+                    or type(reference.get("epoch")) is not int
+                    or not 0 < reference["epoch"] <= record["epoch"]
+                    or (reference["epoch"] == record["epoch"] and reference.get("writer_id") != record["writer_id"])):
                 raise ValueError("DECISION_CANDIDATE_OPTIMIZER_BINDING_INVALID")
             manifest["optimizer_checkpoint"] = reference
         (stage / "decision-result.json").write_text(json.dumps(manifest, sort_keys=True, allow_nan=False)+"\n",
