@@ -68,15 +68,19 @@ class FormalJobTests(unittest.TestCase):
         with self.assertRaisesRegex(AdmissionError,"OWNER_DENIED"):self.prepare(read_prepared=denied)
         self.assertFalse((self.root/"training-owner"/"jobs").exists())
 
-    def make_prelease_failure(self, *, known=True):
+    def make_prelease_failure(self, *, known=True, automatic_decision=False):
         from runtime.training_owner import digest as owner_digest
-        req=self.prepare()
-        approved=j.read_intent(self.root/"training-owner"/"approvals"/"request1.json")
+        request_id="auto-native-fixture" if automatic_decision else "request1"
+        if automatic_decision:
+            self.job["params"]={"objective":"decision-v1"}
+            self.job["packet_digest"]=j.job_digest(self.job)
+        req=self.prepare(request_id=request_id,run_id="decision-fixture" if automatic_decision else "run1")
+        approved=j.read_intent(self.root/"training-owner"/"approvals"/(request_id+".json"))
         launch={"schema":"gace.ai-core.owner-launch/v1","approved_digest":owner_digest(approved),
-                "request_id":"request1","state":"RESERVED"}
+                "request_id":request_id,"state":"RESERVED"}
         spawn={**launch,"state":"SPAWNED","pid":2147483647,"start_ticks":1,
                "argv_sha256":"a"*64,"worker_source_sha256":"b"*64}
-        ack={"request_id":"request1","worker_id":"pid-2147483647-1","evidence_sha256":owner_digest(spawn)}
+        ack={"request_id":request_id,"worker_id":"pid-2147483647-1","evidence_sha256":owner_digest(spawn)}
         dispatch={"schema":"gace.ai-core.training-dispatch/v1",**approved,"state":"ACKNOWLEDGED","worker_receipt":ack}
         for name,value in (("training-dispatch-0.json",dispatch),("training-owner-launch-0.json",launch),
                            ("training-owner-spawn-0.json",spawn)):
@@ -113,6 +117,34 @@ class FormalJobTests(unittest.TestCase):
         with patch.object(j,"run_paths",return_value=(self.root/"output",self.root/"output.lock")):
             with self.assertRaisesRegex(AdmissionError,"PRELEASE_ARTIFACT_PRESENT"):
                 j.retire_failed_prelease(self.root,"request1")
+        self.assertTrue((self.root/"training-dispatch-0.json").exists())
+
+    def test_automatic_decision_recovery_retires_only_proven_failure(self):
+        self.make_prelease_failure(automatic_decision=True)
+        with patch.object(j,"run_paths",return_value=(self.root/"output",self.root/"output.lock")):
+            receipt=j.reconcile_automatic_decision_prelease(self.root)
+            self.assertEqual(receipt["state"],"RETIRED_BEFORE_WRITER")
+            self.assertIsNone(j.reconcile_automatic_decision_prelease(self.root))
+        self.assertFalse((self.root/"training-dispatch-0.json").exists())
+        from runtime import training_writer
+        blocked={"swap":0,"current":100,"high":150,"host_available":100*1024**3}
+        ready={**blocked,"high":1000}
+        with patch.object(training_writer,"resource_snapshot",return_value=blocked):
+            self.assertIsNone(j.decision_retry_request(self.root,"auto-native-fixture","decision-fixture",0,100))
+        with patch.object(training_writer,"resource_snapshot",return_value=ready):
+            retry=j.decision_retry_request(self.root,"auto-native-fixture","decision-fixture",0,100)
+            self.assertNotEqual(retry,"auto-native-fixture")
+            self.assertEqual(retry,j.decision_retry_request(self.root,"auto-native-fixture","decision-fixture",0,100))
+
+    def test_automatic_decision_unknown_preserves_dispatch(self):
+        self.make_prelease_failure(known=False,automatic_decision=True)
+        with patch.object(j,"run_paths",return_value=(self.root/"output",self.root/"output.lock")):
+            self.assertIsNone(j.reconcile_automatic_decision_prelease(self.root))
+        self.assertTrue((self.root/"training-dispatch-0.json").exists())
+
+    def test_automatic_decision_does_not_retire_manual_request(self):
+        self.make_prelease_failure()
+        self.assertIsNone(j.reconcile_automatic_decision_prelease(self.root))
         self.assertTrue((self.root/"training-dispatch-0.json").exists())
 
 if __name__=="__main__":unittest.main()

@@ -2223,6 +2223,10 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
         expires=(int(clock())//3600+1)*3600
         request_id="auto-native-"+hashlib.sha256(json.dumps(
             [generation,selected,expires],sort_keys=True,separators=(",",":")).encode()).hexdigest()[:32]
+        if decision:
+            from runtime.training_job import decision_retry_request
+            request_id=decision_retry_request(folder,request_id,run_id,generation,selected["memory_reservation_bytes"])
+            if request_id is None:return {"state":"WAIT"}
         readers=configured_authority(authority_module,authority_sha256)
         def read_prepared(*params):
             require(kb_session.invoke(queue_op,args)==selected,

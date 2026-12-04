@@ -401,3 +401,56 @@ def retire_failed_prelease(folder, request_id):
                 "TRAINING_PRELEASE_RECONCILIATION_CHANGED",503)
         return {"request_id":request_id,"run_id":approval["run_id"],"generation":g,
                 "reason":reason,"state":"RETIRED_BEFORE_WRITER","receipt_sha256":digest(receipt)}
+
+def reconcile_automatic_decision_prelease(folder):
+    """Retire only proven pre-lease failures of the existing automatic decision job."""
+    from runtime.training_control import writer_status
+    folder=Path(folder)
+    state=writer_status(folder)
+    pending=state["dispatch"]
+    if (state["state"] not in ("NO_RECORD","RELEASED") or
+            state["kernel_lock"]!="SHARED_AVAILABLE" or not pending or
+            pending["state"]!="ACKNOWLEDGED_WAITING_WRITER" or
+            not pending["request_id"].startswith("auto-native-") or
+            not pending["run_id"].startswith("decision-")):
+        return None
+    d=read_intent(dispatch_path(folder,pending["previous_generation"]))
+    if (not d or d["state"]!="ACKNOWLEDGED" or d["request_id"]!=pending["request_id"] or
+            d["run_id"]!=pending["run_id"] or d["action"]!="start" or d["model"]!="qwen35"):
+        return None
+    job=read_job(folder,d["packet_digest"])
+    if job["params"].get("objective")!="decision-v1" or job["binding_sha256"]!=d["binding_sha256"]:
+        return None
+    # Do not infer failure from a missing process, timeout, or missing log.
+    # The existing retirement function checks the original spawn, exact
+    # known resource exception, absent optimizer/output, and live writer.
+    try:
+        return retire_failed_prelease(folder,d["request_id"])
+    except AdmissionError as exc:
+        if exc.code in ("TRAINING_PRELEASE_WORKER_STILL_ALIVE","TRAINING_PRELEASE_OUTCOME_UNKNOWN",
+                        "TRAINING_PRELEASE_EVIDENCE_MISSING","MODEL_RESOURCE_LEASE_BUSY",
+                        "TRAINING_PRELEASE_WRITER_EFFECT_PRESENT","TRAINING_PRELEASE_ARTIFACT_PRESENT"):
+            return None
+        raise
+
+
+def decision_retry_request(folder,request_id,run_id,generation,reservation):
+    """Reuse existing retirement evidence; no repeat until resource admission is possible."""
+    from runtime.training_writer import resource_snapshot,GIB
+    approvals=Path(folder)/"training-owner"/"approvals"
+    while True:
+        marker=read_intent(approvals/(request_id+".prelease-failed.json"))
+        if marker is None:
+            return request_id
+        require(marker.get("schema")=="gace.ai-core.prelease-failure/v1" and
+                marker.get("request_id")==request_id and marker.get("run_id")==run_id and
+                marker.get("generation")==generation,
+                "TRAINING_PRELEASE_RECEIPT_INVALID",503)
+        live=resource_snapshot()
+        if (live["swap"]!=0 or live["current"]+reservation>live["high"] or
+                live["host_available"]<reservation+4*GIB):
+            return None
+        # The immutable prior receipt is part of the new request identity.
+        # A repeat prepare before dispatch therefore produces the same ID.
+        request_id="auto-native-"+digest([request_id,marker])[:32]
+

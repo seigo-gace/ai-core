@@ -229,7 +229,7 @@ class ProcessDispatcher:
         for pid,proc in list(self.children.items()):
             if proc.poll() is not None:self.children.pop(pid)
 
-def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_consumption=None,kb_session=None,completed_reconciler=None,prepare_next_replay=None,practice_execution=None,native_education=None):
+def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_consumption=None,kb_session=None,completed_reconciler=None,prepare_next_replay=None,practice_execution=None,native_education=None,decision_prelease_reconciler=None):
     """Owner process entrypoint. Caller must compose a real worker/rights
     authority, not infer approval from local file names. No implicit launch.
     """
@@ -334,6 +334,7 @@ def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_co
         daemon_threads=True
         block_on_close=False
         bound_inode=None
+        next_prelease_poll=0
         def service_actions(self):
             if operation_lock.acquire(blocking=False):
                 try:
@@ -342,6 +343,14 @@ def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_co
                     # Never race the live worker's own final receipt handoff.
                     # The maintenance thread is bounded and does not block RPC.
                     if not getattr(dispatch_worker,"children",{}):
+                        if decision_prelease_reconciler is not None and time.monotonic()>=self.next_prelease_poll:
+                            self.next_prelease_poll=time.monotonic()+30
+                            try:
+                                receipt=decision_prelease_reconciler()
+                                if receipt is not None:
+                                    print(json.dumps({"status":"DECISION_PRELEASE_RETIRED","receipt":receipt}),flush=True)
+                            except Exception as exc:
+                                print(json.dumps({"status":"DECISION_PRELEASE_PENDING","error":getattr(exc,"code",type(exc).__name__)}),flush=True)
                         if completed_reconciler is not None:completed_reconciler.poll()
                         if native_education is not None:native_education.poll()
                 finally:operation_lock.release()
@@ -606,9 +615,14 @@ def main(argv=None):
                                                            args.authority_sha256,kb_session)
             practice_execution=StudentPracticeExecution(folder,args.authority_module,args.authority_sha256)
             native_education=NativeEducationContinuation(folder,args.authority_module,args.authority_sha256,kb_session)
+    decision_prelease_reconciler=None
+    if formal and args.authority_sha256:
+        from runtime.training_job import reconcile_automatic_decision_prelease
+        decision_prelease_reconciler=lambda:reconcile_automatic_decision_prelease(folder)
     server=owner_server(folder,args.gate_uid,reader,dispatcher,read_consumption=consumption_reader,
                         kb_session=kb_session,completed_reconciler=completed_reconciler,prepare_next_replay=next_replay,
-                        practice_execution=practice_execution,native_education=native_education)
+                        practice_execution=practice_execution,native_education=native_education,
+                        decision_prelease_reconciler=decision_prelease_reconciler)
     # Compose's ordinary SIGTERM must close the existing Unix socket, so
     # a controlled owner restart does not leave a stale endpoint behind.
     old_term=signal.getsignal(signal.SIGTERM)
