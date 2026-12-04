@@ -2155,11 +2155,11 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
     if __package__:
         from .training_control import writer_status,identifier
         from .training_writer import read_record
-        from .training_job import prepare,require_teacher_derived_rows
+        from .training_job import prepare,require_teacher_derived_rows,NativeSequenceBudgetExceeded
     else:
         from training_control import writer_status,identifier
         from training_writer import read_record
-        from training_job import prepare,require_teacher_derived_rows
+        from training_job import prepare,require_teacher_derived_rows,NativeSequenceBudgetExceeded
     folder=Path(folder)
     before=writer_status(folder)
     if before["state"] not in ("NO_RECORD","RELEASED") or before["kernel_lock"]!="SHARED_AVAILABLE" or before["dispatch"] is not None:
@@ -2258,8 +2258,9 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
         pass
     try:
         return prepare_selected(selected,queue_op,args)
-    except _NativeBatchNotAdmitted:
-        print(json.dumps({"status":"NATIVE_BATCH_NOT_ADMITTED","dataset_version":selected["dataset_version"]}),flush=True)
+    except (_NativeBatchNotAdmitted,NativeSequenceBudgetExceeded) as exc:
+        reason=exc.code if isinstance(exc,NativeSequenceBudgetExceeded) else "TRAINING_KB_OWNER_DENIED"
+        print(json.dumps({"status":"NATIVE_BATCH_NOT_ADMITTED","dataset_version":selected["dataset_version"],"reason":reason}),flush=True)
         if ("read_next_native_training_alternate" not in operations
                 or queue_op!="read_next_native_training_interleaved" or writer_status(folder)!=before):
             return {"state":"WAIT"}
@@ -2272,8 +2273,9 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
                 "TRAINING_NATIVE_QUEUE_INVALID",409)
         try:
             return prepare_selected(alternate,alternate_op,alternate_args)
-        except _NativeBatchNotAdmitted:
-            print(json.dumps({"status":"NATIVE_BATCH_NOT_ADMITTED","dataset_version":alternate["dataset_version"]}),flush=True)
+        except (_NativeBatchNotAdmitted,NativeSequenceBudgetExceeded) as exc:
+            reason=exc.code if isinstance(exc,NativeSequenceBudgetExceeded) else "TRAINING_KB_OWNER_DENIED"
+            print(json.dumps({"status":"NATIVE_BATCH_NOT_ADMITTED","dataset_version":alternate["dataset_version"],"reason":reason}),flush=True)
             return {"state":"WAIT"}
 
 

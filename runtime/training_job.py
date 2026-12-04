@@ -16,14 +16,14 @@ import time
 if __package__:
     from .training_control import require,sha,identifier,read_intent,reserve_intent,dispatch_path,validate_dispatch_intent
     from .training_owner import private_directory,digest as owner_digest
-    from .model_gate import model_resource_lock
+    from .model_gate import model_resource_lock,AdmissionError
     from .training_writer import read_record
     from .run_teacher_sft_v1 import BASE,CODER_BASE,INITIAL_SFT_PARAMS,run_paths,check_input_binding
     from .qwen_distillation import MODEL,CODER_MODEL,digest,read_verified_batch
 else:
     from training_control import require,sha,identifier,read_intent,reserve_intent,dispatch_path,validate_dispatch_intent
     from training_owner import private_directory,digest as owner_digest
-    from model_gate import model_resource_lock
+    from model_gate import model_resource_lock,AdmissionError
     from training_writer import read_record
     from run_teacher_sft_v1 import BASE,CODER_BASE,INITIAL_SFT_PARAMS,run_paths,check_input_binding
     from qwen_distillation import MODEL,CODER_MODEL,digest,read_verified_batch
@@ -123,14 +123,23 @@ def validate_sft_params(folder,model_key,params,*,direct=False):
             "TRAINING_NATIVE_PREDECESSOR_BINDING_INVALID",409)
 
 
+class NativeSequenceBudgetExceeded(AdmissionError):
+    """A verified original row cannot fit the current trainer's context.
+    This is a pre-publication scheduling outcome, not denial of rights,
+    completion, a model-load failure, or a DEV validation failure.
+    """
+    def __init__(self):
+        super().__init__(422,"TRAINING_DIRECT_NATIVE_ROW_OVER_BUDGET")
+
+
 def direct_native_sequence_budget(base,normalized,dev,model,*,education=False):
     """Size the existing training job from the original sequences; never truncate.
     Preflight uses only the pinned local tokenizer; no model allocation.
     """
     if __package__:
-        from .qwen_distillation import native_pair_tokens,native_trajectory_tokens,completion_tokens,text_format_tokens
+        from .qwen_distillation import native_pair_tokens,native_trajectory_tokens,completion_tokens,text_format_tokens,DistillationError
     else:
-        from qwen_distillation import native_pair_tokens,native_trajectory_tokens,completion_tokens,text_format_tokens
+        from qwen_distillation import native_pair_tokens,native_trajectory_tokens,completion_tokens,text_format_tokens,DistillationError
     from transformers import AutoTokenizer
     tokenizer=AutoTokenizer.from_pretrained(base,local_files_only=True,trust_remote_code=False)
     longest=2048
@@ -143,9 +152,14 @@ def direct_native_sequence_budget(base,normalized,dev,model,*,education=False):
             continue
         require(len(row)==4 and row[3].get("direct_original") is True,
                 "TRAINING_NATIVE_ORIGINAL_REQUIRED",403)
-        if "trajectory_completion_start" in row[3]:
-            ids,_=native_trajectory_tokens(tokenizer,row[2],row[3]["trajectory_completion_start"],8192)
-        else:ids,_=native_pair_tokens(tokenizer,row[2],8192)
+        try:
+            if "trajectory_completion_start" in row[3]:
+                ids,_=native_trajectory_tokens(tokenizer,row[2],row[3]["trajectory_completion_start"],8192)
+            else:ids,_=native_pair_tokens(tokenizer,row[2],8192)
+        except DistillationError as exc:
+            if str(exc)=="DISTILLATION_SEQUENCE_BUDGET_EXCEEDED":
+                raise NativeSequenceBudgetExceeded() from exc
+            raise
         longest=max(longest,len(ids))
     for row in dev:
         if model==MODEL:
