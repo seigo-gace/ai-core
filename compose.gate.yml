@@ -54,6 +54,8 @@ services:
     # Candidate pair capacity: 23 GiB trainer + existing 9 GiB inference
     # + 2 GiB overhead = existing 34 GiB parent High. Qualification required
     # before production rollout; never change the parent's hard ceiling.
+    cpus: 3
+    cpuset: "0-5"
     mem_limit: 23g
     memswap_limit: 23g
     depends_on:

@@ -14,7 +14,7 @@ from .training_writer import acquire_training_writer, read_record, resource_snap
 from .model_gate import AdmissionError
 from .run_teacher_sft_v1 import BASE, run_paths
 
-FIXED={"objective":"decision-v1","dtype":"bfloat16","cpu_threads":6,"seed":42,
+FIXED={"objective":"decision-v1","dtype":"bfloat16","cpu_threads":3,"seed":42,
        "lora_rank":16,"lora_lr":1e-4,"head_lr":2e-4}
 
 def _sha(v):
@@ -37,8 +37,9 @@ def dev_projection(dev):
 
 def validate_params(params):
     fields=set(FIXED)|{"projection_digest","dev_projection_digest","max_length","max_batch_tokens"}
-    if (not isinstance(params,dict) or set(params) not in (fields,fields|{"previous_decision"}) or any(params.get(k)!=v for k,v in FIXED.items() if k!="dtype")
+    if (not isinstance(params,dict) or set(params) not in (fields,fields|{"previous_decision"}) or any(params.get(k)!=v for k,v in FIXED.items() if k not in ("dtype","cpu_threads"))
             or params.get("dtype") not in ("bfloat16","float32")
+            or type(params.get("cpu_threads")) is not int or params["cpu_threads"] not in (3,6)
             or not _sha(params["projection_digest"]) or not _sha(params["dev_projection_digest"])
             or type(params["max_length"]) is not int or not 2048<=params["max_length"]<=8192
             or params["max_length"]!=params["max_batch_tokens"]):
@@ -324,7 +325,7 @@ def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_b
             previous_candidate=(prior_root,prior_manifest,prior_target)
             previous_checkpoint=(prior_root.with_name(prior_root.name+".optimizer"),prior_manifest)
         tok,body,head=load_cpu_candidate(BASE,revision=manifest["revision"],checkpoint_sha256=manifest["sha256"],
-            assert_current=fence,cpu_threads=params["cpu_threads"],dtype=params["dtype"],lora_rank=params["lora_rank"],
+            assert_current=fence,cpu_threads=min(3,params["cpu_threads"]),dtype=params["dtype"],lora_rank=params["lora_rank"],
             **({"previous_candidate":previous_candidate} if previous_candidate is not None else {}))
         before=dev_score(body,head,tok,dev,params,fence) if dev else None
         if source()!=(selected,dev):

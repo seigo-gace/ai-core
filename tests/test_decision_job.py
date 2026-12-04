@@ -24,6 +24,8 @@ class DecisionJobTests(unittest.TestCase):
         self.assertEqual(FIXED["dtype"],"bfloat16")
         # Previously pinned jobs must remain readable without rebinding.
         validate_params({**p,"dtype":"float32"})
+        self.assertEqual(FIXED["cpu_threads"],3)
+        validate_params({**p,"cpu_threads":6})
         with self.assertRaises(ValueError):validate_params({**p,"dtype":"float16"})
         for bad in ({**p,"objective":"sft"},{**p,"max_batch_tokens":8192},{**p,"cpu_threads":12}):
             with self.assertRaises(ValueError):validate_params(bad)
@@ -108,7 +110,7 @@ class DecisionJobTests(unittest.TestCase):
         from runtime.training_writer import GIB
         from runtime.training_control import read_intent
         from runtime.model_gate import AdmissionError
-        writer=Mock();writer.reservation=14*GIB
+        writer=Mock(spec=__import__("runtime.training_writer",fromlist=["TrainingWriter"]).TrainingWriter);writer.reservation=14*GIB
         writer.record={"epoch":3,"writer_id":"writer","run_id":"decision-unit","binding_sha256":"a"*64}
         ref={"epoch":3,"writer_id":"writer","step":2}
         with tempfile.TemporaryDirectory() as d:
