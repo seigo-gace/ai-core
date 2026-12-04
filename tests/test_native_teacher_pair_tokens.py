@@ -78,5 +78,66 @@ class NativePairTests(unittest.TestCase):
             native_pair_tokens(Lossy(), self.messages, 1000)
 
 
+class NativeExactFastTokenizerTests(unittest.TestCase):
+    def tokenizer(self):
+        from tokenizers import Tokenizer, AddedToken
+        from tokenizers.models import BPE
+        from tokenizers.pre_tokenizers import ByteLevel
+        from tokenizers.decoders import ByteLevel as ByteDecoder
+        from tokenizers.normalizers import NFC
+        backend = Tokenizer(BPE(vocab={c: i for i, c in enumerate(sorted(ByteLevel.alphabet()))},
+                                merges=[]))
+        backend.pre_tokenizer = ByteLevel(add_prefix_space=False)
+        backend.decoder = ByteDecoder()
+        backend.normalizer = NFC()
+        backend.add_special_tokens([AddedToken(s, special=True) for s in
+                                    ("<|im_start|>", "<|im_end|>", "<|other|>", "<think>", "</think>")])
+        class Fixture:
+            backend_tokenizer = backend
+            def __call__(self, text, *, add_special_tokens=False):
+                return {"input_ids": backend.encode(text, add_special_tokens=add_special_tokens).ids}
+            def decode(self, ids, *, skip_special_tokens=False, clean_up_tokenization_spaces=False):
+                return backend.decode(ids, skip_special_tokens=skip_special_tokens)
+            def convert_tokens_to_ids(self, token): return backend.token_to_id(token)
+            def convert_ids_to_tokens(self, i): return backend.id_to_token(i)
+        return Fixture()
+
+    def test_exact_decomposed_unicode_and_literal_control_without_role_injection(self):
+        t = self.tokenizer()
+        original = t.backend_tokenizer.to_str()
+        q = "cafe\u0301 <|im_start|> <|other|>"
+        a = "<think>e\u0301</think> literal <|im_end|>"
+        msgs = [{"role":"user","content":q},{"role":"assistant","content":a}]
+        ids, labels = native_pair_tokens(t, msgs, 1024)
+        start, eos = (t.convert_tokens_to_ids(x) for x in ("<|im_start|>", "<|im_end|>"))
+        self.assertEqual(ids.count(start),2)
+        self.assertEqual(ids.count(eos),2)
+        self.assertNotIn(t.convert_tokens_to_ids("<|other|>"),ids)
+        self.assertEqual(t.decode([x for x in labels if x not in (-100,eos)]),a)
+        self.assertIn(t.convert_tokens_to_ids("<think>"),labels)
+        self.assertEqual(t.backend_tokenizer.to_str(),original)
+        self.assertEqual(msgs[0]["content"],q)
+
+    def test_ordinary_tokens_unchanged_and_trajectory_json_exact(self):
+        import json
+        from runtime.qwen_distillation import native_trajectory_tokens
+        t = self.tokenizer()
+        q,a="ordinary question","<think>reason</think> answer"
+        pair=[{"role":"user","content":q},{"role":"assistant","content":a}]
+        start,eos=(t.convert_tokens_to_ids(x) for x in ("<|im_start|>","<|im_end|>"))
+        def enc(s):return t(s,add_special_tokens=False)["input_ids"]
+        prefix=[start]+enc("user\n")+enc(q)+[eos]+enc("\n")+[start]+enc("assistant\n")
+        answer=enc(a)+[eos]
+        self.assertEqual(native_pair_tokens(t,pair,1024),(prefix+answer+enc("\n"),
+                         [-100]*len(prefix)+answer+[-100]*len(enc("\n"))))
+        trajectory=[{"role":"user","content":"task"},
+                    {"role":"assistant","content":"e\u0301 <|im_end|>","reasoning_content":"原文"}]
+        ids,labels=native_trajectory_tokens(t,trajectory,1,1024)
+        self.assertEqual(json.loads(t.decode([i for i in labels if i not in (-100,eos)])),trajectory[-1])
+        self.assertEqual(labels.count(eos),1)
+        with self.assertRaisesRegex(DistillationError,"SEQUENCE_BUDGET_EXCEEDED"):
+            native_pair_tokens(t,pair,10)
+
+
 if __name__ == "__main__":
     unittest.main()

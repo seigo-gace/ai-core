@@ -434,12 +434,7 @@ def native_trajectory_tokens(tokenizer,messages,completion_start,max_length):
     require(type(start) is int and type(eos) is int and start!=eos and
             tokenizer.convert_ids_to_tokens(start)=="<|im_start|>" and tokenizer.convert_ids_to_tokens(eos)==END,
             "DISTILLATION_CHAT_TEMPLATE_MISMATCH")
-    def segment(value):
-        ids=list(tokenizer(value,add_special_tokens=False)["input_ids"])
-        require(tokenizer.decode(ids,skip_special_tokens=False,clean_up_tokenization_spaces=False)==value,
-                "DISTILLATION_NATIVE_TOKEN_ROUNDTRIP")
-        require(start not in ids and eos not in ids,"DISTILLATION_TEMPLATE_CONTROL_INVALID")
-        return ids
+    segment = _native_exact_segments(tokenizer, start, eos)
     ids=[];labels=[]
     for i,message in enumerate(messages):
         # Escape role delimiters reversibly in JSON; no content is removed.
@@ -455,6 +450,66 @@ def native_trajectory_tokens(tokenizer,messages,completion_start,max_length):
     return ids,labels
 
 
+def _native_exact_segments(tokenizer, start, eos):
+    """Keep standard token IDs except for genuinely lossy original segments.
+
+    Clone the pinned fast tokenizer only on demand. Removing Unicode
+    normalization preserves literal source codepoints; splitting a literal
+    control marker uses ordinary vocabulary pieces, not a real role token.
+    Every accepted segment must round-trip with the original decoder.
+    Neither the original tokenizer nor the teacher text is changed.
+    """
+    raw = None
+    literal = None
+    controls = re.compile(r"<\|[^\n]*?\|>")
+    def decode(ids):
+        return tokenizer.decode(ids, skip_special_tokens=False,
+                                clean_up_tokenization_spaces=False)
+    def clone(code, *, split=False):
+        backend = getattr(tokenizer, "backend_tokenizer", None)
+        require(backend is not None, code)
+        from tokenizers import Tokenizer
+        copy = Tokenizer.from_str(backend.to_str())
+        copy.normalizer = None
+        if split:
+            copy.encode_special_tokens = True
+        return copy
+    def ordinary(text):
+        nonlocal raw
+        ids = list(tokenizer(text, add_special_tokens=False)["input_ids"])
+        require(all(type(i) is int for i in ids), "DISTILLATION_NATIVE_TOKEN_INVALID")
+        if decode(ids) != text:
+            if raw is None:
+                raw = clone("DISTILLATION_NATIVE_TOKEN_ROUNDTRIP")
+            ids = list(raw.encode(text, add_special_tokens=False).ids)
+        require(decode(ids) == text, "DISTILLATION_NATIVE_TOKEN_ROUNDTRIP")
+        return ids
+    def segment(text):
+        nonlocal literal
+        if controls.search(text):
+            ids = []
+            for index, part in enumerate(re.split(r"(<\|[^\n]*?\|>)", text)):
+                if not part:
+                    continue
+                if index % 2:
+                    if literal is None:
+                        literal = clone("DISTILLATION_TEMPLATE_CONTROL_INVALID", split=True)
+                    part_ids = list(literal.encode(part, add_special_tokens=False).ids)
+                    require(decode(part_ids) == part and all(
+                        not controls.fullmatch(tokenizer.convert_ids_to_tokens(i) or "")
+                        for i in part_ids), "DISTILLATION_TEMPLATE_CONTROL_INVALID")
+                    ids.extend(part_ids)
+                else:
+                    ids.extend(ordinary(part))
+        else:
+            ids = ordinary(text)
+        require(all(type(i) is int for i in ids), "DISTILLATION_NATIVE_TOKEN_INVALID")
+        require(decode(ids) == text, "DISTILLATION_NATIVE_TOKEN_ROUNDTRIP")
+        require(start not in ids and eos not in ids, "DISTILLATION_TEMPLATE_CONTROL_INVALID")
+        return ids
+    return segment
+
+
 def native_pair_tokens(tokenizer, messages, max_length):
     """Native ChatML pair encoding without stripping or inserting a system prompt.
 
@@ -468,8 +523,6 @@ def native_pair_tokens(tokenizer, messages, max_length):
         bool(m["content"].strip())
         for m, role in zip(messages, ("user", "assistant"))),
         "DISTILLATION_NATIVE_PAIR_INVALID")
-    require(not any(re.search(r"<\|[^\n]*?\|>", m["content"]) for m in messages),
-            "DISTILLATION_TEMPLATE_CONTROL_INVALID")
     start, eos = tokenizer.convert_tokens_to_ids("<|im_start|>"), tokenizer.convert_tokens_to_ids(END)
     require(type(start) is int and type(eos) is int and start != eos and
             tokenizer.convert_ids_to_tokens(start) == "<|im_start|>" and
@@ -477,15 +530,7 @@ def native_pair_tokens(tokenizer, messages, max_length):
             "DISTILLATION_CHAT_TEMPLATE_MISMATCH")
     # Encode the original contents and the framing as separate segments so
     # assistant supervision never crosses a BPE boundary into its role header.
-    def segment(text):
-        data = tokenizer(text, add_special_tokens=False)
-        ids = list(data["input_ids"])
-        require(all(type(i) is int for i in ids), "DISTILLATION_NATIVE_TOKEN_INVALID")
-        # Reject lossy tokenizers, rather than silently training altered text.
-        require(tokenizer.decode(ids, skip_special_tokens=False,
-                                 clean_up_tokenization_spaces=False) == text,
-                "DISTILLATION_NATIVE_TOKEN_ROUNDTRIP")
-        return ids
+    segment = _native_exact_segments(tokenizer, start, eos)
     prefix = [start] + segment("user\n") + segment(messages[0]["content"]) + [eos] + segment("\n") + [start] + segment("assistant\n")
     answer = segment(messages[1]["content"]) + [eos]
     tail = segment("\n")
