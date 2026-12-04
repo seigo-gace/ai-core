@@ -196,16 +196,29 @@ def predict_cpu(body, head, tokenizer, rows, *, max_length=2048,
         head.eval()
         with torch.no_grad():
             h = last_hidden(body, ids, pad, "cpu")
-            # Reuse a single head projection and softmax per compatible
-            # kind/option-count group. Keep original row and option ordering.
+            # Group compatible rows only when batching pays off.
+            # Keep original row and option ordering.
             groups = {}
             for i, row in enumerate(rows):
                 groups.setdefault((row["kind"], len(row["options"])), []).append(i)
             out = [None] * len(rows)
             for (kind, count), indices in groups.items():
-                hidden = h[indices] if len(indices) > 1 else h[indices[0]].unsqueeze(0)
-                logits = head.logits(hidden, kind, count)
-                probabilities = (logits / temps.get(kind, 1.0)).softmax(-1)
+                temperature = temps.get(kind, 1.0)
+                # Tiny CPU groups are cheaper on the original vector path.
+                # For wider groups avoid advanced-index and tiny parallel
+                # softmax dispatch overhead; normalize stably along options.
+                if len(indices) < 4:
+                    for i in indices:
+                        probabilities = (head.logits(h[i], kind, count) /
+                                         temperature).softmax(-1)
+                        if not torch.isfinite(probabilities).all():
+                            raise ValueError("DECISION_NONFINITE_PREDICTION")
+                        out[i] = probabilities.tolist()
+                    continue
+                hidden = torch.stack([h[i] for i in indices])
+                logits = head.logits(hidden, kind, count) / temperature
+                exp = (logits - logits.amax(-1, keepdim=True)).exp()
+                probabilities = exp / exp.sum(-1, keepdim=True)
                 if not torch.isfinite(probabilities).all():
                     raise ValueError("DECISION_NONFINITE_PREDICTION")
                 for i, values in zip(indices, probabilities.tolist()):

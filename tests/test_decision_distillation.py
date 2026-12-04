@@ -109,7 +109,9 @@ class DecisionCPU(unittest.TestCase):
                 {**row(), "options": ["x", "y", "z"]},
                 {**row(), "state": "second original"},
                 {**row("noul"), "options": ["false", "true"]},
-                {**row("score"), "options": list("012")}]
+                {**row("score"), "options": list("012")},
+                {**row(), "state": "third original"},
+                {**row(), "state": "fourth original"}]
         temperatures = {"choice": .8, "score": 1.7, "noul": .5}
         with torch.no_grad():
             self.head.weight.copy_(torch.randn_like(self.head.weight))
@@ -123,7 +125,7 @@ class DecisionCPU(unittest.TestCase):
         with patch.object(self.head, "logits", wraps=self.head.logits) as calls:
             actual = predict_cpu(self.body, self.head, self.tok, rows,
                                  max_batch_tokens=8192, temperatures=temperatures)
-            self.assertEqual(calls.call_count, 4)
+            self.assertEqual(calls.call_count, 5)
         self.assertTrue(self.body.training and self.head.training)
         for got, want in zip(actual, expected):
             torch.testing.assert_close(torch.tensor(got), want, atol=1e-6, rtol=1e-5)
@@ -131,9 +133,11 @@ class DecisionCPU(unittest.TestCase):
     def test_grouped_nonfinite_prediction_restores_training_mode(self):
         with torch.no_grad():
             self.head.bias[8] = float("nan")
-        with self.assertRaisesRegex(ValueError, "NONFINITE_PREDICTION"):
-            predict_cpu(self.body, self.head, self.tok, [row(), row()])
-        self.assertTrue(self.body.training and self.head.training)
+        for size in (1, 4):
+            with self.subTest(size=size):
+                with self.assertRaisesRegex(ValueError, "NONFINITE_PREDICTION"):
+                    predict_cpu(self.body, self.head, self.tok, [row()] * size)
+                self.assertTrue(self.body.training and self.head.training)
 
     def test_original_score_scale_uses_only_its_existing_slots(self):
         from runtime.third_party.trainjev.losses import pack_targets,kl_rps_batch,kl_rps
