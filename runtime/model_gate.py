@@ -73,7 +73,7 @@ def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
     requested = payload.get("max_tokens")
     if type(requested) is not int or requested < 1:
         raise AdmissionError(422, scope + "_TOKEN_BUDGET_INVALID")
-    def read(method, path, body=None):
+    def read(method, path, body=None, *, optional=False):
         conn = backend_http_connection(spec, timeout=15)
         try:
             conn.request(method, path, body=None if body is None else
@@ -81,6 +81,8 @@ def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
                          headers={"Content-Type": "application/json"})
             response = conn.getresponse()
             raw = response.read(MAX_RESPONSE_BYTES + 1)
+            if optional and response.status in (404, 405):
+                return None
             if response.status != 200 or len(raw) > MAX_RESPONSE_BYTES:
                 raise AdmissionError(503, scope + "_TOKEN_BUDGET_UNAVAILABLE")
             value = json.loads(raw)
@@ -101,17 +103,28 @@ def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
     # reports a larger context. Allow a small margin for BOS/template variation.
     if practice:
         context = min(context, 8192)
-    rendered = read("POST", "/apply-template", payload).get("prompt")
-    if not isinstance(rendered, str) or not rendered.strip():
-        raise AdmissionError(503, scope + "_TEMPLATE_INVALID")
-    tokens = read("POST", "/tokenize", {"content": rendered, "add_special": True,
-                                       "parse_special": True}).get("tokens")
-    if not isinstance(tokens, list) or not tokens or any(type(t) is not int or t < 0 for t in tokens):
-        raise AdmissionError(503, scope + "_TOKEN_COUNT_INVALID")
-    budget = context - len(tokens) - 32
+    # Native llama.cpp counts the same chat-completion request, including its
+    # template/tool/schema options. Only older builds lacking this endpoint
+    # use the previously qualified apply-template + tokenize fallback.
+    # https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md
+    native = read("POST", "/v1/chat/completions/input_tokens", payload, optional=True)
+    if native is not None:
+        input_tokens = native.get("input_tokens")
+        if type(input_tokens) is not int or input_tokens < 1:
+            raise AdmissionError(503, scope + "_TOKEN_COUNT_INVALID")
+    else:
+        rendered = read("POST", "/apply-template", payload).get("prompt")
+        if not isinstance(rendered, str) or not rendered.strip():
+            raise AdmissionError(503, scope + "_TEMPLATE_INVALID")
+        tokens = read("POST", "/tokenize", {"content": rendered, "add_special": True,
+                                           "parse_special": True}).get("tokens")
+        if not isinstance(tokens, list) or not tokens or any(type(t) is not int or t < 0 for t in tokens):
+            raise AdmissionError(503, scope + "_TOKEN_COUNT_INVALID")
+        input_tokens = len(tokens)
+    budget = context - input_tokens - 32
     enough = budget >= min(256, requested)
     if diagnostic is not None:
-        diagnostic.update(context_tokens=context, input_tokens=len(tokens),
+        diagnostic.update(context_tokens=context, input_tokens=input_tokens,
                           requested_max_tokens=requested,
                           effective_max_tokens=min(requested, budget) if enough else 0)
     if not enough:
@@ -1944,7 +1957,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                         practice_budget = student_practice_token_budget(spec, obj)
                         obj['max_tokens'] = practice_budget[1]
                         body = json.dumps(obj,ensure_ascii=False).encode('utf-8')
-                    elif (client == 'debug-ai' and model in ('qwen35','coder') and not obj.get('stream',False)
+                    elif (client == 'debug-ai' and model in ('qwen35','coder')
                           and type(obj.get('max_tokens')) is int and obj['max_tokens'] > 0):
                         local_budget = local_chat_token_budget(spec, obj, diagnostic=local_token_diagnostic)
                         obj['max_tokens'] = local_budget[1]
@@ -1963,6 +1976,8 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             self.send_header('Content-Type','text/event-stream')
                             if inference_identity:
                                 self.send_header('X-AI-Core-Weight-Identity',json.dumps(inference_identity,separators=(',',':'),ensure_ascii=True))
+                            if local_budget is not None:
+                                self.send_header('X-AI-Core-Local-Token-Budget',json.dumps({'context_tokens':local_budget[0],'effective_max_tokens':local_budget[1]},separators=(',',':')))
                             self.send_header('Cache-Control','no-cache')
                             self.send_header('Connection','close')
                             self.end_headers()

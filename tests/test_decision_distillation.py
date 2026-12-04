@@ -54,6 +54,22 @@ class DecisionCPU(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "FULL_CONTEXT"):
             prepare_batch(self.tok, [row()], max_length=8, max_batch_tokens=2048, training=True)
 
+    def test_public_native_batch_tokenizer_without_truncation(self):
+        class BatchTokenizer(Tokenizer):
+            def __call__(self, texts, **kwargs):
+                self.kwargs=kwargs
+                self.calls=getattr(self,"calls",0)+1
+                return SimpleNamespace(input_ids=[self.encode(t) for t in texts])
+        tok=BatchTokenizer()
+        rows=[row(),{**row(),"state":"second original"}]
+        expected=prepare_batch(self.tok,rows,max_length=2048,max_batch_tokens=2048,training=True)
+        actual=prepare_batch(tok,rows,max_length=2048,max_batch_tokens=2048,training=True)
+        self.assertEqual(actual,expected)
+        self.assertEqual(tok.calls,1)
+        self.assertEqual(tok.kwargs,{"add_special_tokens":False,"truncation":False,"padding":False})
+        with self.assertRaisesRegex(ValueError,"FULL_CONTEXT"):
+            prepare_batch(tok,rows,max_length=8,max_batch_tokens=2048,training=True)
+
     def test_reject_batch_budget(self):
         with self.assertRaisesRegex(ValueError, "RESOURCE_LIMIT"):
             prepare_batch(self.tok, [row(), row()], max_length=2048,

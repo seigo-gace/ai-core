@@ -51,11 +51,17 @@ def prepare_batch(tokenizer, rows, *, max_length, max_batch_tokens, training):
     ) or not rows:
         raise ValueError("DECISION_BATCH_INVALID")
     rows = [validate_row(row, training=training) for row in rows]
-    ids = [
-        tokenizer.encode(prompt(r["kind"], r["state"], r["question"], r["options"]),
-                         add_special_tokens=False)
-        for r in rows
-    ]
+    # train-jev's encode_many uses the tokenizer's native batched API.
+    # Keep its prompt and batching approach, but not its optional truncation:
+    # original context must remain unchanged under the existing contract.
+    prompts = [prompt(r["kind"], r["state"], r["question"], r["options"]) for r in rows]
+    if callable(tokenizer):
+        ids = tokenizer(prompts, add_special_tokens=False, truncation=False,
+                        padding=False).input_ids
+    else:
+        ids = [tokenizer.encode(text, add_special_tokens=False) for text in prompts]
+    if not isinstance(ids,list) or len(ids)!=len(rows):
+        raise ValueError("DECISION_BATCH_INVALID")
     if any(not seq or len(seq) > max_length for seq in ids):
         raise ValueError("DECISION_FULL_CONTEXT_REQUIRED")
     if len(ids) * max(map(len, ids)) > max_batch_tokens:
