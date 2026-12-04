@@ -79,7 +79,7 @@ class DecisionJobTests(unittest.TestCase):
         from runtime.training_writer import GIB
         from runtime.training_control import read_intent
         from runtime.model_gate import AdmissionError
-        writer=Mock();writer.reservation=14*GIB
+        writer=Mock(spec=__import__("runtime.training_writer",fromlist=["TrainingWriter"]).TrainingWriter);writer.reservation=14*GIB
         writer.record={"epoch":3,"writer_id":"writer","run_id":"decision-unit","binding_sha256":"a"*64}
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
@@ -115,7 +115,7 @@ class DecisionJobTests(unittest.TestCase):
             approvals=folder/"training-owner"/"approvals";approvals.mkdir(parents=True,mode=0o700)
             output=folder/"decision-unit";checkpoint=folder/"decision-unit.optimizer";checkpoint.mkdir(mode=0o700)
             record={"state":"STOPPED","epoch":3,"writer_id":"writer","run_id":"decision-unit","binding_sha256":"a"*64,"model":"qwen35"}
-            writer=Mock();writer.reservation=14*GIB;writer.record=record
+            writer=Mock(spec=__import__("runtime.training_writer",fromlist=["TrainingWriter"]).TrainingWriter);writer.reservation=14*GIB;writer.record=record
             before={"state":"STOPPED","kernel_lock":"SHARED_AVAILABLE","dispatch":None,"record":record}
             packet="b"*64
             raw=b"checkpoint fixture bytes";state_hash=hashlib.sha256(raw).hexdigest()
