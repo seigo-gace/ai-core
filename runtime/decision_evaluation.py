@@ -105,16 +105,16 @@ def benchmark(*, predict, batches, fence, clock=time.perf_counter):
         fence()
         t0 = clock()
         out = predict(rows)
-        elapsed = clock() - t0
         fence()
-        if not isinstance(out, list) or len(out) != len(rows) or elapsed <= 0:
+        elapsed = clock() - t0
+        if not isinstance(out, list) or len(out) != len(rows) or not math.isfinite(elapsed) or elapsed <= 0:
             raise ValueError("DECISION_BENCHMARK_RESULT_INVALID")
         for row, p in zip(rows, out):
             _probabilities(p, len(row["options"]))
         results.extend(out)
         measurements.append({"decisions": len(rows), "elapsed_ms": elapsed * 1000})
     wall = clock() - started
-    if wall <= 0:
+    if not math.isfinite(wall) or wall <= 0:
         raise ValueError("DECISION_BENCHMARK_CLOCK_INVALID")
     elapsed = sorted(v["elapsed_ms"] for v in measurements)
     return {"predictions": results, "batches": measurements,

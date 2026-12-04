@@ -71,6 +71,19 @@ class DecisionEvalTests(unittest.TestCase):
         self.assertAlmostEqual(out["decisions_per_second"], 1.)
         self.assertEqual(len(out["predictions"]), 3)
 
+    def test_benchmark_includes_completion_fence(self):
+        ticks = [0.]
+        def clock():
+            return ticks[0]
+        def fence():
+            ticks[0] += 0.2
+        def predict(rows):
+            ticks[0] += 0.1
+            return [[.2,.8] for _ in rows]
+        out = benchmark(predict=predict, batches=[[query()]], fence=fence, clock=clock)
+        self.assertAlmostEqual(out["request_p50_ms"], 300.)
+        self.assertAlmostEqual(out["wall_seconds"], .5)
+
 
 if __name__ == "__main__":
     unittest.main()
