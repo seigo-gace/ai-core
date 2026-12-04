@@ -69,6 +69,31 @@ def prepare_batch(tokenizer, rows, *, max_length, max_batch_tokens, training):
     return rows, ids
 
 
+def iter_prepared_batches(tokenizer, rows, *, max_length, max_batch_tokens):
+    """Tokenize each admitted row once, preserving the existing padded budget."""
+    if type(max_batch_tokens) is not int or max_batch_tokens < 1:
+        raise ValueError("DECISION_BATCH_INVALID")
+    current_rows, current_ids, longest = [], [], 0
+    for start in range(0, len(rows), 128):
+        chunk = rows[start:start+128]
+        normalized, ids = prepare_batch(
+            tokenizer, chunk, max_length=max_length,
+            max_batch_tokens=max_length * len(chunk), training=True)
+        for row, seq in zip(normalized, ids):
+            size = len(seq)
+            if size > max_batch_tokens:
+                raise ValueError("DECISION_BATCH_RESOURCE_LIMIT")
+            if current_rows and (len(current_rows) == 16 or
+                    (len(current_rows) + 1) * max(longest, size) > max_batch_tokens):
+                yield current_rows, current_ids
+                current_rows, current_ids, longest = [], [], 0
+            current_rows.append(row)
+            current_ids.append(seq)
+            longest = max(longest, size)
+    if current_rows:
+        yield current_rows, current_ids
+
+
 def load_cpu_candidate(checkpoint_dir, *, revision, checkpoint_sha256,
                        assert_current, cpu_threads=6, dtype="float32", lora_rank=16,
                        base_adapter=None, previous_candidate=None):
@@ -231,8 +256,13 @@ def predict_cpu(body, head, tokenizer, rows, *, max_length=2048,
 
 def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root,
                       resume=False, max_length=2048, max_batch_tokens=2048,
-                      lora_lr=1e-4, head_lr=2e-4, previous_checkpoint=None, step_boundary=None):
-    """Reuse existing writer and durable state; caller supplies authorized rows."""
+                      lora_lr=1e-4, head_lr=2e-4, previous_checkpoint=None, step_boundary=None,
+                      partition_input=False):
+    """Reuse existing writer and durable state; caller supplies authorized rows.
+
+    Formal owner may supply flat rows for one-pass tokenization and packing.
+    The resulting checkpoint data binding uses the same normalized batches.
+    """
     import torch
     from .training_writer import TrainingWriter
 
@@ -244,9 +274,12 @@ def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root
         raise ValueError("DECISION_STALE_WRITER")
     if not isinstance(batches, (list, tuple)) or not batches:
         raise ValueError("DECISION_BATCH_INVALID")
-    prepared = [prepare_batch(tokenizer, rows, max_length=max_length,
-                              max_batch_tokens=max_batch_tokens, training=True)
-                for rows in batches]
+    prepared = (list(iter_prepared_batches(tokenizer, batches, max_length=max_length,
+                                           max_batch_tokens=max_batch_tokens))
+                if partition_input else
+                [prepare_batch(tokenizer, rows, max_length=max_length,
+                               max_batch_tokens=max_batch_tokens, training=True)
+                 for rows in batches])
     params = [("body." + n, p) for n, p in body.named_parameters() if p.requires_grad]
     if not params or not all("lora_" in n for n, _ in params):
         raise ValueError("DECISION_LORA_TARGET_INVALID")

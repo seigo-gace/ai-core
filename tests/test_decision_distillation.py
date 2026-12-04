@@ -71,6 +71,31 @@ class DecisionCPU(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"FULL_CONTEXT"):
             prepare_batch(tok,rows,max_length=8,max_batch_tokens=2048,training=True)
 
+    def test_partitioned_preparation_preserves_checkpoint_binding_and_tokenizes_once(self):
+        from runtime.decision_distillation import iter_prepared_batches
+        from runtime.decision_job import partition
+        from runtime.qwen_distillation import digest
+
+        class CountingTokenizer(Tokenizer):
+            def __call__(self, texts, **kwargs):
+                self.calls=getattr(self,"calls",0)+1
+                return SimpleNamespace(input_ids=[self.encode(t) for t in texts])
+
+        rows=[{**row(),"state":str(i)+" original"} for i in range(257)]
+        tok=CountingTokenizer()
+        packed=list(iter_prepared_batches(tok,rows,max_length=2048,max_batch_tokens=2048))
+        self.assertEqual(tok.calls,3)
+        legacy_batches=partition(self.tok,[{"row":r} for r in rows],
+                                 {"max_length":2048,"max_batch_tokens":2048})
+        legacy=[prepare_batch(self.tok,b,max_length=2048,max_batch_tokens=2048,
+                              training=True) for b in legacy_batches]
+        self.assertEqual(packed,legacy)
+        self.assertEqual(digest(packed),digest(legacy))
+        self.assertEqual([r["state"] for batch,_ in packed for r in batch],
+                         [r["state"] for r in rows])
+        self.assertTrue(all(len(ids)<=16 and len(ids)*max(map(len,ids))<=2048
+                            for _,ids in packed))
+
     def test_reject_batch_budget(self):
         with self.assertRaisesRegex(ValueError, "RESOURCE_LIMIT"):
             prepare_batch(self.tok, [row(), row()], max_length=2048,

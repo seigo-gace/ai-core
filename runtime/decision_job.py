@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from .qwen_distillation import MODEL, digest, file_digest, HASH
 from .decision_data import explicit_decision, project_rows, read_bound_decisions
-from .decision_distillation import load_cpu_candidate, prepare_batch, predict_cpu, train_cpu_batches
+from .decision_distillation import load_cpu_candidate, iter_prepared_batches, predict_cpu, train_cpu_batches
 from .decision_artifacts import publish_candidate, read_candidate
 from .training_control import verify_dispatch
 from .training_writer import acquire_training_writer, read_record, resource_snapshot, GIB, require
@@ -90,28 +90,13 @@ def build_params(base,raw,normalized,dev,previous=None):
     validate_params(result)
     return result
 
-def decision_token_lengths(tokenizer,items,max_length):
-    # Reuse the native batch tokenizer from prepare_batch; the aggregate
-    # here is token sizing only, never an optimizer or inference batch.
-    for start in range(0,len(items),128):
-        rows=[item["row"] for item in items[start:start+128]]
-        _,ids=prepare_batch(tokenizer,rows,max_length=max_length,
-                            max_batch_tokens=max_length*len(rows),training=True)
-        if len(ids)!=len(rows):
-            raise ValueError("DECISION_BATCH_INVALID")
-        yield from map(len,ids)
-
-
 def partition(tokenizer,items,params):
-    batches=[];current=[];longest=0
-    for item,size in zip(items,decision_token_lengths(tokenizer,items,params["max_length"])):
-        row=item["row"]
-        if size>params["max_batch_tokens"]:
-            raise ValueError("DECISION_BATCH_RESOURCE_LIMIT")
-        if current and (len(current)==16 or (len(current)+1)*max(longest,size)>params["max_batch_tokens"]):
-            batches.append(current);current=[];longest=0
-        current.append(row);longest=max(longest,size)
-    if current:batches.append(current)
+    # DEV retains its original unmodified rows; the common packing policy
+    # determines boundaries. Inference still removes all gold fields.
+    rows=[item["row"] for item in items];offset=0;batches=[]
+    for normalized,_ in iter_prepared_batches(tokenizer,rows,
+            max_length=params["max_length"],max_batch_tokens=params["max_batch_tokens"]):
+        end=offset+len(normalized);batches.append(rows[offset:end]);offset=end
     return batches
 
 def dev_score(body,head,tok,dev,params,fence):
@@ -326,7 +311,8 @@ def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_b
         before=dev_score(body,head,tok,dev,params,fence) if dev else None
         if source()!=(selected,dev):
             raise ValueError("DECISION_PROJECTION_CHANGED")
-        result=train_cpu_batches(body,head,tok,partition(tok,selected,params),writer=writer,
+        result=train_cpu_batches(body,head,tok,[item["row"] for item in selected],writer=writer,
+            partition_input=True,
             checkpoint_root=checkpoint,resume=recover,max_length=params["max_length"],
             max_batch_tokens=params["max_batch_tokens"],lora_lr=params["lora_lr"],head_lr=params["head_lr"],
             step_boundary=lambda ref,step,total:decision_step_boundary(writer,checkpoint,job["packet_digest"],ref,step,total),
