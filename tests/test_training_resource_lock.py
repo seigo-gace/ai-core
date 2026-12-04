@@ -100,5 +100,49 @@ except AdmissionError as e:
         self.assertEqual(self.child_exclusive().returncode, 0)
 
 
+
+class ScopedTrainingResourceTests(unittest.TestCase):
+    def setUp(self):
+        from runtime.model_gate import TRAINING_LOCK_SCOPES
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name)
+        with model_resource_lock(self.root,initialize=True):pass
+        for scope in TRAINING_LOCK_SCOPES:
+            with model_resource_lock(self.root,scope=scope,initialize=True):pass
+
+    def test_scoped_writer_keeps_other_model_available_and_global_exclusive_blocked(self):
+        from runtime.model_gate import training_execution_lock
+        with training_execution_lock(self.root,"qwen35") as (common,target):
+            self.assertIsNotNone(target)
+            with model_resource_lock(self.root,scope="coder"):pass
+            with self.assertRaisesRegex(AdmissionError,"MODEL_RESOURCE_LEASE_BUSY"):
+                with model_resource_lock(self.root,scope="qwen35"):pass
+            with self.assertRaisesRegex(AdmissionError,"MODEL_RESOURCE_LEASE_BUSY"):
+                with model_resource_lock(self.root,exclusive=True):pass
+            with self.assertRaisesRegex(AdmissionError,"MODEL_RESOURCE_LEASE_BUSY"):
+                with training_execution_lock(self.root,"coder"):pass
+        with training_execution_lock(self.root,"coder"):pass
+
+    def test_capacity_is_actual_hard_budget_not_instantaneous_snapshot(self):
+        from runtime.model_gate import validate_training_coexecution_capacity
+        g=1024**3
+        args=dict(owner_limit=23*g,owner_swap_limit=23*g,model_limit=9*g,
+                  high=34*g,current=10*g,swap=0,cold=True)
+        self.assertTrue(validate_training_coexecution_capacity(**args))
+        for change in ({"owner_limit":0,"owner_swap_limit":0},
+                       {"owner_limit":24*g,"owner_swap_limit":24*g},{"swap":1},
+                       {"owner_swap_limit":24*g}):
+            with self.assertRaisesRegex(AdmissionError,"COEXECUTION_CAPACITY_UNVERIFIED"):
+                validate_training_coexecution_capacity(**{**args,**change})
+        with self.assertRaisesRegex(AdmissionError,"COEXECUTION_HEADROOM_LOW"):
+            validate_training_coexecution_capacity(**{**args,"current":25*g})
+
+    def test_partial_scope_fails_closed(self):
+        from runtime.model_gate import scoped_training_locks_ready,scoped_lock_path
+        scoped_lock_path(self.root,"coder").unlink()
+        with self.assertRaisesRegex(AdmissionError,"SCOPE_INCOMPLETE"):
+            scoped_training_locks_ready(self.root)
+
+
 if __name__ == "__main__":
     unittest.main()

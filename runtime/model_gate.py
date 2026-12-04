@@ -636,8 +636,38 @@ class ExistingContainerDriver:
             return False
 
 
+# Keep the existing common lock inode for lifecycle/adapter operations and
+# old checkpoints. Scope execution only for the registered two-model pair.
+TRAINING_LOCK_SCOPES = ("writer", "coder", "qwen35")
+
+def scoped_lock_path(folder, scope):
+    if scope not in TRAINING_LOCK_SCOPES:
+        raise AdmissionError(422, "TRAINING_RESOURCE_SCOPE_INVALID")
+    return Path(folder) / ("model-resource-" + scope + "-v2.lock")
+
+
+def scoped_training_locks_ready(folder):
+    present = []
+    for scope in TRAINING_LOCK_SCOPES:
+        path = scoped_lock_path(folder, scope)
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            present.append(False)
+            continue
+        except OSError as exc:
+            raise AdmissionError(503, "MODEL_RESOURCE_LOCK_UNAVAILABLE") from exc
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
+                or st.st_mode & 0o077 or st.st_nlink != 1):
+            raise AdmissionError(503, "MODEL_RESOURCE_LOCK_INVALID")
+        present.append(True)
+    if any(present) and not all(present):
+        raise AdmissionError(503, "TRAINING_RESOURCE_SCOPE_INCOMPLETE")
+    return all(present)
+
+
 @contextlib.contextmanager
-def model_resource_lock(folder, *, exclusive=False, initialize=False):
+def model_resource_lock(folder, *, exclusive=False, initialize=False, scope=None):
     """Kernel exclusion in the existing private Gate state volume.
 
     A shared holder covers an inference or lifecycle effect. An exclusive
@@ -651,7 +681,7 @@ def model_resource_lock(folder, *, exclusive=False, initialize=False):
     if initialize:
         flags |= os.O_CREAT
     try:
-        fd = os.open(Path(folder) / 'model-resource-v1.lock', flags, 0o600)
+        fd = os.open(Path(folder) / 'model-resource-v1.lock' if scope is None else scoped_lock_path(folder, scope), flags, 0o600)
     except OSError as error:
         raise AdmissionError(503, 'MODEL_RESOURCE_LOCK_UNAVAILABLE') from error
     try:
@@ -669,6 +699,42 @@ def model_resource_lock(folder, *, exclusive=False, initialize=False):
         yield fd
     finally:
         os.close(fd)
+
+
+@contextlib.contextmanager
+def training_execution_lock(folder, model):
+    """One training writer, exclusive target model, shared common lifecycle.
+    Global-exclusive maintenance/adapter operations still cannot overlap.
+    A legacy Gate retains the original global-exclusive behavior.
+    """
+    if not scoped_training_locks_ready(folder):
+        with model_resource_lock(folder, exclusive=True) as common:
+            yield common, None
+        return
+    if model not in ("coder", "qwen35"):
+        raise AdmissionError(422, "TRAINING_RESOURCE_SCOPE_INVALID")
+    with model_resource_lock(folder) as common:
+        with model_resource_lock(folder, exclusive=True, scope="writer"):
+            with model_resource_lock(folder, exclusive=True, scope=model) as target:
+                yield common, target
+
+
+def validate_training_coexecution_capacity(*, owner_limit, owner_swap_limit,
+                                          model_limit, high, current, swap,
+                                          cold):
+    # Require actual hard child ceilings, not a snapshot or estimated
+    # reservation alone. Leave 2 GiB of the existing parent high for Gate,
+    # transitions and overhead. Do not change the parent limit.
+    gib = 1024 ** 3
+    if (not all(type(x) is int and x >= 0 for x in
+                (owner_limit, owner_swap_limit, model_limit, high, current, swap))
+            or not owner_limit or owner_swap_limit != owner_limit
+            or not model_limit or owner_limit + model_limit + 2*gib > high
+            or swap != 0):
+        raise AdmissionError(429, "TRAINING_COEXECUTION_CAPACITY_UNVERIFIED")
+    if current + (model_limit if cold else 0) + gib > high:
+        raise AdmissionError(429, "TRAINING_COEXECUTION_HEADROOM_LOW")
+    return True
 
 
 class Coordinator:
@@ -912,19 +978,75 @@ class Coordinator:
                 raise AdmissionError(503, 'HANDOFF_JOURNAL_CORRUPT') from error
         self.handoff_journal = path
 
+    def _verify_training_coexecution(self, model, *, cold):
+        if not isinstance(self.driver, ExistingContainerDriver):
+            raise AdmissionError(429, "TRAINING_COEXECUTION_CAPACITY_UNVERIFIED")
+        try:
+            owners = json.loads(self.driver._run("inspect", "ai-core-training-owner"))
+            if not isinstance(owners, list) or len(owners) != 1:
+                raise ValueError("owner")
+            owner = owners[0]
+            hc = owner.get("HostConfig") or {}
+            labels = (owner.get("Config") or {}).get("Labels") or {}
+            if (owner.get("Name") != "/ai-core-training-owner"
+                    or owner.get("State", {}).get("Running") is not True
+                    or hc.get("CgroupParent") != "ai-core.slice"
+                    or labels.get("com.docker.compose.project") != "ai-core-gate"
+                    or labels.get("com.docker.compose.service") != "training-owner"):
+                raise ValueError("owner")
+            folder = parent_cgroup_folder()
+            high = int((folder/"memory.high").read_text())
+            maximum = int((folder/"memory.max").read_text())
+            current = int((folder/"memory.current").read_text())
+            swap = int((folder/"memory.swap.current").read_text())
+            if not 0 < high <= maximum:
+                raise ValueError("parent")
+            return validate_training_coexecution_capacity(
+                owner_limit=int(hc.get("Memory") or 0),
+                owner_swap_limit=int(hc.get("MemorySwap") or 0),
+                model_limit=self.specs[model]["memory_limit_bytes"],
+                high=high, current=current, swap=swap, cold=cold)
+        except AdmissionError:
+            raise
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise AdmissionError(429, "TRAINING_COEXECUTION_CAPACITY_UNVERIFIED") from exc
+
     @contextlib.contextmanager
-    def _resource_guard(self):
+    def _resource_guard(self, model=None):
         if self.resource_folder is None:
             yield
             return
         with model_resource_lock(self.resource_folder):
             if __package__:
-                from .training_control import pending_training_dispatch
+                from .training_control import pending_training_dispatch, writer_status
             else:
-                from training_control import pending_training_dispatch
+                from training_control import pending_training_dispatch, writer_status
             if pending_training_dispatch(self.resource_folder):
                 raise AdmissionError(429,"TRAINING_DISPATCH_PENDING")
-            yield
+            if not scoped_training_locks_ready(self.resource_folder):
+                yield
+                return
+            # All global lifecycle effects stay excluded while training.
+            # A model-specific caller obtains its own kernel lease.
+            if model is not None and model not in self.specs:
+                raise AdmissionError(404, "UNKNOWN_MODEL")
+            with (model_resource_lock(self.resource_folder, scope=model)
+                  if model is not None else contextlib.nullcontext()):
+                w = writer_status(self.resource_folder)
+                if w["kernel_lock"] == "EXCLUSIVE_HELD":
+                    r = w["record"]
+                    if (model is None or w["state"] != "ACTIVE" or not r
+                            or r["model"] == model):
+                        raise AdmissionError(429, "MODEL_RESOURCE_LEASE_BUSY")
+                    # Never evict or hand off an occupied training model.
+                    with self.lock:
+                        if (self.handoff is not None or r["model"] in self.running()
+                                or r["model"] in self.orphaned
+                                or r["model"] in self.transitioning):
+                            raise AdmissionError(429, "TRAINING_GATE_NOT_DRAINED")
+                        self._verify_training_coexecution(
+                            model, cold=model not in self.running())
+                yield
 
     def prepare_training(self):
         """Called only by TrainingControl inside its existing exclusive lock.
@@ -946,11 +1068,22 @@ class Coordinator:
         # Initialize only from the existing coordinator owner. A trainer
         # cannot create a substitute lock or start against an old Gate.
         with model_resource_lock(folder, initialize=True):
-            self._configure_recovery(folder)
-            self.resource_folder = Path(folder)
-            if isinstance(self.driver,ExistingContainerDriver):self.driver.adapter_folder=self.resource_folder
-            self.resource_instance = secrets.token_hex(16)
-            self.resource_source = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+            if set(self.specs) == {"coder", "qwen35"}:
+                # Initialize only at Gate startup, under the legacy common
+                # boundary. A partial or malformed scope never falls back.
+                if not scoped_training_locks_ready(folder):
+                    for scope in TRAINING_LOCK_SCOPES:
+                        with model_resource_lock(folder, initialize=True, scope=scope):
+                            pass
+                guard = model_resource_lock(folder, exclusive=True, scope="writer")
+            else:
+                guard = contextlib.nullcontext()
+            with guard:
+                self._configure_recovery(folder)
+                self.resource_folder = Path(folder)
+                if isinstance(self.driver,ExistingContainerDriver):self.driver.adapter_folder=self.resource_folder
+                self.resource_instance = secrets.token_hex(16)
+                self.resource_source = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
     def adapter_receipt_status(self, model):
         """Authenticated, on-demand readback. No training/load/activation effect."""
@@ -1039,6 +1172,16 @@ class Coordinator:
             else:
                 from training_control import writer_status
             result['writer'] = writer_status(self.resource_folder)
+            result["coexecution_model"] = None
+            w = result["writer"]
+            if (scoped_training_locks_ready(self.resource_folder)
+                    and w["state"] == "ACTIVE" and w["kernel_lock"] == "EXCLUSIVE_HELD"):
+                target = w["record"]["model"]
+                other = next((m for m in self.specs if m != target), None)
+                if other and (result["active"][other] or other in result["resident"]
+                              or other in result["transitioning"] or other in result["pending"]):
+                    self._verify_training_coexecution(other, cold=False)
+                    result["coexecution_model"] = other
         except Exception as error:
             # A failed or corrupt writer readback never implies an empty lease.
             raise AdmissionError(503,'TRAINING_WRITER_READBACK_UNAVAILABLE') from error
@@ -1185,7 +1328,7 @@ class Coordinator:
                 raise AdmissionError(503, 'ROLLBACK_RESIDENT_NOT_RUNNING')
 
     def acquire(self, model):
-        guard = self._resource_guard()
+        guard = self._resource_guard(model)
         guard.__enter__()
         try:
             acquired = self._acquire(model)
@@ -1351,7 +1494,7 @@ class Coordinator:
         ticket = object()
         # Serialize new queue registration with exclusive training admission.
         # The shared lock is released before waiting, not held for its duration.
-        with self._resource_guard():
+        with self._resource_guard(model):
             with self.wait_condition:
                 if len(self.waiters) >= 64:
                     raise AdmissionError(429, 'ADMISSION_QUEUE_FULL')

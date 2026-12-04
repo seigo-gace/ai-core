@@ -17,11 +17,11 @@ import tempfile
 import time
 
 if __package__:
-    from .model_gate import AdmissionError, DEFAULT_POLICY, load_policy, model_resource_lock
+    from .model_gate import AdmissionError, DEFAULT_POLICY, load_policy, model_resource_lock, training_execution_lock, scoped_lock_path
     from . import model_gate
 else:
     import model_gate
-    from model_gate import AdmissionError, DEFAULT_POLICY, load_policy, model_resource_lock
+    from model_gate import AdmissionError, DEFAULT_POLICY, load_policy, model_resource_lock, training_execution_lock, scoped_lock_path
 
 GIB = 1024 ** 3
 PARENT = "/ai.slice/ai-core.slice"
@@ -190,9 +190,10 @@ def write_record(path, record):
 
 
 class TrainingWriter:
-    def __init__(self, folder, fd, model, api_key, reservation_bytes):
+    def __init__(self, folder, fd, model, api_key, reservation_bytes, scoped_fd=None):
         self.folder=Path(folder)
         self.fd=fd
+        self.scoped_fd=scoped_fd
         self.model=model
         self.api_key=api_key
         self.reservation=reservation_bytes
@@ -211,6 +212,11 @@ class TrainingWriter:
         st=os.fstat(self.fd)
         local=os.stat(self.folder/"model-resource-v1.lock",follow_symlinks=False)
         require((local.st_dev,local.st_ino)==(st.st_dev,st.st_ino),"TRAINING_RESOURCE_LOCK_REPLACED",503)
+        if self.scoped_fd is not None:
+            scoped=os.fstat(self.scoped_fd)
+            target=os.stat(scoped_lock_path(self.folder,self.model),follow_symlinks=False)
+            require((target.st_dev,target.st_ino)==(scoped.st_dev,scoped.st_ino),
+                    "TRAINING_RESOURCE_LOCK_REPLACED",503)
         require(d.get("schema")==1 and d.get("source_sha256")==self.source and
                 type(d.get("lock_device")) is int and type(d.get("lock_inode")) is int and
                 (d["lock_device"],d["lock_inode"])==(st.st_dev,st.st_ino) and
@@ -218,13 +224,17 @@ class TrainingWriter:
                 "TRAINING_GATE_IDENTITY_MISMATCH",503)
         counts=d.get("active")
         residents=d.get("resident")
+        other=d.get("coexecution_model")
+        allowed=({other} if self.scoped_fd is not None and not admission
+                 and other in self.policy and other!=self.model else set())
         require(isinstance(residents,list) and all(isinstance(m,str) and m in self.policy for m in residents)
-                and len(residents)==len(set(residents)) and (allow_idle_residents or residents==[]),
+                and len(residents)==len(set(residents)) and (allow_idle_residents or set(residents)<=allowed),
                 "TRAINING_GATE_NOT_DRAINED",429)
         require(isinstance(counts,dict) and set(counts)==set(self.policy) and
-                all(type(n) is int and n==0 for n in counts.values()) and
-                d.get("handoff") is False and d.get("pending")==[] and
-                d.get("transitioning")==[],
+                all(type(n) is int and n>=0 and (m in allowed or n==0) for m,n in counts.items()) and
+                d.get("handoff") is False and isinstance(d.get("pending"),list) and
+                set(d["pending"])<=allowed and isinstance(d.get("transitioning"),list) and
+                set(d["transitioning"])<=allowed,
                 "TRAINING_GATE_NOT_DRAINED",429)
         if admission:
             require(type(d.get("queued")) is int and d["queued"]==0,
@@ -266,8 +276,8 @@ def acquire_training_writer(*, gate_state_dir, model, api_key, run_id, binding_s
             type(recover) is bool and (expected_previous_generation is None or
                 type(expected_previous_generation) is int and expected_previous_generation>=0),
             "TRAINING_OWNER_BINDING_INVALID",422)
-    with model_resource_lock(gate_state_dir,exclusive=True) as fd:
-        w=TrainingWriter(gate_state_dir,fd,model,api_key,reservation_bytes)
+    with training_execution_lock(gate_state_dir,model) as (fd, scoped_fd):
+        w=TrainingWriter(gate_state_dir,fd,model,api_key,reservation_bytes,scoped_fd=scoped_fd)
         live=w.check_gate(admission=True)
         w.initial=resource_snapshot()
         if w.initial["swap"]==0 and w.initial["current"]+reservation_bytes>w.initial["high"]:

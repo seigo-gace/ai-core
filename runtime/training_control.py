@@ -14,10 +14,10 @@ import time
 import threading
 if __package__:
     from .training_writer import read_record, write_record, require, HASH, IDENT
-    from .model_gate import model_resource_lock, AdmissionError
+    from .model_gate import model_resource_lock, AdmissionError, scoped_training_locks_ready
 else:
     from training_writer import read_record, write_record, require, HASH, IDENT
-    from model_gate import model_resource_lock, AdmissionError
+    from model_gate import model_resource_lock, AdmissionError, scoped_training_locks_ready
 
 def identifier(v):
     return isinstance(v,str) and bool(IDENT.fullmatch(v))
@@ -94,7 +94,10 @@ def writer_status(folder):
     folder=Path(folder)
     record=read_record(folder/"training-writer-v1.json")
     try:
-        with model_resource_lock(folder,exclusive=False):lock="SHARED_AVAILABLE"
+        with model_resource_lock(folder,exclusive=False):
+            if scoped_training_locks_ready(folder):
+                with model_resource_lock(folder,scope="writer"):pass
+            lock="SHARED_AVAILABLE"
     except AdmissionError as exc:
         if exc.code!="MODEL_RESOURCE_LEASE_BUSY":raise
         lock="EXCLUSIVE_HELD"
