@@ -180,7 +180,7 @@ def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=
     fields={"dataset_version","dataset_digest","rights_receipt_sha256","rows"}
     require(isinstance(b,dict) and set(b) in (fields,fields|{"retained_replay_asset_ids"})
             and b["dataset_version"]==version and sha(b["dataset_digest"]) and sha(b["rights_receipt_sha256"])
-            and isinstance(dev,list) and bool(dev),"TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
+            and isinstance(dev,list) and (bool(dev) or (decision and dev_digest==digest([]))),"TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
     model,base=(MODEL,BASE) if model_key=="qwen35" else (CODER_MODEL,CODER_BASE)
     normalized=read_verified_batch(lambda _:b["rows"],version,model)
     require(not any(len(row)==4 and row[3].get("decision_only") for row in normalized) or decision,

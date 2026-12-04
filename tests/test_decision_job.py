@@ -153,5 +153,17 @@ class DecisionJobTests(unittest.TestCase):
                 with self.assertRaisesRegex(AdmissionError,"CHECKPOINT_INVALID"):
                     prepare_resource_recovery(folder,before,readers,clock=lambda:now)
 
+    def test_public_original_can_train_before_dev_without_claiming_evaluation(self):
+        from runtime.decision_job import check_decision_dev
+        rows=[{"target_provenance":"original_full_distribution"}]
+        self.assertEqual(check_decision_dev(rows,[],deferred=True),[])
+        for invalid,flag in ((rows,False),([{}],True),([],True)):
+            with self.assertRaisesRegex(ValueError,"TRAIN_OR_DEV_LABELS_UNAVAILABLE"):
+                check_decision_dev(invalid,[],deferred=flag)
+        # Empty projected labels from a nonempty DEV must still fail.
+        messages=[{"role":"system","content":"context"},{"role":"user","content":json.dumps(typed())},{"role":"assistant","content":json.dumps({"target":[.2,.8]})}]
+        with self.assertRaisesRegex(ValueError,"TRAIN_OR_DEV_LABELS_UNAVAILABLE"):
+            check_decision_dev(rows,[["case",digest(messages),messages]],deferred=True)
+
 if __name__=="__main__":
     unittest.main()

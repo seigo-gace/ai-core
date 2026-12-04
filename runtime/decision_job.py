@@ -66,11 +66,20 @@ def previous_reference(folder,run_id,expected_sha256=None):
     return {"run_id":run_id,"manifest_sha256":actual}
 
 
+def check_decision_dev(decisions,dev,*,deferred=False):
+    holdout=dev_projection(dev)
+    # Empty DEV is an explicit unassessed training-only choice, never an
+    # independent evaluation receipt. Only the already validated, publisher-
+    # pinned SargeDev original full distributions may use this path.
+    if not decisions or (not holdout and not (
+            deferred and dev==[] and all(d.get("target_provenance")=="original_full_distribution" for d in decisions))):
+        raise ValueError("DECISION_EXPLICIT_TRAIN_OR_DEV_LABELS_UNAVAILABLE")
+    return holdout
+
+
 def build_params(base,raw,normalized,dev,previous=None):
     decisions,_=project_rows(raw,normalized)
-    holdout=dev_projection(dev)
-    if not decisions or not holdout:
-        raise ValueError("DECISION_EXPLICIT_TRAIN_OR_DEV_LABELS_UNAVAILABLE")
+    holdout=check_decision_dev(decisions,dev,deferred=(dev==[]))
     from transformers import AutoTokenizer
     tok=AutoTokenizer.from_pretrained(base,local_files_only=True,trust_remote_code=False)
     longest=max(2048,*decision_token_lengths(tok,decisions+holdout,8192))
@@ -225,8 +234,9 @@ def prepare_resource_recovery(folder, before, readers, *, clock):
     bound=read_bound_decisions(read_job=readers["read_job"],
         read_authorized_verified_batch=readers["read_authorized_verified_batch"],packet_digest=packet)
     dev=readers["read_dev_holdout"](job["dataset_version"],job["dev_holdout_digest"])
-    require(bool(bound["decisions"]) and bool(dev_projection(dev)) and bound["projection_digest"]==params["projection_digest"]
-            and digest(dev)==job["dev_holdout_digest"] and digest(dev_projection(dev))==params["dev_projection_digest"],
+    holdout=check_decision_dev(bound["decisions"],dev,deferred=job["dev_holdout_digest"]==digest([]))
+    require(bound["projection_digest"]==params["projection_digest"]
+            and digest(dev)==job["dev_holdout_digest"] and digest(holdout)==params["dev_projection_digest"],
             "TRAINING_FORMAL_PACKET_OR_RIGHTS_CHANGED",403)
     current=resource_snapshot()
     reservation=job["memory_reservation_bytes"]
@@ -260,8 +270,8 @@ def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_b
         raw_dev=read_dev_holdout(version,job["dev_holdout_digest"])
         if digest(raw_dev)!=job["dev_holdout_digest"]:
             raise ValueError("DECISION_DEV_BINDING_INVALID")
-        dev=dev_projection(raw_dev)
-        if (not selected["decisions"] or not dev or selected["projection_digest"]!=params["projection_digest"]
+        dev=check_decision_dev(selected["decisions"],raw_dev,deferred=job["dev_holdout_digest"]==digest([]))
+        if (selected["projection_digest"]!=params["projection_digest"]
                 or digest(dev)!=params["dev_projection_digest"]):
             raise ValueError("DECISION_PROJECTION_CHANGED")
         return selected["decisions"],dev
@@ -313,7 +323,7 @@ def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_b
         tok,body,head=load_cpu_candidate(BASE,revision=manifest["revision"],checkpoint_sha256=manifest["sha256"],
             assert_current=fence,cpu_threads=params["cpu_threads"],dtype=params["dtype"],lora_rank=params["lora_rank"],
             **({"previous_candidate":previous_candidate} if previous_candidate is not None else {}))
-        before=dev_score(body,head,tok,dev,params,fence)
+        before=dev_score(body,head,tok,dev,params,fence) if dev else None
         if source()!=(selected,dev):
             raise ValueError("DECISION_PROJECTION_CHANGED")
         result=train_cpu_batches(body,head,tok,partition(tok,selected,params),writer=writer,
@@ -321,12 +331,13 @@ def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_b
             max_batch_tokens=params["max_batch_tokens"],lora_lr=params["lora_lr"],head_lr=params["head_lr"],
             step_boundary=lambda ref,step,total:decision_step_boundary(writer,checkpoint,job["packet_digest"],ref,step,total),
             **({"previous_checkpoint":previous_checkpoint} if previous_checkpoint is not None else {}))
-        after=dev_score(body,head,tok,dev,params,fence)
+        after=dev_score(body,head,tok,dev,params,fence) if dev else None
         fence()
         published=publish_candidate(body,head,writer=writer,train_result=result,output_dir=output,
             revision=manifest["revision"],base_manifest_sha256=job["checkpoint_manifest_sha256"],
             projection_digest=params["projection_digest"],dispatch_packet_digest=job["packet_digest"],
-            dev_report={"before":before,"after":after,"scope":"INDEPENDENT_DEV_NOT_ADOPTION"})
+            dev_report={"before":before,"after":after,
+                        "scope":"INDEPENDENT_DEV_NOT_ADOPTION" if dev else "DEV_DEFERRED_NOT_EVALUATED_NOT_ADOPTION"})
         print(json.dumps({"status":"DECISION_CANDIDATE_SAVED","steps":published["steps"],
             "manifest_sha256":published["manifest_sha256"],"dev":published["dev_report"]}),flush=True)
     return 0
