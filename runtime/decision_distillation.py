@@ -110,7 +110,9 @@ def load_cpu_candidate(checkpoint_dir, *, revision, checkpoint_sha256,
         prior_root,prior_manifest,target=previous_candidate
         if prior_manifest.get("base_manifest_sha256") is None or target.revision!=revision:
             raise ValueError("DECISION_PREDECESSOR_IDENTITY_INVALID")
-        body=PeftModel.from_pretrained(body,prior_root,is_trainable=True,autocast_adapter_dtype=False)
+        # New and resumed LoRA training use the same FP32 adapter dtype even
+        # when the frozen backbone is BF16. The digest still fences any mismatch.
+        body=PeftModel.from_pretrained(body,prior_root,is_trainable=True,autocast_adapter_dtype=True)
         if verify_loaded_adapter(body,target)!=target.artifact_sha256:
             raise ValueError("DECISION_PREDECESSOR_ARTIFACT_INVALID")
         load_decision_head(head,prior_root,prior_manifest)

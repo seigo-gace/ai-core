@@ -21,6 +21,10 @@ class DecisionJobTests(unittest.TestCase):
         p={**FIXED,"projection_digest":"a"*64,"dev_projection_digest":"b"*64,
            "max_length":2048,"max_batch_tokens":2048}
         validate_params(p)
+        self.assertEqual(FIXED["dtype"],"bfloat16")
+        # Previously pinned jobs must remain readable without rebinding.
+        validate_params({**p,"dtype":"float32"})
+        with self.assertRaises(ValueError):validate_params({**p,"dtype":"float16"})
         for bad in ({**p,"objective":"sft"},{**p,"max_batch_tokens":8192},{**p,"cpu_threads":12}):
             with self.assertRaises(ValueError):validate_params(bad)
     def test_predecessor_identity_is_bound_to_decision_params(self):

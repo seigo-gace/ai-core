@@ -13,7 +13,7 @@ from .training_control import verify_dispatch
 from .training_writer import acquire_training_writer, read_record
 from .run_teacher_sft_v1 import BASE, run_paths
 
-FIXED={"objective":"decision-v1","dtype":"float32","cpu_threads":6,"seed":42,
+FIXED={"objective":"decision-v1","dtype":"bfloat16","cpu_threads":6,"seed":42,
        "lora_rank":16,"lora_lr":1e-4,"head_lr":2e-4}
 
 def _sha(v):
@@ -36,7 +36,8 @@ def dev_projection(dev):
 
 def validate_params(params):
     fields=set(FIXED)|{"projection_digest","dev_projection_digest","max_length","max_batch_tokens"}
-    if (not isinstance(params,dict) or set(params) not in (fields,fields|{"previous_decision"}) or any(params.get(k)!=v for k,v in FIXED.items())
+    if (not isinstance(params,dict) or set(params) not in (fields,fields|{"previous_decision"}) or any(params.get(k)!=v for k,v in FIXED.items() if k!="dtype")
+            or params.get("dtype") not in ("bfloat16","float32")
             or not _sha(params["projection_digest"]) or not _sha(params["dev_projection_digest"])
             or type(params["max_length"]) is not int or not 2048<=params["max_length"]<=8192
             or params["max_length"]!=params["max_batch_tokens"]):
