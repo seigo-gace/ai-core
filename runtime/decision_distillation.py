@@ -95,18 +95,23 @@ def iter_prepared_batches(tokenizer, rows, *, max_length, max_batch_tokens):
         yield current_rows, current_ids
 
 
-def enable_frozen_bf16_cpu_projection(body, *, cpu_capability=None):
+def enable_frozen_bf16_cpu_projection(body, *, cpu_capability=None, cache_budget_bytes=0):
     """Avoid the measured AVX2 BF16 backward GEMM fallback.
 
     Keep frozen BF16 parameters, output/gradient dtype, trainable adapters and
-    checkpoint identity. FP32 casts are temporary, one projection at a time;
-    the custom backward retains only the original frozen weight. Do not alter
+    checkpoint identity. By default FP32 casts remain temporary. An explicitly
+    budgeted qualification may retain exact FP32 copies of frozen projections;
+    the cache is not a model parameter or checkpoint artifact. Do not alter
     native BF16 hardware or trainable/bias parameters.
     """
     import types
     import torch
     from torch.nn import functional as F
 
+    if type(cache_budget_bytes) is not int or cache_budget_bytes < 0:
+        raise ValueError("DECISION_PROJECTION_CACHE_BUDGET_INVALID")
+    cache = {}
+    used = 0
     capability = (torch.backends.cpu.get_cpu_capability()
                   if cpu_capability is None else cpu_capability)
     if capability != "AVX2":
@@ -114,18 +119,18 @@ def enable_frozen_bf16_cpu_projection(body, *, cpu_capability=None):
 
     class FrozenBF16Linear(torch.autograd.Function):
         @staticmethod
-        def forward(ctx, value, weight, bias):
-            ctx.save_for_backward(weight)
+        def forward(ctx, value, weight, bias, converted):
+            ctx.save_for_backward(weight, converted)
             with torch.autocast(device_type="cpu", enabled=False):
-                return F.linear(value.float(), weight.float(),
+                return F.linear(value.float(), weight.float() if converted is None else converted,
                                 None if bias is None else bias.float()).to(value.dtype)
 
         @staticmethod
         def backward(ctx, grad_output):
-            weight, = ctx.saved_tensors
+            weight, converted = ctx.saved_tensors
             with torch.autocast(device_type="cpu", enabled=False):
-                grad_input = (grad_output.float() @ weight.float()).to(grad_output.dtype)
-            return grad_input, None, None
+                grad_input = (grad_output.float() @ (weight.float() if converted is None else converted)).to(grad_output.dtype)
+            return grad_input, None, None, None
 
     def accelerated(self, value):
         if (value.device.type == "cpu" and value.dtype == torch.bfloat16
@@ -133,7 +138,13 @@ def enable_frozen_bf16_cpu_projection(body, *, cpu_capability=None):
                 and self.weight.dtype == torch.bfloat16 and not self.weight.requires_grad
                 and (self.bias is None or (self.bias.device.type == "cpu"
                      and self.bias.dtype == torch.bfloat16 and not self.bias.requires_grad))):
-            return FrozenBF16Linear.apply(value, self.weight, self.bias)
+            entry = cache.get(id(self))
+            converted = None
+            if entry is not None:
+                original, version, pointer, exact = entry
+                if original is self.weight and version == self.weight._version and pointer == self.weight.data_ptr():
+                    converted = exact
+            return FrozenBF16Linear.apply(value, self.weight, self.bias, converted)
         return F.linear(value, self.weight, self.bias)
 
     count = 0
@@ -145,6 +156,14 @@ def enable_frozen_bf16_cpu_projection(body, *, cpu_capability=None):
                 and (layer.bias is None or (layer.bias.device.type == "cpu"
                      and layer.bias.dtype == torch.bfloat16 and not layer.bias.requires_grad))
                 and getattr(layer.forward, "__func__", None) is torch.nn.Linear.forward):
+            size = layer.weight.numel() * 4
+            if cache_budget_bytes - used >= size:
+                weight = layer.weight
+                # Frozen, exact BF16 -> FP32. Never mutate the owning parameter.
+                with torch.no_grad():
+                    exact = weight.detach().float()
+                cache[id(layer)] = (weight, weight._version, weight.data_ptr(), exact)
+                used += size
             layer.forward = types.MethodType(accelerated, layer)
             count += 1
     return count

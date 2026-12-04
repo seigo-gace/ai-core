@@ -390,6 +390,42 @@ class FrozenBF16ProjectionTests(unittest.TestCase):
         self.assertTrue(trained.weight.requires_grad)
         self.assertIs(trained.forward.__func__,torch.nn.Linear.forward)
 
+    def test_budgeted_projection_cache_preserves_exact_output_gradient_and_state(self):
+        from runtime.decision_distillation import enable_frozen_bf16_cpu_projection
+        import copy
+        torch.manual_seed(72)
+        ref = torch.nn.Sequential(*[torch.nn.Linear(32, 32, dtype=torch.bfloat16).requires_grad_(False) for _ in range(3)])
+        cached = copy.deepcopy(ref)
+        before = {k: v.clone() for k, v in cached.state_dict().items()}
+        self.assertEqual(enable_frozen_bf16_cpu_projection(ref, cpu_capability="AVX2"), 3)
+        # One weight only. Inspect saved tensors, not timing, to prove the bound.
+        cap = 32 * 32 * 4
+        self.assertEqual(enable_frozen_bf16_cpu_projection(cached, cpu_capability="AVX2", cache_budget_bytes=cap), 3)
+        x = torch.randn(7, 32, dtype=torch.bfloat16)
+        dy = torch.randn(7, 32, dtype=torch.bfloat16)
+        def run(model):
+            v = x.clone().requires_grad_(True)
+            y = model(v)
+            y.backward(dy)
+            return y.detach(), v.grad.detach()
+        for a, b in zip(run(ref), run(cached)):
+            self.assertTrue(torch.equal(a, b))
+        saved = []
+        with torch.autograd.graph.saved_tensors_hooks(lambda x: (saved.append(x), x)[1], lambda x: x):
+            cached(x.clone().requires_grad_(True)).backward(dy)
+        fp32 = [x for x in saved if x.dtype == torch.float32]
+        self.assertEqual(sum(x.numel() * x.element_size() for x in fp32), cap)
+        for k, v in cached.state_dict().items():
+            self.assertTrue(torch.equal(v, before[k]))
+        # A mutated/replaced frozen weight must never use its obsolete cache.
+        with torch.no_grad():
+            ref[0].weight.add_(1)
+            cached[0].weight.add_(1)
+        for a, b in zip(run(ref), run(cached)):
+            self.assertTrue(torch.equal(a, b))
+        with self.assertRaisesRegex(ValueError, "CACHE_BUDGET_INVALID"):
+            enable_frozen_bf16_cpu_projection(cached, cache_budget_bytes=-1)
+
     def test_no_native_cpu_or_trainable_weight_override(self):
         from runtime.decision_distillation import enable_frozen_bf16_cpu_projection
         import torch
