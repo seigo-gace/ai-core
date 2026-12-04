@@ -945,7 +945,7 @@ class OptimizerCheckpoint:
 
 
 def supervised_causal_loss(model, inputs, targets):
-    """Candidate: evaluate the causal vocabulary head only at supervised positions.
+    """Evaluate the causal vocabulary head only at supervised positions.
 
     Batch-size-one contract matches the existing optimizer. The transformer
     still processes the entire original input; only ignored label logits are
@@ -1167,7 +1167,7 @@ def qualify_local_cpu_optimizer(*, checkpoint_dir, checkpoint_revision,
                          previous_adapter=None, previous_adapter_sha256=None)
 
 
-def _mean_loss(model, encoded, device):
+def _mean_loss(model, encoded, device, *, selective_logits=False):
     import torch
     model.eval()
     total, seen = 0.0, 0
@@ -1176,8 +1176,10 @@ def _mean_loss(model, encoded, device):
             n = sum(v != -100 for v in labels[1:])
             inputs = torch.tensor([ids], dtype=torch.long, device=device)
             targets = torch.tensor([labels], dtype=torch.long, device=device)
-            value = float(model(input_ids=inputs, attention_mask=torch.ones_like(inputs),
-                                 labels=targets, use_cache=False).loss.detach().cpu())
+            loss = (supervised_causal_loss(model, inputs, targets) if selective_logits else
+                    model(input_ids=inputs, attention_mask=torch.ones_like(inputs),
+                          labels=targets, use_cache=False).loss)
+            value = float(loss.detach().cpu())
             require(math.isfinite(value), "DISTILLATION_NONFINITE_LOSS")
             total += value * n
             seen += n
@@ -1205,6 +1207,11 @@ def summarize_step_performance(samples, *, optimizer_steps, supervised_tokens, r
             "checkpoint_s": sum(s["checkpoint_s"] for s in samples),
             "step_artifact_s": sum(s["step_artifact_s"] for s in samples),
             "supervised_tokens_per_s": tokens/wall if wall > 0 else None}
+
+
+def public_cpu_generation_fast_path(model_id, device, training_scope):
+    """Only direct original Qwen4B CPU teacher generation uses this optimization."""
+    return model_id == MODEL and device == "cpu" and training_scope == DIRECT_NATIVE_SCOPE
 
 
 def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
@@ -1281,7 +1288,8 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
             "DISTILLATION_HYBRID_LORA_TARGET_INVALID")
     phases["model_and_adapter_setup_s"] = time.perf_counter()-phase_started
     phase_started = time.perf_counter()
-    holdout_before = _mean_loss(model, holdout, device) if holdout else None
+    selective_logits = public_cpu_generation_fast_path(model_id, device, training_scope)
+    holdout_before = _mean_loss(model, holdout, device, selective_logits=selective_logits) if holdout else None
     phases["holdout_before_s"] = time.perf_counter()-phase_started if holdout else None
     checkpoint = None
     if checkpoint_state is not None:
@@ -1300,10 +1308,10 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
     metrics = optimize(model, encoded, device=device, epochs=epochs, accumulation=accumulation,
                        seed=seed, learning_rate=learning_rate, on_step=on_step,
                        checkpoint=checkpoint, resume_checkpoint=resume_checkpoint,
-                       step_observer=step_samples.append)
+                       step_observer=step_samples.append, selective_logits=selective_logits)
     phases["optimizer_invocation_s"] = time.perf_counter()-phase_started
     phase_started = time.perf_counter()
-    holdout_after = _mean_loss(model, holdout, device) if holdout else None
+    holdout_after = _mean_loss(model, holdout, device, selective_logits=selective_logits) if holdout else None
     phases["holdout_after_s"] = time.perf_counter()-phase_started if holdout else None
     if holdout:
         metrics = {**metrics, "holdout_loss_before": holdout_before, "holdout_loss_after": holdout_after,
@@ -1321,6 +1329,7 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
         performance = {**summarize_step_performance(step_samples,
             optimizer_steps=metrics["optimizer_steps"], supervised_tokens=metrics["supervised_tokens"],
             resumed=resume_checkpoint), "phase_seconds": phases,
+            "loss_mode": "supervised_logits_v1" if selective_logits else "full_logits_v1",
             "elapsed_before_manifest_s": time.perf_counter()-started,
             "process_cpu_s": time.process_time()-cpu_started,
             "process_lifetime_peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,

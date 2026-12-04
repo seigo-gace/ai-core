@@ -139,5 +139,14 @@ class NativeExactFastTokenizerTests(unittest.TestCase):
             native_pair_tokens(t,pair,10)
 
 
+class PublicCPUGenerationRoutingTests(unittest.TestCase):
+    def test_fast_path_is_qwen4b_original_teacher_cpu_only(self):
+        from runtime.qwen_distillation import (public_cpu_generation_fast_path, DIRECT_NATIVE_SCOPE, CODER_MODEL)
+        self.assertTrue(public_cpu_generation_fast_path(MODEL, "cpu", DIRECT_NATIVE_SCOPE))
+        self.assertFalse(public_cpu_generation_fast_path(CODER_MODEL, "cpu", DIRECT_NATIVE_SCOPE))
+        self.assertFalse(public_cpu_generation_fast_path(MODEL, "cuda", DIRECT_NATIVE_SCOPE))
+        self.assertFalse(public_cpu_generation_fast_path(MODEL, "cpu", "VERIFIED_KB_TEACHER"))
+
+
 if __name__ == "__main__":
     unittest.main()
