@@ -170,7 +170,12 @@ def _train_prepared_cpu_step(body, head, tokenizer, rows, ids, optimizer, *, ass
     torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
     assert_current()
     optimizer.step()
-    return {"loss": float(loss.detach()), "examples": len(rows), "tokens": sum(map(len, ids))}
+    # Checkpoint serialization follows every committed step. Gradients are
+    # never inherited by the next step (zero_grad at entry), so release them
+    # before the checkpoint copies adapter/optimizer tensors.
+    metric={"loss": float(loss.detach()), "examples": len(rows), "tokens": sum(map(len, ids))}
+    optimizer.zero_grad(set_to_none=True)
+    return metric
 
 
 def predict_cpu(body, head, tokenizer, rows, *, max_length=2048,
