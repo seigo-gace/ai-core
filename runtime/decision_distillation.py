@@ -6,6 +6,7 @@ This module has no API, independent worker, data download or production activati
 from __future__ import annotations
 
 import math
+import time
 from pathlib import Path
 
 from .qwen_distillation import MODEL, OptimizerCheckpoint, adapter_digest, digest, verify_checkpoint
@@ -441,15 +442,27 @@ def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root
         if step_boundary is not None:
             step_boundary(cp.completed_reference() if i else None, i, len(prepared))
         rows, ids = prepared[i]
+        wall_start,cpu_start=time.perf_counter(),time.process_time()
         metric = _train_prepared_cpu_step(body, head, tokenizer, rows, ids, optimizer,
                                           assert_current=fence, microbatch_tokens=microbatch_tokens)
+        compute_wall=time.perf_counter()-wall_start
+        compute_cpu=time.process_time()-cpu_start
         metrics.append(metric)
+        save_start=time.perf_counter()
         cp.save({
             "step": i + 1, "metrics": list(metrics),
             "parameters": {n: p.detach().cpu().clone() for n, p in params},
             "weights_sha256": adapter_digest(params),
             "optimizer": optimizer.state_dict(), "torch_rng": torch.get_rng_state(),
         })
+        # Operational evidence stays outside immutable checkpoint metrics.
+        # No dataset content or weights enter the log.
+        print({"status":"DECISION_CPU_STEP_COMMITTED","step":i+1,"total":len(prepared),
+               "tokens":metric["tokens"],"compute_ms":round(compute_wall*1000,1),
+               "cpu_ms":round(compute_cpu*1000,1),
+               "cpu_cores":round(compute_cpu/max(compute_wall,1e-9),3),
+               "checkpoint_ms":round((time.perf_counter()-save_start)*1000,1),
+               "threads":torch.get_num_threads()},flush=True)
     if step_boundary is not None:
         step_boundary(cp.completed_reference(), len(prepared), len(prepared))
     fence()

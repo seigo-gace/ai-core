@@ -12,6 +12,11 @@ if [[ $# != 2 || ! "$1" =~ ^[0-9a-f]{40}$ || ! "$2" =~ ^ai-core-model-gate:offli
   echo AI_CORE_GATE_REFRESH_INVALID_SHA; exit 64
 fi
 head="$1"; image="$2"; suffix="${image##*-}"
+paused_run="${AI_CORE_REFRESH_PAUSED_RUN:-}"
+paused_hash="${AI_CORE_REFRESH_PAUSED_CHECKPOINT_SHA256:-}"
+if [[ -n "$paused_run" || -n "$paused_hash" ]]; then
+  [[ "$paused_run" =~ ^decision-[a-f0-9]+$ && "$paused_hash" =~ ^[a-f0-9]{64}$ ]]
+fi
 [[ "$head" == "$suffix"* ]]
 root=/home/admin1/projects/ai-core
 checkout="$(cd "$(dirname "$0")/.." && pwd)"
@@ -85,7 +90,15 @@ for ((i=0;i<${#files[@]};i++)); do
        image_overlay "$old_gate_ref" "$old_owner_ref" | cmp -s - "$f"; then
       baseline_overlay="$f"
     else
-      base_args+=(-f "$f")
+      # The baseline remains exact for rollback. On an explicitly
+      # checkpoint-fenced resource release, use the verified candidate
+      # source's existing owner Compose definition, keeping private overrides.
+      if [[ -n "$paused_run" && "$i" == 0 ]]; then
+        [[ "${f##*/}" == compose.gate.yml ]]
+        base_args+=(-f "$checkout/compose.gate.yml")
+      else
+        base_args+=(-f "$f")
+      fi
     fi
   fi
 done
@@ -104,11 +117,30 @@ for entry in "gate:$gate" "training-owner:$owner"; do
 done
 idle() {
   docker exec "$owner" python3 -B -c '
+import sys,hashlib
 from pathlib import Path
-from runtime.training_control import writer_status
-w=writer_status(Path("/run/ai-core"))
-assert w["state"] in ("NO_RECORD","RELEASED") and w["dispatch"] is None and w["kernel_lock"]=="SHARED_AVAILABLE"
-' || return 1
+from runtime.training_control import writer_status,stop_requested,read_intent
+folder=Path("/run/ai-core");w=writer_status(folder)
+assert w["dispatch"] is None and w["kernel_lock"]=="SHARED_AVAILABLE"
+if sys.argv[1]:
+    from runtime.run_teacher_sft_v1 import run_paths
+    from runtime.qwen_distillation import OptimizerCheckpoint
+    r=w["record"]
+    assert r and r["run_id"]==sys.argv[1] and r["model"]=="qwen35"
+    assert w["state"] in ("STOPPED","FAILED","RECOVERY_REQUIRED") and stop_requested(folder,r)
+    output,_=run_paths(r["run_id"],model_key=r["model"])
+    assert not output.exists() and not output.is_symlink()
+    cp=output.with_name(output.name+".optimizer")
+    ref=read_intent(cp/"latest.json")
+    assert ref["step"]>0 and ref["epoch"]==r["epoch"] and ref["writer_id"]==r["writer_id"]
+    assert ref["state_sha256"]==sys.argv[2] and ref["directory"]==f"step-{ref['step']:08d}-{ref['state_sha256']}"
+    f=cp/ref["directory"]/"state.pt"
+    OptimizerCheckpoint._private(f.parent,directory=True);OptimizerCheckpoint._private(f)
+    with f.open("rb") as stream:assert hashlib.file_digest(stream,"sha256").hexdigest()==sys.argv[2]
+    assert writer_status(folder)==w and read_intent(cp/"latest.json")==ref
+else:
+    assert w["state"] in ("NO_RECORD","RELEASED")
+' "${paused_run:-}" "${paused_hash:-}" || return 1
   docker exec "$gate" python3 -B -c '
 import json,os,urllib.request
 from runtime.model_gate import backend_http_connection
@@ -170,7 +202,13 @@ from runtime.training_kb_transport import call
 folder=Path("/run/ai-core")
 w=writer_status(folder)
 if sys.argv[1]=="idle":
-    assert w["state"] in ("NO_RECORD","RELEASED") and w["dispatch"] is None and w["kernel_lock"]=="SHARED_AVAILABLE"
+    assert w["dispatch"] is None and w["kernel_lock"]=="SHARED_AVAILABLE"
+    if len(sys.argv)>2 and sys.argv[2]:
+        from runtime.training_control import stop_requested
+        assert w["state"] in ("STOPPED","FAILED","RECOVERY_REQUIRED")
+        assert w["record"]["run_id"]==sys.argv[2] and stop_requested(folder,w["record"])
+    else:
+        assert w["state"] in ("NO_RECORD","RELEASED")
 try:
     p=call(folder,os.geteuid(),"probe")
 except AdmissionError as exc:
@@ -192,7 +230,7 @@ else:
     assert p["state"]=="OWNER_READERS_CONFIGURED" and "read_teacher_case_input" in p["operations"]
     ops=set(p["operations"])
     print("KB_NATIVE_READY" if {"read_next_native_training","read_next_native_training_interleaved","read_next_native_training_alternate","prepare_formal_batch","read_authorized_verified_batch","read_dev_holdout"}<=ops else "KB_READY")
-' "$require_idle"
+' "$require_idle" "${paused_run:-}"
 }
 owner_ready() {
   local expected="$1" state
@@ -255,5 +293,11 @@ release "$image" "$new_worker" up -d --no-deps --no-build --pull never --force-r
 gate_ready "$new_id"
 release "$image" "$new_worker" up -d --no-deps --no-build --pull never --force-recreate training-owner >/dev/null
 owner_ready "$new_id"
+if [[ -n "$paused_run" ]]; then
+  # The paused writer must still be the same verified checkpoint after
+  # both replacements. No resume, model stop or parent CPU mutation here.
+  [[ "$(docker inspect --format '{{.HostConfig.NanoCpus}}|{{.HostConfig.CpusetCpus}}|{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}' "$owner")" == '3000000000|0-5|24696061952|24696061952' ]]
+  idle
+fi
 trap - ERR
 echo "AI_CORE_PAIR_REFRESH=PASS SOURCE_HEAD=$head"

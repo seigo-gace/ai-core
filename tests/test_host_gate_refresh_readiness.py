@@ -139,7 +139,10 @@ idle || exit 2
         script=path.read_text()
         self.assertEqual(subprocess.run(["bash","-n",str(path)],capture_output=True).returncode,0)
         self.assertLess(script.index("if ! idle; then"),script.index("AI_CORE_TRAINING_WORKER_SHA256=\"$old_worker\" \"${args[@]}\" up"))
-        self.assertIn('owner_ready "$new_id"\ntrap - ERR',script)
+        self.assertIn('owner_ready "$new_id"\nif [[ -n "$paused_run" ]]',script)
+        self.assertIn('stop_requested(folder,r)',script)
+        self.assertIn('hashlib.file_digest(stream,"sha256").hexdigest()==sys.argv[2]',script)
+        self.assertIn('3000000000|0-5|24696061952|24696061952',script)
 
     def test_preflight_uses_scratch_overlays_and_exits_before_recreate(self):
         path=pathlib.Path(__file__).resolve().parents[1]/"scripts"/"host_gate_refresh.sh"
