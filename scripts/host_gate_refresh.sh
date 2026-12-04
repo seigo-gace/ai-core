@@ -116,8 +116,11 @@ h={"Authorization":"Bearer "+os.environ["AI_CORE_API_KEY"]}
 for path in ("/internal/handoff/status","/internal/resources/status"):
     with urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:18184"+path,headers=h),timeout=8) as f:
         v=json.load(f)
-    if "active" in v: assert not any(v["active"].values()) and not v["handoff"] and not v["recovery_pending"]
-    if "queued" in v: assert v["queued"]==0
+    assert not any(v["active"].values()) and not v["recovery_pending"]
+    if path == "/internal/handoff/status":
+        assert v["handoff"] is None
+    else:
+        assert v["queued"] == 0 and v["admission_inflight"] == 0 and not v["transitioning"]
 ' || return 1
   local running
   running="$(docker ps --filter label=com.docker.compose.project=ai-core --format '{{.Names}}')" || return 1

@@ -64,6 +64,42 @@ idle || exit 2
 '''
             result=subprocess.run(["bash","-c",test,"bash",str(p)],capture_output=True,text=True,timeout=10)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+    def test_idle_probe_uses_each_actual_endpoint_contract(self):
+        import copy
+        import io
+        import json
+        from unittest.mock import patch
+        root=pathlib.Path(__file__).resolve().parents[1]
+        script=(root/"scripts"/"host_gate_refresh.sh").read_text()
+        start=script.index("import json,os,urllib.request",script.index("idle() {"))
+        end=script.index("\n' || return 1",start)
+        probe=compile(script[start:end],"<idle-probe>","exec")
+        idle={"active":{"coder":0,"qwen35":0},"recovery_pending":[]}
+        handoff={**idle,"handoff":None,"resident":["coder"]}
+        resources={**idle,"queued":0,"admission_inflight":0,"transitioning":[]}
+        def run(a,b):
+            # The resources endpoint intentionally has no handoff key.
+            with patch.dict(os.environ,{"AI_CORE_API_KEY":"fixture"}),patch(
+                    "urllib.request.urlopen",side_effect=[
+                        io.BytesIO(json.dumps(a).encode()),
+                        io.BytesIO(json.dumps(b).encode())]) as calls:
+                exec(probe,{})
+                self.assertEqual(calls.call_count,2)
+        run(handoff,resources)
+        for which,key,value in (
+                (0,"active",{"qwen35":1}),(0,"handoff",{"to":"coder"}),
+                (0,"recovery_pending",["coder"]),(1,"active",{"coder":1}),
+                (1,"recovery_pending",["qwen35"]),(1,"queued",1),
+                (1,"admission_inflight",1),(1,"transitioning",["coder"])):
+            values=copy.deepcopy([handoff,resources])
+            values[which][key]=value
+            with self.assertRaises(AssertionError):
+                run(*values)
+        missing=copy.deepcopy(resources)
+        del missing["admission_inflight"]
+        with self.assertRaises(KeyError):
+            run(handoff,missing)
+
     def test_readonly_probe_retries_unknown_once_and_requires_native_operations(self):
         from unittest.mock import Mock,patch
         from runtime.model_gate import AdmissionError
