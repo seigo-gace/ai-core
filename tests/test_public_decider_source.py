@@ -29,3 +29,19 @@ class PublicDeciderTests(unittest.TestCase):
         with self.assertRaises(DistillationError):validate_examples([row])
         row=self.row();row["teacher_model"]="deepseek-v4"
         with self.assertRaises(DistillationError):validate_examples([row])
+
+    def test_sargedev_full_distribution_and_exact_source(self):
+        from runtime.qwen_distillation import SARGEDEV_REPO,SARGEDEV_REVISION,SARGEDEV_TRAIN_SHA256
+        original={"id":"x","kind":"noul","state":"exact","question":"ready?","options":["false","true"],"target":[.13,.87],"domain":"test","family":"technical","source":"yuri_v3"}
+        encode=lambda x:json.dumps(x,sort_keys=True,ensure_ascii=False,separators=(",",":"))
+        row={"schema":DIRECT_DECISION_SCHEMA,"dataset_version":"direct-native-decision-fixture","student_model":MODEL,"teacher_model":"Jev/1.13",
+             "source_locator":{"repo":SARGEDEV_REPO,"revision":SARGEDEV_REVISION,"file":"train.jsonl","file_sha256":SARGEDEV_TRAIN_SHA256,"row_index":1,"source_row_sha256":digest(original),"split":"train"},
+             "original":original,"messages":[{"role":"user","content":encode({k:original[k] for k in ("kind","state","question","options")})},{"role":"assistant","content":encode({"target":original["target"]})}]}
+        norm=validate_examples([row]);decisions,skipped=project_rows([row],norm)
+        self.assertFalse(skipped)
+        self.assertEqual(decisions[0]["row"]["target"],[.13,.87])
+        self.assertEqual(decisions[0]["target_provenance"],"original_full_distribution")
+        with self.assertRaisesRegex(DistillationError,"DECISION_ONLY_SOURCE"):encode_example(None,norm[0],2048,"",{},MODEL)
+        with self.assertRaises(DistillationError):validate_examples([{**row,"teacher_model":"deepseek"}])
+        with self.assertRaises(DistillationError):validate_examples([{**row,"source_locator":{**row["source_locator"],"file":"test_set_30k.jsonl"}}])
+        with self.assertRaises(DistillationError):validate_examples([{**row,"messages":[row["messages"][0],{"role":"assistant","content":'{"target":[0,1]}'}]}])

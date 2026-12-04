@@ -7,7 +7,7 @@ No new KB registration, original write, teacher call, or rights issuer.
 from __future__ import annotations
 import json
 
-from .qwen_distillation import MODEL, DIRECT_DECISION_SCHEMA, digest, is_teacher_derived, read_verified_batch
+from .qwen_distillation import MODEL, DIRECT_DECISION_SCHEMA, SARGEDEV_REPO, digest, is_teacher_derived, read_verified_batch
 from .decision_distillation import validate_row
 
 
@@ -182,6 +182,13 @@ def project_rows(raw_rows, normalized):
             skipped.append({"case_id": case_id, "reason": "NOT_TEACHER_DERIVED"})
             continue
         if raw.get("schema")==DIRECT_DECISION_SCHEMA:
+            if raw["source_locator"]["repo"]==SARGEDEV_REPO:
+                original=raw["original"]
+                row=validate_row({k:original[k] for k in ("kind","state","question","options","target")},training=True)
+                decisions.append({"case_id":case_id+":0","source_example_digest":example_digest,
+                                  "teacher_model":raw["teacher_model"],"row":row,"source_question_index":0,
+                                  "target_provenance":"original_full_distribution"})
+                continue
             for index,item,reason in public_decider_questions(raw["original"],raw["source_locator"]["file"]):
                 cid=case_id+":"+str(index)
                 if item is None:

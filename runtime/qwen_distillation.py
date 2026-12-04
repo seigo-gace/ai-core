@@ -58,6 +58,14 @@ DIRECT_DECISION_SCHEMA = "gace.direct-public-decision/v1"
 DIRECT_SCHEMAS = (DIRECT_NATIVE_SCHEMA,DIRECT_TRAJECTORY_SCHEMA,DIRECT_DECISION_SCHEMA)
 DECIDER_REVISION = "b44b4c9880a67291206499b86aac89004850134a"
 DECIDER_FILES = {"teacher_data/"+name+".jsonl" for name in ("commands","custom_questions","routing_messages","routing_terse","situations")}
+# SargeDev/jev-distill-corpus-v3 (Apache-2.0), publisher-pinned original train split.
+# https://huggingface.co/datasets/SargeDev/jev-distill-corpus-v3
+SARGEDEV_REPO="SargeDev/jev-distill-corpus-v3"
+SARGEDEV_REVISION="75111a13a8455032f0435050bfc7e0c9026ecfe8"
+SARGEDEV_TRAIN_SHA256="71e3ac5080e7da7d80d0dc867e3b4ac0307e1c3eb2c0843d578417f8510af9d6"
+SARGEDEV_ROWS=655806
+SARGEDEV_TEACHERS={"yuri_v3":"Jev/1.13","yuri_v1":"SargeDev/yuri_v1-32B-unspecified",
+                   "openjev_v2":"ZefanCai/Open-Jev-v2-unspecified"}
 DIRECT_NATIVE_SCOPE = "DIRECT_ORIGINAL_TEACHER"
 PUBLIC_PAIR_SOURCES = {
     "Banaxi-Tech/Deepseek-V4-Reasoning-Code-2500": ("4fe95cc9ffb21c820d22f162f94c232d57e48a62", "train.csv"),
@@ -81,17 +89,31 @@ def validate_direct_public_decision(row,model_id):
     # A source-bound teacher decision, NOT a DeepSeek generation or SFT row.
     fields={"schema","dataset_version","student_model","source_locator","teacher_model","messages","original"}
     require(isinstance(row,dict) and set(row)==fields and row["schema"]==DIRECT_DECISION_SCHEMA
-            and row["student_model"]==model_id==MODEL and row["teacher_model"]=="Qwen/Qwen3.5-27B"
+            and row["student_model"]==model_id==MODEL
             and row["dataset_version"].startswith("direct-native-decision-"),
             "DISTILLATION_DECISION_SOURCE_INVALID")
     source=row["source_locator"]
     require(isinstance(source,dict) and set(source)=={"repo","revision","file","file_sha256","row_index","source_row_sha256","split"}
-            and source["repo"]=="Mapika/decider" and source["revision"]==DECIDER_REVISION
-            and source["file"] in DECIDER_FILES and source["split"]=="train"
+            and source["split"]=="train"
             and type(source["row_index"]) is int and source["row_index"]>=0
             and all(isinstance(source[k],str) and HASH.fullmatch(source[k]) for k in ("file_sha256","source_row_sha256"))
             and isinstance(row["original"],dict) and digest(row["original"])==source["source_row_sha256"],
             "DISTILLATION_DECISION_SOURCE_INVALID")
+    original=row["original"]
+    if source["repo"]==SARGEDEV_REPO:
+        require(source["revision"]==SARGEDEV_REVISION and source["file"]=="train.jsonl"
+                and source["file_sha256"]==SARGEDEV_TRAIN_SHA256 and source["row_index"]<SARGEDEV_ROWS
+                and {"id","kind","options","target","state","question","domain","family","source"}<=set(original)
+                and isinstance(original["source"],str) and original["source"] in SARGEDEV_TEACHERS
+                and row["teacher_model"]==SARGEDEV_TEACHERS[original["source"]],
+                "DISTILLATION_DECISION_SOURCE_INVALID")
+        expected=[{"role":"user","content":json.dumps({k:original[k] for k in ("kind","state","question","options")},sort_keys=True,ensure_ascii=False,separators=(",",":"),allow_nan=False)},
+                  {"role":"assistant","content":json.dumps({"target":original["target"]},sort_keys=True,ensure_ascii=False,separators=(",",":"),allow_nan=False)}]
+        require(row["messages"]==expected,"DISTILLATION_DECISION_SOURCE_INVALID")
+    else:
+        require(source["repo"]=="Mapika/decider" and source["revision"]==DECIDER_REVISION
+                and source["file"] in DECIDER_FILES and row["teacher_model"]=="Qwen/Qwen3.5-27B",
+                "DISTILLATION_DECISION_SOURCE_INVALID")
     m=row["messages"]
     require(isinstance(m,list) and len(m)==2 and all(isinstance(v,dict) and set(v)=={"role","content"}
             and v["role"]==role and isinstance(v["content"],str) and v["content"].strip()
