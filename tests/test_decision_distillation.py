@@ -324,5 +324,43 @@ class DecisionCPU(unittest.TestCase):
                               writer=object(), checkpoint_root="unused")
 
 
+
+class FrozenBF16ProjectionTests(unittest.TestCase):
+    def test_avx2_frozen_projection_preserves_weights_and_backward(self):
+        from runtime.decision_distillation import enable_frozen_bf16_cpu_projection
+        import torch
+        torch.manual_seed(17)
+        base = torch.nn.Linear(128, 96, bias=True, dtype=torch.bfloat16)
+        base.requires_grad_(False)
+        trained = torch.nn.Linear(128, 96, dtype=torch.bfloat16)
+        model = torch.nn.ModuleDict({"base": base, "trained": trained})
+        before = {k:v.clone() for k,v in model.state_dict().items()}
+        x = torch.randn(3, 7, 128, dtype=torch.bfloat16, requires_grad=True)
+        dy = torch.randn(3, 7, 96, dtype=torch.bfloat16)
+        y = base(x); y.backward(dy); g = x.grad.clone()
+        self.assertEqual(enable_frozen_bf16_cpu_projection(model,cpu_capability="AVX2"), 1)
+        self.assertEqual(enable_frozen_bf16_cpu_projection(model,cpu_capability="AVX2"), 0)
+        x2 = x.detach().clone().requires_grad_(True)
+        y2 = base(x2); y2.backward(dy)
+        self.assertEqual(y2.dtype,torch.bfloat16)
+        self.assertEqual(x2.grad.dtype,torch.bfloat16)
+        torch.testing.assert_close(y2.float(),y.detach().float(),rtol=.02,atol=.01)
+        torch.testing.assert_close(x2.grad.float(),g.float(),rtol=.02,atol=.02)
+        self.assertEqual(set(before),set(model.state_dict()))
+        for k,v in model.state_dict().items():self.assertTrue(torch.equal(v,before[k]))
+        self.assertIsNone(base.weight.grad);self.assertIsNone(base.bias.grad)
+        self.assertTrue(trained.weight.requires_grad)
+        self.assertIs(trained.forward.__func__,torch.nn.Linear.forward)
+
+    def test_no_native_cpu_or_trainable_weight_override(self):
+        from runtime.decision_distillation import enable_frozen_bf16_cpu_projection
+        import torch
+        base=torch.nn.Linear(32,16,dtype=torch.bfloat16).requires_grad_(False)
+        self.assertEqual(enable_frozen_bf16_cpu_projection(base,cpu_capability="AVX512"),0)
+        self.assertIs(base.forward.__func__,torch.nn.Linear.forward)
+        base.weight.requires_grad_(True)
+        self.assertEqual(enable_frozen_bf16_cpu_projection(base,cpu_capability="AVX2"),0)
+
+
 if __name__ == "__main__":
     unittest.main()

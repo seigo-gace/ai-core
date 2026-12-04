@@ -94,6 +94,61 @@ def iter_prepared_batches(tokenizer, rows, *, max_length, max_batch_tokens):
         yield current_rows, current_ids
 
 
+def enable_frozen_bf16_cpu_projection(body, *, cpu_capability=None):
+    """Avoid the measured AVX2 BF16 backward GEMM fallback.
+
+    Keep frozen BF16 parameters, output/gradient dtype, trainable adapters and
+    checkpoint identity. FP32 casts are temporary, one projection at a time;
+    the custom backward retains only the original frozen weight. Do not alter
+    native BF16 hardware or trainable/bias parameters.
+    """
+    import types
+    import torch
+    from torch.nn import functional as F
+
+    capability = (torch.backends.cpu.get_cpu_capability()
+                  if cpu_capability is None else cpu_capability)
+    if capability != "AVX2":
+        return 0
+
+    class FrozenBF16Linear(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, value, weight, bias):
+            ctx.save_for_backward(weight)
+            with torch.autocast(device_type="cpu", enabled=False):
+                return F.linear(value.float(), weight.float(),
+                                None if bias is None else bias.float()).to(value.dtype)
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            weight, = ctx.saved_tensors
+            with torch.autocast(device_type="cpu", enabled=False):
+                grad_input = (grad_output.float() @ weight.float()).to(grad_output.dtype)
+            return grad_input, None, None
+
+    def accelerated(self, value):
+        if (value.device.type == "cpu" and value.dtype == torch.bfloat16
+                and self.weight.device.type == "cpu"
+                and self.weight.dtype == torch.bfloat16 and not self.weight.requires_grad
+                and (self.bias is None or (self.bias.device.type == "cpu"
+                     and self.bias.dtype == torch.bfloat16 and not self.bias.requires_grad))):
+            return FrozenBF16Linear.apply(value, self.weight, self.bias)
+        return F.linear(value, self.weight, self.bias)
+
+    count = 0
+    for layer in body.modules():
+        # Only plain Linear base layers; never override a PEFT wrapper,
+        # custom projection, trainable weight or previously installed path.
+        if (type(layer) is torch.nn.Linear and layer.weight.device.type == "cpu"
+                and layer.weight.dtype == torch.bfloat16 and not layer.weight.requires_grad
+                and (layer.bias is None or (layer.bias.device.type == "cpu"
+                     and layer.bias.dtype == torch.bfloat16 and not layer.bias.requires_grad))
+                and getattr(layer.forward, "__func__", None) is torch.nn.Linear.forward):
+            layer.forward = types.MethodType(accelerated, layer)
+            count += 1
+    return count
+
+
 def load_cpu_candidate(checkpoint_dir, *, revision, checkpoint_sha256,
                        assert_current, cpu_threads=6, dtype="float32", lora_rank=16,
                        base_adapter=None, previous_candidate=None):
@@ -145,7 +200,11 @@ def load_cpu_candidate(checkpoint_dir, *, revision, checkpoint_sha256,
     body.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     body.enable_input_require_grads()
     assert_current()
-    return tokenizer, body.to("cpu"), head.to("cpu")
+    body = body.to("cpu")
+    accelerated = enable_frozen_bf16_cpu_projection(body)
+    if accelerated:
+        print({"status": "DECISION_CPU_AVX2_PROJECTIONS", "count": accelerated}, flush=True)
+    return tokenizer, body, head.to("cpu")
 
 
 def cpu_optimizer(body, head, *, lora_lr=1e-4, head_lr=2e-4):
