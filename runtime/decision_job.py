@@ -225,8 +225,8 @@ def prepare_resource_recovery(folder, before, readers, *, clock):
     bound=read_bound_decisions(read_job=readers["read_job"],
         read_authorized_verified_batch=readers["read_authorized_verified_batch"],packet_digest=packet)
     dev=readers["read_dev_holdout"](job["dataset_version"],job["dev_holdout_digest"])
-    require(bound["projection_digest"]==params["projection_digest"] and digest(dev)==job["dev_holdout_digest"]
-            and digest(dev_projection(dev))==params["dev_projection_digest"],
+    require(bool(bound["decisions"]) and bool(dev_projection(dev)) and bound["projection_digest"]==params["projection_digest"]
+            and digest(dev)==job["dev_holdout_digest"] and digest(dev_projection(dev))==params["dev_projection_digest"],
             "TRAINING_FORMAL_PACKET_OR_RIGHTS_CHANGED",403)
     current=resource_snapshot()
     reservation=job["memory_reservation_bytes"]

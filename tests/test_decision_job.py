@@ -71,5 +71,87 @@ class DecisionJobTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"PREDICTION_COUNT"):
                 dev_score(None,None,None,dev,params,lambda:None)
 
+    def test_resource_pause_requires_current_committed_checkpoint(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock
+        from runtime.decision_job import decision_step_boundary
+        from runtime.training_writer import GIB
+        from runtime.training_control import read_intent
+        from runtime.model_gate import AdmissionError
+        writer=Mock();writer.reservation=14*GIB
+        writer.record={"epoch":3,"writer_id":"writer","run_id":"decision-unit","binding_sha256":"a"*64}
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            snap={"current":33*GIB,"high":34*GIB}
+            with patch("runtime.decision_job.resource_snapshot",return_value=snap):
+                with self.assertRaisesRegex(AdmissionError,"HEADROOM_UNQUALIFIED"):
+                    decision_step_boundary(writer,root,"b"*64,None,0,4)
+                with self.assertRaisesRegex(AdmissionError,"HEADROOM_UNQUALIFIED"):
+                    decision_step_boundary(writer,root,"b"*64,{"epoch":2,"writer_id":"old","step":1},1,4)
+                self.assertFalse(list(root.iterdir()))
+                ref={"epoch":3,"writer_id":"writer","step":2}
+                with self.assertRaisesRegex(AdmissionError,"RESOURCE_PAUSE"):
+                    decision_step_boundary(writer,root,"b"*64,ref,2,4)
+                marker=read_intent(root/"resource-pause-3.json")
+                self.assertEqual(marker["checkpoint"],ref)
+                self.assertEqual(marker["generation"],3)
+                self.assertEqual(marker["packet_digest"],"b"*64)
+            with patch("runtime.decision_job.resource_snapshot",return_value={"current":30*GIB,"high":34*GIB}):
+                self.assertIsNone(decision_step_boundary(writer,root,"b"*64,None,0,4))
+
+    def test_recovery_reuses_same_packet_and_denies_tamper_manual_stop(self):
+        import tempfile,hashlib,time
+        from pathlib import Path
+        from unittest.mock import Mock
+        from runtime.decision_job import prepare_resource_recovery, decision_step_boundary
+        from runtime.training_writer import GIB
+        from runtime.training_control import reserve_intent,read_intent,dispatch_path
+        from runtime.qwen_distillation import OptimizerCheckpoint
+        from runtime.model_gate import AdmissionError
+        now=int(time.time())
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)
+            approvals=folder/"training-owner"/"approvals";approvals.mkdir(parents=True,mode=0o700)
+            output=folder/"decision-unit";checkpoint=folder/"decision-unit.optimizer";checkpoint.mkdir(mode=0o700)
+            record={"state":"STOPPED","epoch":3,"writer_id":"writer","run_id":"decision-unit","binding_sha256":"a"*64,"model":"qwen35"}
+            writer=Mock();writer.reservation=14*GIB;writer.record=record
+            before={"state":"STOPPED","kernel_lock":"SHARED_AVAILABLE","dispatch":None,"record":record}
+            packet="b"*64
+            raw=b"checkpoint fixture bytes";state_hash=hashlib.sha256(raw).hexdigest()
+            ref={"schema":OptimizerCheckpoint.SCHEMA,"binding":"c"*64,"writer_id":"writer","epoch":3,"step":2,
+                 "directory":"step-00000002-"+state_hash,"state_sha256":state_hash}
+            state_dir=checkpoint/ref["directory"];state_dir.mkdir(mode=0o700)
+            state_file=state_dir/"state.pt";state_file.write_bytes(raw);state_file.chmod(0o600)
+            reserve_intent(checkpoint/"latest.json",ref)
+            with patch("runtime.decision_job.resource_snapshot",return_value={"current":33*GIB,"high":34*GIB}):
+                with self.assertRaisesRegex(AdmissionError,"RESOURCE_PAUSE"):
+                    decision_step_boundary(writer,checkpoint,packet,ref,2,4)
+            prior={"request_id":"prior","run_id":record["run_id"],"expected_generation":2,"packet_digest":packet,
+                   "action":"start","model":"qwen35","binding_sha256":"a"*64,"expires_at":now+600}
+            prior["approval_digest"]=digest(prior)
+            reserve_intent(approvals/"prior.json",prior)
+            reserve_intent(dispatch_path(folder,2),{**prior,"schema":"gace.ai-core.training-dispatch/v1","state":"ACKNOWLEDGED",
+                "worker_receipt":{"request_id":"prior","worker_id":"worker1","evidence_sha256":"d"*64}})
+            messages=[{"role":"system","content":"independent context"},{"role":"user","content":json.dumps(typed())},
+                      {"role":"assistant","content":json.dumps({"answer":True})}]
+            dev=[["case",digest(messages),messages]]
+            job={"params":{**FIXED,"projection_digest":"e"*64,"dev_projection_digest":digest(dev_projection(dev)),"max_length":2048,"max_batch_tokens":2048},
+                 "dataset_version":"direct-native-decision-unit","dev_holdout_digest":digest(dev),
+                 "binding_sha256":"a"*64,"memory_reservation_bytes":14*GIB}
+            readers={"read_job":Mock(return_value=job),"read_authorized_verified_batch":Mock(),"read_dev_holdout":Mock(return_value=dev)}
+            with patch("runtime.training_writer.read_record",return_value=record),patch("runtime.training_control.writer_status",return_value=before),patch("runtime.training_control.stop_requested",return_value=False) as stop,patch("runtime.decision_job.run_paths",return_value=(output,None)),patch("runtime.training_job.read_job",return_value=job),patch("runtime.decision_job.read_bound_decisions",return_value={"projection_digest":"e"*64,"decisions":[{}]}),patch("runtime.decision_job.resource_snapshot",return_value={"current":10*GIB,"high":34*GIB,"swap":0,"host_available":30*GIB}) as resources:
+                result=prepare_resource_recovery(folder,before,readers,clock=lambda:now)
+                self.assertEqual(result["state"],"DECISION_RECOVERY_READY")
+                req=result["request"];self.assertEqual(req["packet_digest"],packet);self.assertEqual(req["expected_generation"],3)
+                self.assertEqual(prepare_resource_recovery(folder,before,readers,clock=lambda:now),result)
+                resources.return_value={"current":30*GIB,"high":34*GIB,"swap":0,"host_available":30*GIB}
+                self.assertEqual(prepare_resource_recovery(folder,before,readers,clock=lambda:now),{"state":"WAIT"})
+                stop.return_value=True
+                self.assertEqual(prepare_resource_recovery(folder,before,readers,clock=lambda:now),{"state":"WAIT"})
+                stop.return_value=False;state_file.write_bytes(b"changed")
+                with self.assertRaisesRegex(AdmissionError,"CHECKPOINT_INVALID"):
+                    prepare_resource_recovery(folder,before,readers,clock=lambda:now)
+
 if __name__=="__main__":
     unittest.main()
