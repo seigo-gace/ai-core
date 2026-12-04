@@ -33,10 +33,21 @@ class DecisionJobTests(unittest.TestCase):
 
     def test_partition_keeps_order_and_budget(self):
         rows=[{"row":{**typed(),"state":str(i),"target":[0,1]}} for i in range(20)]
-        with patch("runtime.decision_job.prepare_batch",side_effect=lambda tok,rows,**k:(rows,[[1]*1100])):
+        with patch("runtime.decision_job.prepare_batch",side_effect=lambda tok,rows,**k:(rows,[[1]*1100 for _ in rows])):
             result=partition(None,rows,{"max_length":2048,"max_batch_tokens":2048})
         self.assertEqual([r["state"] for batch in result for r in batch],[str(i) for i in range(20)])
         self.assertTrue(all(len(b)==1 for b in result))
+
+    def test_native_token_sizing_batches_without_changing_order(self):
+        items=[{"row":{**typed(),"state":str(i),"target":[0,1]}} for i in range(257)]
+        def encoded(tok,rows,**kwargs):
+            self.assertEqual(kwargs["max_batch_tokens"],2048*len(rows))
+            return rows,[[1]*(1000+int(r["state"])%2) for r in rows]
+        with patch("runtime.decision_job.prepare_batch",side_effect=encoded) as prepare:
+            batches=partition(None,items,{"max_length":2048,"max_batch_tokens":2048})
+            self.assertEqual(prepare.call_count,3)
+        self.assertEqual([r["state"] for b in batches for r in b],[str(i) for i in range(257)])
+        self.assertTrue(all(len(b)<=2 for b in batches))
 
     def test_dev_score_batches_and_keeps_gold_out_of_inference(self):
         dev=[{"row":{**typed(),"state":str(i),"target":[0,1]},"gold_index":1}
@@ -47,12 +58,12 @@ class DecisionJobTests(unittest.TestCase):
             self.assertTrue(all(set(row)=={"kind","state","question","options"} for row in rows))
             calls.append([row["state"] for row in rows])
             return [[.25,.75] for row in rows]
-        with patch("runtime.decision_job.prepare_batch",side_effect=lambda tok,rows,**k:(rows,[[1]*1000])), patch("runtime.decision_job.predict_cpu",side_effect=predict):
+        with patch("runtime.decision_job.prepare_batch",side_effect=lambda tok,rows,**k:(rows,[[1]*1000 for _ in rows])), patch("runtime.decision_job.predict_cpu",side_effect=predict):
             result=dev_score(None,None,None,dev,params,lambda:None)
         self.assertEqual(calls,[["0","1"],["2","3"],["4"]])
         self.assertEqual(result["cases"],5)
         self.assertEqual(result["gold_accuracy"],1.)
-        with patch("runtime.decision_job.prepare_batch",side_effect=lambda tok,rows,**k:(rows,[[1]*1000])), patch("runtime.decision_job.predict_cpu",return_value=[]):
+        with patch("runtime.decision_job.prepare_batch",side_effect=lambda tok,rows,**k:(rows,[[1]*1000 for _ in rows])), patch("runtime.decision_job.predict_cpu",return_value=[]):
             with self.assertRaisesRegex(ValueError,"PREDICTION_COUNT"):
                 dev_score(None,None,None,dev,params,lambda:None)
 

@@ -71,10 +71,7 @@ def build_params(base,raw,normalized,dev,previous=None):
         raise ValueError("DECISION_EXPLICIT_TRAIN_OR_DEV_LABELS_UNAVAILABLE")
     from transformers import AutoTokenizer
     tok=AutoTokenizer.from_pretrained(base,local_files_only=True,trust_remote_code=False)
-    longest=2048
-    for item in decisions+holdout:
-        _,ids=prepare_batch(tok,[item["row"]],max_length=8192,max_batch_tokens=8192,training=True)
-        longest=max(longest,len(ids[0]))
+    longest=max(2048,*decision_token_lengths(tok,decisions+holdout,8192))
     limit=((longest+255)//256)*256
     result={**FIXED,"projection_digest":digest(decisions),"dev_projection_digest":digest(holdout),
             "max_length":limit,"max_batch_tokens":limit}
@@ -82,13 +79,24 @@ def build_params(base,raw,normalized,dev,previous=None):
     validate_params(result)
     return result
 
+def decision_token_lengths(tokenizer,items,max_length):
+    # Reuse the native batch tokenizer from prepare_batch; the aggregate
+    # here is token sizing only, never an optimizer or inference batch.
+    for start in range(0,len(items),128):
+        rows=[item["row"] for item in items[start:start+128]]
+        _,ids=prepare_batch(tokenizer,rows,max_length=max_length,
+                            max_batch_tokens=max_length*len(rows),training=True)
+        if len(ids)!=len(rows):
+            raise ValueError("DECISION_BATCH_INVALID")
+        yield from map(len,ids)
+
+
 def partition(tokenizer,items,params):
     batches=[];current=[];longest=0
-    for item in items:
+    for item,size in zip(items,decision_token_lengths(tokenizer,items,params["max_length"])):
         row=item["row"]
-        _,ids=prepare_batch(tokenizer,[row],max_length=params["max_length"],
-                            max_batch_tokens=params["max_batch_tokens"],training=True)
-        size=len(ids[0])
+        if size>params["max_batch_tokens"]:
+            raise ValueError("DECISION_BATCH_RESOURCE_LIMIT")
         if current and (len(current)==16 or (len(current)+1)*max(longest,size)>params["max_batch_tokens"]):
             batches.append(current);current=[];longest=0
         current.append(row);longest=max(longest,size)
