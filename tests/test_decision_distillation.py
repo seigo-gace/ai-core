@@ -163,6 +163,33 @@ class DecisionCPU(unittest.TestCase):
                 train_cpu_batches(self.body, self.head, self.tok, [[row()]],
                                   writer=writer, checkpoint_root=root, resume=True)
 
+    def test_boundary_pause_commits_exact_step_before_resumption(self):
+        from runtime.training_writer import TrainingWriter
+        writer=Mock(spec=TrainingWriter);writer.model="qwen35"
+        writer.record={"binding_sha256":"a"*64,"run_id":"decision-test"}
+        writer.assert_current.return_value=True
+        initial_body={k:v.clone() for k,v in self.body.state_dict().items()}
+        initial_head={k:v.clone() for k,v in self.head.state_dict().items()}
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)/"state"
+            writer.checkpoint_state.side_effect=lambda p:{"root":p,"writer_id":"writer1","epoch":1,"assert_current":writer.assert_current}
+            seen=[]
+            def boundary(ref,step,total):
+                seen.append(step)
+                if step==1:
+                    self.assertEqual(ref["step"],1)
+                    raise RuntimeError("pause after committed step")
+            with self.assertRaisesRegex(RuntimeError,"pause after committed step"):
+                train_cpu_batches(self.body,self.head,self.tok,[[row()],[row()]],writer=writer,checkpoint_root=root,step_boundary=boundary)
+            self.assertEqual(seen,[0,1])
+            self.body.load_state_dict(initial_body);self.head.load_state_dict(initial_head)
+            writer.checkpoint_state.side_effect=lambda p:{"root":p,"writer_id":"writer2","epoch":2,"assert_current":writer.assert_current}
+            seen.clear()
+            result=train_cpu_batches(self.body,self.head,self.tok,[[row()],[row()]],writer=writer,checkpoint_root=root,resume=True,step_boundary=lambda ref,step,total:seen.append(step))
+            self.assertEqual(seen,[1,2])
+            self.assertEqual(result["steps"],2)
+            self.assertEqual(result["optimizer_checkpoint"]["epoch"],2)
+
     def test_prepared_batch_tokens_reused_and_update_matches_public_step(self):
         from runtime.training_writer import TrainingWriter
         initial_body = {k: v.clone() for k, v in self.body.state_dict().items()}

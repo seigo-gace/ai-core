@@ -10,7 +10,8 @@ from .decision_data import explicit_decision, project_rows, read_bound_decisions
 from .decision_distillation import load_cpu_candidate, prepare_batch, predict_cpu, train_cpu_batches
 from .decision_artifacts import publish_candidate, read_candidate
 from .training_control import verify_dispatch
-from .training_writer import acquire_training_writer, read_record
+from .training_writer import acquire_training_writer, read_record, resource_snapshot, GIB, require
+from .model_gate import AdmissionError
 from .run_teacher_sft_v1 import BASE, run_paths
 
 FIXED={"objective":"decision-v1","dtype":"bfloat16","cpu_threads":6,"seed":42,
@@ -130,6 +131,122 @@ def dev_score(body,head,tok,dev,params,fence):
         raise ValueError("DECISION_DEV_PREDICTION_COUNT_INVALID")
     return {"cases":len(dev),"gold_accuracy":correct/len(dev),"gold_nll":nll/len(dev)}
 
+def decision_step_boundary(writer, checkpoint, packet_digest, reference, step, total):
+    """Conservative candidate guard at committed step boundaries.
+
+    The provisional reserve is not a measured 4B peak. The existing hard
+    writer/cgroup fence remains authoritative. No checkpointless auto-retry.
+    """
+    from .training_control import reserve_intent, read_intent
+    writer.assert_current(writer.record["writer_id"],writer.record["epoch"])
+    current=resource_snapshot()
+    margin=max(GIB,writer.reservation//8)
+    if current["current"]+margin<=current["high"]:
+        return
+    record=writer.record
+    if (not isinstance(reference,dict) or reference.get("epoch")!=record["epoch"]
+            or reference.get("writer_id")!=record["writer_id"] or reference.get("step")!=step or step<=0):
+        raise AdmissionError(429,"TRAINING_DECISION_HEADROOM_UNQUALIFIED")
+    marker={"schema":"gace.decision-resource-pause/v1","run_id":record["run_id"],
+            "binding_sha256":record["binding_sha256"],"packet_digest":packet_digest,
+            "generation":record["epoch"],"writer_id":record["writer_id"],
+            "checkpoint":reference,"total_steps":total,"current_bytes":current["current"],
+            "high_bytes":current["high"],"margin_bytes":margin}
+    path=checkpoint/("resource-pause-%d.json"%record["epoch"])
+    reserve_intent(path,marker)
+    require(read_intent(path)==marker,"TRAINING_DECISION_PAUSE_RECEIPT_CHANGED",503)
+    writer.assert_current(record["writer_id"],record["epoch"])
+    print(json.dumps({"status":"DECISION_RESOURCE_PAUSED","run_id":record["run_id"],
+                      "step":step,"total":total,"generation":record["epoch"],
+                      "current_bytes":current["current"],"margin_bytes":margin}),flush=True)
+    raise AdmissionError(409,"TRAINING_DECISION_RESOURCE_PAUSE")
+
+
+def prepare_resource_recovery(folder, before, readers, *, clock):
+    """Same-job continuation from a private, committed pause, not manual stop."""
+    from .training_control import (read_intent,reserve_intent,dispatch_path,
+        validate_dispatch_intent,stop_requested,writer_status)
+    from .training_owner import private_directory
+    from .training_job import read_job as read_local_job
+    from .qwen_distillation import OptimizerCheckpoint
+    from .training_writer import read_record
+    record=read_record(folder/"training-writer-v1.json")
+    if (before["state"]!="STOPPED" or before["kernel_lock"]!="SHARED_AVAILABLE" or before["dispatch"] is not None
+            or record is None or record["state"]!="STOPPED" or record["model"]!="qwen35"
+            or not record["run_id"].startswith("decision-") or stop_requested(folder,record)):
+        return {"state":"WAIT"}
+    epoch=record["epoch"]
+    output,_=run_paths(record["run_id"],model_key="qwen35")
+    checkpoint=output.with_name(output.name+".optimizer")
+    if not checkpoint.is_dir() or checkpoint.is_symlink():
+        return {"state":"WAIT"}
+    private_directory(checkpoint,os.geteuid())
+    marker=read_intent(checkpoint/("resource-pause-%d.json"%epoch))
+    if marker is None:return {"state":"WAIT"}
+    identity={"schema":"gace.decision-resource-pause/v1","run_id":record["run_id"],
+              "binding_sha256":record["binding_sha256"],"generation":epoch,"writer_id":record["writer_id"]}
+    require(set(marker)==set(identity)|{"packet_digest","checkpoint","total_steps","current_bytes","high_bytes","margin_bytes"}
+            and all(marker.get(k)==v for k,v in identity.items()) and _sha(marker.get("packet_digest"))
+            and all(type(marker.get(k)) is int for k in ("total_steps","current_bytes","high_bytes","margin_bytes"))
+            and marker["high_bytes"]==34*GIB and 0<marker["current_bytes"]<=marker["high_bytes"]
+            and 0<marker["margin_bytes"]<marker["high_bytes"]
+            and marker["current_bytes"]+marker["margin_bytes"]>marker["high_bytes"],
+            "TRAINING_DECISION_PAUSE_RECEIPT_INVALID",503)
+    require(not output.exists() and not output.is_symlink(),"TRAINING_DECISION_PAUSE_OUTPUT_PRESENT",409)
+    ref=marker["checkpoint"]
+    require(isinstance(ref,dict) and ref.get("schema")==OptimizerCheckpoint.SCHEMA
+            and ref.get("epoch")==epoch and ref.get("writer_id")==record["writer_id"]
+            and type(ref.get("step")) is int and 0<ref["step"]<=marker["total_steps"]
+            and _sha(ref.get("binding")) and _sha(ref.get("state_sha256"))
+            and ref.get("directory")==f"step-{ref['step']:08d}-{ref['state_sha256']}"
+            and read_intent(checkpoint/"latest.json")==ref,
+            "TRAINING_DECISION_PAUSE_CHECKPOINT_INVALID",503)
+    state_dir=checkpoint/ref["directory"]
+    OptimizerCheckpoint._private(state_dir,directory=True)
+    state_file=state_dir/"state.pt"
+    OptimizerCheckpoint._private(state_file)
+    require(file_digest(state_file)==ref["state_sha256"],"TRAINING_DECISION_PAUSE_CHECKPOINT_INVALID",503)
+    prior=read_intent(dispatch_path(folder,epoch-1))
+    if prior is None or prior.get("state")!="ACKNOWLEDGED":return {"state":"WAIT"}
+    validate_dispatch_intent(prior,epoch-1)
+    packet=marker["packet_digest"]
+    require(prior["run_id"]==record["run_id"] and prior["model"]=="qwen35"
+            and prior["packet_digest"]==packet and prior["binding_sha256"]==record["binding_sha256"],
+            "TRAINING_DECISION_PAUSE_DISPATCH_MISMATCH",503)
+    approvals=folder/"training-owner"/"approvals"
+    private_directory(approvals,os.geteuid())
+    original=read_intent(approvals/(prior["request_id"]+".json"))
+    require(original=={k:v for k,v in prior.items() if k not in ("schema","state","worker_receipt")},
+            "TRAINING_DECISION_PAUSE_APPROVAL_MISMATCH",503)
+    job=read_local_job(folder,packet)
+    require(readers["read_job"](packet)==job and job["binding_sha256"]==record["binding_sha256"],
+            "TRAINING_FORMAL_PACKET_OR_RIGHTS_CHANGED",403)
+    params=job["params"];validate_params(params)
+    bound=read_bound_decisions(read_job=readers["read_job"],
+        read_authorized_verified_batch=readers["read_authorized_verified_batch"],packet_digest=packet)
+    dev=readers["read_dev_holdout"](job["dataset_version"],job["dev_holdout_digest"])
+    require(bound["projection_digest"]==params["projection_digest"] and digest(dev)==job["dev_holdout_digest"]
+            and digest(dev_projection(dev))==params["dev_projection_digest"],
+            "TRAINING_FORMAL_PACKET_OR_RIGHTS_CHANGED",403)
+    current=resource_snapshot()
+    reservation=job["memory_reservation_bytes"]
+    if (current["swap"]!=0 or current["current"]+reservation>current["high"]
+            or current["host_available"]<reservation+4*GIB):return {"state":"WAIT"}
+    if writer_status(folder)!=before or stop_requested(folder,record):return {"state":"WAIT"}
+    expires=(int(clock())//3600+1)*3600
+    request_id="auto-decision-recovery-"+digest([epoch,packet,ref,expires])[:32]
+    approval={"request_id":request_id,"run_id":record["run_id"],"expected_generation":epoch,
+              "packet_digest":packet,"action":"recovery","model":"qwen35",
+              "binding_sha256":record["binding_sha256"],"expires_at":expires}
+    approval["approval_digest"]=digest(approval)
+    path=approvals/(request_id+".json")
+    if read_intent(path) is None:reserve_intent(path,approval)
+    require(read_intent(path)==approval,"TRAINING_DECISION_PAUSE_APPROVAL_MISMATCH",503)
+    if writer_status(folder)!=before or stop_requested(folder,record):return {"state":"WAIT"}
+    return {"state":"DECISION_RECOVERY_READY","model":"qwen35","request":{k:approval[k] for k in
+            ("request_id","run_id","expected_generation","packet_digest","approval_digest")}}
+
+
 def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_batch,read_dev_holdout):
     params=job["params"];validate_params(params)
     run_id=dispatch["run_id"];version=job["dataset_version"]
@@ -202,6 +319,7 @@ def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_b
         result=train_cpu_batches(body,head,tok,partition(tok,selected,params),writer=writer,
             checkpoint_root=checkpoint,resume=recover,max_length=params["max_length"],
             max_batch_tokens=params["max_batch_tokens"],lora_lr=params["lora_lr"],head_lr=params["head_lr"],
+            step_boundary=lambda ref,step,total:decision_step_boundary(writer,checkpoint,job["packet_digest"],ref,step,total),
             **({"previous_checkpoint":previous_checkpoint} if previous_checkpoint is not None else {}))
         after=dev_score(body,head,tok,dev,params,fence)
         fence()
@@ -220,7 +338,7 @@ def reconcile_completed(root,run_id,*,read_job,folder,expected_owner=None):
     m=json.loads(path.read_bytes())
     job=read_job(m["dispatch_packet_digest"]);validate_params(job["params"])
     record=read_record(Path(folder)/"training-writer-v1.json")
-    if record is None or record["state"]!="RELEASED":
+    if record is None or (record["run_id"]==run_id and record["state"]!="RELEASED"):
         raise ValueError("DECISION_WRITER_NOT_RELEASED")
     owner={"generation":m["generation"],"binding_sha256":m["owner_binding_sha256"],"model":"qwen35"}
     if (record.get("completed_runs",{}).get(run_id)!=owner

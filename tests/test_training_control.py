@@ -221,3 +221,20 @@ class AutomaticReplayTests(unittest.TestCase):
             with self.assertRaisesRegex(Exception,"AUTO_REPLAY_RESPONSE_INVALID"):
                 gate.continue_replay_once()
             execute.assert_not_called()
+
+    def test_auto_resource_pause_only_resumes_exact_stopped_run(self):
+        from unittest.mock import patch
+        status={"state":"STOPPED","kernel_lock":"SHARED_AVAILABLE","dispatch":None,
+                "record":{"epoch":4,"model":"qwen35","run_id":"decision-test"}}
+        request={"expected_generation":4,"run_id":"decision-test"}
+        prepare=Mock(return_value={"state":"DECISION_RECOVERY_READY","model":"qwen35","request":request})
+        gate=tc.TrainingControl(".",lambda *_:None,lambda *_:None,prepare_next_replay=prepare)
+        with patch.object(tc,"writer_status",return_value=status),patch.object(gate,"execute") as execute:
+            gate.continue_replay_once()
+            execute.assert_called_once_with("recovery","qwen35",request)
+            execute.reset_mock()
+            request["run_id"]="decision-wrong"
+            with self.assertRaisesRegex(Exception,"AUTO_REPLAY_RESPONSE_INVALID"):gate.continue_replay_once()
+            execute.assert_not_called()
+            prepare.return_value={"state":"WAIT"}
+            gate.continue_replay_once();execute.assert_not_called()

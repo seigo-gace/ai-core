@@ -330,7 +330,7 @@ def acquire_training_writer(*, gate_state_dir, model, api_key, run_id, binding_s
             w.assert_current(record["writer_id"],record["epoch"])
             completed=True
         except AdmissionError as exc:
-            stopped=exc.code=="TRAINING_STOP_REQUESTED"
+            stopped=exc.code in ("TRAINING_STOP_REQUESTED","TRAINING_DECISION_RESOURCE_PAUSE")
             raise
         finally:
             w.open=False

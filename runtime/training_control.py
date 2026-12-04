@@ -187,7 +187,7 @@ class TrainingControl:
     def continue_replay_once(self):
         if self.prepare_next_replay is None:return None
         status=writer_status(self.folder)
-        if status["state"] not in ("NO_RECORD","RELEASED") or status["kernel_lock"]!="SHARED_AVAILABLE" or status["dispatch"] is not None:
+        if status["state"] not in ("NO_RECORD","RELEASED","STOPPED") or status["kernel_lock"]!="SHARED_AVAILABLE" or status["dispatch"] is not None:
             return None
         result=self.prepare_next_replay()
         require(isinstance(result,dict),"TRAINING_AUTO_REPLAY_RESPONSE_INVALID",503)
@@ -196,16 +196,21 @@ class TrainingControl:
             return None
         record=status["record"]
         native=result.get("state")=="NATIVE_READY"
+        recovery=result.get("state")=="DECISION_RECOVERY_READY"
         require(set(result)=={"state","model","request"} and
-                ((native and result["model"] in ("qwen35","coder")) or
-                 (result["state"]=="READY" and record is not None and result["model"]==record["model"])) and
+                ((recovery and status["state"]=="STOPPED" and record is not None
+                  and record["model"]==result["model"]=="qwen35" and isinstance(result["request"],dict)
+                  and result["request"].get("run_id")==record["run_id"])
+                 or (status["state"] in ("NO_RECORD","RELEASED") and
+                     ((native and result["model"] in ("qwen35","coder")) or
+                      (result["state"]=="READY" and record is not None and result["model"]==record["model"])))) and
                 isinstance(result["request"],dict) and
                 result["request"].get("expected_generation")== (record["epoch"] if record is not None else 0),
                 "TRAINING_AUTO_REPLAY_RESPONSE_INVALID",503)
         # Recheck the exact writer and pending dispatch before the same
         # ordinary Gate admission/lease/reservation/dispatch path.
         if writer_status(self.folder)!=status:return None
-        return self.execute("start",result["model"],result["request"])
+        return self.execute("recovery" if recovery else "start",result["model"],result["request"])
 
     def _maintain_replay(self):
         try:

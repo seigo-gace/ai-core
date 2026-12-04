@@ -92,7 +92,11 @@ def run_generation(folder,generation,authority_module,authority_sha256):
         previous_generation=generation,recover=dispatch["action"]=="recovery")
     # Reject missing/stale dispatch BEFORE importing any authority.
     readers=configured_authority(authority_module,authority_sha256)
-    exit_code=execute_formal_worker(folder,generation,teacher_only=True,**readers)
+    try:
+        exit_code=execute_formal_worker(folder,generation,teacher_only=True,**readers)
+    except AdmissionError as exc:
+        if exc.code!="TRAINING_DECISION_RESOURCE_PAUSE":raise
+        return 75  # committed partial checkpoint, never completed/consumed
     if exit_code==0:
         try:
             reconcile_completed_batch(dispatch["run_id"],dispatch["model"],authority_module,authority_sha256)
@@ -2162,6 +2166,9 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
         from training_job import prepare,require_teacher_derived_rows,NativeSequenceBudgetExceeded
     folder=Path(folder)
     before=writer_status(folder)
+    if before["state"]=="STOPPED" and before["kernel_lock"]=="SHARED_AVAILABLE" and before["dispatch"] is None:
+        from runtime.decision_job import prepare_resource_recovery
+        return prepare_resource_recovery(folder,before,configured_authority(authority_module,authority_sha256),clock=clock)
     if before["state"] not in ("NO_RECORD","RELEASED") or before["kernel_lock"]!="SHARED_AVAILABLE" or before["dispatch"] is not None:
         return {"state":"WAIT"}
     operations=kb_session.invoke("probe",[]).get("operations",[])

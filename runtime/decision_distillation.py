@@ -206,7 +206,7 @@ def predict_cpu(body, head, tokenizer, rows, *, max_length=2048,
 
 def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root,
                       resume=False, max_length=2048, max_batch_tokens=2048,
-                      lora_lr=1e-4, head_lr=2e-4, previous_checkpoint=None):
+                      lora_lr=1e-4, head_lr=2e-4, previous_checkpoint=None, step_boundary=None):
     """Reuse existing writer and durable state; caller supplies authorized rows."""
     import torch
     from .training_writer import TrainingWriter
@@ -280,6 +280,8 @@ def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root
         torch.set_rng_state(saved["torch_rng"])
         del saved
     for i in range(start, len(prepared)):
+        if step_boundary is not None:
+            step_boundary(cp.completed_reference() if i else None, i, len(prepared))
         rows, ids = prepared[i]
         metric = _train_prepared_cpu_step(body, head, tokenizer, rows, ids, optimizer,
                                           assert_current=fence)
@@ -290,6 +292,8 @@ def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root
             "weights_sha256": adapter_digest(params),
             "optimizer": optimizer.state_dict(), "torch_rng": torch.get_rng_state(),
         })
+    if step_boundary is not None:
+        step_boundary(cp.completed_reference(), len(prepared), len(prepared))
     fence()
     return {"steps": len(metrics), "metrics": metrics,
             "weights_sha256": adapter_digest(params), "optimizer_checkpoint": cp.completed_reference()}
