@@ -204,7 +204,7 @@ def predict_cpu(body, head, tokenizer, rows, *, max_length=2048,
 
 def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root,
                       resume=False, max_length=2048, max_batch_tokens=2048,
-                      lora_lr=1e-4, head_lr=2e-4):
+                      lora_lr=1e-4, head_lr=2e-4, previous_checkpoint=None):
     """Reuse existing writer and durable state; caller supplies authorized rows."""
     import torch
     from .training_writer import TrainingWriter
@@ -238,6 +238,25 @@ def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root
     optimizer = cpu_optimizer(body, head, lora_lr=lora_lr, head_lr=head_lr)
     saved = cp.load(resume=resume)
     start, metrics = 0, []
+    if saved is None and previous_checkpoint is not None:
+        prior_root, prior = previous_checkpoint
+        reference = prior.get("optimizer_checkpoint")
+        if (not isinstance(reference, dict) or reference.get("step") != prior.get("steps")
+                or reference.get("epoch") != prior.get("generation")
+                or prior.get("weights_sha256") != adapter_digest(params)):
+            raise ValueError("DECISION_PREDECESSOR_OPTIMIZER_BINDING_INVALID")
+        inherited = OptimizerCheckpoint.read_completed(prior_root, reference, fence=fence)
+        if (list(inherited["parameters"]) != [n for n, _ in params]
+                or inherited["weights_sha256"] != prior["weights_sha256"]
+                or any(not isinstance(inherited["parameters"][n], torch.Tensor)
+                       or inherited["parameters"][n].shape != p.shape
+                       or inherited["parameters"][n].dtype != p.dtype
+                       or not torch.equal(inherited["parameters"][n], p.detach().cpu())
+                       for n, p in params)):
+            raise ValueError("DECISION_PREDECESSOR_OPTIMIZER_BINDING_INVALID")
+        optimizer.load_state_dict(inherited["optimizer"])
+        torch.set_rng_state(inherited["torch_rng"])
+        del inherited
     if saved is not None:
         start, metrics = saved["step"], saved["metrics"]
         if not 0 < start <= len(prepared) or len(metrics) != start:
@@ -255,6 +274,7 @@ def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root
             raise ValueError("DECISION_RESUME_WEIGHT_HASH_MISMATCH")
         optimizer.load_state_dict(saved["optimizer"])
         torch.set_rng_state(saved["torch_rng"])
+        del saved
     for i in range(start, len(prepared)):
         rows, ids = prepared[i]
         metric = _train_prepared_cpu_step(body, head, tokenizer, rows, ids, optimizer,
@@ -268,4 +288,4 @@ def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root
         })
     fence()
     return {"steps": len(metrics), "metrics": metrics,
-            "weights_sha256": adapter_digest(params)}
+            "weights_sha256": adapter_digest(params), "optimizer_checkpoint": cp.completed_reference()}

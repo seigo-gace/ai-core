@@ -185,11 +185,13 @@ def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_b
         import torch
         torch.manual_seed(params["seed"])
         previous_candidate=None
+        previous_checkpoint=None
         if predecessor is not None:
             prior_root,_=run_paths(predecessor["run_id"],model_key="qwen35")
             prior_manifest,prior_target=read_candidate(prior_root,expected_manifest_sha256=predecessor["manifest_sha256"],
                    revision=manifest["revision"],base_manifest_sha256=job["checkpoint_manifest_sha256"])
             previous_candidate=(prior_root,prior_manifest,prior_target)
+            previous_checkpoint=(prior_root.with_name(prior_root.name+".optimizer"),prior_manifest)
         tok,body,head=load_cpu_candidate(BASE,revision=manifest["revision"],checkpoint_sha256=manifest["sha256"],
             assert_current=fence,cpu_threads=params["cpu_threads"],dtype=params["dtype"],lora_rank=params["lora_rank"],
             **({"previous_candidate":previous_candidate} if previous_candidate is not None else {}))
@@ -198,7 +200,8 @@ def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_b
             raise ValueError("DECISION_PROJECTION_CHANGED")
         result=train_cpu_batches(body,head,tok,partition(tok,selected,params),writer=writer,
             checkpoint_root=checkpoint,resume=recover,max_length=params["max_length"],
-            max_batch_tokens=params["max_batch_tokens"],lora_lr=params["lora_lr"],head_lr=params["head_lr"])
+            max_batch_tokens=params["max_batch_tokens"],lora_lr=params["lora_lr"],head_lr=params["head_lr"],
+            **({"previous_checkpoint":previous_checkpoint} if previous_checkpoint is not None else {}))
         after=dev_score(body,head,tok,dev,params,fence)
         fence()
         published=publish_candidate(body,head,writer=writer,train_result=result,output_dir=output,

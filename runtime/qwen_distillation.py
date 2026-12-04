@@ -871,24 +871,59 @@ class OptimizerCheckpoint:
         folder.rmdir()
         _fsync_dir(self.root)
 
-    def load(self, *, resume):
+    def completed_reference(self):
+        """Exact committed pointer, bound into the existing candidate manifest."""
+        self._fence()
+        row = self._latest()
+        require(row is not None and row["epoch"] == self.epoch
+                and row["writer_id"] == self.writer_id, "DISTILLATION_RESUME_STATE_REQUIRED")
+        return row
+
+    @classmethod
+    def read_completed(cls, root, expected, *, fence):
+        """Read an immutable predecessor selected by the existing owner.
+        The caller verifies its published manifest and completed writer generation.
+        No directory is created and no predecessor bytes are changed.
+        """
+        require(isinstance(expected, dict) and expected.get("schema") == cls.SCHEMA
+                and type(expected.get("step")) is int and expected["step"] > 0
+                and type(expected.get("epoch")) is int and expected["epoch"] > 0
+                and isinstance(expected.get("writer_id"), str) and expected["writer_id"]
+                and isinstance(expected.get("binding"), str) and HASH.fullmatch(expected["binding"])
+                and isinstance(expected.get("state_sha256"), str) and HASH.fullmatch(expected["state_sha256"])
+                and expected.get("directory") == f"step-{expected['step']:08d}-{expected['state_sha256']}",
+                "DISTILLATION_RESUME_BINDING_MISMATCH")
+        fence()
+        root = Path(root)
+        cls._private(root, directory=True)
+        pointer = root / "latest.json"
+        cls._private(pointer)
+        require(json.loads(pointer.read_text(encoding="utf-8")) == expected,
+                "DISTILLATION_RESUME_BINDING_MISMATCH")
+        return cls._read_bound_state(root, expected, fence)
+
+    @classmethod
+    def _read_bound_state(cls, root, row, fence):
         import torch
+        folder = root / row["directory"]
+        cls._private(folder, directory=True)
+        state_file = folder / "state.pt"
+        cls._private(state_file)
+        require(file_digest(state_file) == row["state_sha256"], "DISTILLATION_RESUME_HASH_MISMATCH")
+        state = torch.load(state_file, map_location="cpu", weights_only=True)
+        require(isinstance(state, dict) and state.get("binding") == row["binding"]
+                and state.get("step") == row["step"] and state.get("epoch") == row["epoch"]
+                and state.get("writer_id") == row["writer_id"], "DISTILLATION_RESUME_STATE_MISMATCH")
+        fence()
+        return state
+
+    def load(self, *, resume):
         self._fence()
         row = self._latest()
         require(bool(row) == bool(resume), "DISTILLATION_RESUME_STATE_REQUIRED" if resume else "DISTILLATION_RESUME_ALREADY_EXISTS")
         if row is None:
             return None
-        folder = self.root / row["directory"]
-        self._private(folder, directory=True)
-        state_file = folder / "state.pt"
-        self._private(state_file)
-        require(file_digest(state_file) == row["state_sha256"], "DISTILLATION_RESUME_HASH_MISMATCH")
-        state = torch.load(state_file, map_location="cpu", weights_only=True)
-        require(isinstance(state, dict) and state.get("binding") == self.binding
-                and state.get("step") == row["step"] and state.get("epoch") == row["epoch"]
-                and state.get("writer_id") == row["writer_id"], "DISTILLATION_RESUME_STATE_MISMATCH")
-        self._fence()
-        return state
+        return self._read_bound_state(self.root, row, self._fence)
 
     def save(self, state):
         import torch

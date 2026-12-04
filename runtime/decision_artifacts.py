@@ -122,6 +122,13 @@ def publish_candidate(body, head, *, writer, train_result, output_dir, revision,
                     "artifact_sha256": hashes, "weights_sha256": train_result["weights_sha256"],
                     "steps": train_result["steps"], "verbalizer_ids": VERBALIZER_IDS,
                     "production_adopted": False}
+        if "optimizer_checkpoint" in train_result:
+            reference = train_result["optimizer_checkpoint"]
+            if (not isinstance(reference, dict) or reference.get("step") != train_result["steps"]
+                    or reference.get("epoch") != record["epoch"]
+                    or reference.get("writer_id") != record["writer_id"]):
+                raise ValueError("DECISION_CANDIDATE_OPTIMIZER_BINDING_INVALID")
+            manifest["optimizer_checkpoint"] = reference
         (stage / "decision-result.json").write_text(json.dumps(manifest, sort_keys=True, allow_nan=False)+"\n",
                                                     encoding="utf-8")
         for path in stage.iterdir():
