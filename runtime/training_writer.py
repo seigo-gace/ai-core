@@ -242,8 +242,13 @@ class TrainingWriter:
                 set(d["transitioning"])<=(set() if admission else allowed),
                 "TRAINING_GATE_NOT_DRAINED",429)
         if admission:
-            require(type(d.get("queued")) is int and d["queued"]>=0
-                    and (d["queued"]==0 or bool(allowed)),
+            queued=d.get("queued")
+            by_model=d.get("queued_by_model")
+            require(type(queued) is int and queued>=0 and
+                    (queued==0 or (self.scoped_fd is not None and isinstance(by_model,dict)
+                     and set(by_model)==set(self.policy) and
+                     all(type(n) is int and n>=0 and (m in allowed or n==0) for m,n in by_model.items())
+                     and sum(by_model.values())==queued)),
                     "TRAINING_INFERENCE_WAITERS_PRESENT",429)
         if self.record is not None:
             require(d["instance"]==self.record["gate_instance"],"TRAINING_GATE_EPOCH_CHANGED",503)

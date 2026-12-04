@@ -149,8 +149,25 @@ def enable_frozen_bf16_cpu_projection(body, *, cpu_capability=None):
     return count
 
 
+def configure_decision_cpu_threads(torch, threads):
+    """Bound intra-op BLAS and the inter-op pool to the existing 3-core share.
+    A worker is a fresh process; an already initialized incompatible pool
+    is a configuration error, not a reason to silently oversubscribe.
+    """
+    if type(threads) is not int or not 1 <= threads <= 3:
+        raise ValueError("DECISION_CPU_CONFIG_INVALID")
+    torch.set_num_threads(threads)
+    if torch.get_num_interop_threads()!=1:
+        try:
+            torch.set_num_interop_threads(1)
+        except RuntimeError as exc:
+            raise ValueError("DECISION_CPU_INTEROP_POOL_ALREADY_INITIALIZED") from exc
+    if torch.get_num_threads()!=threads or torch.get_num_interop_threads()!=1:
+        raise ValueError("DECISION_CPU_THREAD_CONFIG_NOT_APPLIED")
+
+
 def load_cpu_candidate(checkpoint_dir, *, revision, checkpoint_sha256,
-                       assert_current, cpu_threads=6, dtype="float32", lora_rank=16,
+                       assert_current, cpu_threads=3, dtype="float32", lora_rank=16,
                        base_adapter=None, previous_candidate=None):
     """Load a separate, verified local Qwen checkpoint; never mutate a resident model."""
     import torch
@@ -158,14 +175,14 @@ def load_cpu_candidate(checkpoint_dir, *, revision, checkpoint_sha256,
     from peft import LoraConfig, get_peft_model
     from .decision_artifacts import apply_base_adapter
 
-    if type(cpu_threads) is not int or not 1 <= cpu_threads <= 6 or dtype not in (
+    if type(cpu_threads) is not int or not 1 <= cpu_threads <= 3 or dtype not in (
         "bfloat16", "float32"
     ) or type(lora_rank) is not int or not 1 <= lora_rank <= 32:
         raise ValueError("DECISION_CPU_CONFIG_INVALID")
     assert_current()
     root = Path(checkpoint_dir)
     verify_checkpoint(root, revision, checkpoint_sha256, model_id=MODEL)
-    torch.set_num_threads(cpu_threads)
+    configure_decision_cpu_threads(torch,cpu_threads)
     tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True, trust_remote_code=False)
     check_verbalizers(tokenizer)
     model, info = Qwen3_5ForCausalLM.from_pretrained(

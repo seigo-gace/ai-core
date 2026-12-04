@@ -65,6 +65,18 @@ class DecisionCPU(unittest.TestCase):
                        list(other_body.parameters())+list(other_head.parameters())):
             torch.testing.assert_close(a,b,rtol=1e-5,atol=1e-6)
 
+    def test_cpu_thread_configuration_is_exact_and_rejects_oversubscription(self):
+        from runtime.decision_distillation import configure_decision_cpu_threads
+        from unittest.mock import Mock
+        engine=Mock()
+        engine.get_num_threads.return_value=3
+        engine.get_num_interop_threads.side_effect=[12,1]
+        configure_decision_cpu_threads(engine,3)
+        engine.set_num_threads.assert_called_once_with(3)
+        engine.set_num_interop_threads.assert_called_once_with(1)
+        with self.assertRaisesRegex(ValueError,"CPU_CONFIG_INVALID"):
+            configure_decision_cpu_threads(engine,6)
+
     def test_real_optimizer_reduces_loss_and_changes_head(self):
         before = self.head.weight.detach().clone()
         p0 = predict_cpu(self.body, self.head, self.tok, [row()])[0][1]

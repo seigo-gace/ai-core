@@ -208,6 +208,33 @@ class ScopedTrainingResourceTests(unittest.TestCase):
         self.assertEqual(driver.loaded,{"coder"})
         dispatch.assert_called_once()
 
+    def test_independent_wait_queue_does_not_block_other_model(self):
+        import threading,time
+        pair=specs();pair={"coder":pair["coder"],"qwen35":{**pair["qwen3"],"service":"qwen35"}}
+        driver=FakeDriver(("coder","qwen35"))
+        c=Coordinator(pair,driver,max_loaded=2,max_active=2);c.configure_recovery(self.root)
+        result=[]
+        def wait_qwen():
+            try:
+                with c.lease("qwen35",wait_seconds=2,client="qwen-waiter"):
+                    result.append("qwen")
+            except Exception as exc:
+                result.append(str(exc))
+        with c.lease("qwen35"):
+            th=threading.Thread(target=wait_qwen);th.start()
+            try:
+                deadline=time.monotonic()+1
+                while not c.waiters and time.monotonic()<deadline:time.sleep(.005)
+                self.assertTrue(c.waiters)
+                with c.lease("coder"):
+                    self.assertEqual(c.active,{"coder":1,"qwen35":1})
+                with c.lease("coder",wait_seconds=.5,client="coder-waiter"):
+                    self.assertEqual(c.active["coder"],1)
+            finally:pass
+        th.join(3)
+        self.assertEqual(result,["qwen"])
+        self.assertFalse(c.waiter_models)
+
     def test_partial_scope_fails_closed(self):
         from runtime.model_gate import scoped_training_locks_ready,scoped_lock_path
         scoped_lock_path(self.root,"coder").unlink()

@@ -756,8 +756,10 @@ class Coordinator:
         self.wait_condition = threading.Condition(self.lock)
         self.waiters = []  # bounded waiting queue shared by all model APIs
         self.waiter_clients = {}  # opaque caller labels; not a security boundary
+        self.waiter_models = {}
         self.waiter_inflight = set()  # cold loads must not block unrelated READY requests
         self.last_served_client = None
+        self.last_served_model_client = {m:None for m in self.specs}
         self.handoff = None  # bounded, single temporary third-model slot
         self.handoff_budget_check = handoff_budget_check or self._verify_handoff_budget
         self.lease_journal = None
@@ -1002,6 +1004,14 @@ class Coordinator:
             swap = int((folder/"memory.swap.current").read_text())
             if not 0 < high <= maximum:
                 raise ValueError("parent")
+            quota,period=map(int,(folder/"cpu.max").read_text().split())
+            # The existing parent is fixed at six CPU equivalents. Never
+            # admit joint execution from a memory-only capacity check.
+            if (period<=0 or quota!=6*period or
+                    int(hc.get("NanoCpus") or 0)!=3_000_000_000 or
+                    self.specs[model]["cpu_limit"]!=3 or
+                    hc.get("CpusetCpus")!="0-5"):
+                raise AdmissionError(429,"TRAINING_COEXECUTION_CPU_BUDGET_UNVERIFIED")
             return validate_training_coexecution_capacity(
                 owner_limit=int(hc.get("Memory") or 0),
                 owner_swap_limit=int(hc.get("MemorySwap") or 0),
@@ -1070,8 +1080,10 @@ class Coordinator:
         """
         with self.lock:
             scoped = self.scoped_training and target in self.specs
+            target_waiters = any(self.waiter_models.get(ticket) in (None,target)
+                                 for ticket in self.waiters) if scoped else bool(self.waiters)
             if ((self.active[target] if scoped else any(self.active.values()))
-                    or self.waiters or self.orphaned or self.transitioning
+                    or target_waiters or self.orphaned or self.transitioning
                     or self.handoff is not None):
                 raise AdmissionError(429,"TRAINING_GATE_NOT_DRAINED")
             retain = set()
@@ -1189,7 +1201,9 @@ class Coordinator:
                       'lock_device': st.st_dev, 'lock_inode': st.st_ino,
                       'active': dict(self.active), 'handoff': self.handoff is not None,
                       'pending': sorted(self.orphaned), 'transitioning': sorted(self.transitioning),
-                      'queued': len(self.waiters)}
+                      'queued': len(self.waiters),
+                      'queued_by_model': {m:sum(self.waiter_models.get(t)==m for t in self.waiters)
+                                          for m in self.specs}}
         result['resident'] = sorted(self.running())
         try:
             if __package__:
@@ -1474,14 +1488,16 @@ class Coordinator:
                 self.semaphore.release()
                 self.wait_condition.notify_all()
 
-    def _next_waiter(self):
+    def _next_waiter(self, model=None):
         # Preserve arrival order within a client while preventing a single
         # busy client from always winning the next shared inference slot.
         # Client labels are advisory; authentication remains the API key.
         if not self.waiters:
             return None
+        scoped = self.scoped_training and model in self.specs
         available = [ticket for ticket in self.waiters
-                     if ticket not in self.waiter_inflight]
+                     if ticket not in self.waiter_inflight and
+                     (not scoped or self.waiter_models.get(ticket)==model)]
         # Rotate over DISTINCT active callers, not merely "different from the
         # last caller". The latter alternates A/B forever while C waits
         # behind a long backlog, violating the no-starvation requirement.
@@ -1494,8 +1510,8 @@ class Coordinator:
                 order.append(client)
         if not order:
             return None
-        turn = (order.index(self.last_served_client) + 1
-                if self.last_served_client in first_ticket else 0)
+        last = self.last_served_model_client[model] if scoped else self.last_served_client
+        turn = (order.index(last) + 1 if last in first_ticket else 0)
         return first_ticket[order[turn % len(order)]]
 
     def acquire_wait(self, model, wait_seconds=0, client='default'):
@@ -1512,7 +1528,7 @@ class Coordinator:
                 # A dispatched cold loader is no longer queued for an
                 # inference slot. READY fail-fast calls must not be blocked
                 # by it, while undispatched waiting callers retain priority.
-                if self._next_waiter() is not None:
+                if self._next_waiter(model) is not None:
                     raise AdmissionError(429, 'ADMISSION_QUEUE_BUSY')
             return self.acquire(model)
         if model not in self.specs:
@@ -1527,13 +1543,14 @@ class Coordinator:
                     raise AdmissionError(429, 'ADMISSION_QUEUE_FULL')
                 self.waiters.append(ticket)
                 self.waiter_clients[ticket] = client
+                self.waiter_models[ticket] = model
         try:
             while True:
                 with self.wait_condition:
                     remaining = deadline - self.clock()
                     if remaining <= 0:
                         raise AdmissionError(429, 'ADMISSION_DEADLINE_EXPIRED')
-                    if self._next_waiter() is not ticket:
+                    if self._next_waiter(model) is not ticket:
                         self.wait_condition.wait(timeout=min(remaining, 0.25))
                         continue
                     # Mark this candidate dispatched before any potentially
@@ -1552,6 +1569,7 @@ class Coordinator:
                         raise AdmissionError(429, 'ADMISSION_DEADLINE_EXPIRED')
                     with self.wait_condition:
                         self.last_served_client = client
+                        self.last_served_model_client[model] = client
                         self.waiter_inflight.discard(ticket)
                         self.wait_condition.notify_all()
                     return acquired
@@ -1571,6 +1589,7 @@ class Coordinator:
                 self.waiter_inflight.discard(ticket)
                 self.waiters.remove(ticket)
                 self.waiter_clients.pop(ticket, None)
+                self.waiter_models.pop(ticket, None)
                 self.wait_condition.notify_all()
 
     @contextlib.contextmanager
