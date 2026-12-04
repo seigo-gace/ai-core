@@ -100,6 +100,29 @@ class DecisionJobTests(unittest.TestCase):
             with patch("runtime.decision_job.resource_snapshot",return_value={"current":30*GIB,"high":34*GIB}):
                 self.assertIsNone(decision_step_boundary(writer,root,"b"*64,None,0,4))
 
+    def test_qwen_owner_limit_pauses_even_when_parent_has_room(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock
+        from runtime.decision_job import decision_step_boundary
+        from runtime.training_writer import GIB
+        from runtime.training_control import read_intent
+        from runtime.model_gate import AdmissionError
+        writer=Mock();writer.reservation=14*GIB
+        writer.record={"epoch":3,"writer_id":"writer","run_id":"decision-unit","binding_sha256":"a"*64}
+        ref={"epoch":3,"writer_id":"writer","step":2}
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            with patch("runtime.decision_job.resource_snapshot",return_value={"current":20*GIB,"high":34*GIB,"owner_current":10*GIB,"owner_max":23*GIB}):
+                self.assertIsNone(decision_step_boundary(writer,root,"b"*64,ref,2,4))
+            with patch("runtime.decision_job.resource_snapshot",return_value={"current":20*GIB,"high":34*GIB,"owner_current":13*GIB,"owner_max":23*GIB}):
+                with self.assertRaisesRegex(AdmissionError,"RESOURCE_PAUSE"):
+                    decision_step_boundary(writer,root,"b"*64,ref,2,4)
+                marker=read_intent(root/"resource-pause-3.json")
+                self.assertEqual(marker["scope"],"owner")
+                self.assertEqual(marker["high_bytes"],14*GIB)
+                self.assertEqual(marker["checkpoint"],ref)
+
     def test_recovery_reuses_same_packet_and_denies_tamper_manual_stop(self):
         import tempfile,hashlib,time
         from pathlib import Path

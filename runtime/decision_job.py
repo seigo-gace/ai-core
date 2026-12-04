@@ -135,7 +135,13 @@ def decision_step_boundary(writer, checkpoint, packet_digest, reference, step, t
     writer.assert_current(writer.record["writer_id"],writer.record["epoch"])
     current=resource_snapshot()
     margin=max(GIB,writer.reservation//8)
-    if current["current"]+margin<=current["high"]:
+    # The admitted 4B reservation is its own soft ceiling; keep the
+    # unchanged parent safety fence as an additional check.
+    own=current.get("owner_current")
+    own_limit=min(writer.reservation,current.get("owner_max") or writer.reservation)
+    scope="owner" if type(own) is int and own+margin>own_limit else "parent"
+    used,high=(own,own_limit) if scope=="owner" else (current["current"],current["high"])
+    if used+margin<=high:
         return
     record=writer.record
     if (not isinstance(reference,dict) or reference.get("epoch")!=record["epoch"]
@@ -144,15 +150,17 @@ def decision_step_boundary(writer, checkpoint, packet_digest, reference, step, t
     marker={"schema":"gace.decision-resource-pause/v1","run_id":record["run_id"],
             "binding_sha256":record["binding_sha256"],"packet_digest":packet_digest,
             "generation":record["epoch"],"writer_id":record["writer_id"],
-            "checkpoint":reference,"total_steps":total,"current_bytes":current["current"],
-            "high_bytes":current["high"],"margin_bytes":margin}
+            "checkpoint":reference,"total_steps":total,"current_bytes":used,
+            "high_bytes":high,"margin_bytes":margin}
+    if scope=="owner":
+        marker.update(schema="gace.decision-resource-pause/v2",scope="owner")
     path=checkpoint/("resource-pause-%d.json"%record["epoch"])
     reserve_intent(path,marker)
     require(read_intent(path)==marker,"TRAINING_DECISION_PAUSE_RECEIPT_CHANGED",503)
     writer.assert_current(record["writer_id"],record["epoch"])
     print(json.dumps({"status":"DECISION_RESOURCE_PAUSED","run_id":record["run_id"],
                       "step":step,"total":total,"generation":record["epoch"],
-                      "current_bytes":current["current"],"margin_bytes":margin}),flush=True)
+                      "current_bytes":used,"high_bytes":high,"scope":scope,"margin_bytes":margin}),flush=True)
     raise AdmissionError(409,"TRAINING_DECISION_RESOURCE_PAUSE")
 
 
@@ -177,12 +185,16 @@ def prepare_resource_recovery(folder, before, readers, *, clock):
     private_directory(checkpoint,os.geteuid())
     marker=read_intent(checkpoint/("resource-pause-%d.json"%epoch))
     if marker is None:return {"state":"WAIT"}
-    identity={"schema":"gace.decision-resource-pause/v1","run_id":record["run_id"],
+    owner_scope=marker.get("schema")=="gace.decision-resource-pause/v2"
+    identity={"schema":"gace.decision-resource-pause/v2" if owner_scope else "gace.decision-resource-pause/v1",
+              **({"scope":"owner"} if owner_scope else {}),"run_id":record["run_id"],
               "binding_sha256":record["binding_sha256"],"generation":epoch,"writer_id":record["writer_id"]}
     require(set(marker)==set(identity)|{"packet_digest","checkpoint","total_steps","current_bytes","high_bytes","margin_bytes"}
             and all(marker.get(k)==v for k,v in identity.items()) and _sha(marker.get("packet_digest"))
             and all(type(marker.get(k)) is int for k in ("total_steps","current_bytes","high_bytes","margin_bytes"))
-            and marker["high_bytes"]==34*GIB and 0<marker["current_bytes"]<=marker["high_bytes"]
+            and (0<marker["high_bytes"]<34*GIB if owner_scope else marker["high_bytes"]==34*GIB)
+            and marker["current_bytes"]>0
+            and (owner_scope or marker["current_bytes"]<=marker["high_bytes"])
             and 0<marker["margin_bytes"]<marker["high_bytes"]
             and marker["current_bytes"]+marker["margin_bytes"]>marker["high_bytes"],
             "TRAINING_DECISION_PAUSE_RECEIPT_INVALID",503)
@@ -225,6 +237,12 @@ def prepare_resource_recovery(folder, before, readers, *, clock):
             "TRAINING_FORMAL_PACKET_OR_RIGHTS_CHANGED",403)
     current=resource_snapshot()
     reservation=job["memory_reservation_bytes"]
+    if owner_scope:
+        own=current.get("owner_current")
+        limit=min(reservation,current.get("owner_max") or reservation)
+        require(marker["high_bytes"]==limit,"TRAINING_DECISION_PAUSE_OWNER_LIMIT_CHANGED",503)
+        if type(own) is not int or own+marker["margin_bytes"]>=limit:
+            return {"state":"WAIT"}
     if (current["swap"]!=0 or current["current"]+reservation>current["high"]
             or current["host_available"]<reservation+4*GIB):return {"state":"WAIT"}
     if writer_status(folder)!=before or stop_requested(folder,record):return {"state":"WAIT"}
@@ -313,6 +331,7 @@ def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_b
             raise ValueError("DECISION_PROJECTION_CHANGED")
         result=train_cpu_batches(body,head,tok,[item["row"] for item in selected],writer=writer,
             partition_input=True,
+            microbatch_tokens=min(1024,params["max_batch_tokens"]),
             checkpoint_root=checkpoint,resume=recover,max_length=params["max_length"],
             max_batch_tokens=params["max_batch_tokens"],lora_lr=params["lora_lr"],head_lr=params["head_lr"],
             step_boundary=lambda ref,step,total:decision_step_boundary(writer,checkpoint,job["packet_digest"],ref,step,total),

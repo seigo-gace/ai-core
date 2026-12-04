@@ -235,7 +235,7 @@ def train_cpu_step(body, head, tokenizer, rows, optimizer, *, assert_current,
                                     assert_current=assert_current)
 
 
-def _train_prepared_cpu_step(body, head, tokenizer, rows, ids, optimizer, *, assert_current):
+def _train_prepared_cpu_step(body, head, tokenizer, rows, ids, optimizer, *, assert_current, microbatch_tokens=None):
     """Only internal, validated and checkpoint-bound token batches reach this path."""
     import torch
     assert_current()
@@ -243,13 +243,37 @@ def _train_prepared_cpu_step(body, head, tokenizer, rows, ids, optimizer, *, ass
     head.train()
     optimizer.zero_grad(set_to_none=True)
     pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
-    h = last_hidden(body, ids, pad, "cpu")
     lo, n, target, score, weight = pack_targets(rows)
-    losses = kl_rps_batch(head.slot_logits(h), lo, n, target, score, .5)
-    loss = (losses * weight).sum() / weight.sum()
-    if not torch.isfinite(loss):
+    denominator = weight.sum()
+    if not torch.isfinite(denominator) or denominator <= 0:
         raise ValueError("DECISION_NONFINITE_LOSS")
-    loss.backward()
+    # Split execution, not the logical optimizer batch. Preserve every
+    # original row, sequence, weight, order and checkpoint step.
+    if microbatch_tokens is not None and (type(microbatch_tokens) is not int or microbatch_tokens < 1):
+        raise ValueError("DECISION_MICROBATCH_LIMIT_INVALID")
+    loss_value = 0.0
+    start = 0
+    while start < len(rows):
+        end = start + 1
+        longest = len(ids[start])
+        while end < len(rows):
+            length = max(longest, len(ids[end]))
+            if microbatch_tokens is not None and (end-start+1)*length > microbatch_tokens:
+                break
+            longest = length
+            end += 1
+        if start:
+            assert_current()
+        h = last_hidden(body, ids[start:end], pad, "cpu")
+        losses = kl_rps_batch(head.slot_logits(h), lo[start:end], n[start:end],
+                              target[start:end], score[start:end], .5)
+        loss = (losses * weight[start:end]).sum() / denominator
+        if not torch.isfinite(loss):
+            raise ValueError("DECISION_NONFINITE_LOSS")
+        loss.backward()
+        loss_value += float(loss.detach())
+        del h, losses, loss
+        start = end
     params = [p for group in optimizer.param_groups for p in group["params"]]
     torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
     assert_current()
@@ -257,7 +281,7 @@ def _train_prepared_cpu_step(body, head, tokenizer, rows, ids, optimizer, *, ass
     # Checkpoint serialization follows every committed step. Gradients are
     # never inherited by the next step (zero_grad at entry), so release them
     # before the checkpoint copies adapter/optimizer tensors.
-    metric={"loss": float(loss.detach()), "examples": len(rows), "tokens": sum(map(len, ids))}
+    metric={"loss": loss_value, "examples": len(rows), "tokens": sum(map(len, ids))}
     optimizer.zero_grad(set_to_none=True)
     return metric
 
@@ -316,7 +340,7 @@ def predict_cpu(body, head, tokenizer, rows, *, max_length=2048,
 def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root,
                       resume=False, max_length=2048, max_batch_tokens=2048,
                       lora_lr=1e-4, head_lr=2e-4, previous_checkpoint=None, step_boundary=None,
-                      partition_input=False):
+                      partition_input=False, microbatch_tokens=None):
     """Reuse existing writer and durable state; caller supplies authorized rows.
 
     Formal owner may supply flat rows for one-pass tokenization and packing.
@@ -401,7 +425,7 @@ def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root
             step_boundary(cp.completed_reference() if i else None, i, len(prepared))
         rows, ids = prepared[i]
         metric = _train_prepared_cpu_step(body, head, tokenizer, rows, ids, optimizer,
-                                          assert_current=fence)
+                                          assert_current=fence, microbatch_tokens=microbatch_tokens)
         metrics.append(metric)
         cp.save({
             "step": i + 1, "metrics": list(metrics),

@@ -1034,8 +1034,7 @@ class Coordinator:
             # A model-specific caller obtains its own kernel lease.
             if model is not None and model not in self.specs:
                 raise AdmissionError(404, "UNKNOWN_MODEL")
-            with (model_resource_lock(self.resource_folder, scope=model)
-                  if model is not None else contextlib.nullcontext()):
+            with model_resource_lock(self.resource_folder, scope=model if model is not None else "writer"):
                 # Re-read after acquiring the model lease. A reservation may
                 # have been committed while this caller waited for that lease.
                 pending = pending_training_model(self.resource_folder)

@@ -69,6 +69,10 @@ def resource_snapshot():
         high=int((folder/"memory.high").read_text())
         maximum=int((folder/"memory.max").read_text())
         current=int((folder/"memory.current").read_text())
+        child=root / unified[0].lstrip("/")
+        owner_current=int((child/"memory.current").read_text())
+        owner_max_raw=(child/"memory.max").read_text().strip()
+        owner_max=None if owner_max_raw=="max" else int(owner_max_raw)
         swap=int((folder/"memory.swap.current").read_text())
         quota,period=map(int,(folder/"cpu.max").read_text().split())
         events=dict(line.split() for line in (folder/"memory.events").read_text().splitlines())
@@ -87,7 +91,8 @@ def resource_snapshot():
     except (OSError,ValueError,KeyError,IndexError) as exc:
         raise AdmissionError(503,"TRAINING_HOST_MEMORY_READBACK_UNAVAILABLE") from exc
     return {"high":high,"current":current,"swap":swap,"oom":oom,"oom_kill":kill,
-            "host_available":available}
+            "host_available":available,
+            **({"owner_current":owner_current,"owner_max":owner_max} if child!=folder else {})}
 
 
 def release_inactive_model_cache():

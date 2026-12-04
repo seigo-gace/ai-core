@@ -39,6 +39,32 @@ class DecisionCPU(unittest.TestCase):
         self.body, self.head, self.tok = Body(), DecisionHead(torch.zeros(24, 8)), Tokenizer()
         self.optimizer = cpu_optimizer(self.body, self.head, lora_lr=.001, head_lr=.001)
 
+    def test_microbatch_preserves_logical_weighted_step_and_original_rows(self):
+        from runtime.decision_distillation import _train_prepared_cpu_step
+        import copy
+        rows=[{**row(),"weight":1.0},{**row(),"weight":3.0,"target":[1.,0.]},
+              {**row(),"weight":2.0,"state":"long original context"}]
+        rows,ids=prepare_batch(self.tok,rows,max_length=2048,max_batch_tokens=2048,training=True)
+        other_body,other_head=copy.deepcopy(self.body),copy.deepcopy(self.head)
+        other_opt=cpu_optimizer(other_body,other_head,lora_lr=.001,head_lr=.001)
+        expected=_train_prepared_cpu_step(self.body,self.head,self.tok,rows,ids,self.optimizer,assert_current=lambda:None)
+        sizes=[]
+        original=other_body.forward
+        def observed(input_ids):
+            sizes.append(tuple(input_ids.shape))
+            return original(input_ids)
+        other_body.forward=observed
+        actual=_train_prepared_cpu_step(other_body,other_head,self.tok,rows,ids,other_opt,
+                                      assert_current=lambda:None,microbatch_tokens=1)
+        self.assertEqual([s[0] for s in sizes],[1,1,1])
+        self.assertEqual([s[1] for s in sizes],list(map(len,ids)))
+        self.assertEqual(actual["tokens"],expected["tokens"])
+        self.assertEqual(actual["examples"],expected["examples"])
+        self.assertAlmostEqual(actual["loss"],expected["loss"],places=6)
+        for a,b in zip(list(self.body.parameters())+list(self.head.parameters()),
+                       list(other_body.parameters())+list(other_head.parameters())):
+            torch.testing.assert_close(a,b,rtol=1e-5,atol=1e-6)
+
     def test_real_optimizer_reduces_loss_and_changes_head(self):
         before = self.head.weight.detach().clone()
         p0 = predict_cpu(self.body, self.head, self.tok, [row()])[0][1]
