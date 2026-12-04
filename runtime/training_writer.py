@@ -231,13 +231,14 @@ class TrainingWriter:
                 and len(residents)==len(set(residents)) and (allow_idle_residents or set(residents)<=allowed),
                 "TRAINING_GATE_NOT_DRAINED",429)
         require(isinstance(counts,dict) and set(counts)==set(self.policy) and
-                all(type(n) is int and n>=0 and ((not admission and m in allowed) or n==0) for m,n in counts.items()) and
+                all(type(n) is int and n>=0 and (m in allowed or n==0) for m,n in counts.items()) and
                 d.get("handoff") is False and isinstance(d.get("pending"),list) and
                 set(d["pending"])<=(set() if admission else allowed) and isinstance(d.get("transitioning"),list) and
                 set(d["transitioning"])<=(set() if admission else allowed),
                 "TRAINING_GATE_NOT_DRAINED",429)
         if admission:
-            require(type(d.get("queued")) is int and d["queued"]==0,
+            require(type(d.get("queued")) is int and d["queued"]>=0
+                    and (d["queued"]==0 or bool(allowed)),
                     "TRAINING_INFERENCE_WAITERS_PRESENT",429)
         if self.record is not None:
             require(d["instance"]==self.record["gate_instance"],"TRAINING_GATE_EPOCH_CHANGED",503)

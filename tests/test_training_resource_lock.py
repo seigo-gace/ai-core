@@ -155,6 +155,13 @@ class ScopedTrainingResourceTests(unittest.TestCase):
             # Short dispatch may retain an already idle Coder.
             coordinator.prepare_training("qwen35")
             self.assertEqual(driver.loaded,{"coder"})
+            # Admission of Qwen learning must succeed while an unrelated
+            # Coder lease is active, and cannot stop that backend.
+            with coordinator.lease("coder"):
+                with training_execution_lock(self.root,"qwen35"):
+                    coordinator.prepare_training("qwen35")
+                    self.assertEqual(coordinator.active["coder"],1)
+                    self.assertEqual(driver.loaded,{"coder"})
             with training_execution_lock(self.root,"qwen35"):
                 with self.assertRaisesRegex(AdmissionError,"MODEL_RESOURCE_LEASE_BUSY"):
                     coordinator.acquire("qwen35")
@@ -173,6 +180,33 @@ class ScopedTrainingResourceTests(unittest.TestCase):
         for scope in TRAINING_LOCK_SCOPES:scoped_lock_path(self.root,scope).unlink()
         with self.assertRaisesRegex(AdmissionError,"SCOPE_INCOMPLETE"):
             c.acquire("coder")
+
+
+    def test_scoped_dispatch_during_coder_lease_uses_target_not_global_lock(self):
+        import time
+        from unittest.mock import Mock,patch
+        from runtime.training_control import TrainingControl,pending_training_model
+        pair=specs();pair={"coder":pair["coder"],"qwen35":{**pair["qwen3"],"service":"qwen35"}}
+        driver=FakeDriver(("coder",));coordinator=Coordinator(pair,driver)
+        coordinator.configure_recovery(self.root)
+        request={"request_id":"qwen-start","run_id":"decision-fixture","expected_generation":0,
+                 "packet_digest":"a"*64,"approval_digest":"b"*64}
+        auth=Mock(return_value={**request,"action":"start","model":"qwen35",
+                   "binding_sha256":"c"*64,"expires_at":int(time.time())+600})
+        dispatch=Mock(return_value={"request_id":"qwen-start","worker_id":"worker-fixture",
+                                  "evidence_sha256":"d"*64})
+        control=TrainingControl(self.root,auth,dispatch,prepare_training=coordinator.prepare_training)
+        with patch.object(coordinator,"_verify_training_coexecution",return_value=True):
+            with coordinator.lease("coder"):
+                self.assertEqual(control.execute("start","qwen35",request)["state"],"DISPATCH_ACKNOWLEDGED")
+                self.assertEqual(coordinator.active["coder"],1)
+            self.assertEqual(pending_training_model(self.root),"qwen35")
+            with coordinator.lease("coder"):
+                self.assertEqual(coordinator.active["coder"],1)
+            with self.assertRaisesRegex(AdmissionError,"TRAINING_DISPATCH_PENDING"):
+                coordinator.acquire("qwen35")
+        self.assertEqual(driver.loaded,{"coder"})
+        dispatch.assert_called_once()
 
     def test_partial_scope_fails_closed(self):
         from runtime.model_gate import scoped_training_locks_ready,scoped_lock_path

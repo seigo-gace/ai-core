@@ -1019,12 +1019,13 @@ class Coordinator:
             return
         with model_resource_lock(self.resource_folder):
             if __package__:
-                from .training_control import pending_training_dispatch, writer_status
+                from .training_control import pending_training_model, writer_status
             else:
-                from training_control import pending_training_dispatch, writer_status
-            if pending_training_dispatch(self.resource_folder):
-                raise AdmissionError(429,"TRAINING_DISPATCH_PENDING")
+                from training_control import pending_training_model, writer_status
+            pending = pending_training_model(self.resource_folder)
             if not scoped_training_locks_ready(self.resource_folder):
+                if pending is not None:
+                    raise AdmissionError(429,"TRAINING_DISPATCH_PENDING")
                 if self.scoped_training:
                     raise AdmissionError(503, "TRAINING_RESOURCE_SCOPE_INCOMPLETE")
                 yield
@@ -1035,17 +1036,29 @@ class Coordinator:
                 raise AdmissionError(404, "UNKNOWN_MODEL")
             with (model_resource_lock(self.resource_folder, scope=model)
                   if model is not None else contextlib.nullcontext()):
+                # Re-read after acquiring the model lease. A reservation may
+                # have been committed while this caller waited for that lease.
+                pending = pending_training_model(self.resource_folder)
+                if pending is not None and (model is None or model == pending):
+                    raise AdmissionError(429, "TRAINING_DISPATCH_PENDING")
                 w = writer_status(self.resource_folder)
+                target = pending
                 if w["kernel_lock"] == "EXCLUSIVE_HELD":
                     r = w["record"]
-                    if (model is None or w["state"] != "ACTIVE" or not r
-                            or r["model"] == model):
+                    if w["state"] == "ACTIVE" and r:
+                        if target is not None and target != r["model"]:
+                            raise AdmissionError(503, "TRAINING_DISPATCH_MODEL_MISMATCH")
+                        target = r["model"]
+                    elif target is None:
                         raise AdmissionError(429, "MODEL_RESOURCE_LEASE_BUSY")
-                    # Never evict or hand off an occupied training model.
+                if target is not None:
+                    if model is None or target == model:
+                        raise AdmissionError(429, "MODEL_RESOURCE_LEASE_BUSY")
+                    # A pending or active 4B job cannot revoke an independent
+                    # Coder lease. Both are still subject to verified budgets.
                     with self.lock:
-                        if (self.handoff is not None or r["model"] in self.running()
-                                or r["model"] in self.orphaned
-                                or r["model"] in self.transitioning):
+                        if (self.handoff is not None or target in self.running()
+                                or target in self.orphaned or target in self.transitioning):
                             raise AdmissionError(429, "TRAINING_GATE_NOT_DRAINED")
                         self._verify_training_coexecution(
                             model, cold=model not in self.running())
@@ -1057,20 +1070,18 @@ class Coordinator:
         idle resident only when hard child and parent budgets are proven.
         """
         with self.lock:
-            if (any(self.active.values()) or self.waiters or self.orphaned or
-                    self.transitioning or self.handoff is not None):
+            scoped = self.scoped_training and target in self.specs
+            if ((self.active[target] if scoped else any(self.active.values()))
+                    or self.waiters or self.orphaned or self.transitioning
+                    or self.handoff is not None):
                 raise AdmissionError(429,"TRAINING_GATE_NOT_DRAINED")
             retain = set()
-            if self.scoped_training and target in self.specs:
+            if scoped:
+                # Never stop the other model just to admit a training job.
+                # If its independent ceiling cannot coexist, defer training.
                 for other in self.running()-{target}:
-                    try:
-                        self._verify_training_coexecution(other, cold=False)
-                    except AdmissionError as exc:
-                        if exc.code not in ("TRAINING_COEXECUTION_CAPACITY_UNVERIFIED",
-                                            "TRAINING_COEXECUTION_HEADROOM_LOW"):
-                            raise
-                    else:
-                        retain.add(other)
+                    self._verify_training_coexecution(other, cold=False)
+                    retain.add(other)
             for model in sorted(self.running()-retain):
                 self.driver.stop(self.specs[model])
                 if self.driver.running(self.specs[model]):

@@ -14,10 +14,10 @@ import time
 import threading
 if __package__:
     from .training_writer import read_record, write_record, require, HASH, IDENT
-    from .model_gate import model_resource_lock, AdmissionError, scoped_training_locks_ready
+    from .model_gate import model_resource_lock, AdmissionError, scoped_training_locks_ready, training_execution_lock
 else:
     from training_writer import read_record, write_record, require, HASH, IDENT
-    from model_gate import model_resource_lock, AdmissionError, scoped_training_locks_ready
+    from model_gate import model_resource_lock, AdmissionError, scoped_training_locks_ready, training_execution_lock
 
 def identifier(v):
     return isinstance(v,str) and bool(IDENT.fullmatch(v))
@@ -122,17 +122,20 @@ def writer_status(folder):
 def dispatch_path(folder,generation):
     return Path(folder)/("training-dispatch-%d.json"%generation)
 
-def pending_training_dispatch(folder):
+def pending_training_model(folder):
     folder=Path(folder)
     record=read_record(folder/"training-writer-v1.json")
     generation=0 if record is None else record["epoch"]
     intent=read_intent(dispatch_path(folder,generation))
     if intent is None:
-        return False
+        return None
     validate_dispatch_intent(intent,generation)
     # Expiration permits normal inference again, never a duplicate dispatch.
-    # The worker rechecks the exact intent inside its exclusive writer lease.
-    return intent["expires_at"]>int(time.time())
+    # The worker rechecks the exact intent inside its writer lease.
+    return intent["model"] if intent["expires_at"]>int(time.time()) else None
+
+def pending_training_dispatch(folder):
+    return pending_training_model(folder) is not None
 
 
 def validate_dispatch_intent(value,generation):
@@ -278,7 +281,7 @@ class TrainingControl:
         # A single reservation per current writer generation. The resource
         # lock is released before worker dispatch, and the worker must acquire
         # the SAME lock and consume the exact intent at its own entry.
-        with model_resource_lock(self.folder,exclusive=True):
+        with training_execution_lock(self.folder,model):
             r=read_record(journal)
             require(g==(0 if r is None else r["epoch"]),"TRAINING_PACKET_GENERATION_STALE",409)
             if action=="start":
