@@ -225,16 +225,16 @@ class TrainingWriter:
         counts=d.get("active")
         residents=d.get("resident")
         other=d.get("coexecution_model")
-        allowed=({other} if self.scoped_fd is not None and not admission
+        allowed=({other} if self.scoped_fd is not None
                  and other in self.policy and other!=self.model else set())
         require(isinstance(residents,list) and all(isinstance(m,str) and m in self.policy for m in residents)
                 and len(residents)==len(set(residents)) and (allow_idle_residents or set(residents)<=allowed),
                 "TRAINING_GATE_NOT_DRAINED",429)
         require(isinstance(counts,dict) and set(counts)==set(self.policy) and
-                all(type(n) is int and n>=0 and (m in allowed or n==0) for m,n in counts.items()) and
+                all(type(n) is int and n>=0 and ((not admission and m in allowed) or n==0) for m,n in counts.items()) and
                 d.get("handoff") is False and isinstance(d.get("pending"),list) and
-                set(d["pending"])<=allowed and isinstance(d.get("transitioning"),list) and
-                set(d["transitioning"])<=allowed,
+                set(d["pending"])<=(set() if admission else allowed) and isinstance(d.get("transitioning"),list) and
+                set(d["transitioning"])<=(set() if admission else allowed),
                 "TRAINING_GATE_NOT_DRAINED",429)
         if admission:
             require(type(d.get("queued")) is int and d["queued"]==0,
@@ -280,7 +280,8 @@ def acquire_training_writer(*, gate_state_dir, model, api_key, run_id, binding_s
         w=TrainingWriter(gate_state_dir,fd,model,api_key,reservation_bytes,scoped_fd=scoped_fd)
         live=w.check_gate(admission=True)
         w.initial=resource_snapshot()
-        if w.initial["swap"]==0 and w.initial["current"]+reservation_bytes>w.initial["high"]:
+        if (not live["resident"] and w.initial["swap"]==0 and
+                w.initial["current"]+reservation_bytes>w.initial["high"]):
             # The Gate has drained resident models while reserving this job.
             # Reclaim cached model files here, inside the same writer lock,
             # not before dispatch when inference can legitimately reload.

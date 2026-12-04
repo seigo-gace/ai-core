@@ -762,6 +762,7 @@ class Coordinator:
         self.handoff_budget_check = handoff_budget_check or self._verify_handoff_budget
         self.lease_journal = None
         self.resource_folder = None
+        self.scoped_training = False
         self.resource_instance = None
         self.resource_source = None
         self.resource_leases = {}
@@ -1024,6 +1025,8 @@ class Coordinator:
             if pending_training_dispatch(self.resource_folder):
                 raise AdmissionError(429,"TRAINING_DISPATCH_PENDING")
             if not scoped_training_locks_ready(self.resource_folder):
+                if self.scoped_training:
+                    raise AdmissionError(503, "TRAINING_RESOURCE_SCOPE_INCOMPLETE")
                 yield
                 return
             # All global lifecycle effects stay excluded while training.
@@ -1048,20 +1051,31 @@ class Coordinator:
                             model, cold=model not in self.running())
                 yield
 
-    def prepare_training(self):
-        """Called only by TrainingControl inside its existing exclusive lock.
-        Refuse active, queued, orphaned or transitioning work; driver.stop
-        independently verifies backend slots before any actual Docker effect.
+    def prepare_training(self, target=None):
+        """Short common transition fence, not a whole-run model exclusion.
+        Existing active requests are never interrupted. Retain the other
+        idle resident only when hard child and parent budgets are proven.
         """
         with self.lock:
             if (any(self.active.values()) or self.waiters or self.orphaned or
                     self.transitioning or self.handoff is not None):
                 raise AdmissionError(429,"TRAINING_GATE_NOT_DRAINED")
-            for model in sorted(self.running()):
+            retain = set()
+            if self.scoped_training and target in self.specs:
+                for other in self.running()-{target}:
+                    try:
+                        self._verify_training_coexecution(other, cold=False)
+                    except AdmissionError as exc:
+                        if exc.code not in ("TRAINING_COEXECUTION_CAPACITY_UNVERIFIED",
+                                            "TRAINING_COEXECUTION_HEADROOM_LOW"):
+                            raise
+                    else:
+                        retain.add(other)
+            for model in sorted(self.running()-retain):
                 self.driver.stop(self.specs[model])
                 if self.driver.running(self.specs[model]):
                     raise AdmissionError(503,"TRAINING_DRAIN_NOT_CONFIRMED")
-            if self.running():
+            if self.running()-retain:
                 raise AdmissionError(503,"TRAINING_DRAIN_NOT_CONFIRMED")
 
     def configure_recovery(self, folder):
@@ -1081,6 +1095,7 @@ class Coordinator:
             with guard:
                 self._configure_recovery(folder)
                 self.resource_folder = Path(folder)
+                self.scoped_training = set(self.specs) == {"coder", "qwen35"}
                 if isinstance(self.driver,ExistingContainerDriver):self.driver.adapter_folder=self.resource_folder
                 self.resource_instance = secrets.token_hex(16)
                 self.resource_source = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
@@ -1147,7 +1162,7 @@ class Coordinator:
             except (OSError,ValueError,TypeError,KeyError,ImportError) as exc:
                 raise AdmissionError(503,"ADAPTER_RECEIPT_READBACK_INVALID") from exc
 
-    def training_status(self):
+    def training_status(self, model=None):
         """Readback only. Not a writer lease or an authorization grant."""
         with self.lock:
             if self.resource_folder is None or self.resource_instance is None:
@@ -1174,10 +1189,12 @@ class Coordinator:
             result['writer'] = writer_status(self.resource_folder)
             result["coexecution_model"] = None
             w = result["writer"]
-            if (scoped_training_locks_ready(self.resource_folder)
-                    and w["state"] == "ACTIVE" and w["kernel_lock"] == "EXCLUSIVE_HELD"):
-                target = w["record"]["model"]
-                other = next((m for m in self.specs if m != target), None)
+            ready = scoped_training_locks_ready(self.resource_folder)
+            if self.scoped_training and not ready:
+                raise AdmissionError(503, "TRAINING_RESOURCE_SCOPE_INCOMPLETE")
+            if ready and w["kernel_lock"] == "EXCLUSIVE_HELD":
+                target = w["record"]["model"] if w["state"]=="ACTIVE" and w["record"] else model
+                other = next((m for m in self.specs if m != target), None) if target in self.specs else None
                 if other and (result["active"][other] or other in result["resident"]
                               or other in result["transitioning"] or other in result["pending"]):
                     self._verify_training_coexecution(other, cold=False)
@@ -1911,7 +1928,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                 return
             if self.path == '/internal/training/status':
                 try:
-                    self._send(200, {**coordinator.training_status(),
+                    self._send(200, {**coordinator.training_status(model),
                                      'owner_configured': training_owner is not None})
                 except AdmissionError as error:
                     self._send(error.status, {'error': {'code': error.code}})

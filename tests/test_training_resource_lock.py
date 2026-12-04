@@ -137,6 +137,43 @@ class ScopedTrainingResourceTests(unittest.TestCase):
         with self.assertRaisesRegex(AdmissionError,"COEXECUTION_HEADROOM_LOW"):
             validate_training_coexecution_capacity(**{**args,"current":25*g})
 
+
+    def test_real_coordinator_model_lease_and_readback_with_scoped_writer(self):
+        from unittest.mock import patch
+        from runtime.model_gate import training_execution_lock
+        from runtime import training_writer as tw
+        pair=specs()
+        pair={"coder":pair["coder"],"qwen35":{**pair["qwen3"],"service":"qwen35"}}
+        driver=FakeDriver(("coder",))
+        coordinator=Coordinator(pair,driver)
+        coordinator.configure_recovery(self.root)
+        record={"schema":tw.LEGACY_SCHEMA,"epoch":1,"writer_id":"writer1",
+                "run_id":"decision-fixture","model":"qwen35","binding_sha256":"c"*64,
+                "gate_instance":"instance1","state":"ACTIVE"}
+        tw.write_record(self.root/"training-writer-v1.json",record)
+        with patch.object(coordinator,"_verify_training_coexecution",return_value=True) as budget:
+            # Short dispatch may retain an already idle Coder.
+            coordinator.prepare_training("qwen35")
+            self.assertEqual(driver.loaded,{"coder"})
+            with training_execution_lock(self.root,"qwen35"):
+                with self.assertRaisesRegex(AdmissionError,"MODEL_RESOURCE_LEASE_BUSY"):
+                    coordinator.acquire("qwen35")
+                with coordinator.lease("coder"):
+                    self.assertEqual(coordinator.active["coder"],1)
+                    self.assertEqual(coordinator.training_status("qwen35")["coexecution_model"],"coder")
+                    with self.assertRaisesRegex(AdmissionError,"MODEL_RESOURCE_LEASE_BUSY"):
+                        coordinator.reap()
+                self.assertTrue(budget.called)
+            self.assertEqual(coordinator.active["coder"],0)
+
+    def test_scoped_gate_never_falls_back_when_all_scope_files_removed(self):
+        from runtime.model_gate import TRAINING_LOCK_SCOPES,scoped_lock_path
+        p=specs();p={"coder":p["coder"],"qwen35":{**p["qwen3"],"service":"qwen35"}}
+        c=Coordinator(p,FakeDriver(("coder",)));c.configure_recovery(self.root)
+        for scope in TRAINING_LOCK_SCOPES:scoped_lock_path(self.root,scope).unlink()
+        with self.assertRaisesRegex(AdmissionError,"SCOPE_INCOMPLETE"):
+            c.acquire("coder")
+
     def test_partial_scope_fails_closed(self):
         from runtime.model_gate import scoped_training_locks_ready,scoped_lock_path
         scoped_lock_path(self.root,"coder").unlink()

@@ -295,7 +295,7 @@ class TrainingControl:
             require(read_intent(path) is None,"TRAINING_CONTROL_EFFECT_ALREADY_RECORDED",409)
             require(approved["expires_at"]>int(time.time()),"TRAINING_CONTROL_ACTION_EXPIRED",403)
             if self.prepare_training is not None:
-                self.prepare_training()
+                self.prepare_training(model)
             require(approved["expires_at"]>int(time.time()),"TRAINING_CONTROL_ACTION_EXPIRED",403)
             reserve_intent(path,value)
         # A lost acknowledgement stays RESERVED; never retry it automatically.
