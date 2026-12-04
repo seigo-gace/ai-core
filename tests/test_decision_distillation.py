@@ -45,7 +45,7 @@ class DecisionCPU(unittest.TestCase):
         for _ in range(12):
             m = train_cpu_step(self.body, self.head, self.tok, [row()], self.optimizer,
                                assert_current=lambda: None)
-            self.assertTrue(all(p.grad is None for group in self.param_groups for p in group["params"]))
+            self.assertTrue(all(p.grad is None for group in self.optimizer.param_groups for p in group["params"]))
         p1 = predict_cpu(self.body, self.head, self.tok, [row()])[0][1]
         self.assertGreater(p1, p0)
         self.assertFalse(torch.equal(before, self.head.weight))
