@@ -133,7 +133,7 @@ if sys.argv[1]:
     cp=output.with_name(output.name+".optimizer")
     ref=read_intent(cp/"latest.json")
     assert ref["step"]>0 and ref["epoch"]==r["epoch"] and ref["writer_id"]==r["writer_id"]
-    assert ref["state_sha256"]==sys.argv[2] and ref["directory"]==f"step-{ref['step']:08d}-{ref['state_sha256']}"
+    assert ref["state_sha256"]==sys.argv[2] and ref["directory"]=="step-{:08d}-{}".format(ref["step"],ref["state_sha256"])
     f=cp/ref["directory"]/"state.pt"
     OptimizerCheckpoint._private(f.parent,directory=True);OptimizerCheckpoint._private(f)
     with f.open("rb") as stream:assert hashlib.file_digest(stream,"sha256").hexdigest()==sys.argv[2]
