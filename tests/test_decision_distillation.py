@@ -103,6 +103,38 @@ class DecisionCPU(unittest.TestCase):
             self.assertAlmostEqual(sum(p), 1., places=6)
 
 
+    def test_grouped_prediction_matches_rowwise_head_and_preserves_order(self):
+        from runtime.third_party.trainjev.modeling import last_hidden
+        rows = [row(), {**row("score"), "options": list("012")},
+                {**row(), "options": ["x", "y", "z"]},
+                {**row(), "state": "second original"},
+                {**row("noul"), "options": ["false", "true"]},
+                {**row("score"), "options": list("012")}]
+        temperatures = {"choice": .8, "score": 1.7, "noul": .5}
+        with torch.no_grad():
+            self.head.weight.copy_(torch.randn_like(self.head.weight))
+            self.head.bias.copy_(torch.randn_like(self.head.bias))
+            _, ids = prepare_batch(self.tok, rows, max_length=2048,
+                                   max_batch_tokens=8192, training=False)
+            h = last_hidden(self.body, ids, self.tok.pad_token_id, "cpu")
+            expected = [(self.head.logits(h[i], r["kind"], len(r["options"])) /
+                         temperatures[r["kind"]]).softmax(-1)
+                        for i, r in enumerate(rows)]
+        with patch.object(self.head, "logits", wraps=self.head.logits) as calls:
+            actual = predict_cpu(self.body, self.head, self.tok, rows,
+                                 max_batch_tokens=8192, temperatures=temperatures)
+            self.assertEqual(calls.call_count, 4)
+        self.assertTrue(self.body.training and self.head.training)
+        for got, want in zip(actual, expected):
+            torch.testing.assert_close(torch.tensor(got), want, atol=1e-6, rtol=1e-5)
+
+    def test_grouped_nonfinite_prediction_restores_training_mode(self):
+        with torch.no_grad():
+            self.head.bias[8] = float("nan")
+        with self.assertRaisesRegex(ValueError, "NONFINITE_PREDICTION"):
+            predict_cpu(self.body, self.head, self.tok, [row(), row()])
+        self.assertTrue(self.body.training and self.head.training)
+
     def test_original_score_scale_uses_only_its_existing_slots(self):
         from runtime.third_party.trainjev.losses import pack_targets,kl_rps_batch,kl_rps
         rows=[{**row("score"),"options":list("012"),"target":[.1,.2,.7],"weight":1.0},

@@ -196,13 +196,20 @@ def predict_cpu(body, head, tokenizer, rows, *, max_length=2048,
         head.eval()
         with torch.no_grad():
             h = last_hidden(body, ids, pad, "cpu")
-            out = []
+            # Reuse a single head projection and softmax per compatible
+            # kind/option-count group. Keep original row and option ordering.
+            groups = {}
             for i, row in enumerate(rows):
-                logits = head.logits(h[i], row["kind"], len(row["options"]))
-                probabilities = (logits / temps.get(row["kind"], 1.0)).softmax(-1)
+                groups.setdefault((row["kind"], len(row["options"])), []).append(i)
+            out = [None] * len(rows)
+            for (kind, count), indices in groups.items():
+                hidden = h[indices] if len(indices) > 1 else h[indices[0]].unsqueeze(0)
+                logits = head.logits(hidden, kind, count)
+                probabilities = (logits / temps.get(kind, 1.0)).softmax(-1)
                 if not torch.isfinite(probabilities).all():
                     raise ValueError("DECISION_NONFINITE_PREDICTION")
-                out.append(probabilities.tolist())
+                for i, values in zip(indices, probabilities.tolist()):
+                    out[i] = values
             return out
     finally:
         body.train(body_was_training)
