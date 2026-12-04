@@ -201,6 +201,20 @@ class FixedWorkerTests(unittest.TestCase):
         with self.assertRaisesRegex(AdmissionError,"REFERENCE_INVALID"):
             worker._case_teacher_body(source,baseline,{**reference,"answer":"modified"})
 
+    def test_native_dispatch_never_falls_back_to_legacy_sft_first_reader(self):
+        from unittest.mock import Mock
+        from runtime import training_control,training_job
+        state={"state":"NO_RECORD","kernel_lock":"SHARED_AVAILABLE","dispatch":None,"record":None}
+        for operations in (["read_next_native_training"],
+                           ["read_next_native_training","read_next_native_training_interleaved"]):
+            kb=Mock()
+            kb.invoke.return_value={"operations":operations}
+            with patch.object(training_control,"writer_status",return_value=state), \
+                 patch.object(training_job,"prepare") as prepare:
+                self.assertEqual(worker.prepare_next_native_training(self.root,self.authority,self.hash,kb),{"state":"DISABLED"})
+                kb.invoke.assert_called_once_with("probe",[])
+                prepare.assert_not_called()
+
     def test_native_initial_preparation_uses_exact_owner_batch(self):
         from unittest.mock import Mock
         from runtime import training_job,training_control,training_writer
@@ -212,8 +226,9 @@ class FixedWorkerTests(unittest.TestCase):
         prepared={"batch":{"rows":[original]},"dev_rows":[]}
         kb=Mock()
         def invoke(op,args):
-            if op=="probe":return {"operations":["read_next_native_training"]}
-            if op=="read_next_native_training":
+            if op=="probe":return {"operations":["read_next_native_training",
+                "read_next_native_training_interleaved","read_next_native_training_alternate"]}
+            if op=="read_next_native_training_interleaved":
                 self.assertEqual(args,[[]]);return selected
             self.assertEqual(op,"prepare_formal_batch")
             self.assertEqual(args,["direct-native-first",MODEL,"a"*64])

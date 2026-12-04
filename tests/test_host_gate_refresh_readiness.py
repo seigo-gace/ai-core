@@ -76,8 +76,10 @@ idle || exit 2
         unknown=AdmissionError(503,"TRAINING_KB_OUTCOME_UNKNOWN")
         denied=AdmissionError(403,"TRAINING_KB_OWNER_DENIED")
         ordinary={"state":"OWNER_READERS_CONFIGURED","operations":["read_teacher_case_input"]}
-        native={"state":"OWNER_READERS_CONFIGURED","operations":["read_teacher_case_input","read_next_native_training",
+        legacy_native={"state":"OWNER_READERS_CONFIGURED","operations":["read_teacher_case_input","read_next_native_training",
             "prepare_formal_batch","read_authorized_verified_batch","read_dev_holdout"]}
+        native={**legacy_native,"operations":legacy_native["operations"]+[
+            "read_next_native_training_interleaved","read_next_native_training_alternate"]}
         def run(seq,expected=None):
             fn=Mock(side_effect=seq)
             with patch("sys.argv",["probe","idle"]),patch("runtime.training_control.writer_status",
@@ -93,6 +95,7 @@ idle || exit 2
         run([unknown,unavailable],"KB_ABSENT")
         run([unknown,native],"KB_NATIVE_READY")
         run([ordinary],"KB_READY")
+        run([legacy_native],"KB_READY")
         run([unknown,unknown])
         run([denied])
     def test_script_syntax_and_rollback_protection(self):

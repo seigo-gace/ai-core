@@ -2165,10 +2165,11 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
     if before["state"] not in ("NO_RECORD","RELEASED") or before["kernel_lock"]!="SHARED_AVAILABLE" or before["dispatch"] is not None:
         return {"state":"WAIT"}
     operations=kb_session.invoke("probe",[]).get("operations",[])
-    if "read_next_native_training" not in operations:
+    # The legacy reader remains an observation for first-pass education.
+    # It must never silently become the active SFT-first dispatch path.
+    if not {"read_next_native_training_interleaved","read_next_native_training_alternate"}<=set(operations):
         return {"state":"DISABLED"}
-    queue_op=("read_next_native_training_interleaved" if "read_next_native_training_interleaved" in operations
-              else "read_next_native_training")
+    queue_op="read_next_native_training_interleaved"
     journal=read_record(folder/"training-writer-v1.json")
     if writer_status(folder)!=before:
         return {"state":"WAIT"}
@@ -2261,8 +2262,7 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
     except (_NativeBatchNotAdmitted,NativeSequenceBudgetExceeded) as exc:
         reason=exc.code if isinstance(exc,NativeSequenceBudgetExceeded) else "TRAINING_KB_OWNER_DENIED"
         print(json.dumps({"status":"NATIVE_BATCH_NOT_ADMITTED","dataset_version":selected["dataset_version"],"reason":reason}),flush=True)
-        if ("read_next_native_training_alternate" not in operations
-                or queue_op!="read_next_native_training_interleaved" or writer_status(folder)!=before):
+        if writer_status(folder)!=before:
             return {"state":"WAIT"}
         alternate_op="read_next_native_training_alternate"
         alternate_args=[args[0],selected["dataset_version"]]

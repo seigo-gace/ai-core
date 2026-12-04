@@ -188,7 +188,7 @@ if p is None:
 else:
     assert p["state"]=="OWNER_READERS_CONFIGURED" and "read_teacher_case_input" in p["operations"]
     ops=set(p["operations"])
-    print("KB_NATIVE_READY" if {"read_next_native_training","prepare_formal_batch","read_authorized_verified_batch","read_dev_holdout"}<=ops else "KB_READY")
+    print("KB_NATIVE_READY" if {"read_next_native_training","read_next_native_training_interleaved","read_next_native_training_alternate","prepare_formal_batch","read_authorized_verified_batch","read_dev_holdout"}<=ops else "KB_READY")
 ' "$require_idle"
 }
 owner_ready() {
