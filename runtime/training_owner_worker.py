@@ -1867,14 +1867,14 @@ def native_sft_first_pass_complete(next_entry):
                 and not previous.startswith("direct-native-decision-") and sha(next_entry["dev_holdout_digest"])
                 and type(next_entry["memory_reservation_bytes"]) is int and 0<next_entry["memory_reservation_bytes"]<34*1024**3)
     fields={"dataset_version","target_model","dev_holdout_digest","memory_reservation_bytes","previous_version","objective","run_id"}
-    return (isinstance(next_entry,dict) and set(next_entry)==fields
+    return (isinstance(next_entry,dict) and set(next_entry) in (fields,fields-{"memory_reservation_bytes"})
             and next_entry["objective"]=="decision-v1"
             and next_entry["target_model"]=="Qwen/Qwen3.5-4B"
             and identifier(next_entry["dataset_version"]) and next_entry["dataset_version"].startswith("direct-native-decision-")
             and identifier(next_entry["run_id"]) and next_entry["run_id"].startswith("decision-")
             and sha(next_entry["dev_holdout_digest"])
-            and type(next_entry["memory_reservation_bytes"]) is int
-            and 0<next_entry["memory_reservation_bytes"]<34*1024**3
+            and ("memory_reservation_bytes" not in next_entry or
+                 (type(next_entry["memory_reservation_bytes"]) is int and 0<next_entry["memory_reservation_bytes"]<34*1024**3))
             and (next_entry["previous_version"] is None or (identifier(next_entry["previous_version"]) and next_entry["previous_version"].startswith("decision-"))))
 
 
@@ -2199,11 +2199,13 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
         fields={"dataset_version","target_model","dev_holdout_digest","memory_reservation_bytes"}
         decision=isinstance(selected,dict) and selected.get("objective")=="decision-v1"
         decision_fields=fields|{"previous_version","objective","run_id"}
-        require(isinstance(selected,dict) and set(selected) in (fields,fields|{"previous_version"},decision_fields) and
+        require(isinstance(selected,dict) and set(selected) in
+                (fields,fields|{"previous_version"},decision_fields,decision_fields-{"memory_reservation_bytes"}) and
                 identifier(selected["dataset_version"]) and selected["dataset_version"] not in completed and
                 selected["target_model"] in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct") and
-                sha(selected["dev_holdout_digest"]) and type(selected["memory_reservation_bytes"]) is int and
-                0<selected["memory_reservation_bytes"]<34*1024**3,
+                sha(selected["dev_holdout_digest"]) and
+                ((decision and "memory_reservation_bytes" not in selected) or
+                 (type(selected.get("memory_reservation_bytes")) is int and 0<selected["memory_reservation_bytes"]<34*1024**3)),
                 "TRAINING_NATIVE_QUEUE_INVALID",409)
         model="qwen35" if selected["target_model"]=="Qwen/Qwen3.5-4B" else "coder"
         version=selected["dataset_version"]
@@ -2225,7 +2227,7 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
             [generation,selected,expires],sort_keys=True,separators=(",",":")).encode()).hexdigest()[:32]
         if decision:
             from runtime.training_job import decision_retry_request
-            request_id=decision_retry_request(folder,request_id,run_id,generation,selected["memory_reservation_bytes"])
+            request_id=decision_retry_request(folder,request_id,run_id,generation)
             if request_id is None:return {"state":"WAIT"}
         readers=configured_authority(authority_module,authority_sha256)
         def read_prepared(*params):
@@ -2254,7 +2256,7 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
         if writer_status(folder)!=before:
             return {"state":"WAIT"}
         request=prepare(folder,model_key=model,run_id=run_id,version=version,
-                        dev_digest=selected["dev_holdout_digest"],reservation=selected["memory_reservation_bytes"],
+                        dev_digest=selected["dev_holdout_digest"],reservation=None if decision else selected["memory_reservation_bytes"],
                         request_id=request_id,expires_at=expires,read_prepared=read_prepared,
                         read_bound_batch=readers["read_authorized_verified_batch"],
                         read_dev=readers["read_dev_holdout"],teacher_only=True,

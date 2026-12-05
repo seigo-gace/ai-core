@@ -405,12 +405,13 @@ def execute_formal_worker(folder,generation,*,read_job,read_authorized_verified_
     verify_dispatch(folder,request_id=a["request_id"],packet_digest=a["packet_digest"],run_id=a["run_id"],
         model=a["model"],binding_sha256=a["binding_sha256"],previous_generation=generation,recover=a["action"]=="recovery")
     job=read_job(a["packet_digest"])
-    fields={"packet_digest","binding_sha256","dataset_version","dataset_digest","dev_holdout_digest",
-            "checkpoint_manifest_sha256","memory_reservation_bytes","params","rights_receipt_sha256"}
-    require(isinstance(job,dict) and set(job)==fields and job["packet_digest"]==a["packet_digest"] and
+    from runtime.training_job import valid_job_fields
+    decision=isinstance(job,dict) and isinstance(job.get("params"),dict) and job["params"].get("objective")=="decision-v1"
+    require(valid_job_fields(job) and job["packet_digest"]==a["packet_digest"] and
             job["binding_sha256"]==a["binding_sha256"] and
             all(sha(job[k]) for k in ("dataset_digest","dev_holdout_digest","checkpoint_manifest_sha256","rights_receipt_sha256")) and
-            type(job["memory_reservation_bytes"]) is int and job["memory_reservation_bytes"]>0,
+            ((decision and "memory_reservation_bytes" not in job) or
+             (type(job.get("memory_reservation_bytes")) is int and job["memory_reservation_bytes"]>0)),
             "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
     if __package__:
         from .training_job import validate_sft_params

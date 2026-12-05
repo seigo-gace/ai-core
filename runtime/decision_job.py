@@ -261,14 +261,14 @@ def prepare_resource_recovery(folder, before, readers, *, clock):
     if owner_scope:
         # Old immutable receipts used the packet's estimated reservation.
         # Accept that historical identity without using it as a live limit.
-        require(marker["high_bytes"] in (job["memory_reservation_bytes"],current.get("owner_max")),
+        require(marker["high_bytes"] in (job.get("memory_reservation_bytes"),current.get("owner_max")),
                 "TRAINING_DECISION_PAUSE_OWNER_LIMIT_CHANGED",503)
     if not decision_live_memory_ready(current):return {"state":"WAIT"}
     if writer_status(folder)!=before or stop_requested(folder,record):return {"state":"WAIT"}
     expires=(int(clock())//3600+1)*3600
     request_id="auto-decision-recovery-"+digest([epoch,packet,ref,expires])[:32]
     from .training_job import decision_retry_request
-    request_id=decision_retry_request(folder,request_id,record["run_id"],epoch,job["memory_reservation_bytes"])
+    request_id=decision_retry_request(folder,request_id,record["run_id"],epoch)
     if request_id is None:return {"state":"WAIT"}
     approval={"request_id":request_id,"run_id":record["run_id"],"expected_generation":epoch,
               "packet_digest":packet,"action":"recovery","model":"qwen35",

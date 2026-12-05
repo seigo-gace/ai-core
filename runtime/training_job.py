@@ -32,6 +32,14 @@ FIELDS={"packet_digest","binding_sha256","dataset_version","dataset_digest","dev
         "checkpoint_manifest_sha256","memory_reservation_bytes","params","rights_receipt_sha256"}
 
 
+def valid_job_fields(job):
+    if not isinstance(job,dict):return False
+    if set(job)==FIELDS:return True
+    return (set(job)==FIELDS-{"memory_reservation_bytes"} and
+            isinstance(job.get("dataset_version"),str) and job["dataset_version"].startswith("direct-native-decision-")
+            and isinstance(job.get("params"),dict) and job["params"].get("objective")=="decision-v1")
+
+
 def job_digest(job):
     return digest({k:v for k,v in job.items() if k!="packet_digest"})
 
@@ -41,7 +49,7 @@ def read_job(folder, packet):
     folder=Path(folder)/"training-owner"/"jobs"
     private_directory(folder,os.geteuid())
     value=read_intent(folder/(packet+".json"))
-    require(isinstance(value,dict) and set(value)==FIELDS and value["packet_digest"]==packet
+    require(valid_job_fields(value) and value["packet_digest"]==packet
             and job_digest(value)==packet,"TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
     return value
 
@@ -172,7 +180,8 @@ def direct_native_sequence_budget(base,normalized,dev,model,*,education=False):
 
 def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=None,decision=False):
     require(model_key in ("qwen35","coder") and identifier(run_id) and identifier(version)
-            and sha(dev_digest) and type(reservation) is int and 0<reservation<34*1024**3,
+            and sha(dev_digest) and ((type(reservation) is int and 0<reservation<34*1024**3)
+                                     or (decision and reservation is None)),
             "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
     require(isinstance(prepared,dict) and set(prepared)=={"batch","dev_rows"},
             "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
@@ -208,7 +217,8 @@ def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=
                     "params":params,"output":str(output),"run_id":run_id})
     body={"binding_sha256":binding,"dataset_version":version,"dataset_digest":b["dataset_digest"],
           "dev_holdout_digest":dev_digest,"checkpoint_manifest_sha256":hashlib.sha256(manifest_raw).hexdigest(),
-          "memory_reservation_bytes":reservation,"params":params,"rights_receipt_sha256":b["rights_receipt_sha256"]}
+          **({"memory_reservation_bytes":reservation} if reservation is not None else {}),
+          "params":params,"rights_receipt_sha256":b["rights_receipt_sha256"]}
     return {"packet_digest":job_digest(body),**body}
 
 
@@ -238,6 +248,17 @@ def prepare(folder,*,model_key,run_id,version,dev_digest,reservation,request_id,
         from runtime.decision_job import previous_reference
         params={"previous_decision":previous_reference(folder,prior_run_id)}
     else:params=None if prior_run_id is None else native_prior_params(folder,model_key,prior_run_id)
+    # An already published immutable approval remains byte-identical even
+    # when a newer owner no longer emits the historical reservation field.
+    if decision and reservation is None:
+        existing=read_intent(folder/"training-owner"/"approvals"/(request_id+".json"))
+        if existing is not None:
+            previous=read_job(folder,existing["packet_digest"])
+            require(existing["run_id"]==run_id and existing["model"]==model_key and
+                    existing["action"]=="start" and previous["dataset_version"]==version and
+                    previous["params"].get("objective")=="decision-v1",
+                    "TRAINING_FORMAL_JOB_CONFLICT",409)
+            reservation=previous.get("memory_reservation_bytes")
     job=build_job(model_key=model_key,run_id=run_id,version=version,dev_digest=dev_digest,
                   reservation=reservation,prepared=prepared,params=params,**({"decision":True} if decision else {}))
     current=read_bound_batch(job)
@@ -475,7 +496,7 @@ def reconcile_automatic_decision_prelease(folder):
         raise
 
 
-def decision_retry_request(folder,request_id,run_id,generation,reservation):
+def decision_retry_request(folder,request_id,run_id,generation,reservation=None):
     """Reuse existing retirement evidence; no repeat until resource admission is possible."""
     from runtime.training_writer import resource_snapshot,decision_live_memory_ready
     approvals=Path(folder)/"training-owner"/"approvals"

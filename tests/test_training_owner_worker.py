@@ -275,6 +275,7 @@ class FixedWorkerTests(unittest.TestCase):
                 raise training_job.NativeSequenceBudgetExceeded()
             self.assertEqual(kw["version"],decision["dataset_version"])
             self.assertTrue(kw["decision"])
+            self.assertIsNone(kw["reservation"])
             return {"expected_generation":0,"run_id":decision["run_id"],"request_id":kw["request_id"]}
         with patch.object(training_control,"writer_status",return_value=state), \
              patch.object(training_writer,"read_record",return_value=None), \

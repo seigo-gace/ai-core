@@ -31,6 +31,19 @@ class FormalJobTests(unittest.TestCase):
         approval=j.read_intent(self.root/"training-owner"/"approvals"/"request1.json")
         self.assertEqual(approval["binding_sha256"],self.job["binding_sha256"])
         self.assertEqual(approval["expected_generation"],0)
+    def test_reservation_free_decision_packet_preserves_legacy_identity(self):
+        old=dict(self.job)
+        self.assertTrue(j.valid_job_fields(old))
+        self.assertFalse(j.valid_job_fields({k:v for k,v in old.items() if k!="memory_reservation_bytes"}))
+        decision={k:v for k,v in old.items() if k!="memory_reservation_bytes"}
+        decision.update(dataset_version="direct-native-decision-fixture",params={"objective":"decision-v1"})
+        decision["packet_digest"]=j.job_digest(decision)
+        self.assertTrue(j.valid_job_fields(decision))
+        folder=self.root/"training-owner"/"jobs";folder.mkdir(mode=0o700)
+        j.reserve_intent(folder/(decision["packet_digest"]+".json"),decision)
+        self.assertEqual(j.read_job(self.root,decision["packet_digest"]),decision)
+        self.assertEqual(j.job_digest(old),old["packet_digest"])
+
     def test_teacher_only_prepare_rejects_local_and_mixed_before_job_publication(self):
         from runtime.qwen_distillation import TEACHER
         teacher={"teacher_model":TEACHER,"provenance":"teacher_fixture"}
