@@ -188,9 +188,30 @@ class TrainingControl:
         require(prepare_next_replay is None or callable(prepare_next_replay),"TRAINING_PREPARE_INVALID",503)
         self.prepare_next_replay=prepare_next_replay
         require(decision_qualify is None or callable(decision_qualify),"DECISION_OWNER_INVALID",503)
-        self.decision_qualify=decision_qualify
+        self._decision_qualify=decision_qualify
+        self.decision_qualify=self.qualify_decision if decision_qualify is not None else None
         self.replay_thread=None
         self.replay_next_poll=0
+
+    def qualify_decision(self,request_json):
+        # The owner validates the pinned candidate and request BEFORE a
+        # target-resident rejection. Never drain on malformed input, busy
+        # work, unknown/timeout results, or an unconfigured owner.
+        try:
+            return self._decision_qualify(request_json)
+        except AdmissionError as exc:
+            if (exc.status!=429 or exc.code!="DECISION_QUALIFICATION_TARGET_RESIDENT"
+                    or self.prepare_training is None):
+                raise
+        with training_execution_lock(self.folder,"qwen35"):
+            status=writer_status(self.folder)
+            require(status["state"]=="RELEASED" and status["dispatch"] is None,
+                    "DECISION_QUALIFICATION_WRITER_BUSY",429)
+            self.prepare_training("qwen35")
+        # The owner reacquires the same lease and rechecks the actual target
+        # residency, identity, writer and memory before loading. A new Qwen
+        # request that wins this transition is never interrupted.
+        return self._decision_qualify(request_json)
 
     def continue_replay_once(self):
         if self.prepare_next_replay is None:return None

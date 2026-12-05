@@ -268,6 +268,39 @@ def load_decision_inference(checkpoint_dir, candidate_dir, *, expected_manifest_
     return DecisionInference(tok,body,head,fence=fence,max_length=max_length,
                              max_batch_tokens=max_batch_tokens)
 
+def qualification_capacity(guard, live, reservation):
+    """Admit private inference without duplicating the target's live backend.
+
+    Reuse the training owner's clean model-file cache release only when all
+    backends are actually drained. Never lower the reservation or touch Coder
+    while it is resident. The caller holds the existing model/writer lease.
+    """
+    from .model_gate import AdmissionError
+    from .training_writer import resource_snapshot, release_inactive_model_cache, GIB
+    if "qwen35" in live["resident"]:
+        raise AdmissionError(429,"DECISION_QUALIFICATION_TARGET_RESIDENT")
+    initial=resource_snapshot()
+    if (not live["resident"] and initial["swap"]==0
+            and initial["current"]+reservation>initial["high"]):
+        before=initial
+        guard.check_gate(admission=True)
+        release_inactive_model_cache()
+        for attempt in range(5):
+            initial=resource_snapshot()
+            if (initial["oom"]!=before["oom"] or initial["oom_kill"]!=before["oom_kill"]
+                    or initial["swap"]!=0):
+                raise AdmissionError(503,"DECISION_QUALIFICATION_RESOURCE_CHANGED")
+            if initial["current"]+reservation<=initial["high"]:break
+            if attempt<4:time.sleep(1)
+        guard.check_gate(admission=True)
+    if (initial["current"]+reservation>initial["high"] or initial["host_available"]<reservation+4*GIB
+            or initial["swap"]!=0 or type(initial.get("owner_current")) is not int
+            or type(initial.get("owner_max")) is not int
+            or initial["owner_current"]+reservation>initial["owner_max"]):
+        raise AdmissionError(429,"DECISION_QUALIFICATION_HEADROOM_UNAVAILABLE")
+    return initial
+
+
 def qualify_candidate_batch(folder, api_key, run_id, expected_manifest_sha256, request):
     """Use the existing private owner and resource lease for a candidate-only
     request. Load once per batch; release the private model before returning.
@@ -301,20 +334,23 @@ def qualify_candidate_batch(folder, api_key, run_id, expected_manifest_sha256, r
             raise ValueError("DECISION_QUALIFICATION_CANDIDATE_CHANGED")
         guard=TrainingWriter(folder,fd,"qwen35",api_key,reservation,scoped_fd=scoped)
         live=guard.check_gate(admission=True,allow_idle_residents=True)
-        residents=tuple(sorted(live["resident"]))
         record=read_record(folder/"training-writer-v1.json")
-        initial=resource_snapshot()
-        if (initial["current"]+reservation>initial["high"] or initial["host_available"]<reservation+4*GIB
-                or initial["swap"]!=0):
-            raise AdmissionError(429,"DECISION_QUALIFICATION_HEADROOM_UNAVAILABLE")
+        initial=qualification_capacity(guard,live,reservation)
         def fence():
-            observed=guard.check_gate(allow_idle_residents=True)
+            # The existing Gate verifies the other model's independent
+            # resource ceiling. Its legitimate state changes are not a
+            # reason to abort this candidate, unlike target residency.
+            observed=guard.check_gate()
             now=resource_snapshot()
             if (read_record(folder/"training-writer-v1.json")!=record
-                    or observed["instance"]!=live["instance"] or tuple(sorted(observed["resident"]))!=residents
+                    or observed["instance"]!=live["instance"] or "qwen35" in observed["resident"]
                     or now["current"]>now["high"] or now["swap"]!=0 or now["oom"]!=initial["oom"]
-                    or now["oom_kill"]!=initial["oom_kill"]):
+                    or now["oom_kill"]!=initial["oom_kill"]
+                    or type(now.get("owner_current")) is not int
+                    or now["owner_current"]>min(now.get("owner_max") or 0,initial["owner_current"]+reservation)):
                 raise AdmissionError(503,"DECISION_QUALIFICATION_RESOURCE_CHANGED")
+            if observed.get("queued_by_model",{}).get("qwen35",0):
+                raise AdmissionError(429,"DECISION_QUALIFICATION_YIELD_TO_QWEN")
             return True
         lane=None
         try:

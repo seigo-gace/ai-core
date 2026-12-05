@@ -102,3 +102,25 @@ class DecisionInferenceTests(unittest.TestCase):
         self.assertTrue(torch.equal(head_weight,head.weight))
         self.assertTrue(torch.isfinite(after).all())
         self.assertLess(float((before-after).square().mean().sqrt()/before.square().mean().sqrt()),.08)
+
+    def test_capacity_preserves_reservation_and_never_reclaims_resident_coder(self):
+        from runtime.decision_inference import qualification_capacity
+        from runtime.model_gate import AdmissionError
+        from runtime.training_writer import GIB
+        guard=Mock()
+        snap={"current":21*GIB,"high":34*GIB,"host_available":30*GIB,
+              "owner_current":4*GIB,"owner_max":23*GIB,"swap":0,"oom":0,"oom_kill":0}
+        with patch("runtime.training_writer.resource_snapshot",return_value=snap),patch("runtime.training_writer.release_inactive_model_cache") as reclaim:
+            with self.assertRaisesRegex(AdmissionError,"TARGET_RESIDENT"):
+                qualification_capacity(guard,{"resident":["qwen35","coder"]},14*GIB)
+            with self.assertRaisesRegex(AdmissionError,"HEADROOM_UNAVAILABLE"):
+                qualification_capacity(guard,{"resident":["coder"]},14*GIB)
+            reclaim.assert_not_called()
+        after={**snap,"current":17*GIB}
+        with patch("runtime.training_writer.resource_snapshot",side_effect=[snap,after]),patch("runtime.training_writer.release_inactive_model_cache") as reclaim:
+            self.assertEqual(qualification_capacity(guard,{"resident":[]},14*GIB),after)
+            reclaim.assert_called_once()
+        with patch("runtime.training_writer.resource_snapshot",return_value={**after,"owner_current":10*GIB}),patch("runtime.training_writer.release_inactive_model_cache") as reclaim:
+            with self.assertRaisesRegex(AdmissionError,"HEADROOM_UNAVAILABLE"):
+                qualification_capacity(guard,{"resident":["coder"]},14*GIB)
+            reclaim.assert_not_called()
