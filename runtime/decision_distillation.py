@@ -289,21 +289,23 @@ def _train_prepared_cpu_step(body, head, tokenizer, rows, ids, optimizer, *, ass
         raise ValueError("DECISION_NONFINITE_LOSS")
     # Split execution, not the logical optimizer batch. Preserve every
     # original row, sequence, weight, order and checkpoint step.
-    if microbatch_tokens is not None and (type(microbatch_tokens) is not int or microbatch_tokens < 1):
+    if microbatch_tokens is not None and not callable(microbatch_tokens) and (type(microbatch_tokens) is not int or microbatch_tokens < 1):
         raise ValueError("DECISION_MICROBATCH_LIMIT_INVALID")
     loss_value = 0.0
     start = 0
     while start < len(rows):
+        if start:assert_current()
+        limit=microbatch_tokens() if callable(microbatch_tokens) else microbatch_tokens
+        if limit is not None and (type(limit) is not int or limit<1):
+            raise ValueError("DECISION_MICROBATCH_LIMIT_INVALID")
         end = start + 1
         longest = len(ids[start])
         while end < len(rows):
             length = max(longest, len(ids[end]))
-            if microbatch_tokens is not None and (end-start+1)*length > microbatch_tokens:
+            if limit is not None and (end-start+1)*length > limit:
                 break
             longest = length
             end += 1
-        if start:
-            assert_current()
         h = last_hidden(body, ids[start:end], pad, "cpu")
         losses = kl_rps_batch(head.slot_logits(h), lo[start:end], n[start:end],
                               target[start:end], score[start:end], .5)

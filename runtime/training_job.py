@@ -363,6 +363,7 @@ def retire_failed_prelease(folder, request_id):
         cp=out.with_name(out.name+".optimizer")
         if recovery:
             from runtime.qwen_distillation import OptimizerCheckpoint,file_digest
+            from runtime.decision_job import pause_checkpoint_lineage
             require(job["params"].get("objective")=="decision-v1" and cp.is_dir() and not cp.is_symlink(),
                     "TRAINING_PRELEASE_ARTIFACT_PRESENT",409)
             private_directory(cp,os.geteuid())
@@ -376,7 +377,7 @@ def retire_failed_prelease(folder, request_id):
                     and pause.get("packet_digest")==approval["packet_digest"]
                     and isinstance(ref,dict) and pause.get("checkpoint")==ref
                     and ref.get("schema")==OptimizerCheckpoint.SCHEMA
-                    and ref.get("epoch")==g and ref.get("writer_id")==journal["writer_id"]
+                    and pause_checkpoint_lineage(folder,cp,approval["packet_digest"],journal,ref)
                     and type(ref.get("step")) is int and ref["step"]>0
                     and sha(ref.get("state_sha256"))
                     and ref.get("directory")==f"step-{ref['step']:08d}-{ref['state_sha256']}",

@@ -55,7 +55,7 @@ class DecisionCPU(unittest.TestCase):
             return original(input_ids)
         other_body.forward=observed
         actual=_train_prepared_cpu_step(other_body,other_head,self.tok,rows,ids,other_opt,
-                                      assert_current=lambda:None,microbatch_tokens=1)
+                                      assert_current=lambda:None,microbatch_tokens=lambda:1)
         self.assertEqual([s[0] for s in sizes],[1,1,1])
         self.assertEqual([s[1] for s in sizes],list(map(len,ids)))
         self.assertEqual(actual["tokens"],expected["tokens"])

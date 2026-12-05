@@ -123,6 +123,54 @@ class DecisionJobTests(unittest.TestCase):
             with patch("runtime.decision_job.resource_snapshot",return_value={"current":30*GIB,"high":34*GIB}):
                 self.assertIsNone(decision_step_boundary(writer,root,"b"*64,None,0,4))
 
+    def test_repeat_pause_retains_earlier_immutable_checkpoint(self):
+        import tempfile,time
+        from pathlib import Path
+        from runtime.decision_job import decision_step_boundary,pause_checkpoint_lineage
+        from runtime.training_control import reserve_intent,read_intent,dispatch_path
+        from runtime.training_writer import GIB
+        from runtime.model_gate import AdmissionError
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d);cp=folder/"cp";cp.mkdir(mode=0o700)
+            approvals=folder/"training-owner"/"approvals";approvals.mkdir(parents=True,mode=0o700)
+            writer=Mock();writer.folder=folder
+            writer.record={"epoch":3,"writer_id":"old","run_id":"decision-repeat","binding_sha256":"a"*64}
+            ref={"epoch":3,"writer_id":"old","step":1}
+            packet="b"*64
+            reserve_intent(cp/"latest.json",ref)
+            with patch("runtime.decision_job.resource_snapshot",return_value={"current":33*GIB,"high":34*GIB}):
+                with self.assertRaisesRegex(AdmissionError,"RESOURCE_PAUSE"):
+                    decision_step_boundary(writer,cp,packet,ref,1,2)
+                approval={"request_id":"recovery","run_id":"decision-repeat","expected_generation":3,
+                          "packet_digest":packet,"action":"recovery","model":"qwen35",
+                          "binding_sha256":"a"*64,"expires_at":int(time.time())+600}
+                approval["approval_digest"]=digest(approval)
+                reserve_intent(approvals/"recovery.json",approval)
+                reserve_intent(dispatch_path(folder,3),{**approval,"schema":"gace.ai-core.training-dispatch/v1",
+                    "state":"ACKNOWLEDGED","worker_receipt":{"request_id":"recovery","worker_id":"worker","evidence_sha256":"d"*64}})
+                writer.record={**writer.record,"epoch":4,"writer_id":"new"}
+                self.assertFalse(pause_checkpoint_lineage(folder,cp,"c"*64,writer.record,ref))
+                self.assertTrue(pause_checkpoint_lineage(folder,cp,packet,writer.record,ref))
+                with self.assertRaisesRegex(AdmissionError,"RESOURCE_PAUSE"):
+                    decision_step_boundary(writer,cp,packet,ref,1,2)
+                self.assertEqual(read_intent(cp/"resource-pause-4.json")["checkpoint"],ref)
+                self.assertEqual(read_intent(cp/"latest.json"),ref)
+
+    def test_live_microbatch_shrinks_only_physical_work(self):
+        from runtime.decision_job import decision_microbatch_tokens
+        from runtime.training_writer import GIB
+        writer=Mock();writer.record={"epoch":1,"writer_id":"writer"}
+        s={"current":24*GIB,"high":34*GIB,"owner_current":12*GIB,
+           "owner_max":23*GIB,"host_available":30*GIB}
+        with patch("runtime.decision_job.resource_snapshot",return_value=s) as resource:
+            self.assertEqual(decision_microbatch_tokens(writer,1024),1024)
+            resource.return_value={**s,"current":29*GIB}
+            self.assertEqual(decision_microbatch_tokens(writer,1024),512)
+            resource.return_value={**s,"current":31*GIB}
+            self.assertEqual(decision_microbatch_tokens(writer,1024),256)
+            resource.return_value={**s,"owner_current":22*GIB}
+            self.assertEqual(decision_microbatch_tokens(writer,1024),1)
+
     def test_qwen_owner_limit_pauses_even_when_parent_has_room(self):
         import tempfile
         from pathlib import Path

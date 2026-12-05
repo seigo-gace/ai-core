@@ -170,7 +170,9 @@ if sys.argv[1]:
     assert not output.exists() and not output.is_symlink()
     cp=output.with_name(output.name+".optimizer")
     ref=read_intent(cp/"latest.json")
-    assert ref["step"]>0 and ref["epoch"]==r["epoch"] and ref["writer_id"]==r["writer_id"]
+    assert ref["step"]>0
+    if manual:
+        assert ref["epoch"]==r["epoch"] and ref["writer_id"]==r["writer_id"]
     assert ref["state_sha256"]==sys.argv[2] and ref["directory"]=="step-{:08d}-{}".format(ref["step"],ref["state_sha256"])
     if not manual:
         from runtime.training_job import read_job
@@ -179,6 +181,11 @@ if sys.argv[1]:
         assert m and m.get("schema") in ("gace.decision-resource-pause/v1","gace.decision-resource-pause/v2")
         assert m.get("run_id")==r["run_id"] and m.get("generation")==r["epoch"]
         assert m.get("writer_id")==r["writer_id"] and m.get("binding_sha256")==r["binding_sha256"] and m.get("checkpoint")==ref
+        if ref["epoch"]!=r["epoch"]:
+            from runtime.decision_job import pause_checkpoint_lineage
+            assert pause_checkpoint_lineage(folder,cp,m["packet_digest"],r,ref)
+        else:
+            assert ref["writer_id"]==r["writer_id"]
         assert 0<ref["step"]<=m["total_steps"] and m["current_bytes"]+m["margin_bytes"]>m["high_bytes"]
         job=read_job(folder,m["packet_digest"])
         assert job["binding_sha256"]==r["binding_sha256"] and job["params"].get("objective")=="decision-v1"

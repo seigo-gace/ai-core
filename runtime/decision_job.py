@@ -149,6 +149,54 @@ def projection_cache_budget(writer):
     return 256*1024**2 if free>=256*1024**2 else 0
 
 
+def pause_checkpoint_lineage(folder, checkpoint, packet_digest, record, reference):
+    """Accept an earlier immutable step only through the same-job pause chain."""
+    from .training_control import read_intent, dispatch_path, validate_dispatch_intent
+    if not isinstance(reference,dict) or type(reference.get("epoch")) is not int:
+        return False
+    origin=reference["epoch"];epoch=record["epoch"]
+    if origin==epoch:return reference.get("writer_id")==record["writer_id"]
+    if origin<1 or origin>=epoch or folder is None:return False
+    if read_intent(checkpoint/"latest.json")!=reference:return False
+    for g in range(origin,epoch):
+        old=read_intent(checkpoint/("resource-pause-%d.json"%g))
+        if (not isinstance(old,dict) or old.get("schema") not in
+                ("gace.decision-resource-pause/v1","gace.decision-resource-pause/v2")
+                or old.get("generation")!=g or old.get("run_id")!=record["run_id"]
+                or old.get("binding_sha256")!=record["binding_sha256"]
+                or old.get("packet_digest")!=packet_digest or old.get("checkpoint")!=reference
+                or (g==origin and old.get("writer_id")!=reference.get("writer_id"))):
+            return False
+        dispatch=read_intent(dispatch_path(folder,g))
+        if not dispatch or dispatch.get("state")!="ACKNOWLEDGED":return False
+        validate_dispatch_intent(dispatch,g)
+        if (dispatch.get("action")!="recovery" or dispatch.get("model")!="qwen35"
+                or dispatch.get("run_id")!=record["run_id"]
+                or dispatch.get("binding_sha256")!=record["binding_sha256"]
+                or dispatch.get("packet_digest")!=packet_digest):
+            return False
+        approval=read_intent(folder/"training-owner"/"approvals"/(dispatch["request_id"]+".json"))
+        if approval!={k:v for k,v in dispatch.items() if k not in ("schema","state","worker_receipt")}:
+            return False
+    return True
+
+
+def decision_microbatch_tokens(writer, maximum):
+    """Adapt physical batch size to live headroom, never alter logical rows."""
+    writer.assert_current(writer.record["writer_id"],writer.record["epoch"])
+    current=resource_snapshot()
+    free=min(current["high"]-current["current"],
+             current["owner_max"]-current["owner_current"],
+             current["host_available"]-4*GIB)
+    # Keep the established maximum; reduce padding/workspace pressure as
+    # available capacity approaches the existing step-boundary margin.
+    # A single full original sequence always remains indivisible.
+    if free<=DECISION_MEMORY_MARGIN:return 1
+    if free<=2*DECISION_MEMORY_MARGIN:return max(1,maximum//4)
+    if free<=3*DECISION_MEMORY_MARGIN:return max(1,maximum//2)
+    return maximum
+
+
 def decision_step_boundary(writer, checkpoint, packet_digest, reference, step, total):
     """Stop only on actual memory pressure at committed step boundaries.
 
@@ -166,8 +214,8 @@ def decision_step_boundary(writer, checkpoint, packet_digest, reference, step, t
     if used+margin<=high:
         return
     record=writer.record
-    if (not isinstance(reference,dict) or reference.get("epoch")!=record["epoch"]
-            or reference.get("writer_id")!=record["writer_id"] or reference.get("step")!=step or step<=0):
+    if (not isinstance(reference,dict) or reference.get("step")!=step or step<=0
+            or not pause_checkpoint_lineage(getattr(writer,"folder",None),checkpoint,packet_digest,record,reference)):
         raise AdmissionError(429,"TRAINING_DECISION_HEADROOM_UNQUALIFIED")
     marker={"schema":"gace.decision-resource-pause/v1","run_id":record["run_id"],
             "binding_sha256":record["binding_sha256"],"packet_digest":packet_digest,
@@ -223,7 +271,7 @@ def prepare_resource_recovery(folder, before, readers, *, clock):
     require(not output.exists() and not output.is_symlink(),"TRAINING_DECISION_PAUSE_OUTPUT_PRESENT",409)
     ref=marker["checkpoint"]
     require(isinstance(ref,dict) and ref.get("schema")==OptimizerCheckpoint.SCHEMA
-            and ref.get("epoch")==epoch and ref.get("writer_id")==record["writer_id"]
+            and pause_checkpoint_lineage(folder,checkpoint,marker["packet_digest"],record,ref)
             and type(ref.get("step")) is int and 0<ref["step"]<=marker["total_steps"]
             and _sha(ref.get("binding")) and _sha(ref.get("state_sha256"))
             and ref.get("directory")==f"step-{ref['step']:08d}-{ref['state_sha256']}"
@@ -355,7 +403,7 @@ def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_b
             raise ValueError("DECISION_PROJECTION_CHANGED")
         result=train_cpu_batches(body,head,tok,[item["row"] for item in selected],writer=writer,
             partition_input=True,
-            microbatch_tokens=min(1024,params["max_batch_tokens"]),
+            microbatch_tokens=lambda:decision_microbatch_tokens(writer,min(1024,params["max_batch_tokens"])),
             checkpoint_root=checkpoint,resume=recover,max_length=params["max_length"],
             max_batch_tokens=params["max_batch_tokens"],lora_lr=params["lora_lr"],head_lr=params["head_lr"],
             step_boundary=lambda ref,step,total:decision_step_boundary(writer,checkpoint,job["packet_digest"],ref,step,total),
