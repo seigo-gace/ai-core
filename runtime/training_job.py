@@ -436,7 +436,7 @@ def reconcile_automatic_decision_prelease(folder):
 
 def decision_retry_request(folder,request_id,run_id,generation,reservation):
     """Reuse existing retirement evidence; no repeat until resource admission is possible."""
-    from runtime.training_writer import resource_snapshot,GIB
+    from runtime.training_writer import resource_snapshot,decision_live_memory_ready
     approvals=Path(folder)/"training-owner"/"approvals"
     while True:
         marker=read_intent(approvals/(request_id+".prelease-failed.json"))
@@ -447,8 +447,7 @@ def decision_retry_request(folder,request_id,run_id,generation,reservation):
                 marker.get("generation")==generation,
                 "TRAINING_PRELEASE_RECEIPT_INVALID",503)
         live=resource_snapshot()
-        if (live["swap"]!=0 or live["current"]+reservation>live["high"] or
-                live["host_available"]<reservation+4*GIB):
+        if not decision_live_memory_ready(live):
             return None
         # The immutable prior receipt is part of the new request identity.
         # A repeat prepare before dispatch therefore produces the same ID.

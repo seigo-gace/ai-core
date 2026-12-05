@@ -127,8 +127,9 @@ class FormalJobTests(unittest.TestCase):
             self.assertIsNone(j.reconcile_automatic_decision_prelease(self.root))
         self.assertFalse((self.root/"training-dispatch-0.json").exists())
         from runtime import training_writer
-        blocked={"swap":0,"current":100,"high":150,"host_available":100*1024**3}
-        ready={**blocked,"high":1000}
+        gib=1024**3
+        blocked={"swap":0,"current":33*gib,"high":34*gib,"owner_current":2*gib,"owner_max":23*gib,"host_available":30*gib}
+        ready={**blocked,"current":23*gib}
         with patch.object(training_writer,"resource_snapshot",return_value=blocked):
             self.assertIsNone(j.decision_retry_request(self.root,"auto-native-fixture","decision-fixture",0,100))
         with patch.object(training_writer,"resource_snapshot",return_value=ready):

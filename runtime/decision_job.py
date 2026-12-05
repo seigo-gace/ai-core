@@ -10,7 +10,8 @@ from .decision_data import explicit_decision, project_rows, read_bound_decisions
 from .decision_distillation import load_cpu_candidate, iter_prepared_batches, predict_prepared_cpu, train_cpu_batches
 from .decision_artifacts import publish_candidate, read_candidate
 from .training_control import verify_dispatch
-from .training_writer import acquire_training_writer, read_record, resource_snapshot, GIB, require
+from .training_writer import (acquire_training_writer, read_record, resource_snapshot, GIB, require,
+                              DECISION_MEMORY_MARGIN, decision_live_memory_ready)
 from .model_gate import AdmissionError
 from .run_teacher_sft_v1 import BASE, run_paths
 
@@ -142,27 +143,25 @@ def projection_cache_budget(writer):
     own=current.get("owner_current");maximum=current.get("owner_max")
     if type(own) is not int or type(maximum) is not int or current["swap"]!=0:
         return 0
-    margin=max(GIB,writer.reservation//8)+2*GIB
-    free=min(current["high"]-current["current"],min(maximum,writer.reservation)-own,
+    margin=DECISION_MEMORY_MARGIN+2*GIB
+    free=min(current["high"]-current["current"],maximum-own,
              current["host_available"]-4*GIB)-margin
     return 256*1024**2 if free>=256*1024**2 else 0
 
 
 def decision_step_boundary(writer, checkpoint, packet_digest, reference, step, total):
-    """Conservative candidate guard at committed step boundaries.
+    """Stop only on actual memory pressure at committed step boundaries.
 
-    The provisional reserve is not a measured 4B peak. The existing hard
-    writer/cgroup fence remains authoritative. No checkpointless auto-retry.
+    The existing hard writer/cgroup fence remains authoritative.
+    No checkpointless auto-retry.
     """
     from .training_control import reserve_intent, read_intent
     writer.assert_current(writer.record["writer_id"],writer.record["epoch"])
     current=resource_snapshot()
-    margin=max(GIB,writer.reservation//8)
-    # The admitted 4B reservation is its own soft ceiling; keep the
-    # unchanged parent safety fence as an additional check.
+    margin=DECISION_MEMORY_MARGIN
     own=current.get("owner_current")
-    own_limit=min(writer.reservation,current.get("owner_max") or writer.reservation)
-    scope="owner" if type(own) is int and own+margin>own_limit else "parent"
+    own_limit=current.get("owner_max")
+    scope="owner" if type(own) is int and type(own_limit) is int and own+margin>own_limit else "parent"
     used,high=(own,own_limit) if scope=="owner" else (current["current"],current["high"])
     if used+margin<=high:
         return
@@ -259,15 +258,12 @@ def prepare_resource_recovery(folder, before, readers, *, clock):
             and digest(dev)==job["dev_holdout_digest"] and digest(holdout)==params["dev_projection_digest"],
             "TRAINING_FORMAL_PACKET_OR_RIGHTS_CHANGED",403)
     current=resource_snapshot()
-    reservation=job["memory_reservation_bytes"]
     if owner_scope:
-        own=current.get("owner_current")
-        limit=min(reservation,current.get("owner_max") or reservation)
-        require(marker["high_bytes"]==limit,"TRAINING_DECISION_PAUSE_OWNER_LIMIT_CHANGED",503)
-        if type(own) is not int or own+marker["margin_bytes"]>=limit:
-            return {"state":"WAIT"}
-    if (current["swap"]!=0 or current["current"]+reservation>current["high"]
-            or current["host_available"]<reservation+4*GIB):return {"state":"WAIT"}
+        # Old immutable receipts used the packet's estimated reservation.
+        # Accept that historical identity without using it as a live limit.
+        require(marker["high_bytes"] in (job["memory_reservation_bytes"],current.get("owner_max")),
+                "TRAINING_DECISION_PAUSE_OWNER_LIMIT_CHANGED",503)
+    if not decision_live_memory_ready(current):return {"state":"WAIT"}
     if writer_status(folder)!=before or stop_requested(folder,record):return {"state":"WAIT"}
     expires=(int(clock())//3600+1)*3600
     request_id="auto-decision-recovery-"+digest([epoch,packet,ref,expires])[:32]
@@ -331,7 +327,7 @@ def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_b
     if checkpoint.is_symlink() or (checkpoint.exists() and not recover):
         raise ValueError("DECISION_CHECKPOINT_RECOVERY_REQUIRED")
     with acquire_training_writer(gate_state_dir=folder,model="qwen35",api_key=key,
-          run_id=run_id,binding_sha256=binding,reservation_bytes=job["memory_reservation_bytes"],
+          run_id=run_id,binding_sha256=binding,reservation_bytes=None,
           recover=recover,expected_previous_generation=generation) as writer:
         verify()
         def fence():

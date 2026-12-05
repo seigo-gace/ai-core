@@ -24,6 +24,7 @@ else:
     from model_gate import AdmissionError, DEFAULT_POLICY, load_policy, model_resource_lock, training_execution_lock, scoped_lock_path
 
 GIB = 1024 ** 3
+DECISION_MEMORY_MARGIN = 2 * GIB  # existing parent High/Max gap; no per-job allocation
 PARENT = "/ai.slice/ai-core.slice"
 LEGACY_SCHEMA = "gace.ai-core.training-writer/v1"
 SCHEMA = "gace.ai-core.training-writer/v2"
@@ -93,6 +94,17 @@ def resource_snapshot():
     return {"high":high,"current":current,"swap":swap,"oom":oom,"oom_kill":kill,
             "host_available":available,
             **({"owner_current":owner_current,"owner_max":owner_max} if child!=folder else {})}
+
+
+def decision_live_memory_ready(s):
+    """Check real available capacity, not a projected per-job reservation."""
+    keys=("current","high","owner_current","owner_max","swap","host_available")
+    return (all(type(s.get(k)) is int and s[k]>=0 for k in keys)
+            and s["high"]>DECISION_MEMORY_MARGIN
+            and s["owner_max"]>DECISION_MEMORY_MARGIN
+            and s["swap"]==0 and s["host_available"]>=4*GIB
+            and s["current"]+DECISION_MEMORY_MARGIN<=s["high"]
+            and s["owner_current"]+DECISION_MEMORY_MARGIN<=s["owner_max"])
 
 
 def release_inactive_model_cache(model=None):
@@ -288,7 +300,8 @@ def acquire_training_writer(*, gate_state_dir, model, api_key, run_id, binding_s
                             reservation_bytes, recover=False, expected_previous_generation=None):
     require(isinstance(run_id,str) and IDENT.fullmatch(run_id) and
             isinstance(binding_sha256,str) and HASH.fullmatch(binding_sha256) and
-            type(reservation_bytes) is int and 0<reservation_bytes<34*GIB and
+            (type(reservation_bytes) is int and 0<reservation_bytes<34*GIB
+             or (reservation_bytes is None and model=="qwen35" and run_id.startswith("decision-"))) and
             type(recover) is bool and (expected_previous_generation is None or
                 type(expected_previous_generation) is int and expected_previous_generation>=0),
             "TRAINING_OWNER_BINDING_INVALID",422)
@@ -296,29 +309,48 @@ def acquire_training_writer(*, gate_state_dir, model, api_key, run_id, binding_s
         w=TrainingWriter(gate_state_dir,fd,model,api_key,reservation_bytes,scoped_fd=scoped_fd)
         live=w.check_gate(admission=True)
         w.initial=resource_snapshot()
-        if (not live["resident"] and w.initial["swap"]==0 and
-                w.initial["current"]+reservation_bytes>w.initial["high"]):
-            # The Gate has drained resident models while reserving this job.
-            # Reclaim cached model files here, inside the same writer lock,
-            # not before dispatch when inference can legitimately reload.
-            before=w.initial
-            release_inactive_model_cache()
-            for attempt in range(5):
-                w.initial=resource_snapshot()
-                require(w.initial["oom"]==before["oom"] and w.initial["oom_kill"]==before["oom_kill"],
-                        "TRAINING_RESOURCE_BOUNDARY_CHANGED",503)
-                if w.initial["current"]+reservation_bytes<=w.initial["high"]:
-                    break
-                if attempt<4:time.sleep(1)
-            w.check_gate(admission=True)
-            print(json.dumps({"status":"MODEL_CACHE_RECLAIM","before":before["current"],
-                              "after":w.initial["current"],"reservation":reservation_bytes},
-                             sort_keys=True),flush=True)
-        require(w.initial["current"]+reservation_bytes<=w.initial["high"] and
-                w.initial["swap"]==0,"TRAINING_MEMORY_RESERVATION_DENIED",429)
-        require(type(w.initial.get("host_available")) is int and
-                w.initial["host_available"]>=reservation_bytes+4*GIB,
-                "TRAINING_HOST_MEMORY_RESERVATION_DENIED",429)
+        if reservation_bytes is None:
+            # The target is drained and the actual writer/model locks are held.
+            # Free only clean model files, never a live other model's files.
+            # A resumed worker starts from the committed state, not a RAM
+            # reservation carried over from the previous process.
+            if w.initial["swap"]==0 and (recover or not decision_live_memory_ready(w.initial)):
+                before=w.initial
+                release_inactive_model_cache(model="qwen35" if live["resident"] else None)
+                for attempt in range(5):
+                    w.initial=resource_snapshot()
+                    require(w.initial["oom"]==before["oom"] and w.initial["oom_kill"]==before["oom_kill"],
+                            "TRAINING_RESOURCE_BOUNDARY_CHANGED",503)
+                    if decision_live_memory_ready(w.initial):break
+                    if attempt<4:time.sleep(1)
+                w.check_gate(admission=True)
+                print(json.dumps({"status":"DECISION_MODEL_CACHE_RECLAIM",
+                                  "before":before["current"],"after":w.initial["current"]}),flush=True)
+            require(decision_live_memory_ready(w.initial),"TRAINING_MEMORY_RESERVATION_DENIED",429)
+        else:
+            if (not live["resident"] and w.initial["swap"]==0 and
+                    w.initial["current"]+reservation_bytes>w.initial["high"]):
+                # The Gate has drained resident models while reserving this job.
+                # Reclaim cached model files here, inside the same writer lock,
+                # not before dispatch when inference can legitimately reload.
+                before=w.initial
+                release_inactive_model_cache()
+                for attempt in range(5):
+                    w.initial=resource_snapshot()
+                    require(w.initial["oom"]==before["oom"] and w.initial["oom_kill"]==before["oom_kill"],
+                            "TRAINING_RESOURCE_BOUNDARY_CHANGED",503)
+                    if w.initial["current"]+reservation_bytes<=w.initial["high"]:
+                        break
+                    if attempt<4:time.sleep(1)
+                w.check_gate(admission=True)
+                print(json.dumps({"status":"MODEL_CACHE_RECLAIM","before":before["current"],
+                                  "after":w.initial["current"],"reservation":reservation_bytes},
+                                 sort_keys=True),flush=True)
+            require(w.initial["current"]+reservation_bytes<=w.initial["high"] and
+                    w.initial["swap"]==0,"TRAINING_MEMORY_RESERVATION_DENIED",429)
+            require(type(w.initial.get("host_available")) is int and
+                    w.initial["host_available"]>=reservation_bytes+4*GIB,
+                    "TRAINING_HOST_MEMORY_RESERVATION_DENIED",429)
         old=read_record(w.path)
         previous_generation=0 if old is None else old["epoch"]
         require(expected_previous_generation is None or expected_previous_generation==previous_generation,

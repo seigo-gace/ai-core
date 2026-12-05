@@ -138,12 +138,15 @@ class DecisionJobTests(unittest.TestCase):
             root=Path(d)
             with patch("runtime.decision_job.resource_snapshot",return_value={"current":20*GIB,"high":34*GIB,"owner_current":10*GIB,"owner_max":23*GIB}):
                 self.assertIsNone(decision_step_boundary(writer,root,"b"*64,ref,2,4))
-            with patch("runtime.decision_job.resource_snapshot",return_value={"current":20*GIB,"high":34*GIB,"owner_current":13*GIB,"owner_max":23*GIB}):
+            # Exceeding the historical 14 GiB reservation is not pressure.
+            with patch("runtime.decision_job.resource_snapshot",return_value={"current":24*GIB,"high":34*GIB,"owner_current":16*GIB,"owner_max":23*GIB}):
+                self.assertIsNone(decision_step_boundary(writer,root,"b"*64,ref,2,4))
+            with patch("runtime.decision_job.resource_snapshot",return_value={"current":28*GIB,"high":34*GIB,"owner_current":22*GIB,"owner_max":23*GIB}):
                 with self.assertRaisesRegex(AdmissionError,"RESOURCE_PAUSE"):
                     decision_step_boundary(writer,root,"b"*64,ref,2,4)
                 marker=read_intent(root/"resource-pause-3.json")
                 self.assertEqual(marker["scope"],"owner")
-                self.assertEqual(marker["high_bytes"],14*GIB)
+                self.assertEqual(marker["high_bytes"],23*GIB)
                 self.assertEqual(marker["checkpoint"],ref)
 
     def test_recovery_reuses_same_packet_and_denies_tamper_manual_stop(self):
@@ -186,12 +189,12 @@ class DecisionJobTests(unittest.TestCase):
                  "dataset_version":"direct-native-decision-unit","dev_holdout_digest":digest(dev),
                  "binding_sha256":"a"*64,"memory_reservation_bytes":14*GIB}
             readers={"read_job":Mock(return_value=job),"read_authorized_verified_batch":Mock(),"read_dev_holdout":Mock(return_value=dev)}
-            with patch("runtime.training_writer.read_record",return_value=record),patch("runtime.training_control.writer_status",return_value=before),patch("runtime.training_control.stop_requested",return_value=False) as stop,patch("runtime.decision_job.run_paths",return_value=(output,None)),patch("runtime.training_job.read_job",return_value=job),patch("runtime.decision_job.read_bound_decisions",return_value={"projection_digest":"e"*64,"decisions":[{}]}),patch("runtime.decision_job.resource_snapshot",return_value={"current":10*GIB,"high":34*GIB,"swap":0,"host_available":30*GIB}) as resources:
+            with patch("runtime.training_writer.read_record",return_value=record),patch("runtime.training_control.writer_status",return_value=before),patch("runtime.training_control.stop_requested",return_value=False) as stop,patch("runtime.decision_job.run_paths",return_value=(output,None)),patch("runtime.training_job.read_job",return_value=job),patch("runtime.decision_job.read_bound_decisions",return_value={"projection_digest":"e"*64,"decisions":[{}]}),patch("runtime.decision_job.resource_snapshot",return_value={"current":23*GIB,"high":34*GIB,"owner_current":2*GIB,"owner_max":23*GIB,"swap":0,"host_available":30*GIB}) as resources:
                 result=prepare_resource_recovery(folder,before,readers,clock=lambda:now)
                 self.assertEqual(result["state"],"DECISION_RECOVERY_READY")
                 req=result["request"];self.assertEqual(req["packet_digest"],packet);self.assertEqual(req["expected_generation"],3)
                 self.assertEqual(prepare_resource_recovery(folder,before,readers,clock=lambda:now),result)
-                resources.return_value={"current":30*GIB,"high":34*GIB,"swap":0,"host_available":30*GIB}
+                resources.return_value={**resources.return_value,"current":33*GIB}
                 self.assertEqual(prepare_resource_recovery(folder,before,readers,clock=lambda:now),{"state":"WAIT"})
                 stop.return_value=True
                 self.assertEqual(prepare_resource_recovery(folder,before,readers,clock=lambda:now),{"state":"WAIT"})
@@ -219,7 +222,7 @@ class DecisionJobTests(unittest.TestCase):
         writer=Mock(spec=TrainingWriter);writer.reservation=14*GIB;writer.record={"writer_id":"writer","epoch":1}
         snap={"current":20*GIB,"high":34*GIB,"owner_current":9*GIB,
               "owner_max":23*GIB,"swap":0,"host_available":30*GIB}
-        for changes,expected in (({},256*1024**2),({"owner_current":11*GIB},0),
+        for changes,expected in (({},256*1024**2),({"owner_current":19*GIB},0),
                                  ({"current":31*GIB},0),({"owner_max":None},0),
                                  ({"swap":1},0),({"host_available":7*GIB},0)):
             with patch("runtime.decision_job.resource_snapshot",return_value={**snap,**changes}):

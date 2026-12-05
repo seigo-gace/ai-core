@@ -82,6 +82,21 @@ class WriterTests(unittest.TestCase):
             with self.acquire(reservation_bytes=30*tw.GIB):pass
         self.reclaim.assert_not_called()
 
+    def test_decision_uses_live_limits_and_reclaims_on_recovery(self):
+        self.resources.update(current=23*tw.GIB,owner_current=2*tw.GIB,owner_max=23*tw.GIB)
+        with self.assertRaisesRegex(AdmissionError,"TRAINING_DECISION_RESOURCE_PAUSE"):
+            with self.acquire(run_id="decision-live",reservation_bytes=None):
+                raise AdmissionError(409,"TRAINING_DECISION_RESOURCE_PAUSE")
+        self.reclaim.assert_not_called()
+        with self.acquire(run_id="decision-live",reservation_bytes=None,recover=True) as w:
+            self.assertEqual(w.record["epoch"],2)
+            self.reclaim.assert_called_once_with(model=None)
+        self.resources["current"]=33*tw.GIB
+        with self.assertRaisesRegex(AdmissionError,"TRAINING_MEMORY_RESERVATION_DENIED"):
+            with self.acquire(run_id="decision-next",reservation_bytes=None):pass
+        with self.assertRaisesRegex(AdmissionError,"TRAINING_OWNER_BINDING_INVALID"):
+            with self.acquire(run_id="ordinary",reservation_bytes=None):pass
+
     def test_gate_restart_fences_writer(self):
         with self.assertRaisesRegex(AdmissionError,"TRAINING_GATE_EPOCH_CHANGED"):
             with self.acquire() as w:
