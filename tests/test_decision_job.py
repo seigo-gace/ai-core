@@ -1,7 +1,7 @@
 import json
 import unittest
 from unittest.mock import patch
-from runtime.decision_job import FIXED, dev_projection, validate_params, partition, dev_score
+from runtime.decision_job import FIXED, dev_projection, validate_params, partition, dev_score, build_params
 from runtime.qwen_distillation import digest
 
 def typed():
@@ -36,6 +36,25 @@ class DecisionJobTests(unittest.TestCase):
         validate_params(p)
         with self.assertRaisesRegex(ValueError,"PREDECESSOR_INVALID"):
             validate_params({**p,"previous_decision":{"run_id":"direct-native-sft","manifest_sha256":"c"*64}})
+
+    def test_build_params_uses_actual_token_lengths_and_previous_candidate(self):
+        from unittest.mock import Mock
+        rows=[{"row":{**typed(),"target":[0,1]},"target_provenance":"original_full_distribution"}]
+        previous={"run_id":"decision-first","manifest_sha256":"c"*64}
+        tok=Mock()
+        tok.return_value.input_ids=[[7]*2100]
+        with patch("runtime.decision_job.project_rows",return_value=(rows,[])), patch("transformers.AutoTokenizer.from_pretrained",return_value=tok):
+            p=build_params("pinned",[],[],[],previous=previous)
+            self.assertEqual(p["max_length"],2304)
+            self.assertEqual(p["max_batch_tokens"],2304)
+            self.assertEqual(p["previous_decision"],previous)
+            self.assertEqual(p["projection_digest"],digest(rows))
+            self.assertEqual(p["dev_projection_digest"],digest([]))
+            tok.assert_called_once()
+            self.assertFalse(tok.call_args.kwargs["truncation"])
+            tok.return_value.input_ids=[[7]*8193]
+            with self.assertRaisesRegex(ValueError,"FULL_CONTEXT_REQUIRED"):
+                build_params("pinned",[],[],[],previous=previous)
 
     def test_partition_keeps_order_and_budget(self):
         rows=[{"row":{**typed(),"state":str(i),"target":[0,1]}} for i in range(20)]

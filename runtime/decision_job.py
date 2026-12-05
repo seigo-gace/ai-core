@@ -83,7 +83,12 @@ def build_params(base,raw,normalized,dev,previous=None):
     holdout=check_decision_dev(decisions,dev,deferred=(dev==[]))
     from transformers import AutoTokenizer
     tok=AutoTokenizer.from_pretrained(base,local_files_only=True,trust_remote_code=False)
-    longest=max(2048,*decision_token_lengths(tok,decisions+holdout,8192))
+    # Reuse the existing non-truncating encoder and bounded packer. The
+    # completed predecessor remains bound to its original immutable job.
+    longest=2048
+    for _,ids in iter_prepared_batches(tok,[item["row"] for item in decisions+holdout],
+            max_length=8192,max_batch_tokens=8192):
+        longest=max(longest,max(map(len,ids)))
     limit=((longest+255)//256)*256
     result={**FIXED,"projection_digest":digest(decisions),"dev_projection_digest":digest(holdout),
             "max_length":limit,"max_batch_tokens":limit}
