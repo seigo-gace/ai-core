@@ -194,7 +194,8 @@ class DecisionJobTests(unittest.TestCase):
         from unittest.mock import Mock
         from runtime.decision_job import projection_cache_budget
         from runtime.training_writer import GIB
-        writer=Mock();writer.reservation=14*GIB;writer.record={"writer_id":"writer","epoch":1}
+        from runtime.training_writer import TrainingWriter
+        writer=Mock(spec=TrainingWriter);writer.reservation=14*GIB;writer.record={"writer_id":"writer","epoch":1}
         snap={"current":20*GIB,"high":34*GIB,"owner_current":9*GIB,
               "owner_max":23*GIB,"swap":0,"host_available":30*GIB}
         for changes,expected in (({},256*1024**2),({"owner_current":11*GIB},0),
