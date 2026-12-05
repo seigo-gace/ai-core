@@ -11,7 +11,7 @@ from .decision_distillation import load_cpu_candidate, iter_prepared_batches, pr
 from .decision_artifacts import publish_candidate, read_candidate
 from .training_control import verify_dispatch
 from .training_writer import (acquire_training_writer, read_record, resource_snapshot, GIB, require,
-                              DECISION_MEMORY_MARGIN, decision_live_memory_ready)
+                              DECISION_MEMORY_MARGIN, decision_live_memory_ready, decision_model_load_bytes)
 from .model_gate import AdmissionError
 from .run_teacher_sft_v1 import BASE, run_paths
 
@@ -328,7 +328,8 @@ def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_b
         raise ValueError("DECISION_CHECKPOINT_RECOVERY_REQUIRED")
     with acquire_training_writer(gate_state_dir=folder,model="qwen35",api_key=key,
           run_id=run_id,binding_sha256=binding,reservation_bytes=None,
-          recover=recover,expected_previous_generation=generation) as writer:
+          recover=recover,expected_previous_generation=generation,
+          load_bytes=decision_model_load_bytes(BASE,params["dtype"])) as writer:
         verify()
         def fence():
             return writer.assert_current(writer.record["writer_id"],writer.record["epoch"])

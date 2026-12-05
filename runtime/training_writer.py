@@ -96,15 +96,61 @@ def resource_snapshot():
             **({"owner_current":owner_current,"owner_max":owner_max} if child!=folder else {})}
 
 
-def decision_live_memory_ready(s):
+def decision_live_memory_ready(s, additional_bytes=0):
     """Check real available capacity, not a projected per-job reservation."""
     keys=("current","high","owner_current","owner_max","swap","host_available")
-    return (all(type(s.get(k)) is int and s[k]>=0 for k in keys)
+    return (type(additional_bytes) is int and additional_bytes>=0
+            and all(type(s.get(k)) is int and s[k]>=0 for k in keys)
             and s["high"]>DECISION_MEMORY_MARGIN
             and s["owner_max"]>DECISION_MEMORY_MARGIN
-            and s["swap"]==0 and s["host_available"]>=4*GIB
-            and s["current"]+DECISION_MEMORY_MARGIN<=s["high"]
-            and s["owner_current"]+DECISION_MEMORY_MARGIN<=s["owner_max"])
+            and s["swap"]==0 and s["host_available"]>=4*GIB+additional_bytes
+            and s["current"]+additional_bytes+DECISION_MEMORY_MARGIN<=s["high"]
+            and s["owner_current"]+additional_bytes+DECISION_MEMORY_MARGIN<=s["owner_max"])
+
+
+def decision_model_load_bytes(root, dtype):
+    """Estimate the next base-load stage from actual local shard sizes.
+
+    This is a capacity check, not a reservation or a lifetime ceiling.
+    BF16 loads use the complete on-disk tensor payload as a conservative
+    first bound. FP32 may expand BF16 tensors by two. The verified loader
+    still owns model integrity and the actual cgroup checks.
+    """
+    require(dtype in ("bfloat16","float32"),"DECISION_LOAD_DTYPE_INVALID",422)
+    root=Path(root)
+    manifest=json.loads(root.with_name(root.name+".manifest.json").read_bytes())
+    names=[name for name in manifest["sha256"] if name.endswith(".safetensors")]
+    require(bool(names),"DECISION_LOAD_SHARDS_MISSING",503)
+    total=0
+    for name in names:
+        require(Path(name).name==name,"DECISION_LOAD_SHARD_INVALID",503)
+        p=root/name
+        st=p.lstat()
+        require(stat.S_ISREG(st.st_mode) and st.st_size>0,"DECISION_LOAD_SHARD_INVALID",503)
+        total+=st.st_size
+    return total*(2 if dtype=="float32" else 1)
+
+
+def decision_prepare_capacity(guard, live, *, additional_bytes=0, reclaim=False):
+    """Use the existing exclusive target lease, never reclaim a live peer."""
+    initial=resource_snapshot()
+    if initial["swap"]==0 and (reclaim or not decision_live_memory_ready(initial,additional_bytes)):
+        before=initial
+        guard.check_gate(admission=True)
+        release_inactive_model_cache(model=guard.model)
+        for attempt in range(5):
+            initial=resource_snapshot()
+            require(initial["oom"]==before["oom"] and initial["oom_kill"]==before["oom_kill"],
+                    "TRAINING_RESOURCE_BOUNDARY_CHANGED",503)
+            if decision_live_memory_ready(initial,additional_bytes):break
+            if attempt<4:time.sleep(1)
+        guard.check_gate(admission=True)
+        print(json.dumps({"status":"DECISION_MODEL_CACHE_RECLAIM",
+                          "before":before["current"],"after":initial["current"],
+                          "next_stage_bytes":additional_bytes}),flush=True)
+    require(decision_live_memory_ready(initial,additional_bytes),
+            "DECISION_LIVE_HEADROOM_UNAVAILABLE",429)
+    return initial
 
 
 def release_inactive_model_cache(model=None):
@@ -297,11 +343,12 @@ class TrainingWriter:
 
 @contextlib.contextmanager
 def acquire_training_writer(*, gate_state_dir, model, api_key, run_id, binding_sha256,
-                            reservation_bytes, recover=False, expected_previous_generation=None):
+                            reservation_bytes, recover=False, expected_previous_generation=None, load_bytes=0):
     require(isinstance(run_id,str) and IDENT.fullmatch(run_id) and
             isinstance(binding_sha256,str) and HASH.fullmatch(binding_sha256) and
             (type(reservation_bytes) is int and 0<reservation_bytes<34*GIB
              or (reservation_bytes is None and model=="qwen35" and run_id.startswith("decision-"))) and
+            type(load_bytes) is int and load_bytes>=0 and
             type(recover) is bool and (expected_previous_generation is None or
                 type(expected_previous_generation) is int and expected_previous_generation>=0),
             "TRAINING_OWNER_BINDING_INVALID",422)
@@ -310,23 +357,13 @@ def acquire_training_writer(*, gate_state_dir, model, api_key, run_id, binding_s
         live=w.check_gate(admission=True)
         w.initial=resource_snapshot()
         if reservation_bytes is None:
-            # The target is drained and the actual writer/model locks are held.
-            # Free only clean model files, never a live other model's files.
-            # A resumed worker starts from the committed state, not a RAM
-            # reservation carried over from the previous process.
-            if w.initial["swap"]==0 and (recover or not decision_live_memory_ready(w.initial)):
-                before=w.initial
-                release_inactive_model_cache(model="qwen35" if live["resident"] else None)
-                for attempt in range(5):
-                    w.initial=resource_snapshot()
-                    require(w.initial["oom"]==before["oom"] and w.initial["oom_kill"]==before["oom_kill"],
-                            "TRAINING_RESOURCE_BOUNDARY_CHANGED",503)
-                    if decision_live_memory_ready(w.initial):break
-                    if attempt<4:time.sleep(1)
-                w.check_gate(admission=True)
-                print(json.dumps({"status":"DECISION_MODEL_CACHE_RECLAIM",
-                                  "before":before["current"],"after":w.initial["current"]}),flush=True)
-            require(decision_live_memory_ready(w.initial),"TRAINING_MEMORY_RESERVATION_DENIED",429)
+            try:
+                w.initial=decision_prepare_capacity(w,live,additional_bytes=load_bytes,reclaim=recover)
+            except AdmissionError as exc:
+                if exc.code!="DECISION_LIVE_HEADROOM_UNAVAILABLE":raise
+                # Retain the established prelease failure contract for old
+                # immutable dispatch receipts; the decision is live capacity.
+                raise AdmissionError(429,"TRAINING_MEMORY_RESERVATION_DENIED") from exc
         else:
             if (not live["resident"] and w.initial["swap"]==0 and
                     w.initial["current"]+reservation_bytes>w.initial["high"]):

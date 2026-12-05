@@ -295,36 +295,18 @@ def load_decision_inference(checkpoint_dir, candidate_dir, *, expected_manifest_
     return DecisionInference(tok,body,head,fence=fence,max_length=max_length,
                              max_batch_tokens=max_batch_tokens)
 
-def qualification_capacity(guard, live, reservation):
-    """Admit private inference without duplicating the target's live backend.
-
-    Reuse the training owner's clean model-file cache release only for
-    the drained Qwen target. Never lower the reservation or touch Coder's
-    files. The caller holds the existing model/writer lease.
-    """
+def qualification_capacity(guard, live, *, load_bytes):
+    """Use the same next-stage capacity check as the existing decision trainer."""
     from .model_gate import AdmissionError
-    from .training_writer import resource_snapshot, release_inactive_model_cache, GIB
+    from .training_writer import decision_prepare_capacity
     if "qwen35" in live["resident"]:
         raise AdmissionError(429,"DECISION_QUALIFICATION_TARGET_RESIDENT")
-    initial=resource_snapshot()
-    if initial["swap"]==0 and initial["current"]+reservation>initial["high"]:
-        before=initial
-        guard.check_gate(admission=True)
-        release_inactive_model_cache(model="qwen35")
-        for attempt in range(5):
-            initial=resource_snapshot()
-            if (initial["oom"]!=before["oom"] or initial["oom_kill"]!=before["oom_kill"]
-                    or initial["swap"]!=0):
-                raise AdmissionError(503,"DECISION_QUALIFICATION_RESOURCE_CHANGED")
-            if initial["current"]+reservation<=initial["high"]:break
-            if attempt<4:time.sleep(1)
-        guard.check_gate(admission=True)
-    if (initial["current"]+reservation>initial["high"] or initial["host_available"]<reservation+4*GIB
-            or initial["swap"]!=0 or type(initial.get("owner_current")) is not int
-            or type(initial.get("owner_max")) is not int
-            or initial["owner_current"]+reservation>initial["owner_max"]):
-        raise AdmissionError(429,"DECISION_QUALIFICATION_HEADROOM_UNAVAILABLE")
-    return initial
+    try:
+        return decision_prepare_capacity(guard,live,additional_bytes=load_bytes,reclaim=True)
+    except AdmissionError as exc:
+        if exc.code=="DECISION_LIVE_HEADROOM_UNAVAILABLE":
+            raise AdmissionError(429,"DECISION_QUALIFICATION_HEADROOM_UNAVAILABLE") from exc
+        raise
 
 
 def qualify_candidate_batch(folder, api_key, run_id, expected_manifest_sha256, request):
@@ -334,7 +316,8 @@ def qualify_candidate_batch(folder, api_key, run_id, expected_manifest_sha256, r
     """
     import gc
     from .model_gate import training_execution_lock, AdmissionError
-    from .training_writer import TrainingWriter, resource_snapshot, read_record, GIB
+    from .training_writer import (TrainingWriter, resource_snapshot, read_record,
+                                  decision_model_load_bytes)
     from .training_control import writer_status
     from .training_job import read_job
     from .decision_job import reconcile_completed
@@ -350,7 +333,7 @@ def qualify_candidate_batch(folder, api_key, run_id, expected_manifest_sha256, r
     if sum(len(rows) for rows,_ in parsed)>1536:
         raise ValueError("DECISION_SYSTEMONE_BATCH_INVALID")
     folder=Path(folder);root,_=run_paths(run_id,model_key="qwen35")
-    reservation=14*GIB
+    load_bytes=decision_model_load_bytes(BASE,"bfloat16")
     with training_execution_lock(folder,"qwen35") as (fd,scoped):
         w=writer_status(folder)
         if w["state"]!="RELEASED" or w["dispatch"] is not None:
@@ -358,10 +341,10 @@ def qualify_candidate_batch(folder, api_key, run_id, expected_manifest_sha256, r
         receipt=reconcile_completed(root,run_id,read_job=lambda digest:read_job(folder,digest),folder=folder)
         if receipt["manifest_sha256"]!=expected_manifest_sha256:
             raise ValueError("DECISION_QUALIFICATION_CANDIDATE_CHANGED")
-        guard=TrainingWriter(folder,fd,"qwen35",api_key,reservation,scoped_fd=scoped)
+        guard=TrainingWriter(folder,fd,"qwen35",api_key,None,scoped_fd=scoped)
         live=guard.check_gate(admission=True,allow_idle_residents=True)
         record=read_record(folder/"training-writer-v1.json")
-        initial=qualification_capacity(guard,live,reservation)
+        initial=qualification_capacity(guard,live,load_bytes=load_bytes)
         def fence():
             # The existing Gate verifies the other model's independent
             # resource ceiling. Its legitimate state changes are not a
@@ -373,7 +356,7 @@ def qualify_candidate_batch(folder, api_key, run_id, expected_manifest_sha256, r
                     or now["current"]>now["high"] or now["swap"]!=0 or now["oom"]!=initial["oom"]
                     or now["oom_kill"]!=initial["oom_kill"]
                     or type(now.get("owner_current")) is not int
-                    or now["owner_current"]>min(now.get("owner_max") or 0,initial["owner_current"]+reservation)):
+                    or now["owner_current"]>(now.get("owner_max") or 0)):
                 raise AdmissionError(503,"DECISION_QUALIFICATION_RESOURCE_CHANGED")
             if observed.get("queued_by_model",{}).get("qwen35",0):
                 raise AdmissionError(429,"DECISION_QUALIFICATION_YIELD_TO_QWEN")

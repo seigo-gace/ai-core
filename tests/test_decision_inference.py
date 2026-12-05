@@ -103,30 +103,29 @@ class DecisionInferenceTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(after).all())
         self.assertLess(float((before-after).square().mean().sqrt()/before.square().mean().sqrt()),.08)
 
-    def test_capacity_preserves_reservation_and_never_reclaims_resident_coder(self):
+    def test_capacity_uses_actual_next_load_and_never_reclaims_resident_coder(self):
         from runtime.decision_inference import qualification_capacity
         from runtime.model_gate import AdmissionError
         from runtime.training_writer import GIB
-        guard=Mock()
-        snap={"current":21*GIB,"high":34*GIB,"host_available":30*GIB,
+        guard=Mock();guard.model="qwen35"
+        snap={"current":25*GIB,"high":34*GIB,"host_available":30*GIB,
               "owner_current":4*GIB,"owner_max":23*GIB,"swap":0,"oom":0,"oom_kill":0}
         with patch("runtime.training_writer.resource_snapshot",return_value=snap),patch("runtime.training_writer.release_inactive_model_cache") as reclaim:
             with self.assertRaisesRegex(AdmissionError,"TARGET_RESIDENT"):
-                qualification_capacity(guard,{"resident":["qwen35","coder"]},14*GIB)
+                qualification_capacity(guard,{"resident":["qwen35","coder"]},load_bytes=8*GIB)
             reclaim.assert_not_called()
-        after={**snap,"current":17*GIB}
+        after={**snap,"current":23*GIB}
         for residents in ([],["coder"]):
             with patch("runtime.training_writer.resource_snapshot",side_effect=[snap,after]),patch("runtime.training_writer.release_inactive_model_cache") as reclaim:
-                self.assertEqual(qualification_capacity(guard,{"resident":residents},14*GIB),after)
+                self.assertEqual(qualification_capacity(guard,{"resident":residents},load_bytes=8*GIB),after)
                 reclaim.assert_called_once_with(model="qwen35")
-        with patch("runtime.training_writer.resource_snapshot",return_value=snap),patch("runtime.training_writer.release_inactive_model_cache") as reclaim,patch("runtime.decision_inference.time.sleep"):
+        with patch("runtime.training_writer.resource_snapshot",return_value=snap),patch("runtime.training_writer.release_inactive_model_cache") as reclaim,patch("runtime.training_writer.time.sleep"):
             with self.assertRaisesRegex(AdmissionError,"HEADROOM_UNAVAILABLE"):
-                qualification_capacity(guard,{"resident":["coder"]},14*GIB)
+                qualification_capacity(guard,{"resident":["coder"]},load_bytes=8*GIB)
             reclaim.assert_called_once_with(model="qwen35")
-        with patch("runtime.training_writer.resource_snapshot",return_value={**after,"owner_current":10*GIB}),patch("runtime.training_writer.release_inactive_model_cache") as reclaim:
+        with patch("runtime.training_writer.resource_snapshot",return_value={**after,"owner_current":20*GIB}),patch("runtime.training_writer.release_inactive_model_cache"),patch("runtime.training_writer.time.sleep"):
             with self.assertRaisesRegex(AdmissionError,"HEADROOM_UNAVAILABLE"):
-                qualification_capacity(guard,{"resident":["coder"]},14*GIB)
-            reclaim.assert_not_called()
+                qualification_capacity(guard,{"resident":["coder"]},load_bytes=8*GIB)
 
     def test_video_scale_900_decisions_pack_across_256_row_boundaries(self):
         lane=DecisionInference(None,Mock(),Mock(),fence=Mock(),max_length=8,max_batch_tokens=16)
