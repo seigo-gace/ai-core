@@ -22,6 +22,26 @@ class TrainingControlTests(unittest.TestCase):
         r={"schema":tw.LEGACY_SCHEMA,"epoch":generation,"writer_id":"writer1","run_id":"run1",
            "model":"qwen35","binding_sha256":"c"*64,"gate_instance":"instance1","state":state}
         tw.write_record(p,r);return r
+
+    def test_decision_qualification_drains_only_idle_target_after_explicit_owner_rejection(self):
+        self.record("RELEASED")
+        result={"scope":"CANDIDATE_QUALIFICATION_NOT_ADOPTED"}
+        callback=Mock(side_effect=[AdmissionError(429,"DECISION_QUALIFICATION_TARGET_RESIDENT"),result])
+        prepare=Mock()
+        control=tc.TrainingControl(self.folder,self.authorize,self.dispatch,
+                                   prepare_training=prepare,decision_qualify=callback)
+        self.assertEqual(control.decision_qualify('{"requests":[]}'),result)
+        prepare.assert_called_once_with("qwen35")
+        self.assertEqual(callback.call_count,2)
+        self.authorize.assert_not_called();self.dispatch.assert_not_called()
+        for code in ("MODEL_RESOURCE_LEASE_BUSY","DECISION_QUALIFICATION_HEADROOM_UNAVAILABLE",
+                     "TRAINING_OWNER_UNAVAILABLE","DECISION_OWNER_NOT_CONFIGURED"):
+            callback.reset_mock();prepare.reset_mock()
+            callback.side_effect=AdmissionError(429,code)
+            with self.assertRaisesRegex(AdmissionError,code):
+                control.decision_qualify("{}")
+            callback.assert_called_once_with("{}");prepare.assert_not_called()
+
     def test_start_reserved_and_duplicate_rejected(self):
         r=self.control.execute("start","qwen35",self.request)
         self.assertEqual(r["state"],"DISPATCH_ACKNOWLEDGED")
@@ -238,22 +258,3 @@ class AutomaticReplayTests(unittest.TestCase):
             execute.assert_not_called()
             prepare.return_value={"state":"WAIT"}
             gate.continue_replay_once();execute.assert_not_called()
-
-    def test_decision_qualification_drains_only_idle_target_after_explicit_owner_rejection(self):
-        self.record("RELEASED")
-        result={"scope":"CANDIDATE_QUALIFICATION_NOT_ADOPTED"}
-        callback=Mock(side_effect=[AdmissionError(429,"DECISION_QUALIFICATION_TARGET_RESIDENT"),result])
-        prepare=Mock()
-        control=tc.TrainingControl(self.folder,self.authorize,self.dispatch,
-                                   prepare_training=prepare,decision_qualify=callback)
-        self.assertEqual(control.decision_qualify('{"requests":[]}'),result)
-        prepare.assert_called_once_with("qwen35")
-        self.assertEqual(callback.call_count,2)
-        self.authorize.assert_not_called();self.dispatch.assert_not_called()
-        for code in ("MODEL_RESOURCE_LEASE_BUSY","DECISION_QUALIFICATION_HEADROOM_UNAVAILABLE",
-                     "TRAINING_OWNER_UNAVAILABLE","DECISION_OWNER_NOT_CONFIGURED"):
-            callback.reset_mock();prepare.reset_mock()
-            callback.side_effect=AdmissionError(429,code)
-            with self.assertRaisesRegex(AdmissionError,code):
-                control.decision_qualify("{}")
-            callback.assert_called_once_with("{}");prepare.assert_not_called()
