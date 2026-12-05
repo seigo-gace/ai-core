@@ -73,3 +73,32 @@ class DecisionInferenceTests(unittest.TestCase):
         new.requires_grad_.assert_called_once_with(False)
         accel.assert_called_once_with(new)
         self.assertEqual(fence.call_count,3)
+
+    def test_int8_uses_real_cpu_kernel_and_only_merged_frozen_mlp(self):
+        import torch
+        if torch.backends.quantized.engine not in ("x86","fbgemm"):
+            self.skipTest("requires installed x86/fbgemm backend")
+        torch.manual_seed(9)
+        class MLP(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                for key in ("gate_proj","up_proj","down_proj"):
+                    setattr(self,key,torch.nn.Linear(64,64,bias=False,dtype=torch.bfloat16))
+            def forward(self,x):
+                return self.down_proj(torch.nn.functional.silu(self.gate_proj(x))*self.up_proj(x))
+        body=torch.nn.Module();body.mlp=MLP()
+        body.other=torch.nn.Linear(64,64,dtype=torch.bfloat16)
+        body.requires_grad_(False);head=torch.nn.Linear(64,24)
+        lane=DecisionInference(None,body,head,fence=Mock())
+        with self.assertRaisesRegex(ValueError,"REQUIRES_MERGED"):lane.quantize_mlp_for_inference()
+        lane.adapter_merged=True
+        original=body.other;head_weight=head.weight.detach().clone()
+        x=torch.randn(128,64,dtype=torch.bfloat16)
+        with torch.no_grad():before=body.mlp(x).float()
+        self.assertEqual(lane.quantize_mlp_for_inference(),3)
+        self.assertEqual(lane.quantize_mlp_for_inference(),3)
+        with torch.no_grad():after=body.mlp(x).float()
+        self.assertIs(body.other,original)
+        self.assertTrue(torch.equal(head_weight,head.weight))
+        self.assertTrue(torch.isfinite(after).all())
+        self.assertLess(float((before-after).square().mean().sqrt()/before.square().mean().sqrt()),.08)

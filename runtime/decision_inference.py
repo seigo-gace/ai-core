@@ -33,6 +33,7 @@ class DecisionInference:
         self.lock=threading.Lock()
         self.body.eval();self.head.eval()
         self.adapter_merged=False
+        self.quantized_mlp_projections=0
 
     def merge_adapter_for_inference(self):
         """Upstream train-jev's in-memory LoRA merge, only on this private copy.
@@ -49,6 +50,56 @@ class DecisionInference:
             enable_frozen_bf16_cpu_projection(self.body)
             self.adapter_merged=True
             self.fence()
+
+    def quantize_mlp_for_inference(self):
+        """Opt-in private comparison; use the measured CPU dynamic INT8 kernel.
+
+        Only merged, frozen Qwen MLP linear projections. Attention, recurrent
+        layers, embeddings and learned decision head retain their exact dtype.
+        """
+        import torch
+        with self.lock:
+            self.fence()
+            if not self.adapter_merged:
+                raise ValueError("DECISION_INT8_REQUIRES_MERGED_ADAPTER")
+            if self.quantized_mlp_projections:
+                return self.quantized_mlp_projections
+            engine=torch.backends.quantized.engine
+            if engine not in ("x86","fbgemm"):
+                raise ValueError("DECISION_INT8_ENGINE_UNQUALIFIED")
+            modules=[]
+            for name,parent in self.body.named_modules():
+                if name.split(".")[-1]!="mlp":
+                    continue
+                for key in ("gate_proj","up_proj","down_proj"):
+                    layer=getattr(parent,key,None)
+                    if (type(layer) is not torch.nn.Linear or layer.weight.device.type!="cpu"
+                            or layer.weight.dtype!=torch.bfloat16 or layer.weight.requires_grad
+                            or (layer.bias is not None and layer.bias.requires_grad)):
+                        raise ValueError("DECISION_INT8_MLP_PROJECTION_UNQUALIFIED")
+                    modules.append((parent,key))
+            if not modules:
+                raise ValueError("DECISION_INT8_MLP_PROJECTION_UNQUALIFIED")
+            class DynamicProjection(torch.nn.Module):
+                def __init__(self,source):
+                    super().__init__()
+                    # Pack one layer at a time, not a second FP32 model.
+                    fp=torch.nn.Linear(source.in_features,source.out_features,bias=source.bias is not None,
+                                       dtype=torch.float32,device="cpu")
+                    with torch.no_grad():
+                        fp.weight.copy_(source.weight.float())
+                        if source.bias is not None:fp.bias.copy_(source.bias.float())
+                    fp.eval();fp.qconfig=torch.ao.quantization.default_dynamic_qconfig
+                    self.packed=torch.ao.nn.quantized.dynamic.Linear.from_float(fp)
+                def forward(self,value):
+                    return self.packed(value.float()).to(value.dtype)
+            for parent,key in modules:
+                self.fence()
+                setattr(parent,key,DynamicProjection(getattr(parent,key)))
+            self.quantized_mlp_projections=len(modules)
+            self.body.eval()
+            self.fence()
+            return self.quantized_mlp_projections
 
     def predict(self, rows):
         if not isinstance(rows,list) or not 1<=len(rows)<=256:
@@ -229,7 +280,9 @@ def qualify_candidate_batch(folder, api_key, run_id, expected_manifest_sha256, r
     from .training_job import read_job
     from .decision_job import reconcile_completed
     from .run_teacher_sft_v1 import BASE, run_paths
-    if not isinstance(request,dict) or set(request)!={"requests","merge_adapter"} or type(request["merge_adapter"]) is not bool:
+    if (not isinstance(request,dict) or set(request) not in ({"requests","merge_adapter"},{"requests","merge_adapter","quantize_mlp"})
+            or type(request["merge_adapter"]) is not bool or type(request.get("quantize_mlp",False)) is not bool
+            or request.get("quantize_mlp",False) and not request["merge_adapter"]):
         raise ValueError("DECISION_QUALIFICATION_REQUEST_INVALID")
     if not isinstance(request["requests"],list) or not 1<=len(request["requests"])<=256:
         raise ValueError("DECISION_SYSTEMONE_BATCH_INVALID")
@@ -274,11 +327,16 @@ def qualify_candidate_batch(folder, api_key, run_id, expected_manifest_sha256, r
                 merge_ms=1000*(time.perf_counter()-started)
             else:
                 merge_ms=0.0
+            quantize_ms=0.0
+            if request.get("quantize_mlp",False):
+                started=time.perf_counter();lane.quantize_mlp_for_inference()
+                quantize_ms=1000*(time.perf_counter()-started)
             result=predict_systemone(lane,request["requests"])
             fence()
             return {**result,"candidate_manifest_sha256":expected_manifest_sha256,"model":MODEL,
                     "scope":"CANDIDATE_QUALIFICATION_NOT_ADOPTED","load_ms":load_ms,
-                    "merge_ms":merge_ms,"adapter_merged":request["merge_adapter"]}
+                    "merge_ms":merge_ms,"adapter_merged":request["merge_adapter"],
+                    "quantize_ms":quantize_ms,"quantized_mlp_projections":lane.quantized_mlp_projections}
         finally:
             del lane
             gc.collect()
