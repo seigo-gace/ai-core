@@ -137,6 +137,47 @@ class FormalJobTests(unittest.TestCase):
             self.assertNotEqual(retry,"auto-native-fixture")
             self.assertEqual(retry,j.decision_retry_request(self.root,"auto-native-fixture","decision-fixture",0,100))
 
+    def test_automatic_resource_recovery_prelease_preserves_checkpoint(self):
+        from runtime.training_writer import write_record
+        from runtime.qwen_distillation import OptimizerCheckpoint
+        import hashlib
+        request_id="auto-decision-recovery-fixture"; run="decision-fixture"
+        self.job["params"]={"objective":"decision-v1"};self.job["packet_digest"]=j.job_digest(self.job)
+        packet=self.job["packet_digest"]
+        self.prepare(request_id="unused",run_id=run)
+        record={"schema":"gace.ai-core.training-writer/v1","epoch":1,"writer_id":"writer",
+                "run_id":run,"model":"qwen35","binding_sha256":self.job["binding_sha256"],
+                "gate_instance":"gate","state":"STOPPED"}
+        write_record(self.root/"training-writer-v1.json",record)
+        approved={"request_id":request_id,"run_id":run,"expected_generation":1,"packet_digest":packet,
+                  "action":"recovery","model":"qwen35","binding_sha256":record["binding_sha256"],
+                  "expires_at":int(time.time())+100}
+        approved["approval_digest"]=j.owner_digest(approved)
+        j.reserve_intent(self.root/"training-owner"/"approvals"/(request_id+".json"),approved)
+        launch={"schema":"gace.ai-core.owner-launch/v1","approved_digest":j.owner_digest(approved),
+                "request_id":request_id,"state":"RESERVED"}
+        spawn={**launch,"state":"SPAWNED","pid":2147483647,"start_ticks":1,"argv_sha256":"a"*64,"worker_source_sha256":"b"*64}
+        dispatch={"schema":"gace.ai-core.training-dispatch/v1",**approved,"state":"ACKNOWLEDGED",
+                  "worker_receipt":{"request_id":request_id,"worker_id":"pid-2147483647-1","evidence_sha256":j.owner_digest(spawn)}}
+        for name,value in (("training-dispatch-1.json",dispatch),("training-owner-launch-1.json",launch),("training-owner-spawn-1.json",spawn)):
+            j.reserve_intent(self.root/name,value)
+        log=self.root/"training-owner-worker-1.log"
+        log.write_text("Traceback: acquire_training_writer\nruntime.model_gate.AdmissionError: TRAINING_MEMORY_RESERVATION_DENIED\n")
+        log.chmod(0o600);(self.root/"model-resource-v1.lock").touch(mode=0o600)
+        out=self.root/"output";cp=out.with_name("output.optimizer");cp.mkdir(mode=0o700)
+        content=b"saved step";sha=hashlib.sha256(content).hexdigest()
+        ref={"schema":OptimizerCheckpoint.SCHEMA,"epoch":1,"writer_id":"writer","step":1,"binding":"c"*64,
+             "state_sha256":sha,"directory":"step-00000001-"+sha}
+        state=cp/ref["directory"];state.mkdir(mode=0o700);(state/"state.pt").write_bytes(content);(state/"state.pt").chmod(0o600)
+        j.reserve_intent(cp/"latest.json",ref)
+        j.reserve_intent(cp/"resource-pause-1.json",{"schema":"gace.decision-resource-pause/v2","generation":1,
+             "run_id":run,"writer_id":"writer","binding_sha256":record["binding_sha256"],"packet_digest":packet,"checkpoint":ref})
+        with patch.object(j,"run_paths",return_value=(out,self.root/"output.lock")):
+            self.assertEqual(j.reconcile_automatic_decision_prelease(self.root)["state"],"RETIRED_BEFORE_WRITER")
+        self.assertEqual((state/"state.pt").read_bytes(),content)
+        self.assertEqual(j.read_record(self.root/"training-writer-v1.json"),record)
+        self.assertFalse((self.root/"training-dispatch-1.json").exists())
+
     def test_automatic_decision_unknown_preserves_dispatch(self):
         self.make_prelease_failure(known=False,automatic_decision=True)
         with patch.object(j,"run_paths",return_value=(self.root/"output",self.root/"output.lock")):

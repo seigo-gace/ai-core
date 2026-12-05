@@ -164,13 +164,26 @@ if sys.argv[1]:
     from runtime.qwen_distillation import OptimizerCheckpoint
     r=w["record"]
     assert r and r["run_id"]==sys.argv[1] and r["model"]=="qwen35"
-    assert w["state"] in ("STOPPED","FAILED","RECOVERY_REQUIRED") and stop_requested(folder,r)
+    manual=stop_requested(folder,r)
+    assert w["state"] in ("STOPPED","FAILED","RECOVERY_REQUIRED") if manual else w["state"]=="STOPPED"
     output,_=run_paths(r["run_id"],model_key=r["model"])
     assert not output.exists() and not output.is_symlink()
     cp=output.with_name(output.name+".optimizer")
     ref=read_intent(cp/"latest.json")
     assert ref["step"]>0 and ref["epoch"]==r["epoch"] and ref["writer_id"]==r["writer_id"]
     assert ref["state_sha256"]==sys.argv[2] and ref["directory"]=="step-{:08d}-{}".format(ref["step"],ref["state_sha256"])
+    if not manual:
+        from runtime.training_job import read_job
+        from runtime.training_control import dispatch_path,validate_dispatch_intent
+        m=read_intent(cp/("resource-pause-%d.json"%r["epoch"]))
+        assert m and m.get("schema") in ("gace.decision-resource-pause/v1","gace.decision-resource-pause/v2")
+        assert m.get("run_id")==r["run_id"] and m.get("generation")==r["epoch"]
+        assert m.get("writer_id")==r["writer_id"] and m.get("binding_sha256")==r["binding_sha256"] and m.get("checkpoint")==ref
+        assert 0<ref["step"]<=m["total_steps"] and m["current_bytes"]+m["margin_bytes"]>m["high_bytes"]
+        job=read_job(folder,m["packet_digest"])
+        assert job["binding_sha256"]==r["binding_sha256"] and job["params"].get("objective")=="decision-v1"
+        prior=read_intent(dispatch_path(folder,r["epoch"]-1));validate_dispatch_intent(prior,r["epoch"]-1)
+        assert prior["state"]=="ACKNOWLEDGED" and prior["run_id"]==r["run_id"] and prior["packet_digest"]==m["packet_digest"]
     f=cp/ref["directory"]/"state.pt"
     OptimizerCheckpoint._private(f.parent,directory=True);OptimizerCheckpoint._private(f)
     with f.open("rb") as stream:assert hashlib.file_digest(stream,"sha256").hexdigest()==sys.argv[2]
@@ -243,7 +256,9 @@ if sys.argv[1]=="idle":
     if len(sys.argv)>2 and sys.argv[2]:
         from runtime.training_control import stop_requested
         assert w["state"] in ("STOPPED","FAILED","RECOVERY_REQUIRED")
-        assert w["record"]["run_id"]==sys.argv[2] and stop_requested(folder,w["record"])
+        assert w["record"]["run_id"]==sys.argv[2]
+        # The full idle() checkpoint proof distinguishes manual from resource pause.
+        assert w["state"]=="STOPPED" or stop_requested(folder,w["record"])
     else:
         assert w["state"] in ("NO_RECORD","RELEASED")
 try:
@@ -334,7 +349,29 @@ if [[ -n "$paused_run" ]]; then
   # The paused writer must still be the same verified checkpoint after
   # both replacements. No resume, model stop or parent CPU mutation here.
   [[ "$(docker inspect --format '{{.HostConfig.NanoCpus}}|{{.HostConfig.CpusetCpus}}|{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}' "$owner")" == '3000000000|0-5|24696061952|24696061952' ]]
-  idle
+  # Resource-paused learning is allowed to resume automatically after
+  # the new owner connects. Reconcile the immutable checkpoint or its
+  # directly committed successor instead of requiring it to remain idle.
+  docker exec "$owner" python3 -B -c '
+import sys,hashlib
+from pathlib import Path
+from runtime.training_writer import read_record
+from runtime.training_control import read_intent
+from runtime.run_teacher_sft_v1 import run_paths
+from runtime.qwen_distillation import OptimizerCheckpoint
+folder=Path("/run/ai-core");run=sys.argv[1];expected=sys.argv[2]
+out,_=run_paths(run,model_key="qwen35");cp=out.with_name(out.name+".optimizer")
+OptimizerCheckpoint._private(cp,directory=True)
+ref=read_intent(cp/"latest.json")
+assert ref and ref["schema"]==OptimizerCheckpoint.SCHEMA
+assert ref["directory"]=="step-{:08d}-{}".format(ref["step"],ref["state_sha256"])
+assert ref["state_sha256"]==expected or ref.get("previous",{}).get("state_sha256")==expected
+f=cp/ref["directory"]/"state.pt";OptimizerCheckpoint._private(f.parent,directory=True);OptimizerCheckpoint._private(f)
+with f.open("rb") as stream:assert hashlib.file_digest(stream,"sha256").hexdigest()==ref["state_sha256"]
+r=read_record(folder/"training-writer-v1.json")
+assert r and (r["run_id"]==run or run in r.get("completed_runs",{}))
+print("AI_CORE_PAUSED_CHECKPOINT_RETAINED_OR_ADVANCED")
+' "$paused_run" "$paused_hash"
 fi
 trap - ERR
 echo "AI_CORE_PAIR_REFRESH=PASS SOURCE_HEAD=$head"

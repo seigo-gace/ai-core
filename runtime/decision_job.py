@@ -267,6 +267,9 @@ def prepare_resource_recovery(folder, before, readers, *, clock):
     if writer_status(folder)!=before or stop_requested(folder,record):return {"state":"WAIT"}
     expires=(int(clock())//3600+1)*3600
     request_id="auto-decision-recovery-"+digest([epoch,packet,ref,expires])[:32]
+    from .training_job import decision_retry_request
+    request_id=decision_retry_request(folder,request_id,record["run_id"],epoch,job["memory_reservation_bytes"])
+    if request_id is None:return {"state":"WAIT"}
     approval={"request_id":request_id,"run_id":record["run_id"],"expected_generation":epoch,
               "packet_digest":packet,"action":"recovery","model":"qwen35",
               "binding_sha256":record["binding_sha256"],"expires_at":expires}

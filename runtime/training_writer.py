@@ -148,8 +148,11 @@ def decision_prepare_capacity(guard, live, *, additional_bytes=0, reclaim=False)
         print(json.dumps({"status":"DECISION_MODEL_CACHE_RECLAIM",
                           "before":before["current"],"after":initial["current"],
                           "next_stage_bytes":additional_bytes}),flush=True)
-    require(decision_live_memory_ready(initial,additional_bytes),
-            "DECISION_LIVE_HEADROOM_UNAVAILABLE",429)
+    if not decision_live_memory_ready(initial,additional_bytes):
+        print(json.dumps({"status":"DECISION_LIVE_HEADROOM_WAIT",
+                          "next_stage_bytes":additional_bytes,
+                          "current":initial["current"],"owner_current":initial.get("owner_current")}),flush=True)
+        raise AdmissionError(429,"DECISION_LIVE_HEADROOM_UNAVAILABLE")
     return initial
 
 

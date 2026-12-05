@@ -169,6 +169,8 @@ idle || exit 2
         self.assertLess(script.index("if ! idle; then"),script.index("AI_CORE_TRAINING_WORKER_SHA256=\"$old_worker\" \"${args[@]}\" up"))
         self.assertIn('owner_ready "$new_id"\nif [[ -n "$paused_run" ]]',script)
         self.assertIn('stop_requested(folder,r)',script)
+        self.assertIn('resource-pause-%d.json',script)
+        self.assertIn('AI_CORE_PAUSED_CHECKPOINT_RETAINED_OR_ADVANCED',script)
         self.assertIn('hashlib.file_digest(stream,"sha256").hexdigest()==sys.argv[2]',script)
         self.assertIn('3000000000|0-5|24696061952|24696061952',script)
 

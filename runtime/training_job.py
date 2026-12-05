@@ -310,24 +310,62 @@ def retire_failed_prelease(folder, request_id):
     with model_resource_lock(folder,exclusive=True):
         approval=read_intent(approvals/(request_id+".json"))
         require(isinstance(approval,dict) and approval.get("request_id")==request_id
-                and approval.get("action")=="start" and approval.get("model") in ("qwen35","coder")
+                and (approval.get("action")=="start" or
+                     (approval.get("action")=="recovery" and request_id.startswith("auto-decision-recovery-")
+                      and approval.get("model")=="qwen35" and approval.get("run_id","").startswith("decision-")))
+                and approval.get("model") in ("qwen35","coder")
                 and type(approval.get("expected_generation")) is int
                 and identifier(approval.get("run_id")) and sha(approval.get("packet_digest")),
                 "TRAINING_PRELEASE_APPROVAL_INVALID",409)
         g=approval["expected_generation"]
         journal=read_record(folder/"training-writer-v1.json")
-        require((journal is None and g==0) or (journal is not None and
-                journal["state"]=="RELEASED" and journal["epoch"]==g and
-                journal["run_id"]!=approval["run_id"] and
-                approval["run_id"] not in journal.get("completed_runs",{})),
-                "TRAINING_PRELEASE_WRITER_EFFECT_PRESENT",409)
+        recovery=approval["action"]=="recovery"
+        if recovery:
+            from runtime.training_control import stop_requested
+            require(journal is not None and journal["state"]=="STOPPED" and journal["epoch"]==g
+                    and journal["run_id"]==approval["run_id"] and journal["model"]==approval["model"]
+                    and journal["binding_sha256"]==approval["binding_sha256"]
+                    and not stop_requested(folder,journal),
+                    "TRAINING_PRELEASE_WRITER_EFFECT_PRESENT",409)
+        else:
+            require((journal is None and g==0) or (journal is not None and
+                    journal["state"]=="RELEASED" and journal["epoch"]==g and
+                    journal["run_id"]!=approval["run_id"] and
+                    approval["run_id"] not in journal.get("completed_runs",{})),
+                    "TRAINING_PRELEASE_WRITER_EFFECT_PRESENT",409)
         job=read_job(folder,approval["packet_digest"])
         require(job["binding_sha256"]==approval["binding_sha256"],
                 "TRAINING_PRELEASE_JOB_MISMATCH",409)
         out,_=run_paths(approval["run_id"],model_key=approval["model"])
-        require(not any(os.path.lexists(p) for p in (out,out.with_name(out.name+".partial"),
-                    out.with_name(out.name+".optimizer"))),
+        require(not any(os.path.lexists(p) for p in (out,out.with_name(out.name+".partial"))),
                 "TRAINING_PRELEASE_ARTIFACT_PRESENT",409)
+        cp=out.with_name(out.name+".optimizer")
+        if recovery:
+            from runtime.qwen_distillation import OptimizerCheckpoint,file_digest
+            require(job["params"].get("objective")=="decision-v1" and cp.is_dir() and not cp.is_symlink(),
+                    "TRAINING_PRELEASE_ARTIFACT_PRESENT",409)
+            private_directory(cp,os.geteuid())
+            pause=read_intent(cp/("resource-pause-%d.json"%g))
+            ref=read_intent(cp/"latest.json")
+            require(isinstance(pause,dict) and pause.get("schema") in
+                    ("gace.decision-resource-pause/v1","gace.decision-resource-pause/v2")
+                    and pause.get("generation")==g and pause.get("run_id")==journal["run_id"]
+                    and pause.get("writer_id")==journal["writer_id"]
+                    and pause.get("binding_sha256")==journal["binding_sha256"]
+                    and pause.get("packet_digest")==approval["packet_digest"]
+                    and isinstance(ref,dict) and pause.get("checkpoint")==ref
+                    and ref.get("schema")==OptimizerCheckpoint.SCHEMA
+                    and ref.get("epoch")==g and ref.get("writer_id")==journal["writer_id"]
+                    and type(ref.get("step")) is int and ref["step"]>0
+                    and sha(ref.get("state_sha256"))
+                    and ref.get("directory")==f"step-{ref['step']:08d}-{ref['state_sha256']}",
+                    "TRAINING_PRELEASE_ARTIFACT_PRESENT",409)
+            state=cp/ref["directory"]/"state.pt"
+            OptimizerCheckpoint._private(state.parent,directory=True)
+            OptimizerCheckpoint._private(state)
+            require(file_digest(state)==ref["state_sha256"],"TRAINING_PRELEASE_ARTIFACT_PRESENT",409)
+        else:
+            require(not os.path.lexists(cp),"TRAINING_PRELEASE_ARTIFACT_PRESENT",409)
         names={"dispatch":dispatch_path(folder,g),"launch":folder/("training-owner-launch-%d.json"%g),
                "spawn":folder/("training-owner-spawn-%d.json"%g),
                "worker_log":folder/("training-owner-worker-%d.log"%g)}
@@ -408,15 +446,18 @@ def reconcile_automatic_decision_prelease(folder):
     folder=Path(folder)
     state=writer_status(folder)
     pending=state["dispatch"]
-    if (state["state"] not in ("NO_RECORD","RELEASED") or
+    recovery=state["state"]=="STOPPED"
+    prefix="auto-decision-recovery-" if recovery else "auto-native-"
+    if (state["state"] not in ("NO_RECORD","RELEASED","STOPPED") or
             state["kernel_lock"]!="SHARED_AVAILABLE" or not pending or
             pending["state"]!="ACKNOWLEDGED_WAITING_WRITER" or
-            not pending["request_id"].startswith("auto-native-") or
+            not pending["request_id"].startswith(prefix) or
             not pending["run_id"].startswith("decision-")):
         return None
     d=read_intent(dispatch_path(folder,pending["previous_generation"]))
     if (not d or d["state"]!="ACKNOWLEDGED" or d["request_id"]!=pending["request_id"] or
-            d["run_id"]!=pending["run_id"] or d["action"]!="start" or d["model"]!="qwen35"):
+            d["run_id"]!=pending["run_id"] or d["action"]!=("recovery" if recovery else "start")
+            or d["model"]!="qwen35"):
         return None
     job=read_job(folder,d["packet_digest"])
     if job["params"].get("objective")!="decision-v1" or job["binding_sha256"]!=d["binding_sha256"]:
@@ -447,9 +488,25 @@ def decision_retry_request(folder,request_id,run_id,generation,reservation):
                 marker.get("generation")==generation,
                 "TRAINING_PRELEASE_RECEIPT_INVALID",503)
         live=resource_snapshot()
-        if not decision_live_memory_ready(live):
+        # A failed cold-load check records the actual required increment.
+        # Do not repeatedly dispatch the same stage at unchanged capacity.
+        extra=0
+        try:
+            raw=base64.b64decode(marker["originals"]["worker_log"]["bytes_b64"],validate=True)
+            require(hashlib.sha256(raw).hexdigest()==marker["originals"]["worker_log"]["sha256"],
+                    "TRAINING_PRELEASE_RECEIPT_INVALID",503)
+            for line in raw.decode("utf-8").splitlines():
+                if line.startswith('{"status": "DECISION_LIVE_HEADROOM_WAIT"'):
+                    evidence=json.loads(line)
+                    value=evidence["next_stage_bytes"]
+                    require(type(value) is int and value>=0,"TRAINING_PRELEASE_RECEIPT_INVALID",503)
+                    extra=max(extra,value)
+        except (KeyError,ValueError,TypeError) as exc:
+            raise AdmissionError(503,"TRAINING_PRELEASE_RECEIPT_INVALID") from exc
+        if not decision_live_memory_ready(live,extra):
             return None
         # The immutable prior receipt is part of the new request identity.
         # A repeat prepare before dispatch therefore produces the same ID.
-        request_id="auto-native-"+digest([request_id,marker])[:32]
+        prefix="auto-decision-recovery-" if request_id.startswith("auto-decision-recovery-") else "auto-native-"
+        request_id=prefix+digest([request_id,marker])[:32]
 
