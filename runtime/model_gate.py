@@ -1535,9 +1535,16 @@ class Coordinator:
             raise AdmissionError(404, 'UNKNOWN_MODEL')
         deadline = self.clock() + wait_seconds
         ticket = object()
-        # Serialize new queue registration with exclusive training admission.
-        # The shared lock is released before waiting, not held for its duration.
-        with self._resource_guard(model):
+        # Queue registration does not load or execute a model. A scoped
+        # trainer may own the target lock while a caller waits for its next
+        # committed boundary. Keep the common lifecycle fence here; acquire()
+        # still obtains and validates the real model lease before inference.
+        # Legacy/unscoped configurations retain their original fence.
+        registration=(model_resource_lock(self.resource_folder)
+                      if self.scoped_training and self.resource_folder is not None
+                      and scoped_training_locks_ready(self.resource_folder)
+                      else self._resource_guard(model))
+        with registration:
             with self.wait_condition:
                 if len(self.waiters) >= 64:
                     raise AdmissionError(429, 'ADMISSION_QUEUE_FULL')

@@ -460,6 +460,33 @@ class CoordinatorTests(unittest.TestCase):
         self.assertTrue(released.is_set())
         self.assertEqual(c.active['coder'],0)
 
+    def test_scoped_training_allows_queue_registration_not_inference(self):
+        import time
+        from runtime.model_gate import model_resource_lock,training_execution_lock
+        items={name:{"service":name,"model_id":name,"warm":False,"memory_limit_bytes":1024**3,
+                     "cpu_limit":3.0} for name in ("qwen35","coder")}
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d);c=Coordinator(items,FakeDriver())
+            c.configure_recovery(folder)
+            acquired=threading.Event();errors=[]
+            def call():
+                try:
+                    with c.lease("qwen35",wait_seconds=2):acquired.set()
+                except BaseException as exc:errors.append(exc)
+            with training_execution_lock(folder,"qwen35"):
+                t=threading.Thread(target=call);t.start()
+                deadline=time.monotonic()+1
+                while not c.waiters and time.monotonic()<deadline:time.sleep(.01)
+                self.assertEqual(len(c.waiters),1)
+                self.assertFalse(acquired.is_set())
+                self.assertEqual(c.active["qwen35"],0)
+                self.assertFalse(c.driver.ops)
+            t.join(3)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(errors,[])
+            self.assertTrue(acquired.is_set())
+            self.assertFalse(c.waiters)
+
     def test_fail_fast_cannot_overtake_waiting_admission(self):
         c=Coordinator(specs(),FakeDriver(('coder',)))
         queued=object()

@@ -42,6 +42,26 @@ class TrainingControlTests(unittest.TestCase):
                 control.decision_qualify("{}")
             callback.assert_called_once_with("{}");prepare.assert_not_called()
 
+    def test_qualification_holds_existing_auto_dispatch_until_callback_finishes(self):
+        from unittest.mock import patch
+        active={"state":"ACTIVE","kernel_lock":"EXCLUSIVE_HELD","dispatch":None}
+        released={"state":"RELEASED","kernel_lock":"SHARED_AVAILABLE","dispatch":None}
+        prepare=Mock(return_value={"state":"NO_NEXT"})
+        def qualify(_):
+            self.assertIsNone(control.continue_replay_once())
+            prepare.assert_not_called()
+            return {"scope":"CANDIDATE_QUALIFICATION_NOT_ADOPTED"}
+        callback=Mock(side_effect=qualify)
+        control=tc.TrainingControl(self.folder,self.authorize,self.dispatch,
+                                   prepare_next_replay=prepare,decision_qualify=callback)
+        with patch("runtime.training_control.writer_status",side_effect=[active,released]),patch("runtime.training_control.time.sleep"):
+            self.assertEqual(control.qualify_decision("{}")["scope"],"CANDIDATE_QUALIFICATION_NOT_ADOPTED")
+        callback.assert_called_once_with("{}")
+        with patch("runtime.training_control.writer_status",return_value={**released,"record":None}):
+            self.assertIsNone(control.continue_replay_once())
+        prepare.assert_called_once()
+        self.dispatch.assert_not_called()
+
     def test_start_reserved_and_duplicate_rejected(self):
         r=self.control.execute("start","qwen35",self.request)
         self.assertEqual(r["state"],"DISPATCH_ACKNOWLEDGED")

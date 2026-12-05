@@ -192,8 +192,30 @@ class TrainingControl:
         self.decision_qualify=self.qualify_decision if decision_qualify is not None else None
         self.replay_thread=None
         self.replay_next_poll=0
+        # Only serializes existing Gate dispatch and candidate qualification.
+        # Never owns model memory or substitutes for the kernel leases.
+        self.replay_admission=threading.Lock()
 
     def qualify_decision(self,request_json):
+        if not self.replay_admission.acquire(blocking=False):
+            raise AdmissionError(429,"DECISION_QUALIFICATION_ADMISSION_BUSY")
+        try:
+            # The authorized qualification may wait for the current complete
+            # training slice, without starting another training dispatch.
+            # No callback has been invoked yet, so there is no replay effect.
+            deadline=time.monotonic()+30
+            while True:
+                status=writer_status(self.folder)
+                if status["state"]!="ACTIVE" or status["kernel_lock"]!="EXCLUSIVE_HELD":
+                    break
+                if time.monotonic()>=deadline:
+                    raise AdmissionError(429,"DECISION_QUALIFICATION_WRITER_BUSY")
+                time.sleep(min(0.25,max(0,deadline-time.monotonic())))
+            return self._qualify_decision_once(request_json)
+        finally:
+            self.replay_admission.release()
+
+    def _qualify_decision_once(self,request_json):
         # The owner validates the pinned candidate and request BEFORE a
         # target-resident rejection. Never drain on malformed input, busy
         # work, unknown/timeout results, or an unconfigured owner.
@@ -214,6 +236,11 @@ class TrainingControl:
         return self._decision_qualify(request_json)
 
     def continue_replay_once(self):
+        if not self.replay_admission.acquire(blocking=False):return None
+        try:return self._continue_replay_once()
+        finally:self.replay_admission.release()
+
+    def _continue_replay_once(self):
         if self.prepare_next_replay is None:return None
         status=writer_status(self.folder)
         if status["state"] not in ("NO_RECORD","RELEASED","STOPPED") or status["kernel_lock"]!="SHARED_AVAILABLE" or status["dispatch"] is not None:
