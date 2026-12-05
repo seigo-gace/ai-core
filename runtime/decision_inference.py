@@ -32,6 +32,23 @@ class DecisionInference:
         self.fence, self.max_length, self.max_batch_tokens = fence,max_length,max_batch_tokens
         self.lock=threading.Lock()
         self.body.eval();self.head.eval()
+        self.adapter_merged=False
+
+    def merge_adapter_for_inference(self):
+        """Upstream train-jev's in-memory LoRA merge, only on this private copy.
+
+        This is a comparison variant: BF16 rounding can change probabilities,
+        so no production selection follows from the merge itself.
+        """
+        with self.lock:
+            self.fence()
+            if self.adapter_merged:
+                return
+            self.body=self.body.merge_and_unload(safe_merge=True)
+            self.body.requires_grad_(False);self.body.eval()
+            enable_frozen_bf16_cpu_projection(self.body)
+            self.adapter_merged=True
+            self.fence()
 
     def predict(self, rows):
         if not isinstance(rows,list) or not 1<=len(rows)<=256:
@@ -199,3 +216,69 @@ def load_decision_inference(checkpoint_dir, candidate_dir, *, expected_manifest_
     fence()
     return DecisionInference(tok,body,head,fence=fence,max_length=max_length,
                              max_batch_tokens=max_batch_tokens)
+
+def qualify_candidate_batch(folder, api_key, run_id, expected_manifest_sha256, request):
+    """Use the existing private owner and resource lease for a candidate-only
+    request. Load once per batch; release the private model before returning.
+    This is not the production resident/selection path.
+    """
+    import gc
+    from .model_gate import training_execution_lock, AdmissionError
+    from .training_writer import TrainingWriter, resource_snapshot, read_record, GIB
+    from .training_control import writer_status
+    from .training_job import read_job
+    from .decision_job import reconcile_completed
+    from .run_teacher_sft_v1 import BASE, run_paths
+    if not isinstance(request,dict) or set(request)!={"requests","merge_adapter"} or type(request["merge_adapter"]) is not bool:
+        raise ValueError("DECISION_QUALIFICATION_REQUEST_INVALID")
+    if not isinstance(request["requests"],list) or not 1<=len(request["requests"])<=256:
+        raise ValueError("DECISION_SYSTEMONE_BATCH_INVALID")
+    # Validate every request before paying for a model load.
+    parsed=[systemone_rows(x) for x in request["requests"]]
+    if sum(len(rows) for rows,_ in parsed)>1536:
+        raise ValueError("DECISION_SYSTEMONE_BATCH_INVALID")
+    folder=Path(folder);root,_=run_paths(run_id,model_key="qwen35")
+    reservation=14*GIB
+    with training_execution_lock(folder,"qwen35") as (fd,scoped):
+        w=writer_status(folder)
+        if w["state"]!="RELEASED" or w["dispatch"] is not None:
+            raise AdmissionError(429,"DECISION_QUALIFICATION_WRITER_BUSY")
+        receipt=reconcile_completed(root,run_id,read_job=lambda digest:read_job(folder,digest),folder=folder)
+        if receipt["manifest_sha256"]!=expected_manifest_sha256:
+            raise ValueError("DECISION_QUALIFICATION_CANDIDATE_CHANGED")
+        guard=TrainingWriter(folder,fd,"qwen35",api_key,reservation,scoped_fd=scoped)
+        live=guard.check_gate(admission=True,allow_idle_residents=True)
+        residents=tuple(sorted(live["resident"]))
+        record=read_record(folder/"training-writer-v1.json")
+        initial=resource_snapshot()
+        if (initial["current"]+reservation>initial["high"] or initial["host_available"]<reservation+4*GIB
+                or initial["swap"]!=0):
+            raise AdmissionError(429,"DECISION_QUALIFICATION_HEADROOM_UNAVAILABLE")
+        def fence():
+            observed=guard.check_gate(allow_idle_residents=True)
+            now=resource_snapshot()
+            if (read_record(folder/"training-writer-v1.json")!=record
+                    or observed["instance"]!=live["instance"] or tuple(sorted(observed["resident"]))!=residents
+                    or now["current"]>now["high"] or now["swap"]!=0 or now["oom"]!=initial["oom"]
+                    or now["oom_kill"]!=initial["oom_kill"]):
+                raise AdmissionError(503,"DECISION_QUALIFICATION_RESOURCE_CHANGED")
+            return True
+        lane=None
+        try:
+            started=time.perf_counter()
+            lane=load_decision_inference(BASE,root,expected_manifest_sha256=expected_manifest_sha256,
+                     base_manifest_sha256=file_digest(BASE.with_name(BASE.name+".manifest.json")),fence=fence)
+            load_ms=1000*(time.perf_counter()-started)
+            if request["merge_adapter"]:
+                started=time.perf_counter();lane.merge_adapter_for_inference()
+                merge_ms=1000*(time.perf_counter()-started)
+            else:
+                merge_ms=0.0
+            result=predict_systemone(lane,request["requests"])
+            fence()
+            return {**result,"candidate_manifest_sha256":expected_manifest_sha256,"model":MODEL,
+                    "scope":"CANDIDATE_QUALIFICATION_NOT_ADOPTED","load_ms":load_ms,
+                    "merge_ms":merge_ms,"adapter_merged":request["merge_adapter"]}
+        finally:
+            del lane
+            gc.collect()

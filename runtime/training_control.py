@@ -176,7 +176,7 @@ class TrainingControl:
     The HTTP body is only a request to look up an authorized action.
     No network call, worker or training state is fabricated on missing owner.
     """
-    def __init__(self,folder,read_approved_action,dispatch_worker,*,prepare_training=None,prepare_next_replay=None):
+    def __init__(self,folder,read_approved_action,dispatch_worker,*,prepare_training=None,prepare_next_replay=None,decision_qualify=None):
         require(callable(read_approved_action) and callable(dispatch_worker),
                 "TRAINING_CONTROL_OWNER_NOT_CONNECTED",503)
         self.folder=Path(folder)
@@ -187,6 +187,8 @@ class TrainingControl:
         self.prepare_training=prepare_training
         require(prepare_next_replay is None or callable(prepare_next_replay),"TRAINING_PREPARE_INVALID",503)
         self.prepare_next_replay=prepare_next_replay
+        require(decision_qualify is None or callable(decision_qualify),"DECISION_OWNER_INVALID",503)
+        self.decision_qualify=decision_qualify
         self.replay_thread=None
         self.replay_next_poll=0
 

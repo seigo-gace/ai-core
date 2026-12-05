@@ -2044,6 +2044,31 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
             if not self._auth():
                 self._send(401,{'error':{'code':'UNAUTHORIZED'}})
                 return
+            if self.path == '/internal/decision/qualify':
+                callback=getattr(training_owner,'decision_qualify',None)
+                if model!='qwen35':
+                    self._send(404,{'error':{'code':'NOT_FOUND'}})
+                    return
+                if not callable(callback):
+                    self._send(503,{'error':{'code':'DECISION_OWNER_NOT_CONFIGURED'}})
+                    return
+                try:
+                    raw_len=self.headers.get('Content-Length','')
+                    if self.headers.get('Transfer-Encoding') or not raw_len.isascii() or not raw_len.isdecimal() or not 1<=int(raw_len)<=8192:
+                        raise AdmissionError(413,'INVALID_REQUEST_SIZE')
+                    self.connection.settimeout(10)
+                    raw=self.rfile.read(int(raw_len))
+                    if len(raw)!=int(raw_len):raise ValueError('SHORT_BODY')
+                    decoded=raw.decode('utf-8')
+                    if not isinstance(json.loads(decoded),dict):raise ValueError('BAD_REQUEST')
+                    self._send(200,callback(decoded))
+                except AdmissionError as error:
+                    self._send(error.status,{'error':{'code':error.code}})
+                except (ValueError,UnicodeError,TypeError):
+                    self._send(400,{'error':{'code':'BAD_REQUEST'}})
+                except Exception:
+                    self._send(503,{'error':{'code':'DECISION_QUALIFICATION_UNAVAILABLE'}})
+                return
             if self.path in ('/internal/training/start','/internal/training/stop','/internal/training/recovery'):
                 if training_owner is None:
                     self._send(503,{'error':{'code':'TRAINING_CONTROL_OWNER_NOT_CONNECTED'}})

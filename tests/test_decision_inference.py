@@ -60,3 +60,16 @@ class DecisionInferenceTests(unittest.TestCase):
                 "criteria":{str(i):str(i) for i in range(17)}}}}
         with self.assertRaisesRegex(ValueError,"CRITERIA_INVALID"):predict_systemone(lane,[req])
         lane.predict.assert_not_called()
+
+    def test_merge_is_private_once_and_fenced(self):
+        old=Mock();new=Mock();fence=Mock()
+        old.merge_and_unload.return_value=new
+        lane=DecisionInference(None,old,Mock(),fence=fence)
+        with patch("runtime.decision_inference.enable_frozen_bf16_cpu_projection") as accel:
+            lane.merge_adapter_for_inference();lane.merge_adapter_for_inference()
+        self.assertIs(lane.body,new)
+        self.assertTrue(lane.adapter_merged)
+        old.merge_and_unload.assert_called_once_with(safe_merge=True)
+        new.requires_grad_.assert_called_once_with(False)
+        accel.assert_called_once_with(new)
+        self.assertEqual(fence.call_count,3)
