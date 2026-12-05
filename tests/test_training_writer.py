@@ -197,4 +197,29 @@ class WriterTests(unittest.TestCase):
             with self.acquire(): pass
         self.assertEqual(path.read_text(),"corrupt")
 
+
+class ScopedModelCacheTests(unittest.TestCase):
+    def test_qwen_cache_release_does_not_touch_coder_files(self):
+        import json,os,tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from runtime import training_writer as tw
+        from runtime import run_teacher_sft_v1 as native
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);qwen=root/"qwen";coder=root/"coder"
+            for base in (qwen,coder):
+                base.mkdir()
+                (base/"model.safetensors").write_bytes(b"fixture")
+                base.with_name(base.name+".manifest.json").write_text(json.dumps({"sha256":{"model.safetensors":"a"*64}}))
+            for name in ("Qwen3.5-4B-Q4_K_M.gguf","qwen2.5-coder-7b-instruct-q4_k_m.gguf"):
+                (root/name).write_bytes(b"fixture")
+            released=[]
+            def advise(fd,*args):released.append(Path(os.readlink(f"/proc/self/fd/{fd}")))
+            with patch.object(native,"BASE",qwen),patch.object(native,"CODER_BASE",coder),patch.object(tw.os,"posix_fadvise",side_effect=advise):
+                tw.release_inactive_model_cache(model="qwen35")
+                self.assertEqual(set(released),{qwen/"model.safetensors",root/"Qwen3.5-4B-Q4_K_M.gguf"})
+                released.clear()
+                tw.release_inactive_model_cache(model="coder")
+                self.assertEqual(set(released),{coder/"model.safetensors",root/"qwen2.5-coder-7b-instruct-q4_k_m.gguf"})
+
 if __name__=="__main__": unittest.main()

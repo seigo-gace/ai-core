@@ -95,17 +95,22 @@ def resource_snapshot():
             **({"owner_current":owner_current,"owner_max":owner_max} if child!=folder else {})}
 
 
-def release_inactive_model_cache():
-    """Drop only clean cache for the existing read-only model files.
-    Caller holds the exclusive Gate lock and has confirmed no resident
-    model or active inference. Never change cgroup limits or global cache.
+def release_inactive_model_cache(model=None):
+    """Drop only clean cache for existing read-only model files.
+
+    With model=None the caller has drained all backends under the existing
+    writer boundary. With a model key it holds that target's exclusive
+    lease and has confirmed the target is not resident. Other model files
+    remain untouched. Never change cgroup limits or global cache.
     """
+    require(model in (None,"qwen35","coder"),"TRAINING_CACHE_MODEL_INVALID",422)
     if __package__:
         from .run_teacher_sft_v1 import BASE,CODER_BASE
     else:
         from run_teacher_sft_v1 import BASE,CODER_BASE
     paths=[]
-    for base in (BASE,CODER_BASE):
+    selected=(BASE,CODER_BASE) if model is None else ((BASE,) if model=="qwen35" else (CODER_BASE,))
+    for base in selected:
         if not base.is_dir() or base.is_symlink():
             continue
         manifest=json.loads(base.with_name(base.name+".manifest.json").read_bytes())
@@ -114,8 +119,8 @@ def release_inactive_model_cache():
                     "TRAINING_CACHE_MANIFEST_INVALID",503)
             if name.endswith(".safetensors"):
                 paths.append(base/name)
-    paths.extend(BASE.parent/name for name in
-                 ("Qwen3.5-4B-Q4_K_M.gguf","qwen2.5-coder-7b-instruct-q4_k_m.gguf"))
+    names={"qwen35":"Qwen3.5-4B-Q4_K_M.gguf","coder":"qwen2.5-coder-7b-instruct-q4_k_m.gguf"}
+    paths.extend(BASE.parent/name for key,name in names.items() if model is None or key==model)
     for path in paths:
         if not path.is_file():
             continue

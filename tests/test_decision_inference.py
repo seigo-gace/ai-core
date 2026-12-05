@@ -113,13 +113,16 @@ class DecisionInferenceTests(unittest.TestCase):
         with patch("runtime.training_writer.resource_snapshot",return_value=snap),patch("runtime.training_writer.release_inactive_model_cache") as reclaim:
             with self.assertRaisesRegex(AdmissionError,"TARGET_RESIDENT"):
                 qualification_capacity(guard,{"resident":["qwen35","coder"]},14*GIB)
-            with self.assertRaisesRegex(AdmissionError,"HEADROOM_UNAVAILABLE"):
-                qualification_capacity(guard,{"resident":["coder"]},14*GIB)
             reclaim.assert_not_called()
         after={**snap,"current":17*GIB}
-        with patch("runtime.training_writer.resource_snapshot",side_effect=[snap,after]),patch("runtime.training_writer.release_inactive_model_cache") as reclaim:
-            self.assertEqual(qualification_capacity(guard,{"resident":[]},14*GIB),after)
-            reclaim.assert_called_once()
+        for residents in ([],["coder"]):
+            with patch("runtime.training_writer.resource_snapshot",side_effect=[snap,after]),patch("runtime.training_writer.release_inactive_model_cache") as reclaim:
+                self.assertEqual(qualification_capacity(guard,{"resident":residents},14*GIB),after)
+                reclaim.assert_called_once_with(model="qwen35")
+        with patch("runtime.training_writer.resource_snapshot",return_value=snap),patch("runtime.training_writer.release_inactive_model_cache") as reclaim,patch("runtime.decision_inference.time.sleep"):
+            with self.assertRaisesRegex(AdmissionError,"HEADROOM_UNAVAILABLE"):
+                qualification_capacity(guard,{"resident":["coder"]},14*GIB)
+            reclaim.assert_called_once_with(model="qwen35")
         with patch("runtime.training_writer.resource_snapshot",return_value={**after,"owner_current":10*GIB}),patch("runtime.training_writer.release_inactive_model_cache") as reclaim:
             with self.assertRaisesRegex(AdmissionError,"HEADROOM_UNAVAILABLE"):
                 qualification_capacity(guard,{"resident":["coder"]},14*GIB)

@@ -271,20 +271,19 @@ def load_decision_inference(checkpoint_dir, candidate_dir, *, expected_manifest_
 def qualification_capacity(guard, live, reservation):
     """Admit private inference without duplicating the target's live backend.
 
-    Reuse the training owner's clean model-file cache release only when all
-    backends are actually drained. Never lower the reservation or touch Coder
-    while it is resident. The caller holds the existing model/writer lease.
+    Reuse the training owner's clean model-file cache release only for
+    the drained Qwen target. Never lower the reservation or touch Coder's
+    files. The caller holds the existing model/writer lease.
     """
     from .model_gate import AdmissionError
     from .training_writer import resource_snapshot, release_inactive_model_cache, GIB
     if "qwen35" in live["resident"]:
         raise AdmissionError(429,"DECISION_QUALIFICATION_TARGET_RESIDENT")
     initial=resource_snapshot()
-    if (not live["resident"] and initial["swap"]==0
-            and initial["current"]+reservation>initial["high"]):
+    if initial["swap"]==0 and initial["current"]+reservation>initial["high"]:
         before=initial
         guard.check_gate(admission=True)
-        release_inactive_model_cache()
+        release_inactive_model_cache(model="qwen35")
         for attempt in range(5):
             initial=resource_snapshot()
             if (initial["oom"]!=before["oom"] or initial["oom_kill"]!=before["oom_kill"]
