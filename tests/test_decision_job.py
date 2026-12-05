@@ -60,16 +60,18 @@ class DecisionJobTests(unittest.TestCase):
              for i in range(5)]
         params={"max_length":2048,"max_batch_tokens":2048}
         calls=[]
-        def predict(body,head,tok,rows,**kwargs):
+        def predict(body,head,tok,rows,ids):
+            self.assertEqual(len(ids),len(rows))
             self.assertTrue(all(set(row)=={"kind","state","question","options"} for row in rows))
             calls.append([row["state"] for row in rows])
             return [[.25,.75] for row in rows]
-        with patch("runtime.decision_distillation.prepare_batch",side_effect=lambda tok,rows,**k:(rows,[[1]*1000 for _ in rows])), patch("runtime.decision_job.predict_cpu",side_effect=predict):
+        with patch("runtime.decision_distillation.prepare_batch",side_effect=lambda tok,rows,**k:(rows,[[1]*1000 for _ in rows])) as prepare, patch("runtime.decision_job.predict_prepared_cpu",side_effect=predict):
             result=dev_score(None,None,None,dev,params,lambda:None)
+            self.assertEqual(prepare.call_count,1)
         self.assertEqual(calls,[["0","1"],["2","3"],["4"]])
         self.assertEqual(result["cases"],5)
         self.assertEqual(result["gold_accuracy"],1.)
-        with patch("runtime.decision_distillation.prepare_batch",side_effect=lambda tok,rows,**k:(rows,[[1]*1000 for _ in rows])), patch("runtime.decision_job.predict_cpu",return_value=[]):
+        with patch("runtime.decision_distillation.prepare_batch",side_effect=lambda tok,rows,**k:(rows,[[1]*1000 for _ in rows])), patch("runtime.decision_job.predict_prepared_cpu",return_value=[]):
             with self.assertRaisesRegex(ValueError,"PREDICTION_COUNT"):
                 dev_score(None,None,None,dev,params,lambda:None)
 

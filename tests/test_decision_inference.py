@@ -44,7 +44,7 @@ class DecisionInferenceTests(unittest.TestCase):
             return {"probabilities":[[.2,.8],[.9,.1],[.1,.2,.7]]*(len(rows)//3),
                     "decisions":len(rows),"unique_decisions":3,"input_tokens":50,
                     "padded_forward_tokens":50,"forward_calls":1,"output_tokens":0}
-        lane.predict.side_effect=forward
+        lane.predict_many.side_effect=forward
         result=predict_systemone(lane,[req,req])
         self.assertEqual(result["answers"][0],result["answers"][1])
         self.assertEqual(result["answers"][0]["ready"]["noul"],.8)
@@ -52,14 +52,14 @@ class DecisionInferenceTests(unittest.TestCase):
         self.assertAlmostEqual(result["answers"][0]["score"]["score"],1.6)
         self.assertEqual(result["usage"]["decisions"],6)
         self.assertEqual(result["usage"]["output_tokens"],0)
-        self.assertEqual(lane.predict.call_count,1)
+        self.assertEqual(lane.predict_many.call_count,1)
     def test_systemone_rejects_untrained_wide_options_before_any_inference(self):
         from runtime.decision_inference import predict_systemone
         lane=Mock()
         req={"state":"x","questions":{"a":{"type":"choice","instructions":"Pick",
                 "criteria":{str(i):str(i) for i in range(17)}}}}
         with self.assertRaisesRegex(ValueError,"CRITERIA_INVALID"):predict_systemone(lane,[req])
-        lane.predict.assert_not_called()
+        lane.predict_many.assert_not_called()
 
     def test_merge_is_private_once_and_fenced(self):
         old=Mock();new=Mock();fence=Mock()
@@ -127,3 +127,40 @@ class DecisionInferenceTests(unittest.TestCase):
             with self.assertRaisesRegex(AdmissionError,"HEADROOM_UNAVAILABLE"):
                 qualification_capacity(guard,{"resident":["coder"]},14*GIB)
             reclaim.assert_not_called()
+
+    def test_video_scale_900_decisions_pack_across_256_row_boundaries(self):
+        lane=DecisionInference(None,Mock(),Mock(),fence=Mock(),max_length=8,max_batch_tokens=16)
+        rows=[row(str(i%17)) for i in range(900)]
+        def tokenize(tok,rs,**kwargs):
+            self.assertLessEqual(len(rs),256)
+            return rs,[[int(r["state"])+1]*2 for r in rs]
+        def predict(body,head,tok,rs,ids):
+            return [[seq[0]/20,1-seq[0]/20] for seq in ids]
+        with patch("runtime.decision_inference.prepare_batch",side_effect=tokenize) as prep,patch("runtime.decision_inference.predict_prepared_cpu",side_effect=predict):
+            result=lane.predict_many(rows)
+        self.assertEqual(prep.call_count,4)
+        self.assertEqual(result["decisions"],900)
+        self.assertEqual(result["unique_decisions"],17)
+        self.assertEqual(result["input_tokens"],1800)
+        self.assertEqual(result["forward_calls"],3)
+        self.assertEqual(result["output_tokens"],0)
+        self.assertEqual(result["probabilities"],[[((i%17)+1)/20,1-((i%17)+1)/20] for i in range(900)])
+        result["probabilities"][0][0]=0
+        self.assertEqual(result["probabilities"][17],[.05,.95])
+
+    def test_large_unique_input_keeps_bounded_token_window_and_order(self):
+        lane=DecisionInference(None,Mock(),Mock(),fence=Mock(),max_length=4,max_batch_tokens=16)
+        rows=[row(str(i)) for i in range(600)]
+        def tokenize(tok,rs,**kwargs):
+            return rs,[[int(r["state"])+1]*4 for r in rs]
+        def predict(body,head,tok,rs,ids):
+            self.assertLessEqual(len(ids)*4,16)
+            return [[0.,1.] if seq[0]%2 else [1.,0.] for seq in ids]
+        with patch("runtime.decision_inference.prepare_batch",side_effect=tokenize),patch("runtime.decision_inference.predict_prepared_cpu",side_effect=predict):
+            result=lane.predict_many(rows)
+        self.assertEqual(result["unique_decisions"],600)
+        self.assertEqual(result["input_tokens"],2400)
+        self.assertEqual(result["forward_calls"],150)
+        self.assertEqual(result["probabilities"],[[0.,1.] if i%2==0 else [1.,0.] for i in range(600)])
+        with self.assertRaisesRegex(ValueError,"ROW_LIMIT"):
+            lane.predict_many(rows*3)

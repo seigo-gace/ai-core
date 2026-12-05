@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from .qwen_distillation import MODEL, digest, file_digest, HASH
 from .decision_data import explicit_decision, project_rows, read_bound_decisions
-from .decision_distillation import load_cpu_candidate, iter_prepared_batches, predict_cpu, train_cpu_batches
+from .decision_distillation import load_cpu_candidate, iter_prepared_batches, predict_prepared_cpu, train_cpu_batches
 from .decision_artifacts import publish_candidate, read_candidate
 from .training_control import verify_dispatch
 from .training_writer import acquire_training_writer, read_record, resource_snapshot, GIB, require
@@ -105,11 +105,11 @@ def dev_score(body,head,tok,dev,params,fence):
         raise ValueError("DECISION_DEV_EMPTY")
     correct=0;nll=0.;offset=0
     # Reuse the existing padded-token budget; never pass DEV targets to inference.
-    for batch in partition(tok,dev,params):
+    for batch,ids in iter_prepared_batches(tok,[item["row"] for item in dev],
+            max_length=params["max_length"],max_batch_tokens=params["max_batch_tokens"]):
         rows=[{k:r[k] for k in ("kind","state","question","options")} for r in batch]
         fence()
-        predictions=predict_cpu(body,head,tok,rows,max_length=params["max_length"],
-                                max_batch_tokens=params["max_batch_tokens"])
+        predictions=predict_prepared_cpu(body,head,tok,rows,ids)
         fence()
         if not isinstance(predictions,list) or len(predictions)!=len(rows):
             raise ValueError("DECISION_DEV_PREDICTION_COUNT_INVALID")

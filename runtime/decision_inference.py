@@ -104,35 +104,64 @@ class DecisionInference:
     def predict(self, rows):
         if not isinstance(rows,list) or not 1<=len(rows)<=256:
             raise ValueError("DECISION_INFERENCE_ROW_LIMIT")
+        return self.predict_many(rows)
+
+    def predict_many(self, rows):
+        """Pack one whole admitted System One request by length and exact token identity.
+
+        Tokenize in the existing 256-row chunks and bound the accumulated
+        window by actual input tokens. Only execution grouping changes; no
+        prompt truncation, model duplication or cross-request result cache.
+        """
+        if not isinstance(rows,list) or not 1<=len(rows)<=1536:
+            raise ValueError("DECISION_INFERENCE_ROW_LIMIT")
         with self.lock:
             self.fence()
-            rows, ids=prepare_batch(self.tokenizer,rows,max_length=self.max_length,
-                max_batch_tokens=self.max_length*len(rows),training=False)
-            # Kind and option count remain part of the readout identity.
-            unique={}; refs=[]; payload=[]
-            for row,seq in zip(rows,ids):
-                key=(row["kind"],len(row["options"]),tuple(seq))
-                if key not in unique:
-                    unique[key]=len(payload);payload.append((row,seq))
-                refs.append(unique[key])
-            values=[None]*len(payload)
-            groups=micro_batches([(len(seq),i) for i,(_,seq) in enumerate(payload)],
-                                 self.max_batch_tokens)
-            forwards=0; padded=0
-            for group in groups:
-                for start in range(0,len(group),16):
-                    subset=group[start:start+16]
-                    self.fence()
-                    batch=[payload[i][0] for i in subset];tokens=[payload[i][1] for i in subset]
-                    result=predict_prepared_cpu(self.body,self.head,self.tokenizer,batch,tokens)
-                    self.fence()
-                    if len(result)!=len(subset):
-                        raise ValueError("DECISION_INFERENCE_RESULT_COUNT")
-                    for i,value in zip(subset,result):values[i]=value
-                    forwards+=1;padded+=len(subset)*max(map(len,tokens))
-            return {"probabilities":[list(values[i]) for i in refs],
-                    "decisions":len(rows),"unique_decisions":len(payload),
-                    "input_tokens":sum(map(len,ids)),"padded_forward_tokens":padded,
+            values=[None]*len(rows)
+            window={};payload=[];window_tokens=0
+            input_tokens=0;unique_decisions=0;forwards=0;padded=0
+            window_limit=256*self.max_length
+
+            def flush():
+                nonlocal window_tokens,unique_decisions,forwards,padded
+                groups=micro_batches([(len(seq),i) for i,(_,seq,_) in enumerate(payload)],
+                                     self.max_batch_tokens)
+                for group in groups:
+                    for start in range(0,len(group),16):
+                        subset=group[start:start+16]
+                        self.fence()
+                        batch=[payload[i][0] for i in subset];tokens=[payload[i][1] for i in subset]
+                        result=predict_prepared_cpu(self.body,self.head,self.tokenizer,batch,tokens)
+                        self.fence()
+                        if len(result)!=len(subset):
+                            raise ValueError("DECISION_INFERENCE_RESULT_COUNT")
+                        for i,value in zip(subset,result):
+                            for ref in payload[i][2]:values[ref]=list(value)
+                        forwards+=1;padded+=len(subset)*max(map(len,tokens))
+                unique_decisions+=len(payload)
+                window.clear();payload.clear();window_tokens=0
+
+            for start in range(0,len(rows),256):
+                self.fence()
+                chunk=rows[start:start+256]
+                normalized,ids=prepare_batch(self.tokenizer,chunk,max_length=self.max_length,
+                    max_batch_tokens=self.max_length*len(chunk),training=False)
+                for offset,(row,seq) in enumerate(zip(normalized,ids),start):
+                    size=len(seq);input_tokens+=size
+                    key=(row["kind"],len(row["options"]),tuple(seq))
+                    if key in window:
+                        payload[window[key]][2].append(offset)
+                        continue
+                    if window_tokens+size>window_limit:
+                        flush()
+                    window[key]=len(payload);payload.append((row,seq,[offset]))
+                    window_tokens+=size
+            flush()
+            if any(value is None for value in values):
+                raise ValueError("DECISION_INFERENCE_RESULT_COUNT")
+            return {"probabilities":values,
+                    "decisions":len(rows),"unique_decisions":unique_decisions,
+                    "input_tokens":input_tokens,"padded_forward_tokens":padded,
                     "forward_calls":forwards,"output_tokens":0}
 
 
@@ -199,14 +228,12 @@ def predict_systemone(lane, requests):
     rows=[r for batch,_ in prepared for r in batch]
     if len(rows)>1536:
         raise ValueError("DECISION_SYSTEMONE_BATCH_INVALID")
-    # Existing bounded lane owns token memory; no truncation or cross-request
-    # state mixing. Chunk only the execution, not the original requests.
-    predictions=[];usage={k:0 for k in ("decisions","unique_decisions","input_tokens",
+    # The existing owner retains a bounded token window while grouping the
+    # full request; avoid independent forward batches at arbitrary row 256.
+    result=lane.predict_many(rows)
+    predictions=result["probabilities"]
+    usage={k:result[k] for k in ("decisions","unique_decisions","input_tokens",
                                         "padded_forward_tokens","forward_calls","output_tokens")}
-    for start in range(0,len(rows),256):
-        result=lane.predict(rows[start:start+256])
-        predictions.extend(result["probabilities"])
-        for key in usage:usage[key]+=result[key]
     if len(predictions)!=len(rows):raise ValueError("DECISION_INFERENCE_RESULT_COUNT")
     answers=[];offset=0
     for _,meta in prepared:
