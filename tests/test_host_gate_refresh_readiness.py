@@ -180,12 +180,12 @@ idle || exit 2
         self.assertIn('overlay_dir="$(mktemp -d)"',script)
         self.assertIn('baseline_overlay="$overlay_dir/',script)
         self.assertIn('candidate_overlay="$overlay_dir/',script)
-        start=script.index('echo "AI_CORE_BASELINE_KB_STATE=')
-        end=script.index('restore() {',start)
+        start=script.index('if $preflight; then\n  old_peer_state=')
+        end=script.index('trap release_cutover_fence EXIT',start)
         fragment=script[start:end]
         for preflight,idle_ok,expected in (("true","true",0),("true","false",1),("false","true",42)):
             proc=subprocess.run(["bash","-ec",
-                'preflight="$1"; old_peer_state=KB_ABSENT; head=fixture; idle_ok="$2"; idle() { "$idle_ok"; }; '+fragment+'\nexit 42',
+                'preflight="$1"; old_id=fixture; head=fixture; idle_ok="$2"; owner_probe_state() { echo KB_ABSENT; }; idle() { "$idle_ok"; }; '+fragment+'\nexit 42',
                 "bash",preflight,idle_ok],capture_output=True,text=True,timeout=5)
             # The fragment's idle function uses the fixture's second argument,
             # not a function argument. See corrected binding below.
