@@ -121,3 +121,55 @@ def benchmark(*, predict, batches, fence, clock=time.perf_counter):
             "request_p50_ms": elapsed[math.ceil(.5 * len(elapsed)) - 1],
             "request_p95_ms": elapsed[math.ceil(.95 * len(elapsed)) - 1],
             "decisions_per_second": len(results) / wall, "wall_seconds": wall}
+
+
+def compare_inference_variants(*, lane, cases, confidence_threshold, training_families,
+                               expected_cases_digest, batch_size=8):
+    """Compare the same trained candidate and owner-supplied sealed cases.
+
+    The caller owns the candidate identity, resource lease, and independent
+    evaluation data. This function never issues adoption or data rights.
+    Run the unmerged reference, then upstream merge, then CPU INT8 MLP on
+    the SAME private model. No second resident model or repeated checkpoint load.
+    """
+    if type(batch_size) is not int or not 1<=batch_size<=16:
+        raise ValueError("DECISION_EVAL_BATCH_SIZE_INVALID")
+    if not isinstance(cases,list) or not cases or digest(cases)!=expected_cases_digest:
+        raise ValueError("DECISION_EVAL_BINDING_INVALID")
+    if lane.adapter_merged or lane.quantized_mlp_projections:
+        raise ValueError("DECISION_EVAL_REFERENCE_REQUIRED")
+    # Structural preflight only: do not run inference on family-overlapping
+    # or malformed data. Uniform values are discarded, never a metric result.
+    rows=[]
+    for case in cases:
+        if not isinstance(case,dict) or "row" not in case:
+            raise ValueError("DECISION_EVAL_FAMILY_OR_CASE_INVALID")
+        row=validate_row(case["row"],training=True)
+        rows.append({k:row[k] for k in ("kind","state","question","options")})
+    evaluate(cases=cases,predictions=[[1/len(r["options"])]*len(r["options"]) for r in rows],
+             confidence_threshold=confidence_threshold,training_families=training_families,
+             expected_cases_digest=expected_cases_digest)
+    batches=[rows[i:i+batch_size] for i in range(0,len(rows),batch_size)]
+    results={};reference=None
+    for mode in ("unmerged","merged","int8_mlp"):
+        lane.fence()
+        conversion_start=time.perf_counter()
+        if mode=="merged":lane.merge_adapter_for_inference()
+        elif mode=="int8_mlp":lane.quantize_mlp_for_inference()
+        conversion_ms=1000*(time.perf_counter()-conversion_start)
+        # Warm the selected implementation outside the timed measurements;
+        # same input and no label fields. Do not reuse warmed predictions.
+        lane.predict(batches[0])
+        measured=benchmark(predict=lambda batch:lane.predict(batch)["probabilities"],
+                           batches=batches,fence=lane.fence)
+        predictions=measured.pop("predictions")
+        metrics=evaluate(cases=cases,predictions=predictions,confidence_threshold=confidence_threshold,
+                         training_families=training_families,expected_cases_digest=expected_cases_digest)
+        if reference is None:reference=predictions
+        max_delta=max(abs(a-b) for p,q in zip(reference,predictions) for a,b in zip(p,q))
+        changed=sum(_argmax(p)!=_argmax(q) for p,q in zip(reference,predictions))
+        results[mode]={"metrics":metrics,"timing":measured,"conversion_ms":conversion_ms,
+                       "max_abs_probability_delta":max_delta,"changed_decisions":changed}
+        lane.fence()
+    return {"scope":"INDEPENDENT_COMPARISON_NOT_ADOPTION","cases_digest":expected_cases_digest,
+            "variants":results}

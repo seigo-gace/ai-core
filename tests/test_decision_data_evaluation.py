@@ -85,5 +85,35 @@ class DecisionEvalTests(unittest.TestCase):
         self.assertAlmostEqual(out["wall_seconds"], .5)
 
 
+    def test_variant_comparison_reuses_one_lane_and_keeps_gold_out(self):
+        from runtime.decision_evaluation import compare_inference_variants
+        class Lane:
+            adapter_merged=False
+            quantized_mlp_projections=0
+            def __init__(self):self.calls=[]
+            def fence(self):pass
+            def merge_adapter_for_inference(self):self.adapter_merged=True
+            def quantize_mlp_for_inference(self):self.quantized_mlp_projections=3
+            def predict(self,rows):
+                assert all(set(r)=={"kind","state","question","options"} for r in rows)
+                self.calls.append((self.adapter_merged,self.quantized_mlp_projections,len(rows)))
+                p=[.4,.6] if self.quantized_mlp_projections else [.9,.1]
+                return {"probabilities":[p[:] for _ in rows]}
+        cases=[self.case("1","eval-a",0),self.case("2","eval-b",0)]
+        lane=Lane()
+        result=compare_inference_variants(lane=lane,cases=cases,confidence_threshold=.5,
+                    training_families=["train"],expected_cases_digest=digest(cases),batch_size=1)
+        self.assertEqual(result["scope"],"INDEPENDENT_COMPARISON_NOT_ADOPTION")
+        self.assertEqual(result["variants"]["unmerged"]["metrics"]["gold_accuracy"],1.)
+        self.assertEqual(result["variants"]["int8_mlp"]["metrics"]["gold_accuracy"],0.)
+        self.assertEqual(result["variants"]["int8_mlp"]["changed_decisions"],2)
+        self.assertEqual(len(lane.calls),9)
+        lane=Lane()
+        with self.assertRaises(ValueError):
+            compare_inference_variants(lane=lane,cases=cases,confidence_threshold=.5,
+                training_families=["eval-a"],expected_cases_digest=digest(cases))
+        self.assertEqual(lane.calls,[])
+
+
 if __name__ == "__main__":
     unittest.main()
