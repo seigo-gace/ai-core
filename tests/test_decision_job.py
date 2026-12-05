@@ -190,5 +190,19 @@ class DecisionJobTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"TRAIN_OR_DEV_LABELS_UNAVAILABLE"):
             check_decision_dev(rows,[["case",digest(messages),messages]],deferred=True)
 
+    def test_projection_cache_only_with_actual_owner_and_parent_headroom(self):
+        from unittest.mock import Mock
+        from runtime.decision_job import projection_cache_budget
+        from runtime.training_writer import GIB
+        writer=Mock();writer.reservation=14*GIB;writer.record={"writer_id":"writer","epoch":1}
+        snap={"current":20*GIB,"high":34*GIB,"owner_current":9*GIB,
+              "owner_max":23*GIB,"swap":0,"host_available":30*GIB}
+        for changes,expected in (({},256*1024**2),({"owner_current":11*GIB},0),
+                                 ({"current":31*GIB},0),({"owner_max":None},0),
+                                 ({"swap":1},0),({"host_available":7*GIB},0)):
+            with patch("runtime.decision_job.resource_snapshot",return_value={**snap,**changes}):
+                self.assertEqual(projection_cache_budget(writer),expected)
+        self.assertEqual(writer.assert_current.call_count,6)
+
 if __name__=="__main__":
     unittest.main()

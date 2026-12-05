@@ -188,7 +188,7 @@ def configure_decision_cpu_threads(torch, threads):
 
 def load_cpu_candidate(checkpoint_dir, *, revision, checkpoint_sha256,
                        assert_current, cpu_threads=3, dtype="float32", lora_rank=16,
-                       base_adapter=None, previous_candidate=None):
+                       base_adapter=None, previous_candidate=None, projection_cache_budget=None):
     """Load a separate, verified local Qwen checkpoint; never mutate a resident model."""
     import torch
     from transformers import AutoTokenizer, Qwen3_5ForCausalLM
@@ -238,9 +238,12 @@ def load_cpu_candidate(checkpoint_dir, *, revision, checkpoint_sha256,
     body.enable_input_require_grads()
     assert_current()
     body = body.to("cpu")
-    accelerated = enable_frozen_bf16_cpu_projection(body)
+    budget=0 if projection_cache_budget is None else projection_cache_budget()
+    accelerated = enable_frozen_bf16_cpu_projection(body,cache_budget_bytes=budget)
+    assert_current()
     if accelerated:
-        print({"status": "DECISION_CPU_AVX2_PROJECTIONS", "count": accelerated}, flush=True)
+        print({"status": "DECISION_CPU_AVX2_PROJECTIONS", "count": accelerated,
+               "cache_budget_bytes":budget}, flush=True)
     return tokenizer, body, head.to("cpu")
 
 

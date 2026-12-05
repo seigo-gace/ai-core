@@ -126,6 +126,23 @@ def dev_score(body,head,tok,dev,params,fence):
         raise ValueError("DECISION_DEV_PREDICTION_COUNT_INVALID")
     return {"cases":len(dev),"gold_accuracy":correct/len(dev),"gold_nll":nll/len(dev)}
 
+def projection_cache_budget(writer):
+    """Retain only the locally benchmarked 256 MiB exact FP32 cache.
+
+    Keep the existing step-boundary margin plus 2 GiB for future allocations.
+    No dataset/optimizer/weight identity or CPU allocation change.
+    """
+    writer.assert_current(writer.record["writer_id"],writer.record["epoch"])
+    current=resource_snapshot()
+    own=current.get("owner_current");maximum=current.get("owner_max")
+    if type(own) is not int or type(maximum) is not int or current["swap"]!=0:
+        return 0
+    margin=max(GIB,writer.reservation//8)+2*GIB
+    free=min(current["high"]-current["current"],min(maximum,writer.reservation)-own,
+             current["host_available"]-4*GIB)-margin
+    return 256*1024**2 if free>=256*1024**2 else 0
+
+
 def decision_step_boundary(writer, checkpoint, packet_digest, reference, step, total):
     """Conservative candidate guard at committed step boundaries.
 
@@ -326,6 +343,7 @@ def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_b
             previous_checkpoint=(prior_root.with_name(prior_root.name+".optimizer"),prior_manifest)
         tok,body,head=load_cpu_candidate(BASE,revision=manifest["revision"],checkpoint_sha256=manifest["sha256"],
             assert_current=fence,cpu_threads=min(3,params["cpu_threads"]),dtype=params["dtype"],lora_rank=params["lora_rank"],
+            projection_cache_budget=lambda:projection_cache_budget(writer),
             **({"previous_candidate":previous_candidate} if previous_candidate is not None else {}))
         before=dev_score(body,head,tok,dev,params,fence) if dev else None
         if source()!=(selected,dev):
