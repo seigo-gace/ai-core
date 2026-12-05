@@ -54,7 +54,18 @@ def file_digest(path):
 PUBLIC_TEACHER_PROVENANCE = "public_teacher_original_verified"
 DIRECT_NATIVE_SCHEMA = "gace.direct-native-teacher-pair/v1"
 DIRECT_TRAJECTORY_SCHEMA = "gace.direct-native-teacher-trajectory/v1"
-DIRECT_SCHEMAS = (DIRECT_NATIVE_SCHEMA,DIRECT_TRAJECTORY_SCHEMA)
+DIRECT_DECISION_SCHEMA = "gace.direct-public-decision/v1"
+DIRECT_SCHEMAS = (DIRECT_NATIVE_SCHEMA,DIRECT_TRAJECTORY_SCHEMA,DIRECT_DECISION_SCHEMA)
+DECIDER_REVISION = "b44b4c9880a67291206499b86aac89004850134a"
+DECIDER_FILES = {"teacher_data/"+name+".jsonl" for name in ("commands","custom_questions","routing_messages","routing_terse","situations")}
+# SargeDev/jev-distill-corpus-v3 (Apache-2.0), publisher-pinned original train split.
+# https://huggingface.co/datasets/SargeDev/jev-distill-corpus-v3
+SARGEDEV_REPO="SargeDev/jev-distill-corpus-v3"
+SARGEDEV_REVISION="75111a13a8455032f0435050bfc7e0c9026ecfe8"
+SARGEDEV_TRAIN_SHA256="71e3ac5080e7da7d80d0dc867e3b4ac0307e1c3eb2c0843d578417f8510af9d6"
+SARGEDEV_ROWS=655806
+SARGEDEV_TEACHERS={"yuri_v3":"Jev/1.13","yuri_v1":"SargeDev/yuri_v1-32B-unspecified",
+                   "openjev_v2":"ZefanCai/Open-Jev-v2-unspecified"}
 DIRECT_NATIVE_SCOPE = "DIRECT_ORIGINAL_TEACHER"
 PUBLIC_PAIR_SOURCES = {
     "Banaxi-Tech/Deepseek-V4-Reasoning-Code-2500": ("4fe95cc9ffb21c820d22f162f94c232d57e48a62", "train.csv"),
@@ -74,10 +85,48 @@ def is_public_teacher_pair(row):
             and isinstance(model, str) and bool(re.search(r"(?:^|[/._-])deepseek(?:$|[/._-])", model, re.I)))
 
 
+def validate_direct_public_decision(row,model_id):
+    # A source-bound teacher decision, NOT a DeepSeek generation or SFT row.
+    fields={"schema","dataset_version","student_model","source_locator","teacher_model","messages","original"}
+    require(isinstance(row,dict) and set(row)==fields and row["schema"]==DIRECT_DECISION_SCHEMA
+            and row["student_model"]==model_id==MODEL
+            and row["dataset_version"].startswith("direct-native-decision-"),
+            "DISTILLATION_DECISION_SOURCE_INVALID")
+    source=row["source_locator"]
+    require(isinstance(source,dict) and set(source)=={"repo","revision","file","file_sha256","row_index","source_row_sha256","split"}
+            and source["split"]=="train"
+            and type(source["row_index"]) is int and source["row_index"]>=0
+            and all(isinstance(source[k],str) and HASH.fullmatch(source[k]) for k in ("file_sha256","source_row_sha256"))
+            and isinstance(row["original"],dict) and digest(row["original"])==source["source_row_sha256"],
+            "DISTILLATION_DECISION_SOURCE_INVALID")
+    original=row["original"]
+    if source["repo"]==SARGEDEV_REPO:
+        require(source["revision"]==SARGEDEV_REVISION and source["file"]=="train.jsonl"
+                and source["file_sha256"]==SARGEDEV_TRAIN_SHA256 and source["row_index"]<SARGEDEV_ROWS
+                and {"id","kind","options","target","state","question","domain","family","source"}<=set(original)
+                and isinstance(original["source"],str) and original["source"] in SARGEDEV_TEACHERS
+                and row["teacher_model"]==SARGEDEV_TEACHERS[original["source"]],
+                "DISTILLATION_DECISION_SOURCE_INVALID")
+        expected=[{"role":"user","content":json.dumps({k:original[k] for k in ("kind","state","question","options")},sort_keys=True,ensure_ascii=False,separators=(",",":"),allow_nan=False)},
+                  {"role":"assistant","content":json.dumps({"target":original["target"]},sort_keys=True,ensure_ascii=False,separators=(",",":"),allow_nan=False)}]
+        require(row["messages"]==expected,"DISTILLATION_DECISION_SOURCE_INVALID")
+    else:
+        require(source["repo"]=="Mapika/decider" and source["revision"]==DECIDER_REVISION
+                and source["file"] in DECIDER_FILES and row["teacher_model"]=="Qwen/Qwen3.5-27B",
+                "DISTILLATION_DECISION_SOURCE_INVALID")
+    m=row["messages"]
+    require(isinstance(m,list) and len(m)==2 and all(isinstance(v,dict) and set(v)=={"role","content"}
+            and v["role"]==role and isinstance(v["content"],str) and v["content"].strip()
+            for v,role in zip(m,("user","assistant"))),"DISTILLATION_DECISION_SOURCE_INVALID")
+    return "native-"+digest(source),digest(row),m,{"direct_original":True,"decision_only":True,"model_id":model_id}
+
+
 def validate_direct_native_pair(row,model_id):
     """Source-bound original teacher answer, not a registered/verified KB asset.
     The existing authenticated job reader owns source authorization.
     """
+    if isinstance(row,dict) and row.get("schema")==DIRECT_DECISION_SCHEMA:
+        return validate_direct_public_decision(row,model_id)
     fields={"schema","dataset_version","student_model","source_locator","teacher_model","messages"}
     trajectory=isinstance(row,dict) and row.get("schema")==DIRECT_TRAJECTORY_SCHEMA
     require(isinstance(row,dict) and set(row)==(fields|{"completion_start"} if trajectory else fields) and row["schema"] in DIRECT_SCHEMAS
@@ -407,12 +456,7 @@ def native_trajectory_tokens(tokenizer,messages,completion_start,max_length):
     require(type(start) is int and type(eos) is int and start!=eos and
             tokenizer.convert_ids_to_tokens(start)=="<|im_start|>" and tokenizer.convert_ids_to_tokens(eos)==END,
             "DISTILLATION_CHAT_TEMPLATE_MISMATCH")
-    def segment(value):
-        ids=list(tokenizer(value,add_special_tokens=False)["input_ids"])
-        require(tokenizer.decode(ids,skip_special_tokens=False,clean_up_tokenization_spaces=False)==value,
-                "DISTILLATION_NATIVE_TOKEN_ROUNDTRIP")
-        require(start not in ids and eos not in ids,"DISTILLATION_TEMPLATE_CONTROL_INVALID")
-        return ids
+    segment = _native_exact_segments(tokenizer, start, eos)
     ids=[];labels=[]
     for i,message in enumerate(messages):
         # Escape role delimiters reversibly in JSON; no content is removed.
@@ -428,6 +472,66 @@ def native_trajectory_tokens(tokenizer,messages,completion_start,max_length):
     return ids,labels
 
 
+def _native_exact_segments(tokenizer, start, eos):
+    """Keep standard token IDs except for genuinely lossy original segments.
+
+    Clone the pinned fast tokenizer only on demand. Removing Unicode
+    normalization preserves literal source codepoints; splitting a literal
+    control marker uses ordinary vocabulary pieces, not a real role token.
+    Every accepted segment must round-trip with the original decoder.
+    Neither the original tokenizer nor the teacher text is changed.
+    """
+    raw = None
+    literal = None
+    controls = re.compile(r"<\|[^\n]*?\|>")
+    def decode(ids):
+        return tokenizer.decode(ids, skip_special_tokens=False,
+                                clean_up_tokenization_spaces=False)
+    def clone(code, *, split=False):
+        backend = getattr(tokenizer, "backend_tokenizer", None)
+        require(backend is not None, code)
+        from tokenizers import Tokenizer
+        copy = Tokenizer.from_str(backend.to_str())
+        copy.normalizer = None
+        if split:
+            copy.encode_special_tokens = True
+        return copy
+    def ordinary(text):
+        nonlocal raw
+        ids = list(tokenizer(text, add_special_tokens=False)["input_ids"])
+        require(all(type(i) is int for i in ids), "DISTILLATION_NATIVE_TOKEN_INVALID")
+        if decode(ids) != text:
+            if raw is None:
+                raw = clone("DISTILLATION_NATIVE_TOKEN_ROUNDTRIP")
+            ids = list(raw.encode(text, add_special_tokens=False).ids)
+        require(decode(ids) == text, "DISTILLATION_NATIVE_TOKEN_ROUNDTRIP")
+        return ids
+    def segment(text):
+        nonlocal literal
+        if controls.search(text):
+            ids = []
+            for index, part in enumerate(re.split(r"(<\|[^\n]*?\|>)", text)):
+                if not part:
+                    continue
+                if index % 2:
+                    if literal is None:
+                        literal = clone("DISTILLATION_TEMPLATE_CONTROL_INVALID", split=True)
+                    part_ids = list(literal.encode(part, add_special_tokens=False).ids)
+                    require(decode(part_ids) == part and all(
+                        not controls.fullmatch(tokenizer.convert_ids_to_tokens(i) or "")
+                        for i in part_ids), "DISTILLATION_TEMPLATE_CONTROL_INVALID")
+                    ids.extend(part_ids)
+                else:
+                    ids.extend(ordinary(part))
+        else:
+            ids = ordinary(text)
+        require(all(type(i) is int for i in ids), "DISTILLATION_NATIVE_TOKEN_INVALID")
+        require(decode(ids) == text, "DISTILLATION_NATIVE_TOKEN_ROUNDTRIP")
+        require(start not in ids and eos not in ids, "DISTILLATION_TEMPLATE_CONTROL_INVALID")
+        return ids
+    return segment
+
+
 def native_pair_tokens(tokenizer, messages, max_length):
     """Native ChatML pair encoding without stripping or inserting a system prompt.
 
@@ -441,8 +545,6 @@ def native_pair_tokens(tokenizer, messages, max_length):
         bool(m["content"].strip())
         for m, role in zip(messages, ("user", "assistant"))),
         "DISTILLATION_NATIVE_PAIR_INVALID")
-    require(not any(re.search(r"<\|[^\n]*?\|>", m["content"]) for m in messages),
-            "DISTILLATION_TEMPLATE_CONTROL_INVALID")
     start, eos = tokenizer.convert_tokens_to_ids("<|im_start|>"), tokenizer.convert_tokens_to_ids(END)
     require(type(start) is int and type(eos) is int and start != eos and
             tokenizer.convert_ids_to_tokens(start) == "<|im_start|>" and
@@ -450,15 +552,7 @@ def native_pair_tokens(tokenizer, messages, max_length):
             "DISTILLATION_CHAT_TEMPLATE_MISMATCH")
     # Encode the original contents and the framing as separate segments so
     # assistant supervision never crosses a BPE boundary into its role header.
-    def segment(text):
-        data = tokenizer(text, add_special_tokens=False)
-        ids = list(data["input_ids"])
-        require(all(type(i) is int for i in ids), "DISTILLATION_NATIVE_TOKEN_INVALID")
-        # Reject lossy tokenizers, rather than silently training altered text.
-        require(tokenizer.decode(ids, skip_special_tokens=False,
-                                 clean_up_tokenization_spaces=False) == text,
-                "DISTILLATION_NATIVE_TOKEN_ROUNDTRIP")
-        return ids
+    segment = _native_exact_segments(tokenizer, start, eos)
     prefix = [start] + segment("user\n") + segment(messages[0]["content"]) + [eos] + segment("\n") + [start] + segment("assistant\n")
     answer = segment(messages[1]["content"]) + [eos]
     tail = segment("\n")
@@ -638,6 +732,7 @@ def encode_example(tokenizer,row,max_length,revision,hashes,model_id=MODEL):
         return case,sha,*completion_tokens(tokenizer,m,max_length)
     case,sha,m,metadata=row
     require(metadata.get("model_id",MODEL)==model_id,"DISTILLATION_FORMAT_MODEL_SPLIT_INVALID")
+    require(metadata.get("decision_only") is not True,"DISTILLATION_DECISION_ONLY_SOURCE")
     if metadata.get("direct_original") is True:
         # The actual checkpoint/tokenizer hashes are validated by _run_sft_rows.
         if "trajectory_completion_start" in metadata:
@@ -776,24 +871,58 @@ class OptimizerCheckpoint:
         folder.rmdir()
         _fsync_dir(self.root)
 
-    def load(self, *, resume):
+    def completed_reference(self):
+        """Exact committed pointer, bound into the existing candidate manifest."""
+        self._fence()
+        row = self._latest()
+        require(row is not None, "DISTILLATION_RESUME_STATE_REQUIRED")
+        return row
+
+    @classmethod
+    def read_completed(cls, root, expected, *, fence):
+        """Read an immutable predecessor selected by the existing owner.
+        The caller verifies its published manifest and completed writer generation.
+        No directory is created and no predecessor bytes are changed.
+        """
+        require(isinstance(expected, dict) and expected.get("schema") == cls.SCHEMA
+                and type(expected.get("step")) is int and expected["step"] > 0
+                and type(expected.get("epoch")) is int and expected["epoch"] > 0
+                and isinstance(expected.get("writer_id"), str) and expected["writer_id"]
+                and isinstance(expected.get("binding"), str) and HASH.fullmatch(expected["binding"])
+                and isinstance(expected.get("state_sha256"), str) and HASH.fullmatch(expected["state_sha256"])
+                and expected.get("directory") == f"step-{expected['step']:08d}-{expected['state_sha256']}",
+                "DISTILLATION_RESUME_BINDING_MISMATCH")
+        fence()
+        root = Path(root)
+        cls._private(root, directory=True)
+        pointer = root / "latest.json"
+        cls._private(pointer)
+        require(json.loads(pointer.read_text(encoding="utf-8")) == expected,
+                "DISTILLATION_RESUME_BINDING_MISMATCH")
+        return cls._read_bound_state(root, expected, fence)
+
+    @classmethod
+    def _read_bound_state(cls, root, row, fence):
         import torch
+        folder = root / row["directory"]
+        cls._private(folder, directory=True)
+        state_file = folder / "state.pt"
+        cls._private(state_file)
+        require(file_digest(state_file) == row["state_sha256"], "DISTILLATION_RESUME_HASH_MISMATCH")
+        state = torch.load(state_file, map_location="cpu", weights_only=True)
+        require(isinstance(state, dict) and state.get("binding") == row["binding"]
+                and state.get("step") == row["step"] and state.get("epoch") == row["epoch"]
+                and state.get("writer_id") == row["writer_id"], "DISTILLATION_RESUME_STATE_MISMATCH")
+        fence()
+        return state
+
+    def load(self, *, resume):
         self._fence()
         row = self._latest()
         require(bool(row) == bool(resume), "DISTILLATION_RESUME_STATE_REQUIRED" if resume else "DISTILLATION_RESUME_ALREADY_EXISTS")
         if row is None:
             return None
-        folder = self.root / row["directory"]
-        self._private(folder, directory=True)
-        state_file = folder / "state.pt"
-        self._private(state_file)
-        require(file_digest(state_file) == row["state_sha256"], "DISTILLATION_RESUME_HASH_MISMATCH")
-        state = torch.load(state_file, map_location="cpu", weights_only=True)
-        require(isinstance(state, dict) and state.get("binding") == self.binding
-                and state.get("step") == row["step"] and state.get("epoch") == row["epoch"]
-                and state.get("writer_id") == row["writer_id"], "DISTILLATION_RESUME_STATE_MISMATCH")
-        self._fence()
-        return state
+        return self._read_bound_state(self.root, row, self._fence)
 
     def save(self, state):
         import torch
@@ -850,7 +979,7 @@ class OptimizerCheckpoint:
 
 
 def supervised_causal_loss(model, inputs, targets):
-    """Candidate: evaluate the causal vocabulary head only at supervised positions.
+    """Evaluate the causal vocabulary head only at supervised positions.
 
     Batch-size-one contract matches the existing optimizer. The transformer
     still processes the entire original input; only ignored label logits are
@@ -1032,6 +1161,7 @@ def run_sft(*, read_authorized_verified_batch, dataset_version, checkpoint_dir,
             teacher_models.update(r["teacher_model"] for r in raw if isinstance(r,dict) and is_teacher_derived(r))
         return raw
     rows = read_verified_batch(reader, dataset_version,model_id)
+    require(not any(len(row)==4 and row[3].get("decision_only") for row in rows),"DISTILLATION_DECISION_ONLY_SOURCE")
     require(len(origins)==len(rows),"DISTILLATION_FORMAT_PROVENANCE_INVALID")
     return _run_sft_rows(rows=rows, training_scope=DIRECT_NATIVE_SCOPE if all(direct) else "VERIFIED_KB_TEACHER",
                          training_provenance={"deepseek_teacher_examples":sum(origins),"local_verified_examples":len(origins)-sum(origins),
@@ -1071,7 +1201,7 @@ def qualify_local_cpu_optimizer(*, checkpoint_dir, checkpoint_revision,
                          previous_adapter=None, previous_adapter_sha256=None)
 
 
-def _mean_loss(model, encoded, device):
+def _mean_loss(model, encoded, device, *, selective_logits=False):
     import torch
     model.eval()
     total, seen = 0.0, 0
@@ -1080,8 +1210,10 @@ def _mean_loss(model, encoded, device):
             n = sum(v != -100 for v in labels[1:])
             inputs = torch.tensor([ids], dtype=torch.long, device=device)
             targets = torch.tensor([labels], dtype=torch.long, device=device)
-            value = float(model(input_ids=inputs, attention_mask=torch.ones_like(inputs),
-                                 labels=targets, use_cache=False).loss.detach().cpu())
+            loss = (supervised_causal_loss(model, inputs, targets) if selective_logits else
+                    model(input_ids=inputs, attention_mask=torch.ones_like(inputs),
+                          labels=targets, use_cache=False).loss)
+            value = float(loss.detach().cpu())
             require(math.isfinite(value), "DISTILLATION_NONFINITE_LOSS")
             total += value * n
             seen += n
@@ -1109,6 +1241,11 @@ def summarize_step_performance(samples, *, optimizer_steps, supervised_tokens, r
             "checkpoint_s": sum(s["checkpoint_s"] for s in samples),
             "step_artifact_s": sum(s["step_artifact_s"] for s in samples),
             "supervised_tokens_per_s": tokens/wall if wall > 0 else None}
+
+
+def public_cpu_generation_fast_path(model_id, device, training_scope):
+    """Only direct original Qwen4B CPU teacher generation uses this optimization."""
+    return model_id == MODEL and device == "cpu" and training_scope == DIRECT_NATIVE_SCOPE
 
 
 def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
@@ -1185,7 +1322,8 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
             "DISTILLATION_HYBRID_LORA_TARGET_INVALID")
     phases["model_and_adapter_setup_s"] = time.perf_counter()-phase_started
     phase_started = time.perf_counter()
-    holdout_before = _mean_loss(model, holdout, device) if holdout else None
+    selective_logits = public_cpu_generation_fast_path(model_id, device, training_scope)
+    holdout_before = _mean_loss(model, holdout, device, selective_logits=selective_logits) if holdout else None
     phases["holdout_before_s"] = time.perf_counter()-phase_started if holdout else None
     checkpoint = None
     if checkpoint_state is not None:
@@ -1204,10 +1342,10 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
     metrics = optimize(model, encoded, device=device, epochs=epochs, accumulation=accumulation,
                        seed=seed, learning_rate=learning_rate, on_step=on_step,
                        checkpoint=checkpoint, resume_checkpoint=resume_checkpoint,
-                       step_observer=step_samples.append)
+                       step_observer=step_samples.append, selective_logits=selective_logits)
     phases["optimizer_invocation_s"] = time.perf_counter()-phase_started
     phase_started = time.perf_counter()
-    holdout_after = _mean_loss(model, holdout, device) if holdout else None
+    holdout_after = _mean_loss(model, holdout, device, selective_logits=selective_logits) if holdout else None
     phases["holdout_after_s"] = time.perf_counter()-phase_started if holdout else None
     if holdout:
         metrics = {**metrics, "holdout_loss_before": holdout_before, "holdout_loss_after": holdout_after,
@@ -1225,6 +1363,7 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
         performance = {**summarize_step_performance(step_samples,
             optimizer_steps=metrics["optimizer_steps"], supervised_tokens=metrics["supervised_tokens"],
             resumed=resume_checkpoint), "phase_seconds": phases,
+            "loss_mode": "supervised_logits_v1" if selective_logits else "full_logits_v1",
             "elapsed_before_manifest_s": time.perf_counter()-started,
             "process_cpu_s": time.process_time()-cpu_started,
             "process_lifetime_peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,

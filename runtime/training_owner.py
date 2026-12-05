@@ -94,6 +94,11 @@ class OwnerClient:
     def practice_status(self,request):
         return self.call({"op":"practice_status","request":request})
 
+    def qualify_decision(self,request_json):
+        # Keep raw JSON: the existing RPC's sorted keys must not change the
+        # trained choice-label order.
+        return self.call({"op":"decision_qualify","request_json":request_json},timeout=300)
+
     def read_consumption(self,binding):
         """Read only from the existing private authenticated owner socket."""
         return self.call({"op":"read_consumption","binding":binding})
@@ -145,7 +150,7 @@ def connect_training_owner(folder,uid_setting,*,prepare_training=None):
     prepare_shared_training_state(folder,uid)
     client=OwnerClient(folder,uid)
     return TrainingControl(folder,client.read,client.dispatch,prepare_training=prepare_training,
-                           prepare_next_replay=client.prepare_next_replay)
+                           prepare_next_replay=client.prepare_next_replay,decision_qualify=client.qualify_decision)
 
 class PrivateApprovalReader:
     """Read owner-provisioned immutable approval files, never caller JSON.
@@ -229,7 +234,7 @@ class ProcessDispatcher:
         for pid,proc in list(self.children.items()):
             if proc.poll() is not None:self.children.pop(pid)
 
-def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_consumption=None,kb_session=None,completed_reconciler=None,prepare_next_replay=None,practice_execution=None,native_education=None):
+def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_consumption=None,kb_session=None,completed_reconciler=None,prepare_next_replay=None,practice_execution=None,native_education=None,decision_prelease_reconciler=None,decision_qualify=None):
     """Owner process entrypoint. Caller must compose a real worker/rights
     authority, not infer approval from local file names. No implicit launch.
     """
@@ -275,6 +280,14 @@ def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_co
                         args=[args[0],receipt]
                     value=kb_session.invoke(operation,args)
                     write_frame(self.wfile,{"result":value})
+                    return
+                if body.get("op")=="decision_qualify":
+                    require(decision_qualify is not None,"DECISION_OWNER_NOT_CONFIGURED",503)
+                    require(set(body)=={"op","request_json"} and isinstance(body["request_json"],str),
+                            "DECISION_OWNER_PROTOCOL_INVALID",422)
+                    self.request.settimeout(300)
+                    result=decision_qualify(json.loads(body["request_json"]))
+                    write_message(self.wfile,{"result":result})
                     return
                 # Preserve the previous single-threaded authorization/dispatch
                 # ordering even while a KB SSH session remains connected.
@@ -334,6 +347,7 @@ def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_co
         daemon_threads=True
         block_on_close=False
         bound_inode=None
+        next_prelease_poll=0
         def service_actions(self):
             if operation_lock.acquire(blocking=False):
                 try:
@@ -342,6 +356,14 @@ def owner_server(folder,allowed_gate_uid,read_approved,dispatch_worker,*,read_co
                     # Never race the live worker's own final receipt handoff.
                     # The maintenance thread is bounded and does not block RPC.
                     if not getattr(dispatch_worker,"children",{}):
+                        if decision_prelease_reconciler is not None and time.monotonic()>=self.next_prelease_poll:
+                            self.next_prelease_poll=time.monotonic()+30
+                            try:
+                                receipt=decision_prelease_reconciler()
+                                if receipt is not None:
+                                    print(json.dumps({"status":"DECISION_PRELEASE_RETIRED","receipt":receipt}),flush=True)
+                            except Exception as exc:
+                                print(json.dumps({"status":"DECISION_PRELEASE_PENDING","error":getattr(exc,"code",type(exc).__name__)}),flush=True)
                         if completed_reconciler is not None:completed_reconciler.poll()
                         if native_education is not None:native_education.poll()
                 finally:operation_lock.release()
@@ -383,17 +405,22 @@ def execute_formal_worker(folder,generation,*,read_job,read_authorized_verified_
     verify_dispatch(folder,request_id=a["request_id"],packet_digest=a["packet_digest"],run_id=a["run_id"],
         model=a["model"],binding_sha256=a["binding_sha256"],previous_generation=generation,recover=a["action"]=="recovery")
     job=read_job(a["packet_digest"])
-    fields={"packet_digest","binding_sha256","dataset_version","dataset_digest","dev_holdout_digest",
-            "checkpoint_manifest_sha256","memory_reservation_bytes","params","rights_receipt_sha256"}
-    require(isinstance(job,dict) and set(job)==fields and job["packet_digest"]==a["packet_digest"] and
+    from runtime.training_job import valid_job_fields
+    decision=isinstance(job,dict) and isinstance(job.get("params"),dict) and job["params"].get("objective")=="decision-v1"
+    require(valid_job_fields(job) and job["packet_digest"]==a["packet_digest"] and
             job["binding_sha256"]==a["binding_sha256"] and
             all(sha(job[k]) for k in ("dataset_digest","dev_holdout_digest","checkpoint_manifest_sha256","rights_receipt_sha256")) and
-            type(job["memory_reservation_bytes"]) is int and job["memory_reservation_bytes"]>0,
+            ((decision and "memory_reservation_bytes" not in job) or
+             (type(job.get("memory_reservation_bytes")) is int and job["memory_reservation_bytes"]>0)),
             "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
     if __package__:
         from .training_job import validate_sft_params
     else:
         from training_job import validate_sft_params
+    if isinstance(job["params"],dict) and job["params"].get("objective")=="decision-v1":
+        from runtime.decision_job import execute
+        return execute(folder,generation,dispatch=a,job=job,read_job=read_job,
+            read_authorized_verified_batch=read_authorized_verified_batch,read_dev_holdout=read_dev_holdout)
     validate_sft_params(folder,a["model"],job["params"],direct=job["dataset_version"].startswith(("direct-native-","native-education-")))
     # The existing owner is authoritative. Bind the *current* grant to the
     # immutable approved job each time the trainer reads data, including its
@@ -602,9 +629,23 @@ def main(argv=None):
                                                            args.authority_sha256,kb_session)
             practice_execution=StudentPracticeExecution(folder,args.authority_module,args.authority_sha256)
             native_education=NativeEducationContinuation(folder,args.authority_module,args.authority_sha256,kb_session)
+    decision_prelease_reconciler=None
+    if formal and args.authority_sha256:
+        from runtime.training_job import reconcile_automatic_decision_prelease
+        decision_prelease_reconciler=lambda:reconcile_automatic_decision_prelease(folder)
+    decision_qualify=None
+    decision_run=os.environ.get("AI_CORE_DECISION_QUALIFICATION_RUN_ID")
+    decision_manifest=os.environ.get("AI_CORE_DECISION_QUALIFICATION_MANIFEST_SHA256")
+    if formal and decision_run and decision_manifest:
+        require(identifier(decision_run) and decision_run.startswith("decision-") and sha(decision_manifest),
+                "DECISION_QUALIFICATION_PIN_INVALID",503)
+        def decision_qualify(request):
+            from runtime.decision_inference import qualify_candidate_batch
+            return qualify_candidate_batch(folder,os.environ["AI_CORE_API_KEY"],decision_run,decision_manifest,request)
     server=owner_server(folder,args.gate_uid,reader,dispatcher,read_consumption=consumption_reader,
                         kb_session=kb_session,completed_reconciler=completed_reconciler,prepare_next_replay=next_replay,
-                        practice_execution=practice_execution,native_education=native_education)
+                        practice_execution=practice_execution,native_education=native_education,
+                        decision_prelease_reconciler=decision_prelease_reconciler,decision_qualify=decision_qualify)
     # Compose's ordinary SIGTERM must close the existing Unix socket, so
     # a controlled owner restart does not leave a stale endpoint behind.
     old_term=signal.getsignal(signal.SIGTERM)

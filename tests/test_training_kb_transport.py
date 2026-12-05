@@ -89,6 +89,29 @@ class KBTransportTests(unittest.TestCase):
         thread.join(2)
         self.assertIsNone(owner.OwnerClient(self.root,self.uid).read("start","qwen35",{}))
 
+    def test_read_capacity_rejection_is_not_rights_denial_or_disconnect(self):
+        sock, stream = self.connect()
+        def respond():
+            for expected_op in ("read_authorized_verified_batch", "read_dev_holdout", "probe", "record_kb_consumption"):
+                req = kb.read_frame(stream)
+                self.assertEqual(req["op"], expected_op)
+                reply = {"schema": kb.SCHEMA, "id": req["id"]}
+                if expected_op == "probe":
+                    reply.update(ok=True, result={"state": "READY"})
+                else:
+                    reply.update(ok=False, error="FRAME_TOO_LARGE")
+                kb.write_frame(stream, reply)
+        thread = threading.Thread(target=respond, daemon=True); thread.start()
+        for op, args in (("read_authorized_verified_batch", [{}]), ("read_dev_holdout", ["v","d"])):
+            with self.assertRaisesRegex(AdmissionError, "^TRAINING_KB_FRAME_TOO_LARGE$"):
+                self.session.invoke(op, args)
+        self.assertEqual(self.session.invoke("probe", []), {"state": "READY"})
+        with self.assertRaisesRegex(AdmissionError, "^TRAINING_KB_OUTCOME_UNKNOWN$"):
+            self.session.invoke("record_kb_consumption", [{}, {}])
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertIsNone(self.session.peer)
+
     def test_batch_calls_installed_normalizer_and_rejects_invalid_rows(self):
         from runtime import qwen_distillation as d
         sock,stream=self.connect()
