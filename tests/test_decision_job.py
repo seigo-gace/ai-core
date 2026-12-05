@@ -1,6 +1,6 @@
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from runtime.decision_job import FIXED, dev_projection, validate_params, partition, dev_score, build_params
 from runtime.qwen_distillation import digest
 
