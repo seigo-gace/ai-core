@@ -133,7 +133,7 @@ class DecisionJobTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             folder=Path(d);cp=folder/"cp";cp.mkdir(mode=0o700)
             approvals=folder/"training-owner"/"approvals";approvals.mkdir(parents=True,mode=0o700)
-            writer=Mock();writer.folder=folder
+            writer=Mock(spec=__import__('runtime.training_writer',fromlist=['TrainingWriter']).TrainingWriter);writer.folder=folder
             writer.record={"epoch":3,"writer_id":"old","run_id":"decision-repeat","binding_sha256":"a"*64}
             ref={"epoch":3,"writer_id":"old","step":1}
             packet="b"*64
@@ -159,7 +159,7 @@ class DecisionJobTests(unittest.TestCase):
     def test_live_microbatch_shrinks_only_physical_work(self):
         from runtime.decision_job import decision_microbatch_tokens
         from runtime.training_writer import GIB
-        writer=Mock();writer.record={"epoch":1,"writer_id":"writer"}
+        writer=Mock(spec=__import__('runtime.training_writer',fromlist=['TrainingWriter']).TrainingWriter);writer.record={"epoch":1,"writer_id":"writer"}
         s={"current":24*GIB,"high":34*GIB,"owner_current":12*GIB,
            "owner_max":23*GIB,"host_available":30*GIB}
         with patch("runtime.decision_job.resource_snapshot",return_value=s) as resource:
