@@ -14,6 +14,11 @@ fi
 head="$1"; image="$2"; suffix="${image##*-}"
 paused_run="${AI_CORE_REFRESH_PAUSED_RUN:-}"
 paused_hash="${AI_CORE_REFRESH_PAUSED_CHECKPOINT_SHA256:-}"
+decision_run="${AI_CORE_REFRESH_DECISION_RUN_ID:-}"
+decision_manifest="${AI_CORE_REFRESH_DECISION_MANIFEST_SHA256:-}"
+if [[ -n "$decision_run" || -n "$decision_manifest" ]]; then
+  [[ "$decision_run" =~ ^decision-[a-f0-9]+$ && "$decision_manifest" =~ ^[a-f0-9]{64}$ ]]
+fi
 if [[ -n "$paused_run" || -n "$paused_hash" ]]; then
   [[ "$paused_run" =~ ^decision-[a-f0-9]+$ && "$paused_hash" =~ ^[a-f0-9]{64}$ ]]
 fi
@@ -41,8 +46,9 @@ old_id="$(docker inspect --format '{{.Image}}' "$gate")"
 new_id="$(docker image inspect --format '{{.Id}}' "$image")"
 old_gate_ref="$(docker inspect --format '{{.Config.Image}}' "$gate")"
 old_owner_ref="$(docker inspect --format '{{.Config.Image}}' "$owner")"
-# Persist only the image-only Compose overlay. No environment or secret
-# values are copied. The existing application state directory must exist.
+# Persist only the image release overlay and an optional non-secret,
+# owner-verified candidate identity. No credential is copied.
+# The existing application state directory must exist.
 state_dir="$root/.ai-core"
 [[ -d "$state_dir" && ! -L "$state_dir" ]]
 # A preflight must never leave a production Compose overlay behind. Only
@@ -54,18 +60,36 @@ if $preflight; then
 fi
 image_overlay() {
   printf 'services:\n  gate:\n    image: "%s"\n  training-owner:\n    image: "%s"\n' "$1" "$2"
+  if [[ -n "${3:-}" || -n "${4:-}" ]]; then
+    [[ "${3:-}" =~ ^decision-[a-f0-9]+$ && "${4:-}" =~ ^[a-f0-9]{64}$ ]] || return 1
+    printf '    environment:\n      AI_CORE_DECISION_QUALIFICATION_RUN_ID: "%s"\n      AI_CORE_DECISION_QUALIFICATION_MANIFEST_SHA256: "%s"\n' "$3" "$4"
+  fi
+}
+matches_release_overlay() {
+  local file="$1" gate_ref="$2" owner_ref="$3" prior_run prior_manifest
+  if image_overlay "$gate_ref" "$owner_ref" | cmp -s - "$file"; then return 0; fi
+  prior_run="$(sed -nE 's/^      AI_CORE_DECISION_QUALIFICATION_RUN_ID: "(decision-[a-f0-9]+)"$/\1/p' "$file")"
+  prior_manifest="$(sed -nE 's/^      AI_CORE_DECISION_QUALIFICATION_MANIFEST_SHA256: "([a-f0-9]{64})"$/\1/p' "$file")"
+  [[ "$prior_run" =~ ^decision-[a-f0-9]+$ && "$prior_manifest" =~ ^[a-f0-9]{64}$ ]] || return 1
+  image_overlay "$gate_ref" "$owner_ref" "$prior_run" "$prior_manifest" | cmp -s - "$file" || return 1
+  if [[ -z "$decision_run" && -z "$decision_manifest" ]]; then
+    decision_run="$prior_run"; decision_manifest="$prior_manifest"
+  fi
 }
 valid_image_ref() {
   [[ "$1" =~ ^ai-core-model-gate:[a-zA-Z0-9_.-]+$ || "$1" =~ ^sha256:[a-f0-9]{64}$ ]]
 }
 persist_overlay() {
-  local file="$1" gate_ref="$2" owner_ref="$3"
+  local file="$1" gate_ref="$2" owner_ref="$3" run="${4:-}" manifest="${5:-}"
   valid_image_ref "$gate_ref" && valid_image_ref "$owner_ref" || return 1
+  if [[ -n "$run" || -n "$manifest" ]]; then
+    [[ "$run" =~ ^decision-[a-f0-9]+$ && "$manifest" =~ ^[a-f0-9]{64}$ ]] || return 1
+  fi
   if [[ -e "$file" || -L "$file" ]]; then
     [[ -f "$file" && ! -L "$file" ]] || return 1
-    image_overlay "$gate_ref" "$owner_ref" | cmp -s - "$file"
+    image_overlay "$gate_ref" "$owner_ref" "$run" "$manifest" | cmp -s - "$file"
   else
-    (umask 077; set -o noclobber; image_overlay "$gate_ref" "$owner_ref" > "$file")
+    (umask 077; set -o noclobber; image_overlay "$gate_ref" "$owner_ref" "$run" "$manifest" > "$file")
   fi
 }
 valid_image_ref "$old_gate_ref" && valid_image_ref "$old_owner_ref" || exit 64
@@ -87,7 +111,7 @@ for ((i=0;i<${#files[@]};i++)); do
     [[ -f "$f" && ! -L "$f" ]]
     args+=(-f "$f")
     if [[ "$i" == "$((${#files[@]}-1))" ]] &&
-       image_overlay "$old_gate_ref" "$old_owner_ref" | cmp -s - "$f"; then
+       matches_release_overlay "$f" "$old_gate_ref" "$old_owner_ref"; then
       baseline_overlay="$f"
     else
       # The baseline remains exact for rollback. On an explicitly
@@ -103,7 +127,20 @@ for ((i=0;i<${#files[@]};i++)); do
   fi
 done
 candidate_overlay="$overlay_dir/pair-compose-release-$head.yml"
-persist_overlay "$candidate_overlay" "$image" "$image"
+if [[ -n "$decision_run" ]]; then
+  docker exec "$owner" python3 -B -c '
+import sys
+from pathlib import Path
+from runtime.decision_job import reconcile_completed
+from runtime.run_teacher_sft_v1 import run_paths
+from runtime.training_job import read_job
+folder=Path("/run/ai-core");run=sys.argv[1]
+root,_=run_paths(run,model_key="qwen35")
+receipt=reconcile_completed(root,run,read_job=lambda packet:read_job(folder,packet),folder=folder)
+assert receipt["manifest_sha256"]==sys.argv[2]
+' "$decision_run" "$decision_manifest"
+fi
+persist_overlay "$candidate_overlay" "$image" "$image" "$decision_run" "$decision_manifest"
 old_worker="$AI_CORE_TRAINING_WORKER_SHA256"
 new_worker="$(sha256sum "$checkout/runtime/training_owner_worker.py" | cut -d ' ' -f1)"
 [[ "$(docker exec "$owner" sha256sum /app/runtime/training_owner_worker.py | cut -d ' ' -f1)" == "$old_worker" ]]

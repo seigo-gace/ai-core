@@ -2,6 +2,34 @@
 import os, pathlib, subprocess, tempfile, unittest
 
 class RefreshReadinessTests(unittest.TestCase):
+
+    def test_candidate_pin_uses_existing_release_overlay_and_preserves_baseline(self):
+        root=pathlib.Path(__file__).resolve().parents[1]
+        script=(root/"scripts"/"host_gate_refresh.sh").read_text()
+        source=script[script.index("image_overlay() {"):script.index('valid_image_ref "$old_gate_ref"')]
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d)/"overlay-functions.sh";p.write_text(source)
+            test=r'''
+set -Eeuo pipefail
+source "$1"
+decision_run=""; decision_manifest=""
+old=ai-core-model-gate:offline-abcdef0
+pin=decision-123abc; hash="$(printf 'a%.0s' {1..64})"
+persist_overlay "$2/old.yml" "$old" "$old"
+matches_release_overlay "$2/old.yml" "$old" "$old"
+persist_overlay "$2/new.yml" "$old" "$old" "$pin" "$hash"
+matches_release_overlay "$2/new.yml" "$old" "$old"
+[[ "$decision_run" == "$pin" && "$decision_manifest" == "$hash" ]]
+persist_overlay "$2/new.yml" "$old" "$old" "$pin" "$hash"
+if persist_overlay "$2/new.yml" "$old" "$old" "$pin" "$(printf 'b%.0s' {1..64})"; then exit 2; fi
+printf '    unexpected: "not allowed"\n' >> "$2/new.yml"
+if matches_release_overlay "$2/new.yml" "$old" "$old"; then exit 3; fi
+if persist_overlay "$2/invalid.yml" "$old" "$old" "$pin" "invalid"; then exit 4; fi
+[[ ! -e "$2/invalid.yml" ]]
+'''
+            result=subprocess.run(["bash","-c",test,"bash",str(p),d],capture_output=True,text=True,timeout=10)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
     def test_baseline_absence_distinct_from_unknown_and_new_ready(self):
         root=pathlib.Path(__file__).resolve().parents[1]
         script=(root/"scripts"/"host_gate_refresh.sh").read_text()
