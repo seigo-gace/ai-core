@@ -330,6 +330,14 @@ def predict_cpu(body, head, tokenizer, rows, *, max_length=2048,
 
     rows, ids = prepare_batch(tokenizer, rows, max_length=max_length,
                               max_batch_tokens=max_batch_tokens, training=False)
+    return predict_prepared_cpu(body, head, tokenizer, rows, ids, temperatures=temperatures)
+
+
+def predict_prepared_cpu(body, head, tokenizer, rows, ids, *, temperatures=None):
+    """Internal already validated token batches; no repeat tokenization."""
+    import torch
+    if not rows or len(rows)!=len(ids):
+        raise ValueError("DECISION_BATCH_INVALID")
     pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
     temps = temperatures or {}
     for value in temps.values():

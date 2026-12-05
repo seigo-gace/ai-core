@@ -1,0 +1,31 @@
+import unittest
+from unittest.mock import Mock,patch
+from runtime.decision_inference import DecisionInference
+
+def row(state,kind="choice"):
+    return {"kind":kind,"state":state,"question":"Choose?","options":["a","b"]}
+
+class DecisionInferenceTests(unittest.TestCase):
+    def test_batch_order_dedup_and_zero_generation(self):
+        fence=Mock();body=Mock();head=Mock()
+        lane=DecisionInference(None,body,head,fence=fence,max_length=8,max_batch_tokens=8)
+        rows=[row("long"),row("short"),row("long"),row("mid")]
+        ids=[[1]*6,[2]*2,[1]*6,[3]*3]
+        def predict(body,head,tok,rs,ts):
+            return [[x[0]/10,1-x[0]/10] for x in ts]
+        with patch("runtime.decision_inference.prepare_batch",return_value=(rows,ids)) as tokenize,patch("runtime.decision_inference.predict_prepared_cpu",side_effect=predict) as forward:
+            out=lane.predict(rows)
+        self.assertEqual(out["probabilities"],[[.1,.9],[.2,.8],[.1,.9],[.3,.7]])
+        self.assertEqual(out["unique_decisions"],3)
+        self.assertEqual(out["forward_calls"],2)
+        self.assertEqual(out["padded_forward_tokens"],12)
+        self.assertEqual(out["output_tokens"],0)
+        self.assertEqual(tokenize.call_count,1)
+        self.assertEqual(forward.call_count,2)
+        body.generate.assert_not_called()
+        out["probabilities"][0][0]=0
+        self.assertEqual(out["probabilities"][2],[.1,.9])
+    def test_resource_fence_and_row_limit(self):
+        lane=DecisionInference(None,Mock(),Mock(),fence=Mock(side_effect=RuntimeError("lease expired")))
+        with self.assertRaisesRegex(RuntimeError,"lease expired"):lane.predict([row("x")])
+        with self.assertRaisesRegex(ValueError,"ROW_LIMIT"):lane.predict([row("x")]*257)
