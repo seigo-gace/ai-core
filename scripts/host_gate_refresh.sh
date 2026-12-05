@@ -153,12 +153,13 @@ for entry in "gate:$gate" "training-owner:$owner"; do
   [[ -n "$live_hash" && "$("${args[@]}" config --hash "$service" | awk '{print $NF}')" == "$live_hash" ]]
 done
 idle() {
+  local mode="${1:-idle}"
   docker exec "$owner" python3 -B -c '
 import sys,hashlib
 from pathlib import Path
 from runtime.training_control import writer_status,stop_requested,read_intent
 folder=Path("/run/ai-core");w=writer_status(folder)
-assert w["dispatch"] is None and w["kernel_lock"]=="SHARED_AVAILABLE"
+assert w["dispatch"] is None and w["kernel_lock"]==("EXCLUSIVE_HELD" if sys.argv[3]=="fenced" else "SHARED_AVAILABLE")
 if sys.argv[1]:
     from runtime.run_teacher_sft_v1 import run_paths
     from runtime.qwen_distillation import OptimizerCheckpoint
@@ -197,7 +198,8 @@ if sys.argv[1]:
     assert writer_status(folder)==w and read_intent(cp/"latest.json")==ref
 else:
     assert w["state"] in ("NO_RECORD","RELEASED")
-' "${paused_run:-}" "${paused_hash:-}" || return 1
+' "${paused_run:-}" "${paused_hash:-}" "$mode" || return 1
+  [[ "$mode" != writer-only ]] || return 0
   docker exec "$gate" python3 -B -c '
 import json,os,urllib.request
 from runtime.model_gate import backend_http_connection
@@ -258,8 +260,8 @@ from runtime.training_control import writer_status
 from runtime.training_kb_transport import call
 folder=Path("/run/ai-core")
 w=writer_status(folder)
-if sys.argv[1]=="idle":
-    assert w["dispatch"] is None and w["kernel_lock"]=="SHARED_AVAILABLE"
+if sys.argv[1] in ("idle","fenced"):
+    assert w["dispatch"] is None and w["kernel_lock"]==("EXCLUSIVE_HELD" if sys.argv[1]=="fenced" else "SHARED_AVAILABLE")
     if len(sys.argv)>2 and sys.argv[2]:
         from runtime.training_control import stop_requested
         assert w["state"] in ("STOPPED","FAILED","RECOVERY_REQUIRED")
@@ -314,29 +316,92 @@ baseline_owner_restored() {
   done
   return 1
 }
+# Close the check/redispatch race using the existing common resource lock.
+# The one-shot child owns only this lease; it never issues a stop or job.
+# Exit/EOF releases it. A running writer or inference keeps the lock busy.
+cutover_fence_pid=""
+cutover_fence_in=""
+cutover_fence_out=""
+release_cutover_fence() {
+  if [[ -n "$cutover_fence_pid" ]]; then
+    printf 'release\n' >&"$cutover_fence_in" 2>/dev/null || true
+    wait "$cutover_fence_pid" 2>/dev/null || true
+    cutover_fence_pid=""
+  fi
+}
+acquire_cutover_fence() {
+  local line
+  coproc CUTOVER_FENCE { docker exec -i "$owner" python3 -B -c '
+import sys,time,select
+from pathlib import Path
+from runtime.model_gate import model_resource_lock,AdmissionError
+from runtime.training_writer import read_record
+from runtime.training_control import read_intent,dispatch_path
+folder=Path("/run/ai-core")
+deadline=time.monotonic()+90
+while True:
+    try:
+        with model_resource_lock(folder,exclusive=True):
+            r=read_record(folder/"training-writer-v1.json")
+            g=0 if r is None else r["epoch"]
+            if read_intent(dispatch_path(folder,g)) is not None or (r is not None and r["state"]=="ACTIVE"):
+                raise AdmissionError(429,"MODEL_RESOURCE_LEASE_BUSY")
+            print("CUTOVER_FENCE_HELD",flush=True)
+            ready,_,_=select.select([sys.stdin],[],[],75)
+            assert ready and sys.stdin.readline().strip()=="release"
+            break
+    except AdmissionError as e:
+        if e.code!="MODEL_RESOURCE_LEASE_BUSY" or time.monotonic()>=deadline:raise
+        time.sleep(.5)
+'; }
+  cutover_fence_pid="$CUTOVER_FENCE_PID"
+  cutover_fence_in="${CUTOVER_FENCE[1]}"
+  cutover_fence_out="${CUTOVER_FENCE[0]}"
+  if ! IFS= read -r -t 95 line <&"$cutover_fence_out" || [[ "$line" != CUTOVER_FENCE_HELD ]]; then
+    release_cutover_fence
+    echo AI_CORE_CUTOVER_FENCE_UNAVAILABLE
+    return 1
+  fi
+  kill -0 "$cutover_fence_pid"
+}
 [[ "$(docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint sha256sum "$image" /app/runtime/training_owner_worker.py | cut -d ' ' -f1)" == "$new_worker" ]]
 release "$image" "$new_worker" config -q
 # A previously unavailable KB peer must not prevent repairing the old
 # release. Only the exact unavailable code is accepted, never an unknown
 # protocol/permission error. Local writer and Gate idleness stay mandatory.
-old_peer_state="$(owner_probe_state "$old_id" idle)"
-[[ "$old_peer_state" == KB_READY || "$old_peer_state" == KB_NATIVE_READY || "$old_peer_state" == KB_ABSENT ]]
-echo "AI_CORE_BASELINE_KB_STATE=$old_peer_state"
-idle
 if $preflight; then
+  old_peer_state="$(owner_probe_state "$old_id" idle)"
+  [[ "$old_peer_state" == KB_READY || "$old_peer_state" == KB_NATIVE_READY || "$old_peer_state" == KB_ABSENT ]]
+  echo "AI_CORE_BASELINE_KB_STATE=$old_peer_state"
+  idle
   # This is compatibility/idleness evidence, not deploy authorization or
   # proof that the newly connected KB will supply a batch.
   echo "AI_CORE_PAIR_PREFLIGHT=PASS SOURCE_HEAD=$head MUTATION_PERFORMED=false"
   exit 0
 fi
+trap release_cutover_fence EXIT
+acquire_cutover_fence
+old_peer_state="$(owner_probe_state "$old_id" fenced)"
+[[ "$old_peer_state" == KB_READY || "$old_peer_state" == KB_NATIVE_READY || "$old_peer_state" == KB_ABSENT ]]
+echo "AI_CORE_BASELINE_KB_STATE=$old_peer_state"
+idle fenced
+kill -0 "$cutover_fence_pid"
+echo AI_CORE_CUTOVER_FENCE_VERIFIED
+old_gate_stopped=false
+old_owner_stopped=false
+new_gate_attempted=false
 restore() {
   local code=$?
   trap - ERR; set +e
-  # Never interrupt learning or inference that started after the switch.
-  # Unknown state is not an idle state; leave it for the existing owner.
-  if ! idle; then
-    echo AI_CORE_PAIR_ROLLBACK=BLOCKED_ACTIVE_OR_UNKNOWN
-    exit "$code"
+  release_cutover_fence
+  # If both old services are stopped under the verified fence and no new
+  # Gate was attempted, no model work can have been admitted since cutover.
+  # In every other case retain the existing positive idleness requirement.
+  if ! { $old_gate_stopped && $old_owner_stopped && ! $new_gate_attempted; }; then
+    if ! idle; then
+      echo AI_CORE_PAIR_ROLLBACK=BLOCKED_ACTIVE_OR_UNKNOWN
+      exit "$code"
+    fi
   fi
   # Restore the verified baseline Compose configuration, not an image-ID alias.
   if AI_CORE_TRAINING_WORKER_SHA256="$old_worker" "${args[@]}" up -d --no-deps --no-build --pull never --force-recreate gate >/dev/null &&
@@ -346,8 +411,20 @@ restore() {
   exit "$code"
 }
 trap restore ERR
-# The new owner checks the live Gate source during startup. With --no-deps,
-# starting both together can launch it before Gate readiness and strand it.
+# Stop only the old, idle control plane while the common fence is held.
+# Never stop model backends or an active worker. With the old Gate down,
+# release the lease so the new Gate can initialize its existing locks.
+# Retire the old Owner before the new Gate could auto-dispatch against it.
+docker stop --time 15 "$gate" >/dev/null
+[[ "$(docker inspect --format '{{.State.Running}}' "$gate")" == false ]]
+old_gate_stopped=true
+release_cutover_fence
+idle writer-only
+docker stop --time 15 "$owner" >/dev/null
+[[ "$(docker inspect --format '{{.State.Running}}' "$owner")" == false ]]
+old_owner_stopped=true
+# The new owner checks the live Gate source during startup.
+new_gate_attempted=true
 release "$image" "$new_worker" up -d --no-deps --no-build --pull never --force-recreate gate >/dev/null
 gate_ready "$new_id"
 release "$image" "$new_worker" up -d --no-deps --no-build --pull never --force-recreate training-owner >/dev/null

@@ -193,3 +193,14 @@ idle || exit 2
             self.assertEqual("AI_CORE_PAIR_PREFLIGHT=PASS" in proc.stdout,preflight=="true" and idle_ok=="true")
 
 if __name__=="__main__":unittest.main()
+
+    def test_cutover_uses_existing_common_lease_before_stopping_gate(self):
+        root=pathlib.Path(__file__).resolve().parents[1]
+        script=(root/"scripts"/"host_gate_refresh.sh").read_text()
+        self.assertIn("with model_resource_lock(folder,exclusive=True):",script)
+        self.assertIn("read_intent(dispatch_path(folder,g)) is not None",script)
+        self.assertLess(script.index("idle fenced"),script.index('docker stop --time 15 "$gate"'))
+        self.assertLess(script.index('docker stop --time 15 "$gate"'),script.index("idle writer-only"))
+        self.assertLess(script.index('docker stop --time 15 "$owner"'),script.index('release "$image" "$new_worker" up -d'))
+        self.assertIn("trap release_cutover_fence EXIT",script)
+        self.assertIn("assert ready and sys.stdin.readline().strip()",script)
