@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from pathlib import Path
 
 from .decision_distillation import (DecisionHead, VERBALIZER_IDS, check_verbalizers,
@@ -65,6 +66,96 @@ class DecisionInference:
                     "decisions":len(rows),"unique_decisions":len(payload),
                     "input_tokens":sum(map(len,ids)),"padded_forward_tokens":padded,
                     "forward_calls":forwards,"output_tokens":0}
+
+
+
+# Text-only System One mapping derived from train-jev serve.py, Apache-2.0,
+# shibing624/train-jev@88bcc9d21eb4f3ec07da8183bb3f5898abe36bc5.
+# Keep the trained A-P and 0-5 scope: do not invent untrained wide logits.
+def _render(value):
+    if value is None or value=="":return ""
+    return value if isinstance(value,str) else json.dumps(value,ensure_ascii=False)
+
+
+def systemone_rows(request):
+    if (not isinstance(request,dict) or set(request)-{"state","questions"}
+            or not isinstance(request.get("state"),(str,dict,list))
+            or not isinstance(request.get("questions"),dict)
+            or not 1<=len(request["questions"])<=256):
+        raise ValueError("DECISION_SYSTEMONE_REQUEST_INVALID")
+    state=request["state"]
+    if isinstance(state,list) and any(isinstance(x,dict) and
+            ("image" in x or x.get("type")=="image_url") for x in state):
+        raise ValueError("DECISION_SYSTEMONE_IMAGES_UNSUPPORTED")
+    rows=[];meta=[]
+    for qid,q in request["questions"].items():
+        if (not isinstance(qid,str) or not qid or not isinstance(q,dict)
+                or set(q)-{"type","instructions","criteria"}):
+            raise ValueError("DECISION_SYSTEMONE_QUESTION_INVALID")
+        kind=q.get("type");question=_render(q.get("instructions"));criteria=q.get("criteria")
+        if kind=="noul":
+            if criteria is not None and not isinstance(criteria,dict):
+                raise ValueError("DECISION_SYSTEMONE_CRITERIA_INVALID")
+            extra="; ".join(f"{k}: {_render(v)}" for k,v in (criteria or {}).items() if _render(v))
+            question+=f" ({extra})" if extra else ""
+            options=keys=["false","true"]
+        elif kind=="choice":
+            if not isinstance(criteria,dict) or not 2<=len(criteria)<=16:
+                raise ValueError("DECISION_SYSTEMONE_CRITERIA_INVALID")
+            keys=list(criteria)
+            options=[k if not _render(v) or _render(v)==k else f"{k}: {_render(v)}"
+                     for k,v in criteria.items()]
+        elif kind=="score":
+            if not isinstance(criteria,list) or not 2<=len(criteria)<=6:
+                raise ValueError("DECISION_SYSTEMONE_CRITERIA_INVALID")
+            levels=[_render(v) for v in criteria];keys=[str(i) for i in range(len(levels))]
+            if len(levels)==6:
+                question+=" (levels: "+"; ".join(f"{i} = {v}" for i,v in enumerate(levels))+")"
+                options=keys
+            else:
+                kind="choice";options=levels
+        else:
+            raise ValueError("DECISION_SYSTEMONE_QUESTION_INVALID")
+        from .decision_distillation import validate_row
+        row=validate_row({"kind":kind,"state":state,"question":question,"options":options},training=False)
+        rows.append(row);meta.append((qid,q,keys))
+    return rows,meta
+
+
+def predict_systemone(lane, requests):
+    """Batch independent states through the existing resident owner, in order."""
+    if not isinstance(requests,list) or not 1<=len(requests)<=256:
+        raise ValueError("DECISION_SYSTEMONE_BATCH_INVALID")
+    started=time.perf_counter()
+    prepared=[systemone_rows(r) for r in requests]
+    rows=[r for batch,_ in prepared for r in batch]
+    if len(rows)>1536:
+        raise ValueError("DECISION_SYSTEMONE_BATCH_INVALID")
+    # Existing bounded lane owns token memory; no truncation or cross-request
+    # state mixing. Chunk only the execution, not the original requests.
+    predictions=[];usage={k:0 for k in ("decisions","unique_decisions","input_tokens",
+                                        "padded_forward_tokens","forward_calls","output_tokens")}
+    for start in range(0,len(rows),256):
+        result=lane.predict(rows[start:start+256])
+        predictions.extend(result["probabilities"])
+        for key in usage:usage[key]+=result[key]
+    if len(predictions)!=len(rows):raise ValueError("DECISION_INFERENCE_RESULT_COUNT")
+    answers=[];offset=0
+    for _,meta in prepared:
+        out={}
+        for qid,q,keys in meta:
+            p=predictions[offset];offset+=1
+            if len(p)!=len(keys):raise ValueError("DECISION_INFERENCE_RESULT_COUNT")
+            pr=dict(zip(keys,p));kind=q["type"]
+            if kind=="noul":out[qid]={"type":kind,"noul":p[1]}
+            elif kind=="choice":
+                choice=max(pr,key=pr.__getitem__)
+                out[qid]={"type":kind,"choice":choice,"confidence":pr[choice],"probabilities":pr}
+            else:
+                out[qid]={"type":kind,"score":sum(i*v for i,v in enumerate(p)),
+                          "confidence":max(p),"legend":dict(zip(keys,q["criteria"])),"probabilities":pr}
+        answers.append(out)
+    return {"answers":answers,"usage":usage,"latency_ms":1000*(time.perf_counter()-started)}
 
 
 def load_decision_inference(checkpoint_dir, candidate_dir, *, expected_manifest_sha256,

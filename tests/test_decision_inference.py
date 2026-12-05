@@ -29,3 +29,34 @@ class DecisionInferenceTests(unittest.TestCase):
         lane=DecisionInference(None,Mock(),Mock(),fence=Mock(side_effect=RuntimeError("lease expired")))
         with self.assertRaisesRegex(RuntimeError,"lease expired"):lane.predict([row("x")])
         with self.assertRaisesRegex(ValueError,"ROW_LIMIT"):lane.predict([row("x")]*257)
+
+    def test_systemone_cross_state_batch_and_option_order(self):
+        from runtime.decision_inference import predict_systemone
+        req={"state":{"context":"原文"},"questions":{
+             "ready":{"type":"noul","instructions":"Ready?"},
+             "choice":{"type":"choice","instructions":"Pick","criteria":{"b":"Beta","a":"Alpha"}},
+             "score":{"type":"score","instructions":"Rate","criteria":["low","mid","high"]}}}
+        lane=Mock()
+        def forward(rows):
+            self.assertEqual(rows[0]["state"],req["state"])
+            self.assertEqual(rows[1]["options"],["b: Beta","a: Alpha"])
+            self.assertEqual(rows[2]["kind"],"choice")
+            return {"probabilities":[[.2,.8],[.9,.1],[.1,.2,.7]]*(len(rows)//3),
+                    "decisions":len(rows),"unique_decisions":3,"input_tokens":50,
+                    "padded_forward_tokens":50,"forward_calls":1,"output_tokens":0}
+        lane.predict.side_effect=forward
+        result=predict_systemone(lane,[req,req])
+        self.assertEqual(result["answers"][0],result["answers"][1])
+        self.assertEqual(result["answers"][0]["ready"]["noul"],.8)
+        self.assertEqual(result["answers"][0]["choice"]["choice"],"b")
+        self.assertAlmostEqual(result["answers"][0]["score"]["score"],1.6)
+        self.assertEqual(result["usage"]["decisions"],6)
+        self.assertEqual(result["usage"]["output_tokens"],0)
+        self.assertEqual(lane.predict.call_count,1)
+    def test_systemone_rejects_untrained_wide_options_before_any_inference(self):
+        from runtime.decision_inference import predict_systemone
+        lane=Mock()
+        req={"state":"x","questions":{"a":{"type":"choice","instructions":"Pick",
+                "criteria":{str(i):str(i) for i in range(17)}}}}
+        with self.assertRaisesRegex(ValueError,"CRITERIA_INVALID"):predict_systemone(lane,[req])
+        lane.predict.assert_not_called()
