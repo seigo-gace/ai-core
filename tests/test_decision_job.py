@@ -47,6 +47,8 @@ class DecisionJobTests(unittest.TestCase):
             p=build_params("pinned",[],[],[],previous=previous)
             self.assertEqual(p["max_length"],2304)
             self.assertEqual(p["max_batch_tokens"],2304)
+            self.assertEqual(p["batch_policy"],"token-budget")
+            self.assertEqual(p["save_state_every"],100)
             self.assertEqual(p["previous_decision"],previous)
             self.assertEqual(p["projection_digest"],digest(rows))
             self.assertEqual(p["dev_projection_digest"],digest([]))

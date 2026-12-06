@@ -38,15 +38,17 @@ def dev_projection(dev):
 
 def validate_params(params):
     fields=set(FIXED)|{"projection_digest","dev_projection_digest","max_length","max_batch_tokens"}
-    allowed = (fields, fields|{"previous_decision"}, fields|{"save_state_every"},
-               fields|{"previous_decision","save_state_every"})
-    if (not isinstance(params,dict) or set(params) not in allowed or any(params.get(k)!=v for k,v in FIXED.items() if k not in ("dtype","cpu_threads"))
+    optional = {"previous_decision","save_state_every","batch_policy"}
+    allowed = isinstance(params,dict) and fields <= set(params) <= fields|optional
+    if (not allowed or any(params.get(k)!=v for k,v in FIXED.items() if k not in ("dtype","cpu_threads"))
             or params.get("dtype") not in ("bfloat16","float32")
             or type(params.get("cpu_threads")) is not int or params["cpu_threads"] not in (3,6)
             or not _sha(params["projection_digest"]) or not _sha(params["dev_projection_digest"])
             or type(params["max_length"]) is not int or not 2048<=params["max_length"]<=8192
             or params["max_length"]!=params["max_batch_tokens"]):
         raise ValueError("DECISION_JOB_PARAMS_INVALID")
+    if "batch_policy" in params and params["batch_policy"] != "token-budget":
+        raise ValueError("DECISION_BATCH_POLICY_INVALID")
     if "save_state_every" in params and (type(params["save_state_every"]) is not int or params["save_state_every"] < 1):
         raise ValueError("DECISION_CHECKPOINT_INTERVAL_INVALID")
     if "previous_decision" in params:
@@ -96,7 +98,8 @@ def build_params(base,raw,normalized,dev,previous=None):
         longest=max(longest,max(map(len,ids)))
     limit=((longest+255)//256)*256
     result={**FIXED,"projection_digest":digest(decisions),"dev_projection_digest":digest(holdout),
-            "max_length":limit,"max_batch_tokens":limit}
+            "max_length":limit,"max_batch_tokens":limit,
+            "batch_policy":"token-budget","save_state_every":100}
     if previous is not None:result["previous_decision"]=previous
     validate_params(result)
     return result
@@ -476,6 +479,7 @@ def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_b
             checkpoint_root=checkpoint,resume=recover,max_length=params["max_length"],
             max_batch_tokens=params["max_batch_tokens"],lora_lr=params["lora_lr"],head_lr=params["head_lr"],
             save_state_every=params.get("save_state_every",1),
+            batch_policy=params.get("batch_policy","legacy-16"),
             step_boundary=lambda ref,step,total,**kw:decision_step_boundary(writer,checkpoint,job["packet_digest"],ref,step,total,gate_status=writer.check_gate,**kw),
             **({"previous_checkpoint":previous_checkpoint} if previous_checkpoint is not None else {}))
         after=dev_score(body,head,tok,dev,params,fence) if dev else None

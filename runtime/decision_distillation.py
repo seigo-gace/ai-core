@@ -80,9 +80,11 @@ def prepare_batch(tokenizer, rows, *, max_length, max_batch_tokens, training):
     return rows, ids
 
 
-def iter_prepared_batches(tokenizer, rows, *, max_length, max_batch_tokens):
+def iter_prepared_batches(tokenizer, rows, *, max_length, max_batch_tokens, max_rows=16):
     """Tokenize each admitted row once, preserving the existing padded budget."""
     if type(max_batch_tokens) is not int or max_batch_tokens < 1:
+        raise ValueError("DECISION_BATCH_INVALID")
+    if max_rows is not None and (type(max_rows) is not int or max_rows < 1):
         raise ValueError("DECISION_BATCH_INVALID")
     current_rows, current_ids, longest = [], [], 0
     for start in range(0, len(rows), 128):
@@ -94,7 +96,7 @@ def iter_prepared_batches(tokenizer, rows, *, max_length, max_batch_tokens):
             size = len(seq)
             if size > max_batch_tokens:
                 raise ValueError("DECISION_BATCH_RESOURCE_LIMIT")
-            if current_rows and (len(current_rows) == 16 or
+            if current_rows and ((max_rows is not None and len(current_rows) >= max_rows) or
                     (len(current_rows) + 1) * max(longest, size) > max_batch_tokens):
                 yield current_rows, current_ids
                 current_rows, current_ids, longest = [], [], 0
@@ -418,7 +420,7 @@ def predict_prepared_cpu(body, head, tokenizer, rows, ids, *, temperatures=None)
 def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root,
                       resume=False, max_length=2048, max_batch_tokens=2048,
                       lora_lr=1e-4, head_lr=2e-4, previous_checkpoint=None, step_boundary=None,
-                      partition_input=False, microbatch_tokens=None, save_state_every=1):
+                      partition_input=False, microbatch_tokens=None, save_state_every=1, batch_policy="legacy-16"):
     """Reuse existing writer and durable state; caller supplies authorized rows.
 
     Formal owner may supply flat rows for one-pass tokenization and packing.
@@ -435,8 +437,11 @@ def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root
         raise ValueError("DECISION_STALE_WRITER")
     if not isinstance(batches, (list, tuple)) or not batches:
         raise ValueError("DECISION_BATCH_INVALID")
+    if batch_policy not in ("legacy-16", "token-budget"):
+        raise ValueError("DECISION_BATCH_POLICY_INVALID")
     prepared = (list(iter_prepared_batches(tokenizer, batches, max_length=max_length,
-                                           max_batch_tokens=max_batch_tokens))
+                                           max_batch_tokens=max_batch_tokens,
+                                           max_rows=None if batch_policy == "token-budget" else 16))
                 if partition_input else
                 [prepare_batch(tokenizer, rows, max_length=max_length,
                                max_batch_tokens=max_batch_tokens, training=True)
@@ -460,6 +465,8 @@ def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root
     # Keep the legacy binding byte-for-byte for already admitted jobs.
     if save_state_every != 1:
         binding["save_state_every"] = save_state_every
+    if batch_policy != "legacy-16":
+        binding["batch_policy"] = batch_policy
     cp = OptimizerCheckpoint(binding=binding, allow_step_gaps=save_state_every != 1, **state)
     optimizer = cpu_optimizer(body, head, lora_lr=lora_lr, head_lr=head_lr)
     saved = cp.load(resume=resume)

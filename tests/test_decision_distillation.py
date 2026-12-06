@@ -134,6 +134,18 @@ class DecisionCPU(unittest.TestCase):
         self.assertTrue(all(len(ids)<=16 and len(ids)*max(map(len,ids))<=2048
                             for _,ids in packed))
 
+    def test_token_budget_does_not_split_at_sixteen_rows(self):
+        from runtime.decision_distillation import iter_prepared_batches
+        class TinyTokenizer:
+            def __call__(self, prompts, **kwargs):
+                return SimpleNamespace(input_ids=[[1,2] for _ in prompts])
+        rows=[{**row(),"state":str(i)} for i in range(37)]
+        legacy=list(iter_prepared_batches(TinyTokenizer(),rows,max_length=2048,max_batch_tokens=128))
+        candidate=list(iter_prepared_batches(TinyTokenizer(),rows,max_length=2048,max_batch_tokens=128,max_rows=None))
+        self.assertEqual([len(r) for r,_ in legacy],[16,16,5])
+        self.assertEqual([len(r) for r,_ in candidate],[37])
+        self.assertEqual([r["state"] for batch,_ in candidate for r in batch],[r["state"] for r in rows])
+
     def test_reject_batch_budget(self):
         with self.assertRaisesRegex(ValueError, "RESOURCE_LIMIT"):
             prepare_batch(self.tok, [row(), row()], max_length=2048,
