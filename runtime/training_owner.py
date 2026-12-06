@@ -406,11 +406,16 @@ def execute_formal_worker(folder,generation,*,read_job,read_authorized_verified_
         model=a["model"],binding_sha256=a["binding_sha256"],previous_generation=generation,recover=a["action"]=="recovery")
     job=read_job(a["packet_digest"])
     from runtime.training_job import valid_job_fields
+    from runtime.training_writer import native_generation_run
+    native_dynamic=(isinstance(job,dict) and "memory_reservation_bytes" not in job and
+                    a["model"]=="qwen35" and a["run_id"]==job.get("dataset_version") and
+                    native_generation_run(a["run_id"]) and isinstance(job.get("params"),dict)
+                    and "objective" not in job["params"])
     decision=isinstance(job,dict) and isinstance(job.get("params"),dict) and job["params"].get("objective")=="decision-v1"
     require(valid_job_fields(job) and job["packet_digest"]==a["packet_digest"] and
             job["binding_sha256"]==a["binding_sha256"] and
             all(sha(job[k]) for k in ("dataset_digest","dev_holdout_digest","checkpoint_manifest_sha256","rights_receipt_sha256")) and
-            ((decision and "memory_reservation_bytes" not in job) or
+            ((decision and "memory_reservation_bytes" not in job) or native_dynamic or
              (type(job.get("memory_reservation_bytes")) is int and job["memory_reservation_bytes"]>0)),
             "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
     if __package__:
@@ -468,7 +473,7 @@ def execute_formal_worker(folder,generation,*,read_job,read_authorized_verified_
             return rows
         return bound_batch(version)
     return main(read_authorized_verified_batch=trainer_batch,holdout_rows=dev,
-        owner_run_id=a["run_id"],memory_reservation_bytes=job["memory_reservation_bytes"],recover=a["action"]=="recovery",
+        owner_run_id=a["run_id"],memory_reservation_bytes=job.get("memory_reservation_bytes"),recover=a["action"]=="recovery",
         dataset_version=job["dataset_version"],expected_dataset_digest=job["dataset_digest"],
         expected_holdout_digest=job["dev_holdout_digest"],expected_checkpoint_manifest_sha256=job["checkpoint_manifest_sha256"],
         expected_previous_generation=generation,dispatch_request_id=a["request_id"],dispatch_packet_digest=a["packet_digest"],

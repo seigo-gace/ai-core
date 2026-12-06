@@ -17,14 +17,14 @@ if __package__:
     from .training_control import require,sha,identifier,read_intent,reserve_intent,dispatch_path,validate_dispatch_intent
     from .training_owner import private_directory,digest as owner_digest
     from .model_gate import model_resource_lock,AdmissionError
-    from .training_writer import read_record
+    from .training_writer import read_record,native_generation_run
     from .run_teacher_sft_v1 import BASE,CODER_BASE,INITIAL_SFT_PARAMS,run_paths,check_input_binding
     from .qwen_distillation import MODEL,CODER_MODEL,digest,read_verified_batch,native_context_limit,NATIVE_LEGACY_SEQUENCE_LIMIT,NATIVE_CHUNKED_POSITIONS
 else:
     from training_control import require,sha,identifier,read_intent,reserve_intent,dispatch_path,validate_dispatch_intent
     from training_owner import private_directory,digest as owner_digest
     from model_gate import model_resource_lock,AdmissionError
-    from training_writer import read_record
+    from training_writer import read_record,native_generation_run
     from run_teacher_sft_v1 import BASE,CODER_BASE,INITIAL_SFT_PARAMS,run_paths,check_input_binding
     from qwen_distillation import MODEL,CODER_MODEL,digest,read_verified_batch,native_context_limit,NATIVE_LEGACY_SEQUENCE_LIMIT,NATIVE_CHUNKED_POSITIONS
 
@@ -36,8 +36,10 @@ def valid_job_fields(job):
     if not isinstance(job,dict):return False
     if set(job)==FIELDS:return True
     return (set(job)==FIELDS-{"memory_reservation_bytes"} and
-            isinstance(job.get("dataset_version"),str) and job["dataset_version"].startswith("direct-native-decision-")
-            and isinstance(job.get("params"),dict) and job["params"].get("objective")=="decision-v1")
+            isinstance(job.get("dataset_version"),str) and isinstance(job.get("params"),dict)
+            and ((job["dataset_version"].startswith("direct-native-decision-") and
+                  job["params"].get("objective")=="decision-v1") or
+                 (native_generation_run(job["dataset_version"]) and "objective" not in job["params"])))
 
 
 def job_digest(job):
@@ -207,7 +209,7 @@ def direct_native_sequence_budget(base,normalized,dev,model,*,education=False,co
 def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=None,decision=False,native_generation_cpu_threads=3,native_education_fast_path=True):
     require(model_key in ("qwen35","coder") and identifier(run_id) and identifier(version)
             and sha(dev_digest) and ((type(reservation) is int and 0<reservation<34*1024**3)
-                                     or (decision and reservation is None)),
+                                     or (reservation is None and (decision or (model_key=="qwen35" and run_id==version and native_generation_run(version))))),
             "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
     require(isinstance(prepared,dict) and set(prepared)=={"batch","dev_rows"},
             "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
@@ -310,6 +312,8 @@ def prepare(folder,*,model_key,run_id,version,dev_digest,reservation,request_id,
             education=version.startswith("native-education-")
             validate_sft_params(folder,model_key,previous["params"],direct=True,**({"education":True} if education else {}))
             generation_options["native_generation_cpu_threads"]=previous["params"]["cpu_threads"]
+            if reservation is None:
+                reservation=previous.get("memory_reservation_bytes")
             if education:
                 generation_options["native_education_fast_path"]=previous["params"].get("native_education_selective_logits",False)
     job=build_job(model_key=model_key,run_id=run_id,version=version,dev_digest=dev_digest,

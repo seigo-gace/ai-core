@@ -96,6 +96,13 @@ def resource_snapshot():
             **({"owner_current":owner_current,"owner_max":owner_max} if child!=folder else {})}
 
 
+def native_generation_run(run_id):
+    """The existing direct original and subsequent native teacher jobs only."""
+    return isinstance(run_id,str) and (
+        run_id.startswith("native-education-") or
+        (run_id.startswith("direct-native-") and not run_id.startswith("direct-native-decision-")))
+
+
 def decision_live_memory_ready(s, additional_bytes=0):
     """Check real available capacity, not a projected per-job reservation."""
     keys=("current","high","owner_current","owner_max","swap","host_available")
@@ -350,7 +357,8 @@ def acquire_training_writer(*, gate_state_dir, model, api_key, run_id, binding_s
     require(isinstance(run_id,str) and IDENT.fullmatch(run_id) and
             isinstance(binding_sha256,str) and HASH.fullmatch(binding_sha256) and
             (type(reservation_bytes) is int and 0<reservation_bytes<34*GIB
-             or (reservation_bytes is None and model=="qwen35" and run_id.startswith("decision-"))) and
+             or (reservation_bytes is None and model=="qwen35" and
+                 (run_id.startswith("decision-") or (native_generation_run(run_id) and load_bytes>0)))) and
             type(load_bytes) is int and load_bytes>=0 and
             type(recover) is bool and (expected_previous_generation is None or
                 type(expected_previous_generation) is int and expected_previous_generation>=0),
