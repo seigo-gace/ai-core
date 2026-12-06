@@ -2171,7 +2171,7 @@ def require_native_education_rows(rows,retained,model):
     """A coaching receipt alone never grants a batch or permits ordinary replay."""
     require(not retained and isinstance(rows,list) and bool(rows) and all(isinstance(row,dict)
         and row.get("schema")=="debugai.teacher-training-candidate/v2"
-        and row.get("provenance")=="case_teacher_verified"
+        and row.get("provenance") in ("case_teacher_verified","case_teacher_direct_verified")
         and row.get("teacher_model")=="deepseek/deepseek-v4.1-flash-1017"
         and row.get("student_model")==model and sha(row.get("candidate_digest")) for row in rows),
         "TRAINING_NATIVE_EDUCATION_REQUIRED",403)

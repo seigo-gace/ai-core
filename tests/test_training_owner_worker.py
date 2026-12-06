@@ -448,6 +448,18 @@ class StudentPracticeTests(unittest.TestCase):
             with self.assertRaises(type(failure)):
                 worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=cycle)
 
+    def test_native_direct_teacher_answer_is_admitted_only_with_existing_teacher_provenance(self):
+        from runtime.qwen_distillation import MODEL
+        row={"schema":"debugai.teacher-training-candidate/v2","provenance":"case_teacher_direct_verified",
+             "teacher_model":"deepseek/deepseek-v4.1-flash-1017","student_model":MODEL,"candidate_digest":"a"*64}
+        worker.require_native_education_rows([row],[],MODEL)
+        for bad in ({**row,"teacher_model":"other"},{**row,"provenance":"public_teacher_original_verified"},
+                    {**row,"candidate_digest":None},{**row,"student_model":"Qwen/Qwen2.5-Coder-7B-Instruct"}):
+            with self.assertRaisesRegex(AdmissionError,"TRAINING_NATIVE_EDUCATION_REQUIRED"):
+                worker.require_native_education_rows([bad],[],MODEL)
+        with self.assertRaisesRegex(AdmissionError,"TRAINING_NATIVE_EDUCATION_REQUIRED"):
+            worker.require_native_education_rows([row],["old-replay"],MODEL)
+
     def test_native_completed_first_pass_uses_teacher_answer_not_guided_student(self):
         req={"run_id":"direct-native-fixture","dataset_version":None,"dev_digest":None,"model_key":"qwen35"}
         practice={"dataset_version":req["run_id"],"exercises":[{"case_id":"a"},{"case_id":"b"}]}
