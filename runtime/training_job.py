@@ -19,14 +19,14 @@ if __package__:
     from .model_gate import model_resource_lock,AdmissionError
     from .training_writer import read_record
     from .run_teacher_sft_v1 import BASE,CODER_BASE,INITIAL_SFT_PARAMS,run_paths,check_input_binding
-    from .qwen_distillation import MODEL,CODER_MODEL,digest,read_verified_batch
+    from .qwen_distillation import MODEL,CODER_MODEL,digest,read_verified_batch,native_context_limit,NATIVE_LEGACY_SEQUENCE_LIMIT,NATIVE_CHUNKED_POSITIONS
 else:
     from training_control import require,sha,identifier,read_intent,reserve_intent,dispatch_path,validate_dispatch_intent
     from training_owner import private_directory,digest as owner_digest
     from model_gate import model_resource_lock,AdmissionError
     from training_writer import read_record
     from run_teacher_sft_v1 import BASE,CODER_BASE,INITIAL_SFT_PARAMS,run_paths,check_input_binding
-    from qwen_distillation import MODEL,CODER_MODEL,digest,read_verified_batch
+    from qwen_distillation import MODEL,CODER_MODEL,digest,read_verified_batch,native_context_limit,NATIVE_LEGACY_SEQUENCE_LIMIT,NATIVE_CHUNKED_POSITIONS
 
 FIELDS={"packet_digest","binding_sha256","dataset_version","dataset_digest","dev_holdout_digest",
         "checkpoint_manifest_sha256","memory_reservation_bytes","params","rights_receipt_sha256"}
@@ -113,8 +113,16 @@ def validate_sft_params(folder,model_key,params,*,direct=False):
     require(isinstance(params,dict),"TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
     base=dict(INITIAL_SFT_PARAMS)
     if direct:
-        require(type(params.get("max_length")) is int and 2048<=params["max_length"]<=8192,
+        require(type(params.get("max_length")) is int and 2048<=params["max_length"],
                 "TRAINING_DIRECT_NATIVE_SEQUENCE_BUDGET_INVALID",403)
+        if params["max_length"] > NATIVE_LEGACY_SEQUENCE_LIMIT:
+            require(model_key=="qwen35" and type(params.get("chunked_positions")) is int
+                    and params["chunked_positions"]==NATIVE_CHUNKED_POSITIONS,
+                    "TRAINING_DIRECT_NATIVE_SEQUENCE_BUDGET_INVALID",403)
+            manifest=json.loads(BASE.with_name(BASE.name+".manifest.json").read_bytes())
+            require(params["max_length"]<=native_context_limit(BASE,manifest["sha256"]),
+                    "TRAINING_DIRECT_NATIVE_SEQUENCE_BUDGET_INVALID",403)
+            base["chunked_positions"]=NATIVE_CHUNKED_POSITIONS
         base["max_length"]=params["max_length"]
         # Keep already approved six-thread job bindings readable; new Qwen
         # native generation jobs below use the allocated three training cores.
@@ -134,6 +142,8 @@ def validate_sft_params(folder,model_key,params,*,direct=False):
     expected=native_prior_params(folder,model_key,name[len(prefix):])
     expected["max_length"]=base["max_length"]
     expected["cpu_threads"]=base["cpu_threads"]
+    if "chunked_positions" in base:
+        expected["chunked_positions"]=base["chunked_positions"]
     require(params==expected,
             "TRAINING_NATIVE_PREDECESSOR_BINDING_INVALID",409)
 
@@ -147,7 +157,7 @@ class NativeSequenceBudgetExceeded(AdmissionError):
         super().__init__(422,"TRAINING_DIRECT_NATIVE_ROW_OVER_BUDGET")
 
 
-def direct_native_sequence_budget(base,normalized,dev,model,*,education=False):
+def direct_native_sequence_budget(base,normalized,dev,model,*,education=False,context_limit=NATIVE_LEGACY_SEQUENCE_LIMIT):
     """Size the existing training job from the original sequences; never truncate.
     Preflight uses only the pinned local tokenizer; no model allocation.
     """
@@ -157,20 +167,22 @@ def direct_native_sequence_budget(base,normalized,dev,model,*,education=False):
         from qwen_distillation import native_pair_tokens,native_trajectory_tokens,completion_tokens,text_format_tokens,DistillationError
     from transformers import AutoTokenizer
     tokenizer=AutoTokenizer.from_pretrained(base,local_files_only=True,trust_remote_code=False)
+    require(type(context_limit) is int and context_limit>=2048,
+            "TRAINING_DIRECT_NATIVE_SEQUENCE_BUDGET_INVALID",403)
     longest=2048
     for row in normalized:
         if education:
             require(len(row)==4 and not row[3].get("direct_original") and isinstance(row[3].get("targets"),list) and not row[3].get("tools"),
                     "TRAINING_NATIVE_EDUCATION_REQUIRED",403)
-            ids,_=text_format_tokens(tokenizer,row[2],row[3]["targets"],8192,model)
+            ids,_=text_format_tokens(tokenizer,row[2],row[3]["targets"],context_limit,model)
             longest=max(longest,len(ids))
             continue
         require(len(row)==4 and row[3].get("direct_original") is True,
                 "TRAINING_NATIVE_ORIGINAL_REQUIRED",403)
         try:
             if "trajectory_completion_start" in row[3]:
-                ids,_=native_trajectory_tokens(tokenizer,row[2],row[3]["trajectory_completion_start"],8192)
-            else:ids,_=native_pair_tokens(tokenizer,row[2],8192)
+                ids,_=native_trajectory_tokens(tokenizer,row[2],row[3]["trajectory_completion_start"],context_limit)
+            else:ids,_=native_pair_tokens(tokenizer,row[2],context_limit)
         except DistillationError as exc:
             if str(exc)=="DISTILLATION_SEQUENCE_BUDGET_EXCEEDED":
                 raise NativeSequenceBudgetExceeded() from exc
@@ -178,11 +190,11 @@ def direct_native_sequence_budget(base,normalized,dev,model,*,education=False):
         longest=max(longest,len(ids))
     for row in dev:
         if model==MODEL:
-            ids,_=completion_tokens(tokenizer,row[2],8192)
+            ids,_=completion_tokens(tokenizer,row[2],context_limit)
         else:
-            ids,_=text_format_tokens(tokenizer,row[2],[len(row[2])-1],8192,model)
+            ids,_=text_format_tokens(tokenizer,row[2],[len(row[2])-1],context_limit,model)
         longest=max(longest,len(ids))
-    return min(8192,((longest+255)//256)*256)
+    return min(context_limit,((longest+255)//256)*256)
 
 
 def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=None,decision=False,native_generation_cpu_threads=3):
@@ -216,11 +228,16 @@ def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=
         require(type(native_generation_cpu_threads) is int and native_generation_cpu_threads in (3,6),
                 "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
         params["cpu_threads"]=native_generation_cpu_threads
-    if not decision and version.startswith("native-education-"):
-        require(isinstance(params.get("previous_adapter"),str),"TRAINING_NATIVE_PREDECESSOR_NOT_COMPLETED",409)
-        params["max_length"]=direct_native_sequence_budget(base,normalized,dev,model,education=True)
-    elif not decision and version.startswith("direct-native-"):
-        params["max_length"]=direct_native_sequence_budget(base,normalized,dev,model)
+    if not decision and version.startswith(("native-education-","direct-native-")):
+        education=version.startswith("native-education-")
+        if education:
+            require(isinstance(params.get("previous_adapter"),str),"TRAINING_NATIVE_PREDECESSOR_NOT_COMPLETED",409)
+        context_limit=(native_context_limit(base,manifest["sha256"]) if model_key=="qwen35"
+                       else NATIVE_LEGACY_SEQUENCE_LIMIT)
+        params["max_length"]=direct_native_sequence_budget(base,normalized,dev,model,
+                                                           education=education,context_limit=context_limit)
+        if params["max_length"]>NATIVE_LEGACY_SEQUENCE_LIMIT:
+            params["chunked_positions"]=NATIVE_CHUNKED_POSITIONS
     # Keep the exact existing run_teacher_sft_v1 binding contract.
     binding=digest({"model":model.split("/",1)[1],"dataset_version":version,
                     "dataset_digest":b["dataset_digest"],"holdout_digest":dev_digest,

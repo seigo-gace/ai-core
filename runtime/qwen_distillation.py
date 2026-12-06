@@ -51,6 +51,25 @@ def file_digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+NATIVE_LEGACY_SEQUENCE_LIMIT = 8192
+NATIVE_CHUNKED_POSITIONS = 128
+
+
+def native_context_limit(root, hashes):
+    """Read only the pinned model config; never infer context from tokenizer sentinels."""
+    path = Path(root) / "config.json"
+    require(isinstance(hashes, dict) and isinstance(hashes.get("config.json"), str)
+            and path.is_file() and not path.is_symlink()
+            and file_digest(path) == hashes["config.json"],
+            "DISTILLATION_CHECKPOINT_HASH_MISMATCH")
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    limit = cfg.get("text_config", {}).get("max_position_embeddings")
+    require(cfg.get("model_type") == "qwen3_5" and type(limit) is int
+            and limit >= NATIVE_LEGACY_SEQUENCE_LIMIT,
+            "DISTILLATION_NATIVE_CONTEXT_INVALID")
+    return limit
+
+
 PUBLIC_TEACHER_PROVENANCE = "public_teacher_original_verified"
 DIRECT_NATIVE_SCHEMA = "gace.direct-native-teacher-pair/v1"
 DIRECT_TRAJECTORY_SCHEMA = "gace.direct-native-teacher-trajectory/v1"
@@ -1198,7 +1217,7 @@ def run_sft(*, read_authorized_verified_batch, dataset_version, checkpoint_dir,
             checkpoint_revision, checkpoint_sha256, output_dir, device, dtype,
             epochs=1, max_length=2048, accumulation=4, cpu_threads=6,
             seed=42, learning_rate=1e-4, previous_adapter=None, previous_adapter_sha256=None,
-            holdout_rows=None, on_step=None, checkpoint_state=None, resume_checkpoint=False, receipt_context=None, model_id=MODEL):
+            holdout_rows=None, on_step=None, checkpoint_state=None, resume_checkpoint=False, receipt_context=None, model_id=MODEL, chunked_positions=None):
     """Offline training only; neither production adoption nor quality approval."""
     require(callable(read_authorized_verified_batch),"DISTILLATION_TRUSTED_KB_READER_NOT_CONNECTED")
     origins=[]
@@ -1224,7 +1243,8 @@ def run_sft(*, read_authorized_verified_batch, dataset_version, checkpoint_dir,
                          seed=seed, learning_rate=learning_rate, previous_adapter=previous_adapter,
                          previous_adapter_sha256=previous_adapter_sha256,
                          holdout_rows=holdout_rows, on_step=on_step,
-                         checkpoint_state=checkpoint_state, resume_checkpoint=resume_checkpoint, receipt_context=receipt_context,model_id=model_id)
+                         checkpoint_state=checkpoint_state, resume_checkpoint=resume_checkpoint, receipt_context=receipt_context,model_id=model_id,
+                         chunked_positions=chunked_positions)
 
 
 def qualify_local_cpu_optimizer(*, checkpoint_dir, checkpoint_revision,
@@ -1306,10 +1326,17 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
                   checkpoint_revision, checkpoint_sha256, output_dir, device, dtype,
                   epochs, max_length, accumulation, cpu_threads, seed, learning_rate,
                   previous_adapter, previous_adapter_sha256, holdout_rows=None, on_step=None,
-                  checkpoint_state=None, resume_checkpoint=False, receipt_context=None,model_id=MODEL,training_provenance=None):
+                  checkpoint_state=None, resume_checkpoint=False, receipt_context=None,model_id=MODEL,training_provenance=None,chunked_positions=None):
+    long_native = (model_id == MODEL and device == "cpu" and
+                   (training_scope == DIRECT_NATIVE_SCOPE or
+                    (training_scope == "VERIFIED_KB_TEACHER" and dataset_version.startswith("native-education-"))))
+    require((chunked_positions is None and type(max_length) is int and max_length <= NATIVE_LEGACY_SEQUENCE_LIMIT)
+            or (long_native and type(max_length) is int and max_length > NATIVE_LEGACY_SEQUENCE_LIMIT
+                and type(chunked_positions) is int and chunked_positions == NATIVE_CHUNKED_POSITIONS),
+            "DISTILLATION_CHUNKED_LOGITS_CONFIG_INVALID")
     require(device in ("cpu", "cuda") and dtype in ("bfloat16", "float32")
             and type(epochs) is int and 1 <= epochs <= 20
-            and type(max_length) is int and 16 <= max_length <= 8192
+            and type(max_length) is int and 16 <= max_length
             and type(accumulation) is int and 1 <= accumulation <= 64
             and type(cpu_threads) is int and 1 <= cpu_threads <= 6
             and type(seed) is int and 0 <= seed < 2**32
@@ -1322,6 +1349,9 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
     require(target.parent.is_dir() and not target.exists() and not target.is_symlink(),
             "DISTILLATION_OUTPUT_PATH_INVALID")
     verify_checkpoint(root, checkpoint_revision, checkpoint_sha256,model_id)
+    if chunked_positions is not None:
+        require(max_length <= native_context_limit(root, checkpoint_sha256),
+                "DISTILLATION_SEQUENCE_BUDGET_EXCEEDED")
     import torch
     from transformers import AutoTokenizer, Qwen3_5ForCausalLM
     model_class=Qwen3_5ForCausalLM
@@ -1376,8 +1406,10 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
             "DISTILLATION_HYBRID_LORA_TARGET_INVALID")
     phases["model_and_adapter_setup_s"] = time.perf_counter()-phase_started
     phase_started = time.perf_counter()
-    selective_logits = public_cpu_generation_fast_path(model_id, device, training_scope)
-    holdout_before = _mean_loss(model, holdout, device, selective_logits=selective_logits) if holdout else None
+    selective_logits = (public_cpu_generation_fast_path(model_id, device, training_scope)
+                        or chunked_positions is not None)
+    holdout_before = _mean_loss(model, holdout, device, selective_logits=selective_logits,
+                                chunked_positions=chunked_positions) if holdout else None
     phases["holdout_before_s"] = time.perf_counter()-phase_started if holdout else None
     checkpoint = None
     if checkpoint_state is not None:
@@ -1390,16 +1422,19 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
             "output_dir": str(target.resolve()), "device": device, "dtype": dtype,
             "max_length": max_length, "epochs": epochs, "accumulation": accumulation,
             "seed": seed, "learning_rate": learning_rate, "cpu_threads": cpu_threads,
-            "previous_adapter_sha256": previous_adapter_sha256})
+            "previous_adapter_sha256": previous_adapter_sha256,
+            **({"chunked_positions": chunked_positions} if chunked_positions is not None else {})})
     step_samples = []
     phase_started = time.perf_counter()
     metrics = optimize(model, encoded, device=device, epochs=epochs, accumulation=accumulation,
                        seed=seed, learning_rate=learning_rate, on_step=on_step,
                        checkpoint=checkpoint, resume_checkpoint=resume_checkpoint,
-                       step_observer=step_samples.append, selective_logits=selective_logits)
+                       step_observer=step_samples.append, selective_logits=selective_logits,
+                       chunked_positions=chunked_positions)
     phases["optimizer_invocation_s"] = time.perf_counter()-phase_started
     phase_started = time.perf_counter()
-    holdout_after = _mean_loss(model, holdout, device, selective_logits=selective_logits) if holdout else None
+    holdout_after = _mean_loss(model, holdout, device, selective_logits=selective_logits,
+                               chunked_positions=chunked_positions) if holdout else None
     phases["holdout_after_s"] = time.perf_counter()-phase_started if holdout else None
     if holdout:
         metrics = {**metrics, "holdout_loss_before": holdout_before, "holdout_loss_after": holdout_after,
@@ -1417,7 +1452,9 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
         performance = {**summarize_step_performance(step_samples,
             optimizer_steps=metrics["optimizer_steps"], supervised_tokens=metrics["supervised_tokens"],
             resumed=resume_checkpoint), "phase_seconds": phases,
-            "loss_mode": "supervised_logits_v1" if selective_logits else "full_logits_v1",
+            "loss_mode": ("chunked_supervised_logits_v1" if chunked_positions is not None else
+                          "supervised_logits_v1" if selective_logits else "full_logits_v1"),
+            **({"positions_per_block": chunked_positions} if chunked_positions is not None else {}),
             "elapsed_before_manifest_s": time.perf_counter()-started,
             "process_cpu_s": time.process_time()-cpu_started,
             "process_lifetime_peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,

@@ -31,6 +31,40 @@ class DirectNativeBudgetTests(unittest.TestCase):
             with self.assertRaisesRegex(DistillationError,"CHAT_TEMPLATE_MISMATCH"):
                 training_job.direct_native_sequence_budget("fixture",[native],dev,training_job.MODEL)
 
+    def test_long_original_and_education_use_full_context(self):
+        from runtime.qwen_distillation import NATIVE_CHUNKED_POSITIONS
+        row=("case","a"*64,[],{"direct_original":True})
+        dev=[("dev","b"*64,[])]
+        with patch("transformers.AutoTokenizer.from_pretrained",return_value=Mock()), \
+             patch("runtime.qwen_distillation.native_pair_tokens",return_value=([1]*9001,[-100]*9001)) as pair, \
+             patch("runtime.qwen_distillation.completion_tokens",return_value=([1]*300,[1]*300)):
+            self.assertEqual(training_job.direct_native_sequence_budget("fixture",[row],dev,training_job.MODEL,context_limit=16384),9216)
+            self.assertEqual(pair.call_args.args[-1],16384)
+        education=("case","a"*64,[],{"targets":[1]})
+        with patch("transformers.AutoTokenizer.from_pretrained",return_value=Mock()), \
+             patch("runtime.qwen_distillation.text_format_tokens",return_value=([1]*10001,[1]*10001)) as encode, \
+             patch("runtime.qwen_distillation.completion_tokens",return_value=([1]*300,[1]*300)):
+            self.assertEqual(training_job.direct_native_sequence_budget("fixture",[education],dev,training_job.MODEL,education=True,context_limit=16384),10240)
+            self.assertEqual(encode.call_args.args[-2],16384)
+        import tempfile,json,hashlib
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as root:
+            base=Path(root)/"model"; base.mkdir()
+            raw=json.dumps({"model_type":"qwen3_5","text_config":{"max_position_embeddings":16384}}).encode()
+            (base/"config.json").write_bytes(raw)
+            manifest={"sha256":{"config.json":hashlib.sha256(raw).hexdigest()}}
+            base.with_name(base.name+".manifest.json").write_text(json.dumps(manifest))
+            params={**training_job.INITIAL_SFT_PARAMS,"max_length":9216,"cpu_threads":3,"chunked_positions":NATIVE_CHUNKED_POSITIONS}
+            with patch.object(training_job,"BASE",base):
+                training_job.validate_sft_params("/unused","qwen35",params,direct=True)
+                for bad in ({**params,"max_length":16385},{**params,"chunked_positions":64},{**params,"max_length":4096}):
+                    with self.assertRaises(AdmissionError):
+                        training_job.validate_sft_params("/unused","qwen35",bad,direct=True)
+                with self.assertRaises(AdmissionError):
+                    training_job.validate_sft_params("/unused","coder",params,direct=True)
+                with self.assertRaises(AdmissionError):
+                    training_job.validate_sft_params("/unused","qwen35",params)
+
     def test_only_direct_can_change_sequence_budget(self):
         params={**training_job.INITIAL_SFT_PARAMS,"max_length":4096}
         training_job.validate_sft_params("/unused","qwen35",params,direct=True)
