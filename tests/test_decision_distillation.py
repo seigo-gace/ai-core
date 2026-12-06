@@ -145,6 +145,22 @@ class DecisionCPU(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "TARGET_INVALID"):
                     validate_row({**row(), "target": target}, training=True)
 
+    def test_original_rounded_distribution_preserves_projection_and_loss(self):
+        from runtime.third_party.trainjev.losses import pack_targets
+        original = {**row(), "options": ["a", "b", "c"],
+                    "target": [0.3333, 0.3333, 0.3333]}
+        validated = validate_row(original, training=True)
+        self.assertEqual(validated["target"], original["target"])
+        self.assertEqual(original["target"], [0.3333] * 3)
+        rows, _ = prepare_batch(self.tok, [original], max_length=2048,
+                                max_batch_tokens=2048, training=True)
+        lo, n, target, _, _ = pack_targets(rows)
+        torch.testing.assert_close(target[0, lo[0]:lo[0]+n[0]], torch.full((3,), 1/3))
+        for bad in ([0.3334]*3, [0.2]*3, [0.33331]*3, [0., 0., 0.]):
+            with self.subTest(target=bad):
+                with self.assertRaisesRegex(ValueError, "TARGET_INVALID"):
+                    validate_row({**original, "target": bad}, training=True)
+
     def test_owner_denial_does_not_update(self):
         before = self.head.weight.detach().clone()
         calls = []
