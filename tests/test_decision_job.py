@@ -290,6 +290,64 @@ class DecisionJobTests(unittest.TestCase):
                 with self.assertRaisesRegex(AdmissionError,"CHECKPOINT_INVALID"):
                     prepare_resource_recovery(folder,before,readers,clock=lambda:now)
 
+    def test_native_generation_pause_recovers_same_packet_with_live_load_capacity(self):
+        import tempfile,hashlib,time
+        from pathlib import Path
+        from unittest.mock import Mock
+        from runtime.decision_job import prepare_resource_recovery,decision_step_boundary
+        from runtime.training_writer import GIB,TrainingWriter
+        from runtime.training_control import reserve_intent,dispatch_path
+        from runtime.qwen_distillation import OptimizerCheckpoint
+        from runtime.model_gate import AdmissionError
+        from runtime.run_teacher_sft_v1 import INITIAL_SFT_PARAMS
+        now=int(time.time())
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)
+            approvals=folder/"training-owner"/"approvals";approvals.mkdir(parents=True,mode=0o700)
+            run="direct-native-generation-fixture";output=folder/run
+            checkpoint=folder/(run+".optimizer");checkpoint.mkdir(mode=0o700)
+            record={"state":"STOPPED","epoch":3,"writer_id":"writer","run_id":run,
+                    "binding_sha256":"a"*64,"model":"qwen35"}
+            writer=Mock(spec=TrainingWriter);writer.reservation=None;writer.record=record
+            before={"state":"STOPPED","kernel_lock":"SHARED_AVAILABLE","dispatch":None,"record":record}
+            packet="b"*64;raw=b"checkpoint fixture bytes";state_hash=hashlib.sha256(raw).hexdigest()
+            ref={"schema":OptimizerCheckpoint.SCHEMA,"binding":"c"*64,"writer_id":"writer","epoch":3,
+                 "step":2,"directory":"step-00000002-"+state_hash,"state_sha256":state_hash}
+            state_dir=checkpoint/ref["directory"];state_dir.mkdir(mode=0o700)
+            state_file=state_dir/"state.pt";state_file.write_bytes(raw);state_file.chmod(0o600)
+            reserve_intent(checkpoint/"latest.json",ref)
+            with patch("runtime.decision_job.resource_snapshot",return_value={"current":33*GIB,"high":34*GIB}):
+                with self.assertRaisesRegex(AdmissionError,"RESOURCE_PAUSE"):
+                    decision_step_boundary(writer,checkpoint,packet,ref,2,4)
+            prior={"request_id":"prior","run_id":run,"expected_generation":2,"packet_digest":packet,
+                   "action":"start","model":"qwen35","binding_sha256":"a"*64,"expires_at":now+600}
+            prior["approval_digest"]=digest(prior)
+            reserve_intent(approvals/"prior.json",prior)
+            reserve_intent(dispatch_path(folder,2),{**prior,"schema":"gace.ai-core.training-dispatch/v1","state":"ACKNOWLEDGED",
+                "worker_receipt":{"request_id":"prior","worker_id":"worker1","evidence_sha256":"d"*64}})
+            job={"params":{**INITIAL_SFT_PARAMS,"cpu_threads":3},"dataset_version":run,
+                 "dataset_digest":"e"*64,"dev_holdout_digest":"f"*64,
+                 "rights_receipt_sha256":"1"*64,"binding_sha256":"a"*64}
+            batch={k:job[k] for k in ("dataset_version","dataset_digest","rights_receipt_sha256")}
+            batch["rows"]=[{"teacher_model":"fixture"}]
+            dev=[["fixture","2"*64,[]]]
+            readers={"read_job":Mock(return_value=job),"read_authorized_verified_batch":Mock(return_value=batch),
+                     "read_dev_holdout":Mock(return_value=dev)}
+            with patch("runtime.training_writer.read_record",return_value=record),patch("runtime.training_control.writer_status",return_value=before),patch("runtime.training_control.stop_requested",return_value=False),patch("runtime.decision_job.run_paths",return_value=(output,None)),patch("runtime.training_job.read_job",return_value=job),patch("runtime.training_job.require_teacher_derived_rows") as teacher,patch("runtime.qwen_distillation.read_verified_batch",return_value=[("case","hash",[])]) as normalize,patch("runtime.run_teacher_sft_v1.check_input_binding") as check,patch("runtime.decision_job.decision_model_load_bytes",return_value=10*GIB),patch("runtime.decision_job.resource_snapshot",return_value={"current":20*GIB,"high":34*GIB,"owner_current":2*GIB,"owner_max":23*GIB,"swap":0,"host_available":30*GIB}) as resources:
+                result=prepare_resource_recovery(folder,before,readers,clock=lambda:now)
+                self.assertEqual(result["state"],"DECISION_RECOVERY_READY")
+                self.assertTrue(result["request"]["request_id"].startswith("auto-native-recovery-"))
+                self.assertEqual(result["request"]["run_id"],run)
+                self.assertEqual(result["request"]["packet_digest"],packet)
+                teacher.assert_called_once()
+                normalize.assert_called_once()
+                check.assert_called_once_with([("case","hash",[])],dev,"e"*64,"f"*64)
+                resources.return_value={**resources.return_value,"current":25*GIB}
+                self.assertEqual(prepare_resource_recovery(folder,before,readers,clock=lambda:now),{"state":"WAIT"})
+                readers["read_authorized_verified_batch"].return_value={**batch,"rights_receipt_sha256":"0"*64}
+                with self.assertRaisesRegex(AdmissionError,"PACKET_OR_RIGHTS_CHANGED"):
+                    prepare_resource_recovery(folder,before,readers,clock=lambda:now)
+
     def test_public_original_can_train_before_dev_without_claiming_evaluation(self):
         from runtime.decision_job import check_decision_dev
         rows=[{"target_provenance":"original_full_distribution"}]
