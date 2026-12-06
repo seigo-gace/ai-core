@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 import torch
-from runtime.qwen_distillation import supervised_causal_loss, optimize, OptimizerCheckpoint, DistillationError
+from runtime.qwen_distillation import supervised_causal_loss, chunked_supervised_causal_loss, optimize, OptimizerCheckpoint, DistillationError
 
 
 class SelectiveLogitsTests(unittest.TestCase):
@@ -40,6 +40,32 @@ class SelectiveLogitsTests(unittest.TestCase):
             self.assertEqual(n,m)
             if p.requires_grad:
                 torch.testing.assert_close(p.grad,q.grad,rtol=1e-5,atol=1e-6)
+
+    def test_chunked_projection_preserves_full_context_loss_and_all_adapter_gradients(self):
+        full=self.model()
+        candidate=copy.deepcopy(full)
+        ids=torch.tensor([[1,7,9,10,11,12,13,2]])
+        labels=torch.tensor([[-100,-100,9,-100,11,12,-100,2]])
+        baseline=full(input_ids=ids,attention_mask=torch.ones_like(ids),labels=labels,use_cache=False).loss
+        seen=[]
+        head=candidate.get_base_model().get_output_embeddings()
+        handle=head.register_forward_pre_hook(lambda _module,args:seen.append(args[0].shape[0]))
+        try:
+            actual=chunked_supervised_causal_loss(candidate,ids,labels,positions_per_block=2)
+            torch.testing.assert_close(actual,baseline,rtol=1e-6,atol=1e-6)
+            baseline.backward()
+            actual.backward()
+        finally:
+            handle.remove()
+        self.assertGreaterEqual(len(seen),2)
+        self.assertTrue(all(0<n<=2 for n in seen))
+        for (name,p),(other,q) in zip(full.named_parameters(),candidate.named_parameters()):
+            self.assertEqual(name,other)
+            if p.requires_grad:
+                torch.testing.assert_close(p.grad,q.grad,rtol=1e-5,atol=1e-6)
+        with torch.no_grad():
+            torch.testing.assert_close(chunked_supervised_causal_loss(candidate,ids,labels,positions_per_block=3),
+                                       baseline,rtol=1e-6,atol=1e-6)
 
     def test_candidate_checkpoint_cannot_resume_as_ordinary_loss(self):
         with tempfile.TemporaryDirectory() as root:

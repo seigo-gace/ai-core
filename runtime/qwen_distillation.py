@@ -999,6 +999,45 @@ def supervised_causal_loss(model, inputs, targets):
     return torch.nn.functional.cross_entropy(logits[0].float(), shifted.index_select(0, positions))
 
 
+def chunked_supervised_causal_loss(model, inputs, targets, *, positions_per_block=128):
+    """Qualification path for full original long sequences on CPU.
+
+    The decoder sees the complete causal sequence exactly once. Only the
+    vocabulary projection/loss is divided into computational blocks. Each
+    supervised label contributes once with the same global token denominator.
+    Checkpoint each block so backward does not retain all vocabulary logits.
+    No original text, input token, target token or attention context is cut.
+    """
+    import torch
+    from torch.utils.checkpoint import checkpoint as checkpoint_block
+    from transformers import Qwen3_5ForCausalLM
+    require(inputs.ndim==2 and inputs.shape==targets.shape and inputs.shape[0]==1
+            and inputs.device.type=="cpu" and type(positions_per_block) is int
+            and positions_per_block>0,"DISTILLATION_SELECTIVE_LOGITS_SHAPE_INVALID")
+    base=model.get_base_model() if callable(getattr(model,"get_base_model",None)) else model
+    require(isinstance(base,Qwen3_5ForCausalLM),"DISTILLATION_SELECTIVE_LOGITS_UNSUPPORTED")
+    head=base.get_output_embeddings()
+    require(type(head) is torch.nn.Linear and not any(p.requires_grad for p in head.parameters()),
+            "DISTILLATION_SELECTIVE_LOGITS_UNSUPPORTED")
+    shifted=targets[0,1:]
+    positions=torch.nonzero(shifted!=-100,as_tuple=False).flatten()
+    require(positions.numel()>0,"DISTILLATION_NO_SUPERVISION")
+    hidden=base.model(input_ids=inputs,attention_mask=torch.ones_like(inputs),
+                      use_cache=False,return_dict=True).last_hidden_state
+    require(hidden.ndim==3 and hidden.shape[:2]==inputs.shape,
+            "DISTILLATION_SELECTIVE_LOGITS_UNSUPPORTED")
+    def block_loss(features,labels):
+        return torch.nn.functional.cross_entropy(head(features).float(),labels,reduction="sum")
+    losses=[]
+    for block in positions.split(positions_per_block):
+        features=hidden[0].index_select(0,block)
+        labels=shifted.index_select(0,block)
+        loss=(checkpoint_block(block_loss,features,labels,use_reentrant=False)
+              if torch.is_grad_enabled() and features.requires_grad else block_loss(features,labels))
+        losses.append(loss)
+    return torch.stack(losses).sum()/positions.numel()
+
+
 def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rate, on_step=None,
              checkpoint=None, resume_checkpoint=False, step_observer=None, selective_logits=False):
     """Actual optimizer steps; durable resume only at committed accumulation boundaries."""
