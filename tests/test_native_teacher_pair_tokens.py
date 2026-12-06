@@ -146,6 +146,14 @@ class PublicCPUGenerationRoutingTests(unittest.TestCase):
         self.assertFalse(public_cpu_generation_fast_path(CODER_MODEL, "cpu", DIRECT_NATIVE_SCOPE))
         self.assertFalse(public_cpu_generation_fast_path(MODEL, "cuda", DIRECT_NATIVE_SCOPE))
         self.assertFalse(public_cpu_generation_fast_path(MODEL, "cpu", "VERIFIED_KB_TEACHER"))
+        self.assertTrue(public_cpu_generation_fast_path(MODEL,"cpu","VERIFIED_KB_TEACHER",
+            dataset_version="native-education-first",native_education_selective_logits=True))
+        self.assertFalse(public_cpu_generation_fast_path(MODEL,"cpu","VERIFIED_KB_TEACHER",
+            dataset_version="native-education-first"))
+        self.assertFalse(public_cpu_generation_fast_path(MODEL,"cpu","VERIFIED_KB_TEACHER",
+            dataset_version="ordinary",native_education_selective_logits=True))
+        self.assertFalse(public_cpu_generation_fast_path(CODER_MODEL,"cpu","VERIFIED_KB_TEACHER",
+            dataset_version="native-education-first",native_education_selective_logits=True))
 
 
 class GenerationCheckpointResourceTests(unittest.TestCase):

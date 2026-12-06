@@ -1221,7 +1221,7 @@ def run_sft(*, read_authorized_verified_batch, dataset_version, checkpoint_dir,
             epochs=1, max_length=2048, accumulation=4, cpu_threads=6,
             seed=42, learning_rate=1e-4, previous_adapter=None, previous_adapter_sha256=None,
             holdout_rows=None, on_step=None, checkpoint_state=None, resume_checkpoint=False, receipt_context=None, model_id=MODEL, chunked_positions=None,
-            retain_step_gradients=True):
+            retain_step_gradients=True,native_education_selective_logits=False):
     """Offline training only; neither production adoption nor quality approval."""
     require(callable(read_authorized_verified_batch),"DISTILLATION_TRUSTED_KB_READER_NOT_CONNECTED")
     origins=[]
@@ -1248,7 +1248,8 @@ def run_sft(*, read_authorized_verified_batch, dataset_version, checkpoint_dir,
                          previous_adapter_sha256=previous_adapter_sha256,
                          holdout_rows=holdout_rows, on_step=on_step,
                          checkpoint_state=checkpoint_state, resume_checkpoint=resume_checkpoint, receipt_context=receipt_context,model_id=model_id,
-                         chunked_positions=chunked_positions,retain_step_gradients=retain_step_gradients)
+                         chunked_positions=chunked_positions,retain_step_gradients=retain_step_gradients,
+                         native_education_selective_logits=native_education_selective_logits)
 
 
 def qualify_local_cpu_optimizer(*, checkpoint_dir, checkpoint_revision,
@@ -1321,19 +1322,27 @@ def summarize_step_performance(samples, *, optimizer_steps, supervised_tokens, r
             "supervised_tokens_per_s": tokens/wall if wall > 0 else None}
 
 
-def public_cpu_generation_fast_path(model_id, device, training_scope):
-    """Only direct original Qwen4B CPU teacher generation uses this optimization."""
-    return model_id == MODEL and device == "cpu" and training_scope == DIRECT_NATIVE_SCOPE
+def public_cpu_generation_fast_path(model_id, device, training_scope, *, dataset_version=None,native_education_selective_logits=False):
+    """Preserve legacy jobs; explicitly bound native education uses the same exact loss."""
+    return model_id == MODEL and device == "cpu" and (
+        training_scope == DIRECT_NATIVE_SCOPE or
+        (native_education_selective_logits is True and training_scope=="VERIFIED_KB_TEACHER"
+         and isinstance(dataset_version,str) and dataset_version.startswith("native-education-")))
 
 
 def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
                   checkpoint_revision, checkpoint_sha256, output_dir, device, dtype,
                   epochs, max_length, accumulation, cpu_threads, seed, learning_rate,
                   previous_adapter, previous_adapter_sha256, holdout_rows=None, on_step=None,
-                  checkpoint_state=None, resume_checkpoint=False, receipt_context=None,model_id=MODEL,training_provenance=None,chunked_positions=None,retain_step_gradients=True):
+                  checkpoint_state=None, resume_checkpoint=False, receipt_context=None,model_id=MODEL,training_provenance=None,chunked_positions=None,retain_step_gradients=True,native_education_selective_logits=False):
     long_native = (model_id == MODEL and device == "cpu" and
                    (training_scope == DIRECT_NATIVE_SCOPE or
                     (training_scope == "VERIFIED_KB_TEACHER" and dataset_version.startswith("native-education-"))))
+    require(type(native_education_selective_logits) is bool and
+            (not native_education_selective_logits or
+             (model_id==MODEL and device=="cpu" and training_scope=="VERIFIED_KB_TEACHER"
+              and dataset_version.startswith("native-education-") and previous_adapter is not None)),
+            "DISTILLATION_EDUCATION_FAST_PATH_INVALID")
     require((chunked_positions is None and type(max_length) is int and max_length <= NATIVE_LEGACY_SEQUENCE_LIMIT)
             or (long_native and type(max_length) is int and max_length > NATIVE_LEGACY_SEQUENCE_LIMIT
                 and type(chunked_positions) is int and chunked_positions == NATIVE_CHUNKED_POSITIONS),
@@ -1410,7 +1419,8 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
             "DISTILLATION_HYBRID_LORA_TARGET_INVALID")
     phases["model_and_adapter_setup_s"] = time.perf_counter()-phase_started
     phase_started = time.perf_counter()
-    selective_logits = (public_cpu_generation_fast_path(model_id, device, training_scope)
+    selective_logits = (public_cpu_generation_fast_path(model_id, device, training_scope,
+                         dataset_version=dataset_version,native_education_selective_logits=native_education_selective_logits)
                         or chunked_positions is not None)
     holdout_before = _mean_loss(model, holdout, device, selective_logits=selective_logits,
                                 chunked_positions=chunked_positions) if holdout else None
@@ -1427,7 +1437,8 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
             "max_length": max_length, "epochs": epochs, "accumulation": accumulation,
             "seed": seed, "learning_rate": learning_rate, "cpu_threads": cpu_threads,
             "previous_adapter_sha256": previous_adapter_sha256,
-            **({"chunked_positions": chunked_positions} if chunked_positions is not None else {})})
+            **({"chunked_positions": chunked_positions} if chunked_positions is not None else {}),
+            **({"native_education_selective_logits":True} if native_education_selective_logits else {})})
     step_samples = []
     phase_started = time.perf_counter()
     metrics = optimize(model, encoded, device=device, epochs=epochs, accumulation=accumulation,
