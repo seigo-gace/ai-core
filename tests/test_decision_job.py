@@ -54,6 +54,8 @@ class DecisionJobTests(unittest.TestCase):
             self.assertEqual(p["dev_projection_digest"],digest([]))
             tok.assert_called_once()
             self.assertFalse(tok.call_args.kwargs["truncation"])
+            old=build_params("pinned",[],[],[],previous=previous,recipe={})
+            self.assertEqual(old,{k:v for k,v in p.items() if k not in ("batch_policy","save_state_every")})
             tok.return_value.input_ids=[[7]*8193]
             with self.assertRaisesRegex(ValueError,"FULL_CONTEXT_REQUIRED"):
                 build_params("pinned",[],[],[],previous=previous)

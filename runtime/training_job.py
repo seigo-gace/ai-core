@@ -206,7 +206,7 @@ def direct_native_sequence_budget(base,normalized,dev,model,*,education=False,co
     return min(context_limit,((longest+255)//256)*256)
 
 
-def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=None,decision=False,native_generation_cpu_threads=3,native_education_fast_path=True):
+def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=None,decision=False,native_generation_cpu_threads=3,native_education_fast_path=True,decision_recipe=None):
     require(model_key in ("qwen35","coder") and identifier(run_id) and identifier(version)
             and sha(dev_digest) and ((type(reservation) is int and 0<reservation<34*1024**3)
                                      or (reservation is None and (decision or (model_key=="qwen35" and run_id==version and native_generation_run(version))))),
@@ -230,7 +230,7 @@ def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=
         require(model_key=="qwen35" and (params is None or isinstance(params,dict) and set(params)=={"previous_decision"}) and run_id.startswith("decision-")
                 and run_id!=version,"DECISION_JOB_SCOPE_INVALID",403)
         from runtime.decision_job import build_params
-        params=build_params(base,b["rows"],normalized,dev,**({"previous":params["previous_decision"]} if params is not None else {}))
+        params=build_params(base,b["rows"],normalized,dev,recipe=decision_recipe,**({"previous":params["previous_decision"]} if params is not None else {}))
     else:
         params=dict(INITIAL_SFT_PARAMS if params is None else params)
     if not decision and model_key=="qwen35" and version.startswith(("direct-native-","native-education-")):
@@ -289,7 +289,8 @@ def prepare(folder,*,model_key,run_id,version,dev_digest,reservation,request_id,
     else:params=None if prior_run_id is None else native_prior_params(folder,model_key,prior_run_id)
     # An already published immutable approval remains byte-identical even
     # when a newer owner no longer emits the historical reservation field.
-    if decision and reservation is None:
+    decision_options={}
+    if decision:
         existing=read_intent(folder/"training-owner"/"approvals"/(request_id+".json"))
         if existing is not None:
             previous=read_job(folder,existing["packet_digest"])
@@ -297,7 +298,9 @@ def prepare(folder,*,model_key,run_id,version,dev_digest,reservation,request_id,
                     existing["action"]=="start" and previous["dataset_version"]==version and
                     previous["params"].get("objective")=="decision-v1",
                     "TRAINING_FORMAL_JOB_CONFLICT",409)
-            reservation=previous.get("memory_reservation_bytes")
+            if reservation is None:
+                reservation=previous.get("memory_reservation_bytes")
+            decision_options["decision_recipe"]={k:previous["params"][k] for k in ("batch_policy","save_state_every") if k in previous["params"]}
     # A previously approved native job must retain its original optimizer
     # and request binding. Only newly admitted jobs receive the new default.
     generation_options={}
@@ -317,7 +320,7 @@ def prepare(folder,*,model_key,run_id,version,dev_digest,reservation,request_id,
             if education:
                 generation_options["native_education_fast_path"]=previous["params"].get("native_education_selective_logits",False)
     job=build_job(model_key=model_key,run_id=run_id,version=version,dev_digest=dev_digest,
-                  reservation=reservation,prepared=prepared,params=params,**({"decision":True} if decision else {}),**generation_options)
+                  reservation=reservation,prepared=prepared,params=params,**({"decision":True} if decision else {}),**generation_options,**decision_options)
     current=read_bound_batch(job)
     require(current==prepared["batch"] and read_dev(version,dev_digest)==prepared["dev_rows"],
             "TRAINING_FORMAL_PACKET_OR_RIGHTS_CHANGED",403)

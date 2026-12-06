@@ -85,7 +85,7 @@ def check_decision_dev(decisions,dev,*,deferred=False):
     return holdout
 
 
-def build_params(base,raw,normalized,dev,previous=None):
+def build_params(base,raw,normalized,dev,previous=None,recipe=None):
     decisions,_=project_rows(raw,normalized)
     holdout=check_decision_dev(decisions,dev,deferred=(dev==[]))
     from transformers import AutoTokenizer
@@ -98,8 +98,12 @@ def build_params(base,raw,normalized,dev,previous=None):
         longest=max(longest,max(map(len,ids)))
     limit=((longest+255)//256)*256
     result={**FIXED,"projection_digest":digest(decisions),"dev_projection_digest":digest(holdout),
-            "max_length":limit,"max_batch_tokens":limit,
-            "batch_policy":"token-budget","save_state_every":100}
+            "max_length":limit,"max_batch_tokens":limit}
+    if recipe is None:
+        recipe={"batch_policy":"token-budget","save_state_every":100}
+    if not isinstance(recipe,dict) or set(recipe)-{"batch_policy","save_state_every"}:
+        raise ValueError("DECISION_RECIPE_INVALID")
+    result.update(recipe)
     if previous is not None:result["previous_decision"]=previous
     validate_params(result)
     return result

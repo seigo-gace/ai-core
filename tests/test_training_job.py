@@ -45,6 +45,23 @@ class FormalJobTests(unittest.TestCase):
                 read_bound_batch=lambda _:self.batch,read_dev=lambda *_:self.dev)
         self.assertEqual(first,again)
         self.assertEqual(build.call_args.kwargs["native_generation_cpu_threads"],6)
+    def test_existing_decision_approval_keeps_legacy_recipe(self):
+        from runtime.qwen_distillation import TEACHER
+        version="direct-native-decision-fixture"
+        self.batch.update(dataset_version=version,rows=[{"teacher_model":TEACHER,"provenance":"teacher_fixture"}])
+        self.job.update(dataset_version=version,params={"objective":"decision-v1"})
+        self.job["packet_digest"]=j.job_digest(self.job)
+        expires=int(time.time())+100
+        first=self.prepare(version=version,run_id="decision-fixture",teacher_only=True,decision=True,expires_at=expires)
+        with patch.object(j,"build_job",return_value=self.job) as build:
+            again=j.prepare(self.root,model_key="qwen35",run_id="decision-fixture",version=version,
+                dev_digest="c"*64,reservation=100,request_id="request1",expires_at=expires,
+                teacher_only=True,decision=True,
+                read_prepared=lambda *_:{"batch":self.batch,"dev_rows":self.dev},
+                read_bound_batch=lambda _:self.batch,read_dev=lambda *_:self.dev)
+        self.assertEqual(first,again)
+        self.assertEqual(build.call_args.kwargs["decision_recipe"],{})
+
     def test_reservation_free_decision_packet_preserves_legacy_identity(self):
         old=dict(self.job)
         self.assertTrue(j.valid_job_fields(old))
