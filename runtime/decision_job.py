@@ -11,7 +11,7 @@ from .decision_distillation import load_cpu_candidate, iter_prepared_batches, pr
 from .decision_artifacts import publish_candidate, read_candidate
 from .training_control import verify_dispatch
 from .training_writer import (acquire_training_writer, read_record, resource_snapshot, GIB, require,
-                              DECISION_MEMORY_MARGIN, decision_live_memory_ready, decision_model_load_bytes)
+                              DECISION_MEMORY_MARGIN, decision_live_memory_ready, decision_model_load_bytes,native_generation_run)
 from .model_gate import AdmissionError
 from .run_teacher_sft_v1 import BASE, run_paths
 
@@ -266,7 +266,7 @@ def recovery_inference_demand(folder):
 
 
 def prepare_resource_recovery(folder, before, readers, *, clock):
-    """Same-job continuation from a private, committed pause, not manual stop."""
+    """Same-job continuation for a Qwen objective from a committed pause, not manual stop."""
     from .training_control import (read_intent,reserve_intent,dispatch_path,
         validate_dispatch_intent,stop_requested,writer_status)
     from .training_owner import private_directory
@@ -276,7 +276,8 @@ def prepare_resource_recovery(folder, before, readers, *, clock):
     record=read_record(folder/"training-writer-v1.json")
     if (before["state"]!="STOPPED" or before["kernel_lock"]!="SHARED_AVAILABLE" or before["dispatch"] is not None
             or record is None or record["state"]!="STOPPED" or record["model"]!="qwen35"
-            or not record["run_id"].startswith("decision-") or stop_requested(folder,record)):
+            or not (record["run_id"].startswith("decision-") or native_generation_run(record["run_id"]))
+            or stop_requested(folder,record)):
         return {"state":"WAIT"}
     epoch=record["epoch"]
     output,_=run_paths(record["run_id"],model_key="qwen35")
@@ -336,25 +337,47 @@ def prepare_resource_recovery(folder, before, readers, *, clock):
     job=read_local_job(folder,packet)
     require(readers["read_job"](packet)==job and job["binding_sha256"]==record["binding_sha256"],
             "TRAINING_FORMAL_PACKET_OR_RIGHTS_CHANGED",403)
-    params=job["params"];validate_params(params)
-    bound=read_bound_decisions(read_job=readers["read_job"],
-        read_authorized_verified_batch=readers["read_authorized_verified_batch"],packet_digest=packet)
-    dev=readers["read_dev_holdout"](job["dataset_version"],job["dev_holdout_digest"])
-    holdout=check_decision_dev(bound["decisions"],dev,deferred=job["dev_holdout_digest"]==digest([]))
-    require(bound["projection_digest"]==params["projection_digest"]
-            and digest(dev)==job["dev_holdout_digest"] and digest(holdout)==params["dev_projection_digest"],
-            "TRAINING_FORMAL_PACKET_OR_RIGHTS_CHANGED",403)
+    params=job["params"]
+    native=native_generation_run(record["run_id"])
+    if native:
+        from .training_job import validate_sft_params,require_teacher_derived_rows
+        from .qwen_distillation import read_verified_batch
+        from .run_teacher_sft_v1 import check_input_binding
+        require(job["dataset_version"]==record["run_id"] and "memory_reservation_bytes" not in job
+                and "objective" not in params,"TRAINING_FORMAL_PACKET_OR_RIGHTS_CHANGED",403)
+        validate_sft_params(folder,"qwen35",params,direct=True,
+            education=job["dataset_version"].startswith("native-education-"))
+        batch=readers["read_authorized_verified_batch"](job)
+        require(isinstance(batch,dict) and all(batch.get(k)==job[k] for k in
+                ("dataset_version","dataset_digest","rights_receipt_sha256")),
+                "TRAINING_FORMAL_PACKET_OR_RIGHTS_CHANGED",403)
+        rows=batch.get("rows")
+        require_teacher_derived_rows(rows,batch.get("retained_replay_asset_ids"))
+        normalized=read_verified_batch(lambda _:rows,job["dataset_version"],MODEL)
+        dev=readers["read_dev_holdout"](job["dataset_version"],job["dev_holdout_digest"])
+        require(isinstance(dev,list) and bool(dev),"TRAINING_DEV_HOLDOUT_NOT_ADMITTED",403)
+        check_input_binding(normalized,dev,job["dataset_digest"],job["dev_holdout_digest"])
+        require(readers["read_job"](packet)==job,"TRAINING_FORMAL_PACKET_OR_RIGHTS_CHANGED",403)
+    else:
+        validate_params(params)
+        bound=read_bound_decisions(read_job=readers["read_job"],
+            read_authorized_verified_batch=readers["read_authorized_verified_batch"],packet_digest=packet)
+        dev=readers["read_dev_holdout"](job["dataset_version"],job["dev_holdout_digest"])
+        holdout=check_decision_dev(bound["decisions"],dev,deferred=job["dev_holdout_digest"]==digest([]))
+        require(bound["projection_digest"]==params["projection_digest"]
+                and digest(dev)==job["dev_holdout_digest"] and digest(holdout)==params["dev_projection_digest"],
+                "TRAINING_FORMAL_PACKET_OR_RIGHTS_CHANGED",403)
     current=resource_snapshot()
     if owner_scope:
         # Old immutable receipts used the packet's estimated reservation.
         # Accept that historical identity without using it as a live limit.
         require(marker["high_bytes"] in (job.get("memory_reservation_bytes"),current.get("owner_max")),
                 "TRAINING_DECISION_PAUSE_OWNER_LIMIT_CHANGED",503)
-    if not decision_live_memory_ready(current):return {"state":"WAIT"}
+    if not decision_live_memory_ready(current,decision_model_load_bytes(BASE,params["dtype"]) if native else 0):return {"state":"WAIT"}
     if inference_scope and any(recovery_inference_demand(folder)):return {"state":"WAIT"}
     if writer_status(folder)!=before or stop_requested(folder,record):return {"state":"WAIT"}
     expires=(int(clock())//3600+1)*3600
-    request_id="auto-decision-recovery-"+digest([epoch,packet,ref,expires])[:32]
+    request_id=("auto-native-recovery-" if native else "auto-decision-recovery-")+digest([epoch,packet,ref,expires])[:32]
     from .training_job import decision_retry_request
     request_id=decision_retry_request(folder,request_id,record["run_id"],epoch)
     if request_id is None:return {"state":"WAIT"}
