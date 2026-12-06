@@ -2250,7 +2250,8 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
         expires=(int(clock())//3600+1)*3600
         request_id="auto-native-"+hashlib.sha256(json.dumps(
             [generation,selected,expires],sort_keys=True,separators=(",",":")).encode()).hexdigest()[:32]
-        if decision:
+        dynamic=decision or model=="qwen35"
+        if dynamic:
             from runtime.training_job import decision_retry_request
             request_id=decision_retry_request(folder,request_id,run_id,generation)
             if request_id is None:return {"state":"WAIT"}
@@ -2281,7 +2282,7 @@ def prepare_next_native_training(folder,authority_module,authority_sha256,kb_ses
         if writer_status(folder)!=before:
             return {"state":"WAIT"}
         request=prepare(folder,model_key=model,run_id=run_id,version=version,
-                        dev_digest=selected["dev_holdout_digest"],reservation=None if decision else selected["memory_reservation_bytes"],
+                        dev_digest=selected["dev_holdout_digest"],reservation=None if dynamic else selected["memory_reservation_bytes"],
                         request_id=request_id,expires_at=expires,read_prepared=read_prepared,
                         read_bound_batch=readers["read_authorized_verified_batch"],
                         read_dev=readers["read_dev_holdout"],teacher_only=True,

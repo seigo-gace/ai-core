@@ -389,8 +389,9 @@ def retire_failed_prelease(folder, request_id):
         approval=read_intent(approvals/(request_id+".json"))
         require(isinstance(approval,dict) and approval.get("request_id")==request_id
                 and (approval.get("action")=="start" or
-                     (approval.get("action")=="recovery" and request_id.startswith("auto-decision-recovery-")
-                      and approval.get("model")=="qwen35" and approval.get("run_id","").startswith("decision-")))
+                     (approval.get("action")=="recovery" and approval.get("model")=="qwen35"
+                      and ((request_id.startswith("auto-decision-recovery-") and approval.get("run_id","").startswith("decision-")) or
+                           (request_id.startswith("auto-native-recovery-") and native_generation_run(approval.get("run_id"))))))
                 and approval.get("model") in ("qwen35","coder")
                 and type(approval.get("expected_generation")) is int
                 and identifier(approval.get("run_id")) and sha(approval.get("packet_digest")),
@@ -415,19 +416,25 @@ def retire_failed_prelease(folder, request_id):
         require(job["binding_sha256"]==approval["binding_sha256"],
                 "TRAINING_PRELEASE_JOB_MISMATCH",409)
         out,_=run_paths(approval["run_id"],model_key=approval["model"])
-        require(not any(os.path.lexists(p) for p in (out,out.with_name(out.name+".partial"))),
+        native_recovery=(recovery and native_generation_run(approval["run_id"]) and
+                         job["dataset_version"]==approval["run_id"] and "memory_reservation_bytes" not in job)
+        partial=out.with_name(out.name+".partial")
+        require(not os.path.lexists(out) and (native_recovery or not os.path.lexists(partial)),
                 "TRAINING_PRELEASE_ARTIFACT_PRESENT",409)
+        if native_recovery and os.path.lexists(partial):
+            private_directory(partial,os.geteuid())
         cp=out.with_name(out.name+".optimizer")
         if recovery:
             from runtime.qwen_distillation import OptimizerCheckpoint,file_digest
             from runtime.decision_job import pause_checkpoint_lineage
-            require(job["params"].get("objective")=="decision-v1" and cp.is_dir() and not cp.is_symlink(),
+            require((job["params"].get("objective")=="decision-v1" or native_recovery)
+                    and cp.is_dir() and not cp.is_symlink(),
                     "TRAINING_PRELEASE_ARTIFACT_PRESENT",409)
             private_directory(cp,os.geteuid())
             pause=read_intent(cp/("resource-pause-%d.json"%g))
             ref=read_intent(cp/"latest.json")
             require(isinstance(pause,dict) and pause.get("schema") in
-                    ("gace.decision-resource-pause/v1","gace.decision-resource-pause/v2")
+                    ("gace.decision-resource-pause/v1","gace.decision-resource-pause/v2","gace.decision-resource-pause/v3")
                     and pause.get("generation")==g and pause.get("run_id")==journal["run_id"]
                     and pause.get("writer_id")==journal["writer_id"]
                     and pause.get("binding_sha256")==journal["binding_sha256"]
@@ -520,18 +527,20 @@ def retire_failed_prelease(folder, request_id):
                 "reason":reason,"state":"RETIRED_BEFORE_WRITER","receipt_sha256":digest(receipt)}
 
 def reconcile_automatic_decision_prelease(folder):
-    """Retire only proven pre-lease failures of the existing automatic decision job."""
+    """Retire only proven pre-lease failures of automatic Qwen native jobs."""
     from runtime.training_control import writer_status
     folder=Path(folder)
     state=writer_status(folder)
     pending=state["dispatch"]
     recovery=state["state"]=="STOPPED"
-    prefix="auto-decision-recovery-" if recovery else "auto-native-"
     if (state["state"] not in ("NO_RECORD","RELEASED","STOPPED") or
             state["kernel_lock"]!="SHARED_AVAILABLE" or not pending or
-            pending["state"]!="ACKNOWLEDGED_WAITING_WRITER" or
-            not pending["request_id"].startswith(prefix) or
-            not pending["run_id"].startswith("decision-")):
+            pending["state"]!="ACKNOWLEDGED_WAITING_WRITER"):
+        return None
+    native=native_generation_run(pending["run_id"])
+    prefix=("auto-native-recovery-" if native else "auto-decision-recovery-") if recovery else "auto-native-"
+    if (not pending["request_id"].startswith(prefix) or
+            not (native or pending["run_id"].startswith("decision-"))):
         return None
     d=read_intent(dispatch_path(folder,pending["previous_generation"]))
     if (not d or d["state"]!="ACKNOWLEDGED" or d["request_id"]!=pending["request_id"] or
@@ -539,7 +548,9 @@ def reconcile_automatic_decision_prelease(folder):
             or d["model"]!="qwen35"):
         return None
     job=read_job(folder,d["packet_digest"])
-    if job["params"].get("objective")!="decision-v1" or job["binding_sha256"]!=d["binding_sha256"]:
+    if ((native and (job["dataset_version"]!=d["run_id"] or "memory_reservation_bytes" in job or "objective" in job["params"]))
+            or (not native and job["params"].get("objective")!="decision-v1")
+            or job["binding_sha256"]!=d["binding_sha256"]):
         return None
     # Do not infer failure from a missing process, timeout, or missing log.
     # The existing retirement function checks the original spawn, exact
@@ -586,6 +597,7 @@ def decision_retry_request(folder,request_id,run_id,generation,reservation=None)
             return None
         # The immutable prior receipt is part of the new request identity.
         # A repeat prepare before dispatch therefore produces the same ID.
-        prefix="auto-decision-recovery-" if request_id.startswith("auto-decision-recovery-") else "auto-native-"
+        prefix=("auto-native-recovery-" if request_id.startswith("auto-native-recovery-") else
+                "auto-decision-recovery-" if request_id.startswith("auto-decision-recovery-") else "auto-native-")
         request_id=prefix+digest([request_id,marker])[:32]
 

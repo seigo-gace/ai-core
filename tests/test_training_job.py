@@ -58,6 +58,18 @@ class FormalJobTests(unittest.TestCase):
         self.assertEqual(j.read_job(self.root,decision["packet_digest"]),decision)
         self.assertEqual(j.job_digest(old),old["packet_digest"])
 
+    def test_reservation_free_generation_packet_scope(self):
+        old=dict(self.job)
+        packet={k:v for k,v in old.items() if k!="memory_reservation_bytes"}
+        for version in ("direct-native-fixture","native-education-fixture"):
+            value={**packet,"dataset_version":version}
+            value["packet_digest"]=j.job_digest(value)
+            self.assertTrue(j.valid_job_fields(value))
+            self.assertFalse(j.valid_job_fields({**value,"params":{"objective":"decision-v1"}}))
+        self.assertFalse(j.valid_job_fields({**packet,"dataset_version":"direct-native-decision-fixture"}))
+        self.assertFalse(j.valid_job_fields(packet))
+        self.assertEqual(j.job_digest(old),old["packet_digest"])
+
     def test_teacher_only_prepare_rejects_local_and_mixed_before_job_publication(self):
         from runtime.qwen_distillation import TEACHER
         teacher={"teacher_model":TEACHER,"provenance":"teacher_fixture"}
