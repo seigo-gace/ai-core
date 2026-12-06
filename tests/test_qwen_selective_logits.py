@@ -109,3 +109,28 @@ class SelectiveLogitsTests(unittest.TestCase):
                 with self.assertRaisesRegex(DistillationError,"OPTIMIZER_MISMATCH"):
                     optimize(copy.deepcopy(seed),rows,checkpoint=checkpoint,resume_checkpoint=True,
                         chunked_positions=block,**opts)
+
+    def test_owner_callback_releases_gradients_before_save_without_changing_weights_or_resume(self):
+        seed=self.model()
+        rows=[("a","a",[1,7,9,10,2],[-100,-100,9,10,2]),("b","b",[1,4,5,2],[-100,-100,5,2])]
+        opts=dict(device="cpu",epochs=1,accumulation=1,seed=19,learning_rate=.001,selective_logits=True,chunked_positions=2)
+        def callback(model,step):
+            self.assertTrue(any(p.grad is not None for p in model.parameters() if p.requires_grad))
+        reference=optimize(copy.deepcopy(seed),rows,on_step=callback,**opts)
+        with tempfile.TemporaryDirectory() as root:
+            checkpoint=OptimizerCheckpoint(Path(root)/"state",binding={"fixture":True},writer_id="job",epoch=0,assert_current=lambda w,e:(w,e)==("job",0))
+            candidate=copy.deepcopy(seed)
+            original_save=checkpoint.save
+            seen=[]
+            def save(state):
+                self.assertTrue(all(p.grad is None for p in candidate.parameters()))
+                seen.append(state["step"])
+                return original_save(state)
+            checkpoint.save=save
+            def owner_callback(model,step):
+                self.assertTrue(all(p.grad is None for p in model.parameters()))
+            actual=optimize(candidate,rows,on_step=owner_callback,retain_step_gradients=False,checkpoint=checkpoint,**opts)
+            self.assertEqual(seen,[1,2])
+            self.assertEqual(actual,reference)
+            restored=optimize(copy.deepcopy(seed),rows,checkpoint=checkpoint,resume_checkpoint=True,**opts)
+            self.assertEqual(restored,actual)

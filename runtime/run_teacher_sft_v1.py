@@ -187,6 +187,10 @@ def main(*, read_authorized_verified_batch=None, holdout_rows=None,
                 checkpoint_dir=base,checkpoint_revision=manifest["revision"],
                 checkpoint_sha256=manifest["sha256"],output_dir=output,
                 holdout_rows=holdout_rows,on_step=on_step,checkpoint_state=state,
+                # The owner callback persists adapter weights and progress only.
+                # Release gradients before the durable optimizer save, not after
+                # both overlapping step artifacts. Legacy callers keep their API.
+                retain_step_gradients=False,
                 resume_checkpoint=recover,receipt_context=receipt_context,model_id=model_id,**params)
             fence()
             print(json.dumps({

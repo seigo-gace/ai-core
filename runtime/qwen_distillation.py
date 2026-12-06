@@ -1058,7 +1058,8 @@ def chunked_supervised_causal_loss(model, inputs, targets, *, positions_per_bloc
 
 
 def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rate, on_step=None,
-             checkpoint=None, resume_checkpoint=False, step_observer=None, selective_logits=False, chunked_positions=None):
+             checkpoint=None, resume_checkpoint=False, step_observer=None, selective_logits=False, chunked_positions=None,
+             retain_step_gradients=True):
     """Actual optimizer steps; durable resume only at committed accumulation boundaries."""
     import torch
     params = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
@@ -1066,6 +1067,7 @@ def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rat
     require(encoded and type(epochs) is int and epochs > 0 and type(accumulation) is int and accumulation > 0,
             "DISTILLATION_OPTIMIZER_CONFIG_INVALID")
     require(not resume_checkpoint or isinstance(checkpoint, OptimizerCheckpoint), "DISTILLATION_RESUME_STATE_REQUIRED")
+    require(type(retain_step_gradients) is bool,"DISTILLATION_STEP_CALLBACK_CONFIG_INVALID")
     require(type(selective_logits) is bool and (not selective_logits or device == "cpu"),
             "DISTILLATION_SELECTIVE_LOGITS_CONFIG_INVALID")
     require(chunked_positions is None or (selective_logits and type(chunked_positions) is int and chunked_positions>0),
@@ -1151,7 +1153,7 @@ def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rat
             # Match the decision trainer's committed-step resource release.
             # A legacy explicit step callback may inspect the just-used gradients;
             # preserve that contract, but do not retain them in the normal owner path.
-            if on_step is None:
+            if on_step is None or not retain_step_gradients:
                 optimizer.zero_grad(set_to_none=True)
             updates += 1
             next_start = start + accumulation
@@ -1170,7 +1172,8 @@ def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rat
             checkpoint_finished = time.perf_counter()
             if on_step is not None:
                 on_step(model, updates)
-                optimizer.zero_grad(set_to_none=True)
+                if retain_step_gradients:
+                    optimizer.zero_grad(set_to_none=True)
             if step_observer is not None:
                 finished = time.perf_counter()
                 step_observer({"step": updates, "supervised_tokens": count,
@@ -1217,7 +1220,8 @@ def run_sft(*, read_authorized_verified_batch, dataset_version, checkpoint_dir,
             checkpoint_revision, checkpoint_sha256, output_dir, device, dtype,
             epochs=1, max_length=2048, accumulation=4, cpu_threads=6,
             seed=42, learning_rate=1e-4, previous_adapter=None, previous_adapter_sha256=None,
-            holdout_rows=None, on_step=None, checkpoint_state=None, resume_checkpoint=False, receipt_context=None, model_id=MODEL, chunked_positions=None):
+            holdout_rows=None, on_step=None, checkpoint_state=None, resume_checkpoint=False, receipt_context=None, model_id=MODEL, chunked_positions=None,
+            retain_step_gradients=True):
     """Offline training only; neither production adoption nor quality approval."""
     require(callable(read_authorized_verified_batch),"DISTILLATION_TRUSTED_KB_READER_NOT_CONNECTED")
     origins=[]
@@ -1244,7 +1248,7 @@ def run_sft(*, read_authorized_verified_batch, dataset_version, checkpoint_dir,
                          previous_adapter_sha256=previous_adapter_sha256,
                          holdout_rows=holdout_rows, on_step=on_step,
                          checkpoint_state=checkpoint_state, resume_checkpoint=resume_checkpoint, receipt_context=receipt_context,model_id=model_id,
-                         chunked_positions=chunked_positions)
+                         chunked_positions=chunked_positions,retain_step_gradients=retain_step_gradients)
 
 
 def qualify_local_cpu_optimizer(*, checkpoint_dir, checkpoint_revision,
@@ -1326,7 +1330,7 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
                   checkpoint_revision, checkpoint_sha256, output_dir, device, dtype,
                   epochs, max_length, accumulation, cpu_threads, seed, learning_rate,
                   previous_adapter, previous_adapter_sha256, holdout_rows=None, on_step=None,
-                  checkpoint_state=None, resume_checkpoint=False, receipt_context=None,model_id=MODEL,training_provenance=None,chunked_positions=None):
+                  checkpoint_state=None, resume_checkpoint=False, receipt_context=None,model_id=MODEL,training_provenance=None,chunked_positions=None,retain_step_gradients=True):
     long_native = (model_id == MODEL and device == "cpu" and
                    (training_scope == DIRECT_NATIVE_SCOPE or
                     (training_scope == "VERIFIED_KB_TEACHER" and dataset_version.startswith("native-education-"))))
@@ -1430,7 +1434,7 @@ def _run_sft_rows(*, rows, training_scope, dataset_version, checkpoint_dir,
                        seed=seed, learning_rate=learning_rate, on_step=on_step,
                        checkpoint=checkpoint, resume_checkpoint=resume_checkpoint,
                        step_observer=step_samples.append, selective_logits=selective_logits,
-                       chunked_positions=chunked_positions)
+                       chunked_positions=chunked_positions,retain_step_gradients=retain_step_gradients)
     phases["optimizer_invocation_s"] = time.perf_counter()-phase_started
     phase_started = time.perf_counter()
     holdout_after = _mean_loss(model, holdout, device, selective_logits=selective_logits,
