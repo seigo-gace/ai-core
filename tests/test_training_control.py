@@ -22,6 +22,46 @@ class TrainingControlTests(unittest.TestCase):
         r={"schema":tw.LEGACY_SCHEMA,"epoch":generation,"writer_id":"writer1","run_id":"run1",
            "model":"qwen35","binding_sha256":"c"*64,"gate_instance":"instance1","state":state}
         tw.write_record(p,r);return r
+
+    def test_decision_qualification_drains_only_idle_target_after_explicit_owner_rejection(self):
+        self.record("RELEASED")
+        result={"scope":"CANDIDATE_QUALIFICATION_NOT_ADOPTED"}
+        callback=Mock(side_effect=[AdmissionError(429,"DECISION_QUALIFICATION_TARGET_RESIDENT"),result])
+        prepare=Mock()
+        control=tc.TrainingControl(self.folder,self.authorize,self.dispatch,
+                                   prepare_training=prepare,decision_qualify=callback)
+        self.assertEqual(control.decision_qualify('{"requests":[]}'),result)
+        prepare.assert_called_once_with("qwen35")
+        self.assertEqual(callback.call_count,2)
+        self.authorize.assert_not_called();self.dispatch.assert_not_called()
+        for code in ("MODEL_RESOURCE_LEASE_BUSY","DECISION_QUALIFICATION_HEADROOM_UNAVAILABLE",
+                     "TRAINING_OWNER_UNAVAILABLE","DECISION_OWNER_NOT_CONFIGURED"):
+            callback.reset_mock();prepare.reset_mock()
+            callback.side_effect=AdmissionError(429,code)
+            with self.assertRaisesRegex(AdmissionError,code):
+                control.decision_qualify("{}")
+            callback.assert_called_once_with("{}");prepare.assert_not_called()
+
+    def test_qualification_holds_existing_auto_dispatch_until_callback_finishes(self):
+        from unittest.mock import patch
+        active={"state":"ACTIVE","kernel_lock":"EXCLUSIVE_HELD","dispatch":None}
+        released={"state":"RELEASED","kernel_lock":"SHARED_AVAILABLE","dispatch":None}
+        prepare=Mock(return_value={"state":"NO_NEXT"})
+        def qualify(_):
+            self.assertIsNone(control.continue_replay_once())
+            prepare.assert_not_called()
+            return {"scope":"CANDIDATE_QUALIFICATION_NOT_ADOPTED"}
+        callback=Mock(side_effect=qualify)
+        control=tc.TrainingControl(self.folder,self.authorize,self.dispatch,
+                                   prepare_next_replay=prepare,decision_qualify=callback)
+        with patch("runtime.training_control.writer_status",side_effect=[active,released]),patch("runtime.training_control.time.sleep"):
+            self.assertEqual(control.qualify_decision("{}")["scope"],"CANDIDATE_QUALIFICATION_NOT_ADOPTED")
+        callback.assert_called_once_with("{}")
+        with patch("runtime.training_control.writer_status",return_value={**released,"record":None}):
+            self.assertIsNone(control.continue_replay_once())
+        prepare.assert_called_once()
+        self.dispatch.assert_not_called()
+
     def test_start_reserved_and_duplicate_rejected(self):
         r=self.control.execute("start","qwen35",self.request)
         self.assertEqual(r["state"],"DISPATCH_ACKNOWLEDGED")
@@ -221,3 +261,20 @@ class AutomaticReplayTests(unittest.TestCase):
             with self.assertRaisesRegex(Exception,"AUTO_REPLAY_RESPONSE_INVALID"):
                 gate.continue_replay_once()
             execute.assert_not_called()
+
+    def test_auto_resource_pause_only_resumes_exact_stopped_run(self):
+        from unittest.mock import patch
+        status={"state":"STOPPED","kernel_lock":"SHARED_AVAILABLE","dispatch":None,
+                "record":{"epoch":4,"model":"qwen35","run_id":"decision-test"}}
+        request={"expected_generation":4,"run_id":"decision-test"}
+        prepare=Mock(return_value={"state":"DECISION_RECOVERY_READY","model":"qwen35","request":request})
+        gate=tc.TrainingControl(".",lambda *_:None,lambda *_:None,prepare_next_replay=prepare)
+        with patch.object(tc,"writer_status",return_value=status),patch.object(gate,"execute") as execute:
+            gate.continue_replay_once()
+            execute.assert_called_once_with("recovery","qwen35",request)
+            execute.reset_mock()
+            request["run_id"]="decision-wrong"
+            with self.assertRaisesRegex(Exception,"AUTO_REPLAY_RESPONSE_INVALID"):gate.continue_replay_once()
+            execute.assert_not_called()
+            prepare.return_value={"state":"WAIT"}
+            gate.continue_replay_once();execute.assert_not_called()

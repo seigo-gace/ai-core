@@ -16,20 +16,30 @@ import time
 if __package__:
     from .training_control import require,sha,identifier,read_intent,reserve_intent,dispatch_path,validate_dispatch_intent
     from .training_owner import private_directory,digest as owner_digest
-    from .model_gate import model_resource_lock
-    from .training_writer import read_record
+    from .model_gate import model_resource_lock,AdmissionError
+    from .training_writer import read_record,native_generation_run
     from .run_teacher_sft_v1 import BASE,CODER_BASE,INITIAL_SFT_PARAMS,run_paths,check_input_binding
-    from .qwen_distillation import MODEL,CODER_MODEL,digest,read_verified_batch
+    from .qwen_distillation import MODEL,CODER_MODEL,digest,read_verified_batch,native_context_limit,NATIVE_LEGACY_SEQUENCE_LIMIT,NATIVE_CHUNKED_POSITIONS
 else:
     from training_control import require,sha,identifier,read_intent,reserve_intent,dispatch_path,validate_dispatch_intent
     from training_owner import private_directory,digest as owner_digest
-    from model_gate import model_resource_lock
-    from training_writer import read_record
+    from model_gate import model_resource_lock,AdmissionError
+    from training_writer import read_record,native_generation_run
     from run_teacher_sft_v1 import BASE,CODER_BASE,INITIAL_SFT_PARAMS,run_paths,check_input_binding
-    from qwen_distillation import MODEL,CODER_MODEL,digest,read_verified_batch
+    from qwen_distillation import MODEL,CODER_MODEL,digest,read_verified_batch,native_context_limit,NATIVE_LEGACY_SEQUENCE_LIMIT,NATIVE_CHUNKED_POSITIONS
 
 FIELDS={"packet_digest","binding_sha256","dataset_version","dataset_digest","dev_holdout_digest",
         "checkpoint_manifest_sha256","memory_reservation_bytes","params","rights_receipt_sha256"}
+
+
+def valid_job_fields(job):
+    if not isinstance(job,dict):return False
+    if set(job)==FIELDS:return True
+    return (set(job)==FIELDS-{"memory_reservation_bytes"} and
+            isinstance(job.get("dataset_version"),str) and isinstance(job.get("params"),dict)
+            and ((job["dataset_version"].startswith("direct-native-decision-") and
+                  job["params"].get("objective")=="decision-v1") or
+                 (native_generation_run(job["dataset_version"]) and "objective" not in job["params"])))
 
 
 def job_digest(job):
@@ -41,7 +51,7 @@ def read_job(folder, packet):
     folder=Path(folder)/"training-owner"/"jobs"
     private_directory(folder,os.geteuid())
     value=read_intent(folder/(packet+".json"))
-    require(isinstance(value,dict) and set(value)==FIELDS and value["packet_digest"]==packet
+    require(valid_job_fields(value) and value["packet_digest"]==packet
             and job_digest(value)==packet,"TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
     return value
 
@@ -101,13 +111,32 @@ def native_prior_params(folder,model_key,prior_run_id):
     return {**INITIAL_SFT_PARAMS,"previous_adapter":str(root),"previous_adapter_sha256":artifacts}
 
 
-def validate_sft_params(folder,model_key,params,*,direct=False):
+def validate_sft_params(folder,model_key,params,*,direct=False,education=False):
     require(isinstance(params,dict),"TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
     base=dict(INITIAL_SFT_PARAMS)
     if direct:
-        require(type(params.get("max_length")) is int and 2048<=params["max_length"]<=8192,
+        require(type(params.get("max_length")) is int and 2048<=params["max_length"],
                 "TRAINING_DIRECT_NATIVE_SEQUENCE_BUDGET_INVALID",403)
+        if params["max_length"] > NATIVE_LEGACY_SEQUENCE_LIMIT:
+            require(model_key=="qwen35" and type(params.get("chunked_positions")) is int
+                    and params["chunked_positions"]==NATIVE_CHUNKED_POSITIONS,
+                    "TRAINING_DIRECT_NATIVE_SEQUENCE_BUDGET_INVALID",403)
+            manifest=json.loads(BASE.with_name(BASE.name+".manifest.json").read_bytes())
+            require(params["max_length"]<=native_context_limit(BASE,manifest["sha256"]),
+                    "TRAINING_DIRECT_NATIVE_SEQUENCE_BUDGET_INVALID",403)
+            base["chunked_positions"]=NATIVE_CHUNKED_POSITIONS
         base["max_length"]=params["max_length"]
+        if "native_education_selective_logits" in params:
+            require(education and model_key=="qwen35" and params["native_education_selective_logits"] is True
+                    and isinstance(params.get("previous_adapter"),str),
+                    "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
+            base["native_education_selective_logits"]=True
+        # Keep already approved six-thread job bindings readable; new Qwen
+        # native generation jobs below use the allocated three training cores.
+        if model_key=="qwen35":
+            require(type(params.get("cpu_threads")) is int and params["cpu_threads"] in (3,6),
+                    "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
+            base["cpu_threads"]=params["cpu_threads"]
     if params==base:
         return
     require(set(params)==set(base)|{"previous_adapter","previous_adapter_sha256"}
@@ -119,46 +148,68 @@ def validate_sft_params(folder,model_key,params,*,direct=False):
     require(name.startswith(prefix),"TRAINING_NATIVE_PREDECESSOR_INVALID",409)
     expected=native_prior_params(folder,model_key,name[len(prefix):])
     expected["max_length"]=base["max_length"]
+    expected["cpu_threads"]=base["cpu_threads"]
+    if "chunked_positions" in base:
+        expected["chunked_positions"]=base["chunked_positions"]
+    if "native_education_selective_logits" in base:
+        expected["native_education_selective_logits"]=True
     require(params==expected,
             "TRAINING_NATIVE_PREDECESSOR_BINDING_INVALID",409)
 
 
-def direct_native_sequence_budget(base,normalized,dev,model,*,education=False):
+class NativeSequenceBudgetExceeded(AdmissionError):
+    """A verified original row cannot fit the current trainer's context.
+    This is a pre-publication scheduling outcome, not denial of rights,
+    completion, a model-load failure, or a DEV validation failure.
+    """
+    def __init__(self):
+        super().__init__(422,"TRAINING_DIRECT_NATIVE_ROW_OVER_BUDGET")
+
+
+def direct_native_sequence_budget(base,normalized,dev,model,*,education=False,context_limit=NATIVE_LEGACY_SEQUENCE_LIMIT):
     """Size the existing training job from the original sequences; never truncate.
     Preflight uses only the pinned local tokenizer; no model allocation.
     """
     if __package__:
-        from .qwen_distillation import native_pair_tokens,native_trajectory_tokens,completion_tokens,text_format_tokens
+        from .qwen_distillation import native_pair_tokens,native_trajectory_tokens,completion_tokens,text_format_tokens,DistillationError
     else:
-        from qwen_distillation import native_pair_tokens,native_trajectory_tokens,completion_tokens,text_format_tokens
+        from qwen_distillation import native_pair_tokens,native_trajectory_tokens,completion_tokens,text_format_tokens,DistillationError
     from transformers import AutoTokenizer
     tokenizer=AutoTokenizer.from_pretrained(base,local_files_only=True,trust_remote_code=False)
+    require(type(context_limit) is int and context_limit>=2048,
+            "TRAINING_DIRECT_NATIVE_SEQUENCE_BUDGET_INVALID",403)
     longest=2048
     for row in normalized:
         if education:
             require(len(row)==4 and not row[3].get("direct_original") and isinstance(row[3].get("targets"),list) and not row[3].get("tools"),
                     "TRAINING_NATIVE_EDUCATION_REQUIRED",403)
-            ids,_=text_format_tokens(tokenizer,row[2],row[3]["targets"],8192,model)
+            ids,_=text_format_tokens(tokenizer,row[2],row[3]["targets"],context_limit,model)
             longest=max(longest,len(ids))
             continue
         require(len(row)==4 and row[3].get("direct_original") is True,
                 "TRAINING_NATIVE_ORIGINAL_REQUIRED",403)
-        if "trajectory_completion_start" in row[3]:
-            ids,_=native_trajectory_tokens(tokenizer,row[2],row[3]["trajectory_completion_start"],8192)
-        else:ids,_=native_pair_tokens(tokenizer,row[2],8192)
+        try:
+            if "trajectory_completion_start" in row[3]:
+                ids,_=native_trajectory_tokens(tokenizer,row[2],row[3]["trajectory_completion_start"],context_limit)
+            else:ids,_=native_pair_tokens(tokenizer,row[2],context_limit)
+        except DistillationError as exc:
+            if str(exc)=="DISTILLATION_SEQUENCE_BUDGET_EXCEEDED":
+                raise NativeSequenceBudgetExceeded() from exc
+            raise
         longest=max(longest,len(ids))
     for row in dev:
         if model==MODEL:
-            ids,_=completion_tokens(tokenizer,row[2],8192)
+            ids,_=completion_tokens(tokenizer,row[2],context_limit)
         else:
-            ids,_=text_format_tokens(tokenizer,row[2],[len(row[2])-1],8192,model)
+            ids,_=text_format_tokens(tokenizer,row[2],[len(row[2])-1],context_limit,model)
         longest=max(longest,len(ids))
-    return min(8192,((longest+255)//256)*256)
+    return min(context_limit,((longest+255)//256)*256)
 
 
-def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=None):
+def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=None,decision=False,native_generation_cpu_threads=3,native_education_fast_path=True,decision_recipe=None):
     require(model_key in ("qwen35","coder") and identifier(run_id) and identifier(version)
-            and sha(dev_digest) and type(reservation) is int and 0<reservation<34*1024**3,
+            and sha(dev_digest) and ((type(reservation) is int and 0<reservation<34*1024**3)
+                                     or (reservation is None and (decision or (model_key=="qwen35" and run_id==version and native_generation_run(version))))),
             "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
     require(isinstance(prepared,dict) and set(prepared)=={"batch","dev_rows"},
             "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
@@ -166,19 +217,38 @@ def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=
     fields={"dataset_version","dataset_digest","rights_receipt_sha256","rows"}
     require(isinstance(b,dict) and set(b) in (fields,fields|{"retained_replay_asset_ids"})
             and b["dataset_version"]==version and sha(b["dataset_digest"]) and sha(b["rights_receipt_sha256"])
-            and isinstance(dev,list) and bool(dev),"TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
+            and isinstance(dev,list) and (bool(dev) or (decision and dev_digest==digest([]))),"TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
     model,base=(MODEL,BASE) if model_key=="qwen35" else (CODER_MODEL,CODER_BASE)
     normalized=read_verified_batch(lambda _:b["rows"],version,model)
+    require(not any(len(row)==4 and row[3].get("decision_only") for row in normalized) or decision,
+            "DECISION_JOB_SCOPE_INVALID",403)
     check_input_binding(normalized,dev,b["dataset_digest"],dev_digest)
     output,_=run_paths(run_id,model_key=model_key)
     manifest_raw=base.with_name(base.name+".manifest.json").read_bytes()
     manifest=json.loads(manifest_raw)
-    params=dict(INITIAL_SFT_PARAMS if params is None else params)
-    if version.startswith("native-education-"):
-        require(isinstance(params.get("previous_adapter"),str),"TRAINING_NATIVE_PREDECESSOR_NOT_COMPLETED",409)
-        params["max_length"]=direct_native_sequence_budget(base,normalized,dev,model,education=True)
-    elif version.startswith("direct-native-"):
-        params["max_length"]=direct_native_sequence_budget(base,normalized,dev,model)
+    if decision:
+        require(model_key=="qwen35" and (params is None or isinstance(params,dict) and set(params)=={"previous_decision"}) and run_id.startswith("decision-")
+                and run_id!=version,"DECISION_JOB_SCOPE_INVALID",403)
+        from runtime.decision_job import build_params
+        params=build_params(base,b["rows"],normalized,dev,recipe=decision_recipe,**({"previous":params["previous_decision"]} if params is not None else {}))
+    else:
+        params=dict(INITIAL_SFT_PARAMS if params is None else params)
+    if not decision and model_key=="qwen35" and version.startswith(("direct-native-","native-education-")):
+        require(type(native_generation_cpu_threads) is int and native_generation_cpu_threads in (3,6),
+                "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
+        params["cpu_threads"]=native_generation_cpu_threads
+    if not decision and version.startswith(("native-education-","direct-native-")):
+        education=version.startswith("native-education-")
+        if education:
+            require(isinstance(params.get("previous_adapter"),str),"TRAINING_NATIVE_PREDECESSOR_NOT_COMPLETED",409)
+            if model_key=="qwen35" and native_education_fast_path:
+                params["native_education_selective_logits"]=True
+        context_limit=(native_context_limit(base,manifest["sha256"]) if model_key=="qwen35"
+                       else NATIVE_LEGACY_SEQUENCE_LIMIT)
+        params["max_length"]=direct_native_sequence_budget(base,normalized,dev,model,
+                                                           education=education,context_limit=context_limit)
+        if params["max_length"]>NATIVE_LEGACY_SEQUENCE_LIMIT:
+            params["chunked_positions"]=NATIVE_CHUNKED_POSITIONS
     # Keep the exact existing run_teacher_sft_v1 binding contract.
     binding=digest({"model":model.split("/",1)[1],"dataset_version":version,
                     "dataset_digest":b["dataset_digest"],"holdout_digest":dev_digest,
@@ -186,11 +256,12 @@ def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=
                     "params":params,"output":str(output),"run_id":run_id})
     body={"binding_sha256":binding,"dataset_version":version,"dataset_digest":b["dataset_digest"],
           "dev_holdout_digest":dev_digest,"checkpoint_manifest_sha256":hashlib.sha256(manifest_raw).hexdigest(),
-          "memory_reservation_bytes":reservation,"params":params,"rights_receipt_sha256":b["rights_receipt_sha256"]}
+          **({"memory_reservation_bytes":reservation} if reservation is not None else {}),
+          "params":params,"rights_receipt_sha256":b["rights_receipt_sha256"]}
     return {"packet_digest":job_digest(body),**body}
 
 
-def prepare(folder,*,model_key,run_id,version,dev_digest,reservation,request_id,expires_at,read_prepared,read_bound_batch,read_dev,teacher_only=False,prior_run_id=None):
+def prepare(folder,*,model_key,run_id,version,dev_digest,reservation,request_id,expires_at,read_prepared,read_bound_batch,read_dev,teacher_only=False,prior_run_id=None,decision=False):
     """Create the existing immutable job/approval only after real owner readback.
 
     Re-read the final job-bound batch and DEV before publishing either file.
@@ -210,9 +281,46 @@ def prepare(folder,*,model_key,run_id,version,dev_digest,reservation,request_id,
                 "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
         require_teacher_derived_rows(prepared["batch"].get("rows"),
                                      prepared["batch"].get("retained_replay_asset_ids"))
-    params=None if prior_run_id is None else native_prior_params(folder,model_key,prior_run_id)
+    require(not decision or (teacher_only and model_key=="qwen35"),
+            "DECISION_JOB_SCOPE_INVALID",403)
+    if decision and prior_run_id is not None:
+        from runtime.decision_job import previous_reference
+        params={"previous_decision":previous_reference(folder,prior_run_id)}
+    else:params=None if prior_run_id is None else native_prior_params(folder,model_key,prior_run_id)
+    # An already published immutable approval remains byte-identical even
+    # when a newer owner no longer emits the historical reservation field.
+    decision_options={}
+    if decision:
+        existing=read_intent(folder/"training-owner"/"approvals"/(request_id+".json"))
+        if existing is not None:
+            previous=read_job(folder,existing["packet_digest"])
+            require(existing["run_id"]==run_id and existing["model"]==model_key and
+                    existing["action"]=="start" and previous["dataset_version"]==version and
+                    previous["params"].get("objective")=="decision-v1",
+                    "TRAINING_FORMAL_JOB_CONFLICT",409)
+            if reservation is None:
+                reservation=previous.get("memory_reservation_bytes")
+            decision_options["decision_recipe"]={k:previous["params"][k] for k in ("batch_policy","save_state_every") if k in previous["params"]}
+    # A previously approved native job must retain its original optimizer
+    # and request binding. Only newly admitted jobs receive the new default.
+    generation_options={}
+    if not decision and model_key=="qwen35" and version.startswith(("direct-native-","native-education-")):
+        existing=read_intent(folder/"training-owner"/"approvals"/(request_id+".json"))
+        if existing is not None:
+            previous=read_job(folder,existing["packet_digest"])
+            require(existing["run_id"]==run_id and existing["model"]==model_key and
+                    existing["action"]=="start" and previous["dataset_version"]==version and
+                    previous["binding_sha256"]==existing["binding_sha256"],
+                    "TRAINING_FORMAL_JOB_CONFLICT",409)
+            education=version.startswith("native-education-")
+            validate_sft_params(folder,model_key,previous["params"],direct=True,**({"education":True} if education else {}))
+            generation_options["native_generation_cpu_threads"]=previous["params"]["cpu_threads"]
+            if reservation is None:
+                reservation=previous.get("memory_reservation_bytes")
+            if education:
+                generation_options["native_education_fast_path"]=previous["params"].get("native_education_selective_logits",False)
     job=build_job(model_key=model_key,run_id=run_id,version=version,dev_digest=dev_digest,
-                  reservation=reservation,prepared=prepared,params=params)
+                  reservation=reservation,prepared=prepared,params=params,**({"decision":True} if decision else {}),**generation_options,**decision_options)
     current=read_bound_batch(job)
     require(current==prepared["batch"] and read_dev(version,dev_digest)==prepared["dev_rows"],
             "TRAINING_FORMAL_PACKET_OR_RIGHTS_CHANGED",403)
@@ -283,24 +391,70 @@ def retire_failed_prelease(folder, request_id):
     with model_resource_lock(folder,exclusive=True):
         approval=read_intent(approvals/(request_id+".json"))
         require(isinstance(approval,dict) and approval.get("request_id")==request_id
-                and approval.get("action")=="start" and approval.get("model") in ("qwen35","coder")
+                and (approval.get("action")=="start" or
+                     (approval.get("action")=="recovery" and approval.get("model")=="qwen35"
+                      and ((request_id.startswith("auto-decision-recovery-") and approval.get("run_id","").startswith("decision-")) or
+                           (request_id.startswith("auto-native-recovery-") and native_generation_run(approval.get("run_id"))))))
+                and approval.get("model") in ("qwen35","coder")
                 and type(approval.get("expected_generation")) is int
                 and identifier(approval.get("run_id")) and sha(approval.get("packet_digest")),
                 "TRAINING_PRELEASE_APPROVAL_INVALID",409)
         g=approval["expected_generation"]
         journal=read_record(folder/"training-writer-v1.json")
-        require((journal is None and g==0) or (journal is not None and
-                journal["state"]=="RELEASED" and journal["epoch"]==g and
-                journal["run_id"]!=approval["run_id"] and
-                approval["run_id"] not in journal.get("completed_runs",{})),
-                "TRAINING_PRELEASE_WRITER_EFFECT_PRESENT",409)
+        recovery=approval["action"]=="recovery"
+        if recovery:
+            from runtime.training_control import stop_requested
+            require(journal is not None and journal["state"]=="STOPPED" and journal["epoch"]==g
+                    and journal["run_id"]==approval["run_id"] and journal["model"]==approval["model"]
+                    and journal["binding_sha256"]==approval["binding_sha256"]
+                    and not stop_requested(folder,journal),
+                    "TRAINING_PRELEASE_WRITER_EFFECT_PRESENT",409)
+        else:
+            require((journal is None and g==0) or (journal is not None and
+                    journal["state"]=="RELEASED" and journal["epoch"]==g and
+                    journal["run_id"]!=approval["run_id"] and
+                    approval["run_id"] not in journal.get("completed_runs",{})),
+                    "TRAINING_PRELEASE_WRITER_EFFECT_PRESENT",409)
         job=read_job(folder,approval["packet_digest"])
         require(job["binding_sha256"]==approval["binding_sha256"],
                 "TRAINING_PRELEASE_JOB_MISMATCH",409)
         out,_=run_paths(approval["run_id"],model_key=approval["model"])
-        require(not any(os.path.lexists(p) for p in (out,out.with_name(out.name+".partial"),
-                    out.with_name(out.name+".optimizer"))),
+        native_recovery=(recovery and native_generation_run(approval["run_id"]) and
+                         job["dataset_version"]==approval["run_id"] and "memory_reservation_bytes" not in job)
+        partial=out.with_name(out.name+".partial")
+        require(not os.path.lexists(out) and (native_recovery or not os.path.lexists(partial)),
                 "TRAINING_PRELEASE_ARTIFACT_PRESENT",409)
+        if native_recovery and os.path.lexists(partial):
+            private_directory(partial,os.geteuid())
+        cp=out.with_name(out.name+".optimizer")
+        if recovery:
+            from runtime.qwen_distillation import OptimizerCheckpoint,file_digest
+            from runtime.decision_job import pause_checkpoint_lineage
+            require((job["params"].get("objective")=="decision-v1" or native_recovery)
+                    and cp.is_dir() and not cp.is_symlink(),
+                    "TRAINING_PRELEASE_ARTIFACT_PRESENT",409)
+            private_directory(cp,os.geteuid())
+            pause=read_intent(cp/("resource-pause-%d.json"%g))
+            ref=read_intent(cp/"latest.json")
+            require(isinstance(pause,dict) and pause.get("schema") in
+                    ("gace.decision-resource-pause/v1","gace.decision-resource-pause/v2","gace.decision-resource-pause/v3")
+                    and pause.get("generation")==g and pause.get("run_id")==journal["run_id"]
+                    and pause.get("writer_id")==journal["writer_id"]
+                    and pause.get("binding_sha256")==journal["binding_sha256"]
+                    and pause.get("packet_digest")==approval["packet_digest"]
+                    and isinstance(ref,dict) and pause.get("checkpoint")==ref
+                    and ref.get("schema")==OptimizerCheckpoint.SCHEMA
+                    and pause_checkpoint_lineage(folder,cp,approval["packet_digest"],journal,ref)
+                    and type(ref.get("step")) is int and ref["step"]>0
+                    and sha(ref.get("state_sha256"))
+                    and ref.get("directory")==f"step-{ref['step']:08d}-{ref['state_sha256']}",
+                    "TRAINING_PRELEASE_ARTIFACT_PRESENT",409)
+            state=cp/ref["directory"]/"state.pt"
+            OptimizerCheckpoint._private(state.parent,directory=True)
+            OptimizerCheckpoint._private(state)
+            require(file_digest(state)==ref["state_sha256"],"TRAINING_PRELEASE_ARTIFACT_PRESENT",409)
+        else:
+            require(not os.path.lexists(cp),"TRAINING_PRELEASE_ARTIFACT_PRESENT",409)
         names={"dispatch":dispatch_path(folder,g),"launch":folder/("training-owner-launch-%d.json"%g),
                "spawn":folder/("training-owner-spawn-%d.json"%g),
                "worker_log":folder/("training-owner-worker-%d.log"%g)}
@@ -374,3 +528,79 @@ def retire_failed_prelease(folder, request_id):
                 "TRAINING_PRELEASE_RECONCILIATION_CHANGED",503)
         return {"request_id":request_id,"run_id":approval["run_id"],"generation":g,
                 "reason":reason,"state":"RETIRED_BEFORE_WRITER","receipt_sha256":digest(receipt)}
+
+def reconcile_automatic_decision_prelease(folder):
+    """Retire only proven pre-lease failures of automatic Qwen native jobs."""
+    from runtime.training_control import writer_status
+    folder=Path(folder)
+    state=writer_status(folder)
+    pending=state["dispatch"]
+    recovery=state["state"]=="STOPPED"
+    if (state["state"] not in ("NO_RECORD","RELEASED","STOPPED") or
+            state["kernel_lock"]!="SHARED_AVAILABLE" or not pending or
+            pending["state"]!="ACKNOWLEDGED_WAITING_WRITER"):
+        return None
+    native=native_generation_run(pending["run_id"])
+    prefix=("auto-native-recovery-" if native else "auto-decision-recovery-") if recovery else "auto-native-"
+    if (not pending["request_id"].startswith(prefix) or
+            not (native or pending["run_id"].startswith("decision-"))):
+        return None
+    d=read_intent(dispatch_path(folder,pending["previous_generation"]))
+    if (not d or d["state"]!="ACKNOWLEDGED" or d["request_id"]!=pending["request_id"] or
+            d["run_id"]!=pending["run_id"] or d["action"]!=("recovery" if recovery else "start")
+            or d["model"]!="qwen35"):
+        return None
+    job=read_job(folder,d["packet_digest"])
+    if ((native and (job["dataset_version"]!=d["run_id"] or "memory_reservation_bytes" in job or "objective" in job["params"]))
+            or (not native and job["params"].get("objective")!="decision-v1")
+            or job["binding_sha256"]!=d["binding_sha256"]):
+        return None
+    # Do not infer failure from a missing process, timeout, or missing log.
+    # The existing retirement function checks the original spawn, exact
+    # known resource exception, absent optimizer/output, and live writer.
+    try:
+        return retire_failed_prelease(folder,d["request_id"])
+    except AdmissionError as exc:
+        if exc.code in ("TRAINING_PRELEASE_WORKER_STILL_ALIVE","TRAINING_PRELEASE_OUTCOME_UNKNOWN",
+                        "TRAINING_PRELEASE_EVIDENCE_MISSING","MODEL_RESOURCE_LEASE_BUSY",
+                        "TRAINING_PRELEASE_WRITER_EFFECT_PRESENT","TRAINING_PRELEASE_ARTIFACT_PRESENT"):
+            return None
+        raise
+
+
+def decision_retry_request(folder,request_id,run_id,generation,reservation=None):
+    """Reuse existing retirement evidence; no repeat until resource admission is possible."""
+    from runtime.training_writer import resource_snapshot,decision_live_memory_ready
+    approvals=Path(folder)/"training-owner"/"approvals"
+    while True:
+        marker=read_intent(approvals/(request_id+".prelease-failed.json"))
+        if marker is None:
+            return request_id
+        require(marker.get("schema")=="gace.ai-core.prelease-failure/v1" and
+                marker.get("request_id")==request_id and marker.get("run_id")==run_id and
+                marker.get("generation")==generation,
+                "TRAINING_PRELEASE_RECEIPT_INVALID",503)
+        live=resource_snapshot()
+        # A failed cold-load check records the actual required increment.
+        # Do not repeatedly dispatch the same stage at unchanged capacity.
+        extra=0
+        try:
+            raw=base64.b64decode(marker["originals"]["worker_log"]["bytes_b64"],validate=True)
+            require(hashlib.sha256(raw).hexdigest()==marker["originals"]["worker_log"]["sha256"],
+                    "TRAINING_PRELEASE_RECEIPT_INVALID",503)
+            for line in raw.decode("utf-8").splitlines():
+                if line.startswith('{"status": "DECISION_LIVE_HEADROOM_WAIT"'):
+                    evidence=json.loads(line)
+                    value=evidence["next_stage_bytes"]
+                    require(type(value) is int and value>=0,"TRAINING_PRELEASE_RECEIPT_INVALID",503)
+                    extra=max(extra,value)
+        except (KeyError,ValueError,TypeError) as exc:
+            raise AdmissionError(503,"TRAINING_PRELEASE_RECEIPT_INVALID") from exc
+        if not decision_live_memory_ready(live,extra):
+            return None
+        # The immutable prior receipt is part of the new request identity.
+        # A repeat prepare before dispatch therefore produces the same ID.
+        prefix=("auto-native-recovery-" if request_id.startswith("auto-native-recovery-") else
+                "auto-decision-recovery-" if request_id.startswith("auto-decision-recovery-") else "auto-native-")
+        request_id=prefix+digest([request_id,marker])[:32]
+

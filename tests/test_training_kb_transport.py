@@ -32,6 +32,32 @@ class KBTransportTests(unittest.TestCase):
         self.addCleanup(sock.close);self.addCleanup(stream.close)
         return sock,stream
 
+    def test_bridge_owner_restart_missing_or_stale_socket_is_reconnectable(self):
+        import io
+        import socket
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = owner.OwnerClient(root, self.uid).path
+            for stale in (False, True):
+                with self.subTest(stale=stale):
+                    if stale:
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                            sock.bind(str(path))
+                            path.chmod(0o600)
+                    sink = io.BytesIO()
+                    self.assertEqual(kb.bridge_stdio(root, stdin=io.BytesIO(), stdout=sink), 1)
+                    sink.seek(0)
+                    self.assertEqual(kb.read_frame(sink), {"schema": kb.SCHEMA,
+                        "state": "REJECTED", "error": "TRAINING_KB_SESSION_UNAVAILABLE"})
+                    self.assertEqual(sink.read(), b"")
+            path.unlink()
+            path.write_text("not a socket")
+            path.chmod(0o600)
+            sink = io.BytesIO()
+            with self.assertRaisesRegex(AdmissionError, "TRAINING_OWNER_SOCKET_INVALID"):
+                kb.bridge_stdio(root, stdin=io.BytesIO(), stdout=sink)
+            self.assertEqual(sink.getvalue(), b"")
+
     def test_bridge_reports_duplicate_peer_without_displacing_it(self):
         import io
         sock, stream = self.connect()
@@ -88,6 +114,29 @@ class KBTransportTests(unittest.TestCase):
             kb.call(self.root,self.uid,"read_auto_coverage","a"*64)
         thread.join(2)
         self.assertIsNone(owner.OwnerClient(self.root,self.uid).read("start","qwen35",{}))
+
+    def test_read_capacity_rejection_is_not_rights_denial_or_disconnect(self):
+        sock, stream = self.connect()
+        def respond():
+            for expected_op in ("read_authorized_verified_batch", "read_dev_holdout", "probe", "record_kb_consumption"):
+                req = kb.read_frame(stream)
+                self.assertEqual(req["op"], expected_op)
+                reply = {"schema": kb.SCHEMA, "id": req["id"]}
+                if expected_op == "probe":
+                    reply.update(ok=True, result={"state": "READY"})
+                else:
+                    reply.update(ok=False, error="FRAME_TOO_LARGE")
+                kb.write_frame(stream, reply)
+        thread = threading.Thread(target=respond, daemon=True); thread.start()
+        for op, args in (("read_authorized_verified_batch", [{}]), ("read_dev_holdout", ["v","d"])):
+            with self.assertRaisesRegex(AdmissionError, "^TRAINING_KB_FRAME_TOO_LARGE$"):
+                self.session.invoke(op, args)
+        self.assertEqual(self.session.invoke("probe", []), {"state": "READY"})
+        with self.assertRaisesRegex(AdmissionError, "^TRAINING_KB_OUTCOME_UNKNOWN$"):
+            self.session.invoke("record_kb_consumption", [{}, {}])
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertIsNone(self.session.peer)
 
     def test_batch_calls_installed_normalizer_and_rejects_invalid_rows(self):
         from runtime import qwen_distillation as d

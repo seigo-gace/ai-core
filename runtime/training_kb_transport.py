@@ -33,6 +33,8 @@ OPS = {
     "read_auto_coverage": 1,
     "read_next_formal_replay": 3,
     "read_next_native_training": 1,
+    "read_next_native_training_interleaved": 1,
+    "read_next_native_training_alternate": 2,
     "read_consumed_student_practice": 3,
     "read_selected_student_practice": 3,
     "register_teacher_candidate": 1,
@@ -150,6 +152,8 @@ class KBSession:
                     return reply["result"]
                 require(set(reply) == {"schema", "id", "ok", "error"}
                         and reply["ok"] is False and (reply["error"] == "OWNER_DENIED"
+                            or (op in ("read_authorized_verified_batch", "read_dev_holdout")
+                                and reply["error"] == "FRAME_TOO_LARGE")
                             or (op == "evaluate_case_teacher_candidate" and reply["error"] in
                                 ("CASE_EVAL_USER_WORK_ACTIVE","CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE"))
                             or (op in ("read_case_teacher_rubric","evaluate_case_teacher_candidate")
@@ -162,6 +166,10 @@ class KBSession:
                                    "CASE_EVAL_RUBRIC_NOT_AVAILABLE"):
                 # Exact case-local pending outcome only. No grant or replay.
                 raise AdmissionError(409, reply["error"])
+            if reply["error"] == "FRAME_TOO_LARGE":
+                # Known read-only capacity rejection, not rights denial and
+                # not an ambiguous transport outcome. Do not retry or truncate.
+                raise AdmissionError(413, "TRAINING_KB_FRAME_TOO_LARGE")
             raise AdmissionError(403, "TRAINING_KB_OWNER_DENIED")
 
 
@@ -237,7 +245,17 @@ def bridge_stdio(folder=Path("/run/ai-core"), *, stdin=None, stdout=None, probe=
     stdin = sys.stdin.buffer if stdin is None else stdin
     stdout = sys.stdout.buffer if stdout is None else stdout
     uid = os.geteuid()
-    with _socket(folder, uid) as sock, sock.makefile("rwb") as stream:
+    try:
+        sock = _socket(folder, uid)
+    except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+        # Owner recreation can temporarily remove the socket or leave a
+        # non-listening socket. No RPC was dispatched; the existing KB
+        # supervisor may reconnect. Do not reinterpret UID/mode/admission
+        # failures as transient or expose a traceback for expected startup.
+        write_frame(stdout, {"schema": SCHEMA, "state": "REJECTED",
+                             "error": "TRAINING_KB_SESSION_UNAVAILABLE"})
+        return 1
+    with sock, sock.makefile("rwb") as stream:
         write_message(stream, {"op": "kb_session", "schema": SCHEMA})
         ready = read_frame(stream)
         if (set(ready) == {"status", "error"} and type(ready["status"]) is int

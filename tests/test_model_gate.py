@@ -460,6 +460,33 @@ class CoordinatorTests(unittest.TestCase):
         self.assertTrue(released.is_set())
         self.assertEqual(c.active['coder'],0)
 
+    def test_scoped_training_allows_queue_registration_not_inference(self):
+        import time
+        from runtime.model_gate import model_resource_lock,training_execution_lock
+        items={name:{"service":name,"model_id":name,"warm":False,"memory_limit_bytes":1024**3,
+                     "cpu_limit":3.0} for name in ("qwen35","coder")}
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d);c=Coordinator(items,FakeDriver())
+            c.configure_recovery(folder)
+            acquired=threading.Event();errors=[]
+            def call():
+                try:
+                    with c.lease("qwen35",wait_seconds=2):acquired.set()
+                except BaseException as exc:errors.append(exc)
+            with training_execution_lock(folder,"qwen35"):
+                t=threading.Thread(target=call);t.start()
+                deadline=time.monotonic()+1
+                while not c.waiters and time.monotonic()<deadline:time.sleep(.01)
+                self.assertEqual(len(c.waiters),1)
+                self.assertFalse(acquired.is_set())
+                self.assertEqual(c.active["qwen35"],0)
+                self.assertFalse(c.driver.ops)
+            t.join(3)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(errors,[])
+            self.assertTrue(acquired.is_set())
+            self.assertFalse(c.waiters)
+
     def test_fail_fast_cannot_overtake_waiting_admission(self):
         c=Coordinator(specs(),FakeDriver(('coder',)))
         queued=object()
@@ -1381,6 +1408,26 @@ class GateHttpTests(unittest.TestCase):
                 self.wfile.write(json.dumps({'default_generation_settings':{'n_ctx':8192},'total_slots':1}).encode() if self.path=='/props' else b'{}')
             def do_POST(self):
                 data=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                if self.path == '/v1/chat/completions/input_tokens':
+                    content=data['messages'][0]['content']
+                    if content=='native-failure':
+                        self.send_response(503)
+                        self.end_headers()
+                        return
+                    if content=='native-count':
+                        self.send_response(200)
+                        self.send_header('Content-Type','application/json')
+                        self.end_headers()
+                        self.wfile.write(b'{"object":"response.input_tokens","input_tokens":3000}')
+                        return
+                    if content=='native-invalid':
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(b'{"input_tokens":true}')
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+                    return
                 if self.path == '/apply-template':
                     output=json.dumps({'prompt': data['messages'][0]['content']}).encode()
                     self.send_response(200)
@@ -1493,6 +1540,31 @@ class GateHttpTests(unittest.TestCase):
             self.assertEqual(json.loads(response.headers['X-AI-Core-Local-Token-Budget']),
                              {'context_tokens':8192,'effective_max_tokens':64})
             self.assertEqual(json.load(response)['received_max_tokens'],64)
+
+    def test_native_chat_count_and_stream_share_exact_budget(self):
+        def run(content, stream=False):
+            body={'model':'/models/coder.gguf','messages':[{'role':'user','content':content}],
+                  'max_tokens':8192,'stream':stream}
+            req=request.Request(self.base+'/v1/chat/completions',data=json.dumps(body).encode(),
+                headers={'Content-Type':'application/json','Authorization':'Bearer EXISTING_TEST_KEY_12345',
+                         'X-AI-Core-Client':'debug-ai'})
+            return request.urlopen(req,timeout=3)
+        with run('native-count') as response:
+            self.assertEqual(json.load(response)['received_max_tokens'],5160)
+        with run('native-count',True) as response:
+            self.assertEqual(json.loads(response.headers['X-AI-Core-Local-Token-Budget']),
+                             {'context_tokens':8192,'effective_max_tokens':5160})
+            self.assertIn(b'[DONE]',response.read())
+        for content,code in [('native-failure','LOCAL_CHAT_TOKEN_BUDGET_UNAVAILABLE'),
+                             ('native-invalid','LOCAL_CHAT_TOKEN_COUNT_INVALID')]:
+            with self.assertRaises(error.HTTPError) as raised:
+                run(content)
+            self.assertEqual(raised.exception.code,503)
+            self.assertEqual(json.load(raised.exception)['error']['code'],code)
+        with self.assertRaises(error.HTTPError) as raised:
+            run('too-long',True)
+        self.assertEqual(raised.exception.code,422)
+        self.assertEqual(json.load(raised.exception)['error']['code'],'LOCAL_CHAT_CONTEXT_INSUFFICIENT')
 
     def test_local_dq_backend_rejection_preserves_status_and_redacts_body(self):
         body = {'model':'/models/coder.gguf','messages':[{'role':'user','content':'backend-rejection'}],

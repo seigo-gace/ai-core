@@ -14,10 +14,10 @@ import time
 import threading
 if __package__:
     from .training_writer import read_record, write_record, require, HASH, IDENT
-    from .model_gate import model_resource_lock, AdmissionError
+    from .model_gate import model_resource_lock, AdmissionError, scoped_training_locks_ready, training_execution_lock
 else:
     from training_writer import read_record, write_record, require, HASH, IDENT
-    from model_gate import model_resource_lock, AdmissionError
+    from model_gate import model_resource_lock, AdmissionError, scoped_training_locks_ready, training_execution_lock
 
 def identifier(v):
     return isinstance(v,str) and bool(IDENT.fullmatch(v))
@@ -94,7 +94,10 @@ def writer_status(folder):
     folder=Path(folder)
     record=read_record(folder/"training-writer-v1.json")
     try:
-        with model_resource_lock(folder,exclusive=False):lock="SHARED_AVAILABLE"
+        with model_resource_lock(folder,exclusive=False):
+            if scoped_training_locks_ready(folder):
+                with model_resource_lock(folder,scope="writer"):pass
+            lock="SHARED_AVAILABLE"
     except AdmissionError as exc:
         if exc.code!="MODEL_RESOURCE_LEASE_BUSY":raise
         lock="EXCLUSIVE_HELD"
@@ -119,17 +122,20 @@ def writer_status(folder):
 def dispatch_path(folder,generation):
     return Path(folder)/("training-dispatch-%d.json"%generation)
 
-def pending_training_dispatch(folder):
+def pending_training_model(folder):
     folder=Path(folder)
     record=read_record(folder/"training-writer-v1.json")
     generation=0 if record is None else record["epoch"]
     intent=read_intent(dispatch_path(folder,generation))
     if intent is None:
-        return False
+        return None
     validate_dispatch_intent(intent,generation)
     # Expiration permits normal inference again, never a duplicate dispatch.
-    # The worker rechecks the exact intent inside its exclusive writer lease.
-    return intent["expires_at"]>int(time.time())
+    # The worker rechecks the exact intent inside its writer lease.
+    return intent["model"] if intent["expires_at"]>int(time.time()) else None
+
+def pending_training_dispatch(folder):
+    return pending_training_model(folder) is not None
 
 
 def validate_dispatch_intent(value,generation):
@@ -170,7 +176,7 @@ class TrainingControl:
     The HTTP body is only a request to look up an authorized action.
     No network call, worker or training state is fabricated on missing owner.
     """
-    def __init__(self,folder,read_approved_action,dispatch_worker,*,prepare_training=None,prepare_next_replay=None):
+    def __init__(self,folder,read_approved_action,dispatch_worker,*,prepare_training=None,prepare_next_replay=None,decision_qualify=None):
         require(callable(read_approved_action) and callable(dispatch_worker),
                 "TRAINING_CONTROL_OWNER_NOT_CONNECTED",503)
         self.folder=Path(folder)
@@ -181,13 +187,63 @@ class TrainingControl:
         self.prepare_training=prepare_training
         require(prepare_next_replay is None or callable(prepare_next_replay),"TRAINING_PREPARE_INVALID",503)
         self.prepare_next_replay=prepare_next_replay
+        require(decision_qualify is None or callable(decision_qualify),"DECISION_OWNER_INVALID",503)
+        self._decision_qualify=decision_qualify
+        self.decision_qualify=self.qualify_decision if decision_qualify is not None else None
         self.replay_thread=None
         self.replay_next_poll=0
+        # Only serializes existing Gate dispatch and candidate qualification.
+        # Never owns model memory or substitutes for the kernel leases.
+        self.replay_admission=threading.Lock()
+
+    def qualify_decision(self,request_json):
+        if not self.replay_admission.acquire(blocking=False):
+            raise AdmissionError(429,"DECISION_QUALIFICATION_ADMISSION_BUSY")
+        try:
+            # The authorized qualification may wait for the current complete
+            # training slice, without starting another training dispatch.
+            # No callback has been invoked yet, so there is no replay effect.
+            deadline=time.monotonic()+30
+            while True:
+                status=writer_status(self.folder)
+                if status["state"]!="ACTIVE" or status["kernel_lock"]!="EXCLUSIVE_HELD":
+                    break
+                if time.monotonic()>=deadline:
+                    raise AdmissionError(429,"DECISION_QUALIFICATION_WRITER_BUSY")
+                time.sleep(min(0.25,max(0,deadline-time.monotonic())))
+            return self._qualify_decision_once(request_json)
+        finally:
+            self.replay_admission.release()
+
+    def _qualify_decision_once(self,request_json):
+        # The owner validates the pinned candidate and request BEFORE a
+        # target-resident rejection. Never drain on malformed input, busy
+        # work, unknown/timeout results, or an unconfigured owner.
+        try:
+            return self._decision_qualify(request_json)
+        except AdmissionError as exc:
+            if (exc.status!=429 or exc.code!="DECISION_QUALIFICATION_TARGET_RESIDENT"
+                    or self.prepare_training is None):
+                raise
+        with training_execution_lock(self.folder,"qwen35"):
+            status=writer_status(self.folder)
+            require(status["state"]=="RELEASED" and status["dispatch"] is None,
+                    "DECISION_QUALIFICATION_WRITER_BUSY",429)
+            self.prepare_training("qwen35")
+        # The owner reacquires the same lease and rechecks the actual target
+        # residency, identity, writer and memory before loading. A new Qwen
+        # request that wins this transition is never interrupted.
+        return self._decision_qualify(request_json)
 
     def continue_replay_once(self):
+        if not self.replay_admission.acquire(blocking=False):return None
+        try:return self._continue_replay_once()
+        finally:self.replay_admission.release()
+
+    def _continue_replay_once(self):
         if self.prepare_next_replay is None:return None
         status=writer_status(self.folder)
-        if status["state"] not in ("NO_RECORD","RELEASED") or status["kernel_lock"]!="SHARED_AVAILABLE" or status["dispatch"] is not None:
+        if status["state"] not in ("NO_RECORD","RELEASED","STOPPED") or status["kernel_lock"]!="SHARED_AVAILABLE" or status["dispatch"] is not None:
             return None
         result=self.prepare_next_replay()
         require(isinstance(result,dict),"TRAINING_AUTO_REPLAY_RESPONSE_INVALID",503)
@@ -196,16 +252,21 @@ class TrainingControl:
             return None
         record=status["record"]
         native=result.get("state")=="NATIVE_READY"
+        recovery=result.get("state")=="DECISION_RECOVERY_READY"
         require(set(result)=={"state","model","request"} and
-                ((native and result["model"] in ("qwen35","coder")) or
-                 (result["state"]=="READY" and record is not None and result["model"]==record["model"])) and
+                ((recovery and status["state"]=="STOPPED" and record is not None
+                  and record["model"]==result["model"]=="qwen35" and isinstance(result["request"],dict)
+                  and result["request"].get("run_id")==record["run_id"])
+                 or (status["state"] in ("NO_RECORD","RELEASED") and
+                     ((native and result["model"] in ("qwen35","coder")) or
+                      (result["state"]=="READY" and record is not None and result["model"]==record["model"])))) and
                 isinstance(result["request"],dict) and
                 result["request"].get("expected_generation")== (record["epoch"] if record is not None else 0),
                 "TRAINING_AUTO_REPLAY_RESPONSE_INVALID",503)
         # Recheck the exact writer and pending dispatch before the same
         # ordinary Gate admission/lease/reservation/dispatch path.
         if writer_status(self.folder)!=status:return None
-        return self.execute("start",result["model"],result["request"])
+        return self.execute("recovery" if recovery else "start",result["model"],result["request"])
 
     def _maintain_replay(self):
         try:
@@ -270,7 +331,7 @@ class TrainingControl:
         # A single reservation per current writer generation. The resource
         # lock is released before worker dispatch, and the worker must acquire
         # the SAME lock and consume the exact intent at its own entry.
-        with model_resource_lock(self.folder,exclusive=True):
+        with training_execution_lock(self.folder,model):
             r=read_record(journal)
             require(g==(0 if r is None else r["epoch"]),"TRAINING_PACKET_GENERATION_STALE",409)
             if action=="start":
@@ -287,7 +348,7 @@ class TrainingControl:
             require(read_intent(path) is None,"TRAINING_CONTROL_EFFECT_ALREADY_RECORDED",409)
             require(approved["expires_at"]>int(time.time()),"TRAINING_CONTROL_ACTION_EXPIRED",403)
             if self.prepare_training is not None:
-                self.prepare_training()
+                self.prepare_training(model)
             require(approved["expires_at"]>int(time.time()),"TRAINING_CONTROL_ACTION_EXPIRED",403)
             reserve_intent(path,value)
         # A lost acknowledgement stays RESERVED; never retry it automatically.

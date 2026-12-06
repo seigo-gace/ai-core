@@ -13,11 +13,11 @@ ROOT = Path("/home/admin1/projects/ai-core")
 # A direct script must not inject a different mutable Host worktree.
 if __package__:
     from .qwen_distillation import DistillationError, digest, run_sft, read_verified_batch, validate_examples, MODEL, CODER_MODEL
-    from .training_writer import acquire_training_writer
+    from .training_writer import acquire_training_writer,native_generation_run,decision_model_load_bytes
     from .training_control import verify_dispatch
 else:
     from qwen_distillation import DistillationError, digest, run_sft, read_verified_batch, validate_examples, MODEL, CODER_MODEL
-    from training_writer import acquire_training_writer
+    from training_writer import acquire_training_writer,native_generation_run,decision_model_load_bytes
     from training_control import verify_dispatch
 
 RUNS = ROOT / ".ai-core/runs"
@@ -82,8 +82,10 @@ def main(*, read_authorized_verified_batch=None, holdout_rows=None,
         raise DistillationError("TEACHER_SFT_AUTHORIZED_READER_REQUIRED")
     if not holdout_rows:
         raise DistillationError("TEACHER_SFT_INDEPENDENT_HOLDOUT_REQUIRED")
+    native_dynamic=(memory_reservation_bytes is None and model_key=="qwen35"
+                    and dataset_version==owner_run_id and native_generation_run(owner_run_id))
     if (not isinstance(owner_run_id,str) or not owner_run_id or
-            type(memory_reservation_bytes) is not int or memory_reservation_bytes<=0
+            (not native_dynamic and (type(memory_reservation_bytes) is not int or memory_reservation_bytes<=0))
             or type(recover) is not bool):
         raise DistillationError("TEACHER_SFT_OWNER_RUN_BINDING_REQUIRED")
     output,lock_path=run_paths(owner_run_id,model_key=model_key)
@@ -144,6 +146,7 @@ def main(*, read_authorized_verified_batch=None, holdout_rows=None,
             model=model_key,api_key=gate_key,run_id=owner_run_id,
             binding_sha256=binding,reservation_bytes=memory_reservation_bytes,
             recover=recover,expected_previous_generation=expected_previous_generation,
+            **({"load_bytes":decision_model_load_bytes(base,params["dtype"])} if native_dynamic else {}),
         ) as writer:
             verify_owner_dispatch()
             started=time.monotonic()
@@ -175,6 +178,14 @@ def main(*, read_authorized_verified_batch=None, holdout_rows=None,
                 stage.rename(dest)
                 print(json.dumps({"status":"STEP_SAVED","step":step,
                     "elapsed_s":round(time.monotonic()-started,1)}),flush=True)
+                if native_dynamic:
+                    # Optimizer, RNG and adapter have been durably committed
+                    # before this existing callback. Yield only at that boundary.
+                    from runtime.decision_job import decision_step_boundary
+                    from runtime.training_control import read_intent
+                    total=((len(normalized)+params["accumulation"]-1)//params["accumulation"])*params["epochs"]
+                    decision_step_boundary(writer,state["root"],dispatch_packet_digest,
+                        read_intent(state["root"]/"latest.json"),step,total,gate_status=writer.check_gate)
 
             print(json.dumps({"status":"STARTED_OWNER_VALIDATED_ENTRY",
                               "examples":len(normalized),"writer_epoch":state["epoch"]}),flush=True)
@@ -187,6 +198,10 @@ def main(*, read_authorized_verified_batch=None, holdout_rows=None,
                 checkpoint_dir=base,checkpoint_revision=manifest["revision"],
                 checkpoint_sha256=manifest["sha256"],output_dir=output,
                 holdout_rows=holdout_rows,on_step=on_step,checkpoint_state=state,
+                # The owner callback persists adapter weights and progress only.
+                # Release gradients before the durable optimizer save, not after
+                # both overlapping step artifacts. Legacy callers keep their API.
+                retain_step_gradients=False,
                 resume_checkpoint=recover,receipt_context=receipt_context,model_id=model_id,**params)
             fence()
             print(json.dumps({

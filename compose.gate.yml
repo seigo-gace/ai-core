@@ -51,6 +51,13 @@ services:
     network_mode: host
     cgroup_parent: ai-core.slice
     cgroup: host
+    # Candidate pair capacity: 23 GiB trainer + existing 9 GiB inference
+    # + 2 GiB overhead = existing 34 GiB parent High. Qualification required
+    # before production rollout; never change the parent's hard ceiling.
+    cpus: 3
+    cpuset: "0-5"
+    mem_limit: 23g
+    memswap_limit: 23g
     depends_on:
       gate:
         condition: service_healthy
@@ -76,6 +83,10 @@ services:
       PYTHONDONTWRITEBYTECODE: "1"
       HF_HUB_OFFLINE: "1"
       TRANSFORMERS_OFFLINE: "1"
+      OMP_NUM_THREADS: "3"
+      MKL_NUM_THREADS: "3"
+      OPENBLAS_NUM_THREADS: "3"
+      NUMEXPR_NUM_THREADS: "3"
       HOME: /tmp
       XDG_CACHE_HOME: /tmp/cache
       TORCHINDUCTOR_CACHE_DIR: /tmp/torchinductor

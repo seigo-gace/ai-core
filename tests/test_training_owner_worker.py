@@ -201,6 +201,20 @@ class FixedWorkerTests(unittest.TestCase):
         with self.assertRaisesRegex(AdmissionError,"REFERENCE_INVALID"):
             worker._case_teacher_body(source,baseline,{**reference,"answer":"modified"})
 
+    def test_native_dispatch_never_falls_back_to_legacy_sft_first_reader(self):
+        from unittest.mock import Mock
+        from runtime import training_control,training_job
+        state={"state":"NO_RECORD","kernel_lock":"SHARED_AVAILABLE","dispatch":None,"record":None}
+        for operations in (["read_next_native_training"],
+                           ["read_next_native_training","read_next_native_training_interleaved"]):
+            kb=Mock()
+            kb.invoke.return_value={"operations":operations}
+            with patch.object(training_control,"writer_status",return_value=state), \
+                 patch.object(training_job,"prepare") as prepare:
+                self.assertEqual(worker.prepare_next_native_training(self.root,self.authority,self.hash,kb),{"state":"DISABLED"})
+                kb.invoke.assert_called_once_with("probe",[])
+                prepare.assert_not_called()
+
     def test_native_initial_preparation_uses_exact_owner_batch(self):
         from unittest.mock import Mock
         from runtime import training_job,training_control,training_writer
@@ -212,8 +226,9 @@ class FixedWorkerTests(unittest.TestCase):
         prepared={"batch":{"rows":[original]},"dev_rows":[]}
         kb=Mock()
         def invoke(op,args):
-            if op=="probe":return {"operations":["read_next_native_training"]}
-            if op=="read_next_native_training":
+            if op=="probe":return {"operations":["read_next_native_training",
+                "read_next_native_training_interleaved","read_next_native_training_alternate"]}
+            if op=="read_next_native_training_interleaved":
                 self.assertEqual(args,[[]]);return selected
             self.assertEqual(op,"prepare_formal_batch")
             self.assertEqual(args,["direct-native-first",MODEL,"a"*64])
@@ -235,6 +250,49 @@ class FixedWorkerTests(unittest.TestCase):
             original["schema"]="REWRITTEN"
             with self.assertRaisesRegex(AdmissionError,"NATIVE_ORIGINAL_REQUIRED"):
                 worker.prepare_next_native_training(self.root,self.authority,self.hash,kb,clock=lambda:3700)
+
+    def test_native_row_over_budget_advances_only_other_objective_without_completion(self):
+        from unittest.mock import Mock
+        from runtime import training_job,training_control,training_writer
+        from runtime.qwen_distillation import MODEL,DistillationError
+        state={"state":"NO_RECORD","kernel_lock":"SHARED_AVAILABLE","dispatch":None,"record":None}
+        sft={"dataset_version":"direct-native-long","target_model":MODEL,
+             "dev_holdout_digest":"a"*64,"memory_reservation_bytes":24*1024**3}
+        decision={**sft,"dataset_version":"direct-native-decision-short","run_id":"decision-short",
+                  "objective":"decision-v1","previous_version":None}
+        kb=Mock()
+        def invoke(op,args):
+            if op=="probe":return {"operations":["read_next_native_training",
+                "read_next_native_training_interleaved","read_next_native_training_alternate"]}
+            if op=="read_next_native_training_interleaved":
+                self.assertEqual(args,[[]]);return sft
+            if op=="read_next_native_training_alternate":
+                self.assertEqual(args,[[],sft["dataset_version"]]);return decision
+            self.fail("unexpected operation "+op)
+        kb.invoke.side_effect=invoke
+        def prep(folder,**kw):
+            if kw["version"]==sft["dataset_version"]:
+                raise training_job.NativeSequenceBudgetExceeded()
+            self.assertEqual(kw["version"],decision["dataset_version"])
+            self.assertTrue(kw["decision"])
+            self.assertIsNone(kw["reservation"])
+            return {"expected_generation":0,"run_id":decision["run_id"],"request_id":kw["request_id"]}
+        with patch.object(training_control,"writer_status",return_value=state), \
+             patch.object(training_writer,"read_record",return_value=None), \
+             patch.object(training_job,"prepare",side_effect=prep) as prepare, \
+             patch.object(worker,"reconcile_completed_batch") as reconcile:
+            result=worker.prepare_next_native_training(self.root,self.authority,self.hash,kb,clock=lambda:3700)
+            self.assertEqual(result["state"],"NATIVE_READY")
+            self.assertEqual(result["request"]["run_id"],decision["run_id"])
+            self.assertEqual(prepare.call_count,2)
+            reconcile.assert_not_called()
+            self.assertEqual(list(self.root.iterdir()),[self.authority])
+            prepare.reset_mock();kb.reset_mock()
+            prepare.side_effect=DistillationError("DISTILLATION_SEQUENCE_BUDGET_EXCEEDED")
+            with self.assertRaises(DistillationError):
+                worker.prepare_next_native_training(self.root,self.authority,self.hash,kb,clock=lambda:3700)
+            self.assertEqual(prepare.call_count,1)
+            self.assertNotIn("read_next_native_training_alternate",[c.args[0] for c in kb.invoke.call_args_list])
 
     def test_native_predecessor_must_be_completed(self):
         from runtime import training_job
@@ -389,6 +447,30 @@ class StudentPracticeTests(unittest.TestCase):
             failures["a"]=failure
             with self.assertRaises(type(failure)):
                 worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=cycle)
+
+    def test_native_direct_teacher_answer_is_admitted_only_with_existing_teacher_provenance(self):
+        from runtime.qwen_distillation import MODEL
+        row={"schema":"debugai.teacher-training-candidate/v2","provenance":"case_teacher_direct_verified",
+             "teacher_model":"deepseek/deepseek-v4.1-flash-1017","student_model":MODEL,"candidate_digest":"a"*64}
+        worker.require_native_education_rows([row],[],MODEL)
+        for bad in ({**row,"teacher_model":"other"},{**row,"provenance":"public_teacher_original_verified"},
+                    {**row,"candidate_digest":None},{**row,"student_model":"Qwen/Qwen2.5-Coder-7B-Instruct"}):
+            with self.assertRaisesRegex(AdmissionError,"TRAINING_NATIVE_EDUCATION_REQUIRED"):
+                worker.require_native_education_rows([bad],[],MODEL)
+        with self.assertRaisesRegex(AdmissionError,"TRAINING_NATIVE_EDUCATION_REQUIRED"):
+            worker.require_native_education_rows([row],["old-replay"],MODEL)
+
+    def test_native_completed_first_pass_uses_teacher_answer_not_guided_student(self):
+        req={"run_id":"direct-native-fixture","dataset_version":None,"dev_digest":None,"model_key":"qwen35"}
+        practice={"dataset_version":req["run_id"],"exercises":[{"case_id":"a"},{"case_id":"b"}]}
+        def teacher(folder,*,request,read_practice,submit):
+            self.assertEqual(read_practice(),practice)
+            return {"case_id":request["case_id"],"status":"TEACHER_CASE_REGISTERED","training_execution_authorized":False}
+        with patch.object(worker,"run_direct_teacher_case",side_effect=teacher) as direct, \
+             patch.object(worker,"run_case_teaching_cycle",side_effect=AssertionError("guided student not required")):
+            out=worker.run_selected_teaching_cases(Path("."),request=req,read_practice=lambda:practice)
+        self.assertEqual(out["registered"],2)
+        self.assertEqual(direct.call_count,2)
 
     def test_provider_credit_exhaustion_keeps_settled_cases_and_stops_new_dispatch(self):
         request={"run_id":None,"dataset_version":"selected","dev_digest":"a"*64,"model_key":"qwen35"}

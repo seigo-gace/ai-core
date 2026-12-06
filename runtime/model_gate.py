@@ -73,7 +73,7 @@ def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
     requested = payload.get("max_tokens")
     if type(requested) is not int or requested < 1:
         raise AdmissionError(422, scope + "_TOKEN_BUDGET_INVALID")
-    def read(method, path, body=None):
+    def read(method, path, body=None, *, optional=False):
         conn = backend_http_connection(spec, timeout=15)
         try:
             conn.request(method, path, body=None if body is None else
@@ -81,6 +81,8 @@ def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
                          headers={"Content-Type": "application/json"})
             response = conn.getresponse()
             raw = response.read(MAX_RESPONSE_BYTES + 1)
+            if optional and response.status in (404, 405):
+                return None
             if response.status != 200 or len(raw) > MAX_RESPONSE_BYTES:
                 raise AdmissionError(503, scope + "_TOKEN_BUDGET_UNAVAILABLE")
             value = json.loads(raw)
@@ -101,17 +103,28 @@ def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
     # reports a larger context. Allow a small margin for BOS/template variation.
     if practice:
         context = min(context, 8192)
-    rendered = read("POST", "/apply-template", payload).get("prompt")
-    if not isinstance(rendered, str) or not rendered.strip():
-        raise AdmissionError(503, scope + "_TEMPLATE_INVALID")
-    tokens = read("POST", "/tokenize", {"content": rendered, "add_special": True,
-                                       "parse_special": True}).get("tokens")
-    if not isinstance(tokens, list) or not tokens or any(type(t) is not int or t < 0 for t in tokens):
-        raise AdmissionError(503, scope + "_TOKEN_COUNT_INVALID")
-    budget = context - len(tokens) - 32
+    # Native llama.cpp counts the same chat-completion request, including its
+    # template/tool/schema options. Only older builds lacking this endpoint
+    # use the previously qualified apply-template + tokenize fallback.
+    # https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md
+    native = read("POST", "/v1/chat/completions/input_tokens", payload, optional=True)
+    if native is not None:
+        input_tokens = native.get("input_tokens")
+        if type(input_tokens) is not int or input_tokens < 1:
+            raise AdmissionError(503, scope + "_TOKEN_COUNT_INVALID")
+    else:
+        rendered = read("POST", "/apply-template", payload).get("prompt")
+        if not isinstance(rendered, str) or not rendered.strip():
+            raise AdmissionError(503, scope + "_TEMPLATE_INVALID")
+        tokens = read("POST", "/tokenize", {"content": rendered, "add_special": True,
+                                           "parse_special": True}).get("tokens")
+        if not isinstance(tokens, list) or not tokens or any(type(t) is not int or t < 0 for t in tokens):
+            raise AdmissionError(503, scope + "_TOKEN_COUNT_INVALID")
+        input_tokens = len(tokens)
+    budget = context - input_tokens - 32
     enough = budget >= min(256, requested)
     if diagnostic is not None:
-        diagnostic.update(context_tokens=context, input_tokens=len(tokens),
+        diagnostic.update(context_tokens=context, input_tokens=input_tokens,
                           requested_max_tokens=requested,
                           effective_max_tokens=min(requested, budget) if enough else 0)
     if not enough:
@@ -623,8 +636,38 @@ class ExistingContainerDriver:
             return False
 
 
+# Keep the existing common lock inode for lifecycle/adapter operations and
+# old checkpoints. Scope execution only for the registered two-model pair.
+TRAINING_LOCK_SCOPES = ("writer", "coder", "qwen35")
+
+def scoped_lock_path(folder, scope):
+    if scope not in TRAINING_LOCK_SCOPES:
+        raise AdmissionError(422, "TRAINING_RESOURCE_SCOPE_INVALID")
+    return Path(folder) / ("model-resource-" + scope + "-v2.lock")
+
+
+def scoped_training_locks_ready(folder):
+    present = []
+    for scope in TRAINING_LOCK_SCOPES:
+        path = scoped_lock_path(folder, scope)
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            present.append(False)
+            continue
+        except OSError as exc:
+            raise AdmissionError(503, "MODEL_RESOURCE_LOCK_UNAVAILABLE") from exc
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
+                or st.st_mode & 0o077 or st.st_nlink != 1):
+            raise AdmissionError(503, "MODEL_RESOURCE_LOCK_INVALID")
+        present.append(True)
+    if any(present) and not all(present):
+        raise AdmissionError(503, "TRAINING_RESOURCE_SCOPE_INCOMPLETE")
+    return all(present)
+
+
 @contextlib.contextmanager
-def model_resource_lock(folder, *, exclusive=False, initialize=False):
+def model_resource_lock(folder, *, exclusive=False, initialize=False, scope=None):
     """Kernel exclusion in the existing private Gate state volume.
 
     A shared holder covers an inference or lifecycle effect. An exclusive
@@ -638,7 +681,7 @@ def model_resource_lock(folder, *, exclusive=False, initialize=False):
     if initialize:
         flags |= os.O_CREAT
     try:
-        fd = os.open(Path(folder) / 'model-resource-v1.lock', flags, 0o600)
+        fd = os.open(Path(folder) / 'model-resource-v1.lock' if scope is None else scoped_lock_path(folder, scope), flags, 0o600)
     except OSError as error:
         raise AdmissionError(503, 'MODEL_RESOURCE_LOCK_UNAVAILABLE') from error
     try:
@@ -656,6 +699,42 @@ def model_resource_lock(folder, *, exclusive=False, initialize=False):
         yield fd
     finally:
         os.close(fd)
+
+
+@contextlib.contextmanager
+def training_execution_lock(folder, model):
+    """One training writer, exclusive target model, shared common lifecycle.
+    Global-exclusive maintenance/adapter operations still cannot overlap.
+    A legacy Gate retains the original global-exclusive behavior.
+    """
+    if not scoped_training_locks_ready(folder):
+        with model_resource_lock(folder, exclusive=True) as common:
+            yield common, None
+        return
+    if model not in ("coder", "qwen35"):
+        raise AdmissionError(422, "TRAINING_RESOURCE_SCOPE_INVALID")
+    with model_resource_lock(folder) as common:
+        with model_resource_lock(folder, exclusive=True, scope="writer"):
+            with model_resource_lock(folder, exclusive=True, scope=model) as target:
+                yield common, target
+
+
+def validate_training_coexecution_capacity(*, owner_limit, owner_swap_limit,
+                                          model_limit, high, current, swap,
+                                          cold):
+    # Require actual hard child ceilings, not a snapshot or estimated
+    # reservation alone. Leave 2 GiB of the existing parent high for Gate,
+    # transitions and overhead. Do not change the parent limit.
+    gib = 1024 ** 3
+    if (not all(type(x) is int and x >= 0 for x in
+                (owner_limit, owner_swap_limit, model_limit, high, current, swap))
+            or not owner_limit or owner_swap_limit != owner_limit
+            or not model_limit or owner_limit + model_limit + 2*gib > high
+            or swap != 0):
+        raise AdmissionError(429, "TRAINING_COEXECUTION_CAPACITY_UNVERIFIED")
+    if current + (model_limit if cold else 0) + gib > high:
+        raise AdmissionError(429, "TRAINING_COEXECUTION_HEADROOM_LOW")
+    return True
 
 
 class Coordinator:
@@ -677,12 +756,15 @@ class Coordinator:
         self.wait_condition = threading.Condition(self.lock)
         self.waiters = []  # bounded waiting queue shared by all model APIs
         self.waiter_clients = {}  # opaque caller labels; not a security boundary
+        self.waiter_models = {}
         self.waiter_inflight = set()  # cold loads must not block unrelated READY requests
         self.last_served_client = None
+        self.last_served_model_client = {m:None for m in self.specs}
         self.handoff = None  # bounded, single temporary third-model slot
         self.handoff_budget_check = handoff_budget_check or self._verify_handoff_budget
         self.lease_journal = None
         self.resource_folder = None
+        self.scoped_training = False
         self.resource_instance = None
         self.resource_source = None
         self.resource_leases = {}
@@ -899,45 +981,146 @@ class Coordinator:
                 raise AdmissionError(503, 'HANDOFF_JOURNAL_CORRUPT') from error
         self.handoff_journal = path
 
+    def _verify_training_coexecution(self, model, *, cold):
+        if not isinstance(self.driver, ExistingContainerDriver):
+            raise AdmissionError(429, "TRAINING_COEXECUTION_CAPACITY_UNVERIFIED")
+        try:
+            owners = json.loads(self.driver._run("inspect", "ai-core-training-owner"))
+            if not isinstance(owners, list) or len(owners) != 1:
+                raise ValueError("owner")
+            owner = owners[0]
+            hc = owner.get("HostConfig") or {}
+            labels = (owner.get("Config") or {}).get("Labels") or {}
+            if (owner.get("Name") != "/ai-core-training-owner"
+                    or owner.get("State", {}).get("Running") is not True
+                    or hc.get("CgroupParent") != "ai-core.slice"
+                    or labels.get("com.docker.compose.project") != "ai-core-gate"
+                    or labels.get("com.docker.compose.service") != "training-owner"):
+                raise ValueError("owner")
+            folder = parent_cgroup_folder()
+            high = int((folder/"memory.high").read_text())
+            maximum = int((folder/"memory.max").read_text())
+            current = int((folder/"memory.current").read_text())
+            swap = int((folder/"memory.swap.current").read_text())
+            if not 0 < high <= maximum:
+                raise ValueError("parent")
+            quota,period=map(int,(folder/"cpu.max").read_text().split())
+            # The existing parent is fixed at six CPU equivalents. Never
+            # admit joint execution from a memory-only capacity check.
+            if (period<=0 or quota!=6*period or
+                    int(hc.get("NanoCpus") or 0)!=3_000_000_000 or
+                    self.specs[model]["cpu_limit"]!=3 or
+                    hc.get("CpusetCpus")!="0-5"):
+                raise AdmissionError(429,"TRAINING_COEXECUTION_CPU_BUDGET_UNVERIFIED")
+            return validate_training_coexecution_capacity(
+                owner_limit=int(hc.get("Memory") or 0),
+                owner_swap_limit=int(hc.get("MemorySwap") or 0),
+                model_limit=self.specs[model]["memory_limit_bytes"],
+                high=high, current=current, swap=swap, cold=cold)
+        except AdmissionError:
+            raise
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise AdmissionError(429, "TRAINING_COEXECUTION_CAPACITY_UNVERIFIED") from exc
+
     @contextlib.contextmanager
-    def _resource_guard(self):
+    def _resource_guard(self, model=None):
         if self.resource_folder is None:
             yield
             return
         with model_resource_lock(self.resource_folder):
             if __package__:
-                from .training_control import pending_training_dispatch
+                from .training_control import pending_training_model, writer_status
             else:
-                from training_control import pending_training_dispatch
-            if pending_training_dispatch(self.resource_folder):
-                raise AdmissionError(429,"TRAINING_DISPATCH_PENDING")
-            yield
+                from training_control import pending_training_model, writer_status
+            pending = pending_training_model(self.resource_folder)
+            if not scoped_training_locks_ready(self.resource_folder):
+                if pending is not None:
+                    raise AdmissionError(429,"TRAINING_DISPATCH_PENDING")
+                if self.scoped_training:
+                    raise AdmissionError(503, "TRAINING_RESOURCE_SCOPE_INCOMPLETE")
+                yield
+                return
+            # All global lifecycle effects stay excluded while training.
+            # A model-specific caller obtains its own kernel lease.
+            if model is not None and model not in self.specs:
+                raise AdmissionError(404, "UNKNOWN_MODEL")
+            with model_resource_lock(self.resource_folder, scope=model if model is not None else "writer"):
+                # Re-read after acquiring the model lease. A reservation may
+                # have been committed while this caller waited for that lease.
+                pending = pending_training_model(self.resource_folder)
+                if pending is not None and (model is None or model == pending):
+                    raise AdmissionError(429, "TRAINING_DISPATCH_PENDING")
+                w = writer_status(self.resource_folder)
+                target = pending
+                if w["kernel_lock"] == "EXCLUSIVE_HELD":
+                    r = w["record"]
+                    if w["state"] == "ACTIVE" and r:
+                        if target is not None and target != r["model"]:
+                            raise AdmissionError(503, "TRAINING_DISPATCH_MODEL_MISMATCH")
+                        target = r["model"]
+                    elif target is None:
+                        raise AdmissionError(429, "MODEL_RESOURCE_LEASE_BUSY")
+                if target is not None:
+                    if model is None or target == model:
+                        raise AdmissionError(429, "MODEL_RESOURCE_LEASE_BUSY")
+                    # A pending or active 4B job cannot revoke an independent
+                    # Coder lease. Both are still subject to verified budgets.
+                    with self.lock:
+                        if (self.handoff is not None or target in self.running()
+                                or target in self.orphaned or target in self.transitioning):
+                            raise AdmissionError(429, "TRAINING_GATE_NOT_DRAINED")
+                        self._verify_training_coexecution(
+                            model, cold=model not in self.running())
+                yield
 
-    def prepare_training(self):
-        """Called only by TrainingControl inside its existing exclusive lock.
-        Refuse active, queued, orphaned or transitioning work; driver.stop
-        independently verifies backend slots before any actual Docker effect.
+    def prepare_training(self, target=None):
+        """Short common transition fence, not a whole-run model exclusion.
+        Existing active requests are never interrupted. Retain the other
+        idle resident only when hard child and parent budgets are proven.
         """
         with self.lock:
-            if (any(self.active.values()) or self.waiters or self.orphaned or
-                    self.transitioning or self.handoff is not None):
+            scoped = self.scoped_training and target in self.specs
+            target_waiters = any(self.waiter_models.get(ticket) in (None,target)
+                                 for ticket in self.waiters) if scoped else bool(self.waiters)
+            if ((self.active[target] if scoped else any(self.active.values()))
+                    or target_waiters or self.orphaned or self.transitioning
+                    or self.handoff is not None):
                 raise AdmissionError(429,"TRAINING_GATE_NOT_DRAINED")
-            for model in sorted(self.running()):
+            retain = set()
+            if scoped:
+                # Never stop the other model just to admit a training job.
+                # If its independent ceiling cannot coexist, defer training.
+                for other in self.running()-{target}:
+                    self._verify_training_coexecution(other, cold=False)
+                    retain.add(other)
+            for model in sorted(self.running()-retain):
                 self.driver.stop(self.specs[model])
                 if self.driver.running(self.specs[model]):
                     raise AdmissionError(503,"TRAINING_DRAIN_NOT_CONFIRMED")
-            if self.running():
+            if self.running()-retain:
                 raise AdmissionError(503,"TRAINING_DRAIN_NOT_CONFIRMED")
 
     def configure_recovery(self, folder):
         # Initialize only from the existing coordinator owner. A trainer
         # cannot create a substitute lock or start against an old Gate.
         with model_resource_lock(folder, initialize=True):
-            self._configure_recovery(folder)
-            self.resource_folder = Path(folder)
-            if isinstance(self.driver,ExistingContainerDriver):self.driver.adapter_folder=self.resource_folder
-            self.resource_instance = secrets.token_hex(16)
-            self.resource_source = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+            if set(self.specs) == {"coder", "qwen35"}:
+                # Initialize only at Gate startup, under the legacy common
+                # boundary. A partial or malformed scope never falls back.
+                if not scoped_training_locks_ready(folder):
+                    for scope in TRAINING_LOCK_SCOPES:
+                        with model_resource_lock(folder, initialize=True, scope=scope):
+                            pass
+                guard = model_resource_lock(folder, exclusive=True, scope="writer")
+            else:
+                guard = contextlib.nullcontext()
+            with guard:
+                self._configure_recovery(folder)
+                self.resource_folder = Path(folder)
+                self.scoped_training = set(self.specs) == {"coder", "qwen35"}
+                if isinstance(self.driver,ExistingContainerDriver):self.driver.adapter_folder=self.resource_folder
+                self.resource_instance = secrets.token_hex(16)
+                self.resource_source = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
     def adapter_receipt_status(self, model):
         """Authenticated, on-demand readback. No training/load/activation effect."""
@@ -1001,7 +1184,7 @@ class Coordinator:
             except (OSError,ValueError,TypeError,KeyError,ImportError) as exc:
                 raise AdmissionError(503,"ADAPTER_RECEIPT_READBACK_INVALID") from exc
 
-    def training_status(self):
+    def training_status(self, model=None):
         """Readback only. Not a writer lease or an authorization grant."""
         with self.lock:
             if self.resource_folder is None or self.resource_instance is None:
@@ -1018,7 +1201,9 @@ class Coordinator:
                       'lock_device': st.st_dev, 'lock_inode': st.st_ino,
                       'active': dict(self.active), 'handoff': self.handoff is not None,
                       'pending': sorted(self.orphaned), 'transitioning': sorted(self.transitioning),
-                      'queued': len(self.waiters)}
+                      'queued': len(self.waiters),
+                      'queued_by_model': {m:sum(self.waiter_models.get(t)==m for t in self.waiters)
+                                          for m in self.specs}}
         result['resident'] = sorted(self.running())
         try:
             if __package__:
@@ -1026,6 +1211,18 @@ class Coordinator:
             else:
                 from training_control import writer_status
             result['writer'] = writer_status(self.resource_folder)
+            result["coexecution_model"] = None
+            w = result["writer"]
+            ready = scoped_training_locks_ready(self.resource_folder)
+            if self.scoped_training and not ready:
+                raise AdmissionError(503, "TRAINING_RESOURCE_SCOPE_INCOMPLETE")
+            if ready and w["kernel_lock"] == "EXCLUSIVE_HELD":
+                target = w["record"]["model"] if w["state"]=="ACTIVE" and w["record"] else model
+                other = next((m for m in self.specs if m != target), None) if target in self.specs else None
+                if other and (result["active"][other] or other in result["resident"]
+                              or other in result["transitioning"] or other in result["pending"]):
+                    self._verify_training_coexecution(other, cold=False)
+                    result["coexecution_model"] = other
         except Exception as error:
             # A failed or corrupt writer readback never implies an empty lease.
             raise AdmissionError(503,'TRAINING_WRITER_READBACK_UNAVAILABLE') from error
@@ -1172,7 +1369,7 @@ class Coordinator:
                 raise AdmissionError(503, 'ROLLBACK_RESIDENT_NOT_RUNNING')
 
     def acquire(self, model):
-        guard = self._resource_guard()
+        guard = self._resource_guard(model)
         guard.__enter__()
         try:
             acquired = self._acquire(model)
@@ -1291,14 +1488,16 @@ class Coordinator:
                 self.semaphore.release()
                 self.wait_condition.notify_all()
 
-    def _next_waiter(self):
+    def _next_waiter(self, model=None):
         # Preserve arrival order within a client while preventing a single
         # busy client from always winning the next shared inference slot.
         # Client labels are advisory; authentication remains the API key.
         if not self.waiters:
             return None
+        scoped = self.scoped_training and model in self.specs
         available = [ticket for ticket in self.waiters
-                     if ticket not in self.waiter_inflight]
+                     if ticket not in self.waiter_inflight and
+                     (not scoped or self.waiter_models.get(ticket)==model)]
         # Rotate over DISTINCT active callers, not merely "different from the
         # last caller". The latter alternates A/B forever while C waits
         # behind a long backlog, violating the no-starvation requirement.
@@ -1311,8 +1510,8 @@ class Coordinator:
                 order.append(client)
         if not order:
             return None
-        turn = (order.index(self.last_served_client) + 1
-                if self.last_served_client in first_ticket else 0)
+        last = self.last_served_model_client[model] if scoped else self.last_served_client
+        turn = (order.index(last) + 1 if last in first_ticket else 0)
         return first_ticket[order[turn % len(order)]]
 
     def acquire_wait(self, model, wait_seconds=0, client='default'):
@@ -1329,28 +1528,36 @@ class Coordinator:
                 # A dispatched cold loader is no longer queued for an
                 # inference slot. READY fail-fast calls must not be blocked
                 # by it, while undispatched waiting callers retain priority.
-                if self._next_waiter() is not None:
+                if self._next_waiter(model) is not None:
                     raise AdmissionError(429, 'ADMISSION_QUEUE_BUSY')
             return self.acquire(model)
         if model not in self.specs:
             raise AdmissionError(404, 'UNKNOWN_MODEL')
         deadline = self.clock() + wait_seconds
         ticket = object()
-        # Serialize new queue registration with exclusive training admission.
-        # The shared lock is released before waiting, not held for its duration.
-        with self._resource_guard():
+        # Queue registration does not load or execute a model. A scoped
+        # trainer may own the target lock while a caller waits for its next
+        # committed boundary. Keep the common lifecycle fence here; acquire()
+        # still obtains and validates the real model lease before inference.
+        # Legacy/unscoped configurations retain their original fence.
+        registration=(model_resource_lock(self.resource_folder)
+                      if self.scoped_training and self.resource_folder is not None
+                      and scoped_training_locks_ready(self.resource_folder)
+                      else self._resource_guard(model))
+        with registration:
             with self.wait_condition:
                 if len(self.waiters) >= 64:
                     raise AdmissionError(429, 'ADMISSION_QUEUE_FULL')
                 self.waiters.append(ticket)
                 self.waiter_clients[ticket] = client
+                self.waiter_models[ticket] = model
         try:
             while True:
                 with self.wait_condition:
                     remaining = deadline - self.clock()
                     if remaining <= 0:
                         raise AdmissionError(429, 'ADMISSION_DEADLINE_EXPIRED')
-                    if self._next_waiter() is not ticket:
+                    if self._next_waiter(model) is not ticket:
                         self.wait_condition.wait(timeout=min(remaining, 0.25))
                         continue
                     # Mark this candidate dispatched before any potentially
@@ -1369,6 +1576,7 @@ class Coordinator:
                         raise AdmissionError(429, 'ADMISSION_DEADLINE_EXPIRED')
                     with self.wait_condition:
                         self.last_served_client = client
+                        self.last_served_model_client[model] = client
                         self.waiter_inflight.discard(ticket)
                         self.wait_condition.notify_all()
                     return acquired
@@ -1388,6 +1596,7 @@ class Coordinator:
                 self.waiter_inflight.discard(ticket)
                 self.waiters.remove(ticket)
                 self.waiter_clients.pop(ticket, None)
+                self.waiter_models.pop(ticket, None)
                 self.wait_condition.notify_all()
 
     @contextlib.contextmanager
@@ -1755,7 +1964,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                 return
             if self.path == '/internal/training/status':
                 try:
-                    self._send(200, {**coordinator.training_status(),
+                    self._send(200, {**coordinator.training_status(model),
                                      'owner_configured': training_owner is not None})
                 except AdmissionError as error:
                     self._send(error.status, {'error': {'code': error.code}})
@@ -1841,6 +2050,31 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
         def do_POST(self):
             if not self._auth():
                 self._send(401,{'error':{'code':'UNAUTHORIZED'}})
+                return
+            if self.path == '/internal/decision/qualify':
+                callback=getattr(training_owner,'decision_qualify',None)
+                if model!='qwen35':
+                    self._send(404,{'error':{'code':'NOT_FOUND'}})
+                    return
+                if not callable(callback):
+                    self._send(503,{'error':{'code':'DECISION_OWNER_NOT_CONFIGURED'}})
+                    return
+                try:
+                    raw_len=self.headers.get('Content-Length','')
+                    if self.headers.get('Transfer-Encoding') or not raw_len.isascii() or not raw_len.isdecimal() or not 1<=int(raw_len)<=8192:
+                        raise AdmissionError(413,'INVALID_REQUEST_SIZE')
+                    self.connection.settimeout(10)
+                    raw=self.rfile.read(int(raw_len))
+                    if len(raw)!=int(raw_len):raise ValueError('SHORT_BODY')
+                    decoded=raw.decode('utf-8')
+                    if not isinstance(json.loads(decoded),dict):raise ValueError('BAD_REQUEST')
+                    self._send(200,callback(decoded))
+                except AdmissionError as error:
+                    self._send(error.status,{'error':{'code':error.code}})
+                except (ValueError,UnicodeError,TypeError):
+                    self._send(400,{'error':{'code':'BAD_REQUEST'}})
+                except Exception:
+                    self._send(503,{'error':{'code':'DECISION_QUALIFICATION_UNAVAILABLE'}})
                 return
             if self.path in ('/internal/training/start','/internal/training/stop','/internal/training/recovery'):
                 if training_owner is None:
@@ -1944,7 +2178,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                         practice_budget = student_practice_token_budget(spec, obj)
                         obj['max_tokens'] = practice_budget[1]
                         body = json.dumps(obj,ensure_ascii=False).encode('utf-8')
-                    elif (client == 'debug-ai' and model in ('qwen35','coder') and not obj.get('stream',False)
+                    elif (client == 'debug-ai' and model in ('qwen35','coder')
                           and type(obj.get('max_tokens')) is int and obj['max_tokens'] > 0):
                         local_budget = local_chat_token_budget(spec, obj, diagnostic=local_token_diagnostic)
                         obj['max_tokens'] = local_budget[1]
@@ -1963,6 +2197,8 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             self.send_header('Content-Type','text/event-stream')
                             if inference_identity:
                                 self.send_header('X-AI-Core-Weight-Identity',json.dumps(inference_identity,separators=(',',':'),ensure_ascii=True))
+                            if local_budget is not None:
+                                self.send_header('X-AI-Core-Local-Token-Budget',json.dumps({'context_tokens':local_budget[0],'effective_max_tokens':local_budget[1]},separators=(',',':')))
                             self.send_header('Cache-Control','no-cache')
                             self.send_header('Connection','close')
                             self.end_headers()
