@@ -1291,7 +1291,13 @@ def run_direct_teacher_case(folder,*,request,read_practice,read_teacher_input=No
             "TRAINING_CASE_CYCLE_REQUEST_INVALID",422)
     practice=read_practice()
     source,_=student_practice_messages(practice,request["case_id"],request["model_key"])
-    require(practice["dataset_version"]==request["dataset_version"],"TRAINING_PRACTICE_KB_BINDING_MISMATCH",409)
+    native=source["schema"]=="gace.direct-native-review/v1"
+    version=practice["dataset_version"]
+    require((native and request["run_id"]==version and request["model_key"]=="qwen35"
+             and version.startswith("direct-native-") and not version.startswith("direct-native-decision-")
+             and request["dataset_version"] in (None,version))
+            or (not native and version==request["dataset_version"]),
+            "TRAINING_PRACTICE_KB_BINDING_MISMATCH",409)
     binding={k:source[k] for k in ("asset_id","case_id","review_sha256")}
     binding["target_model"]=practice["target_model"]
     body={"model":TEACHER,"messages":[
@@ -1319,6 +1325,15 @@ def run_direct_teacher_case(folder,*,request,read_practice,read_teacher_input=No
         reader=read_teacher_input if read_teacher_input is not None else (
             lambda *args:call(folder,os.geteuid(),"read_teacher_case_input",*args))
         args=(binding["target_model"],binding["asset_id"],binding["review_sha256"])
+        if native:
+            from runtime.run_teacher_sft_v1 import run_paths
+            trained=json.loads((run_paths(version,model_key="qwen35")[0]/"trained-receipt.json").read_bytes())
+            dev=trained.get("owner_binding",{}).get("holdout_digest")
+            require(sha(dev) and request["dev_digest"] in (None,dev),
+                    "TRAINING_DIRECT_PRACTICE_SOURCE_CHANGED",409)
+            args=(binding["target_model"],version,binding["asset_id"],binding["review_sha256"],dev)
+            if read_teacher_input is None:
+                reader=lambda *a:call(folder,os.geteuid(),"read_direct_teacher_case_input",*a)
         try:
             packet=reader(*args)
         except AdmissionError as exc:
@@ -1331,18 +1346,24 @@ def run_direct_teacher_case(folder,*,request,read_practice,read_teacher_input=No
             raise
         fields={"schema","source","source_rights_receipt","provider","target_model",
                 "paid_execution_authorized","training_execution_authorized","input_digest"}
-        require(isinstance(packet,dict) and set(packet)==fields and packet["schema"]=="gace.kb.teacher-case-input/v1"
+        require(isinstance(packet,dict) and set(packet)==(fields|{"teacher_reference"} if native else fields)
+                and packet["schema"]=="gace.kb.teacher-case-input/v1"
                 and packet["source"]==source and packet["provider"]==TEACHER
                 and packet["target_model"]==binding["target_model"]
                 and packet["paid_execution_authorized"] is False and packet["training_execution_authorized"] is False
                 and packet["input_digest"]==digest({k:v for k,v in packet.items() if k!="input_digest"}),
                 "TRAINING_CASE_TEACHER_SOURCE_MISMATCH",409)
+        reference=_native_teacher_reference(source,packet.get("teacher_reference")) if native else None
         grant=packet["source_rights_receipt"]
         require(isinstance(grant,dict) and grant.get("schema")=="gace.rights-confirmation.v1"
                 and grant.get("decision")=="allowed" and grant.get("revocation_state")=="not_revoked"
                 and type(grant.get("expires_at")) is int and grant["expires_at"]>int(time.time())
                 and isinstance(grant.get("binding"),dict)
-                and all(grant["binding"].get(k)==v for k,v in {"asset_id":binding["asset_id"],
+                and ((not native and grant["binding"].get("asset_id")==binding["asset_id"]) or
+                     (native and grant["binding"].get("schema")=="gace.native-source-rights-binding/v1"
+                      and grant["binding"].get("source")=={k:reference["source"][k] for k in
+                          ("repo","revision","file","file_sha256")}))
+                and all(grant["binding"].get(k)==v for k,v in {
                     "purpose":"external_teacher_transmission","provider":TEACHER,
                     "target_model":binding["target_model"]}.items()),
                 "TRAINING_CASE_TEACHER_SOURCE_RIGHT_INVALID",409)
@@ -1352,7 +1373,7 @@ def run_direct_teacher_case(folder,*,request,read_practice,read_teacher_input=No
         # on a new effect. No new approval or student answer is required.
         initial_rubric=rubric_reader({"schema":"gace.kb.case-rubric-source/v1",
             "asset_id":source["asset_id"],"target_model":binding["target_model"],
-            "source_review_sha256":source["review_sha256"]})
+            "source_review_sha256":source["review_sha256"],**({"source":source} if native else {})})
         _validate_source_case_rubric(source,initial_rubric)
         outbound={"schema":"gace.ai-core.case-teacher-request/v3","effect_id":effect_id,
                   "binding":binding,"source_input_digest":packet["input_digest"],"source_rights_digest":digest(grant),
@@ -1607,7 +1628,11 @@ def run_selected_teaching_cases(folder,*,request,read_practice,run_cycle=None,al
     def run(folder,**kwargs):
         if run_cycle is not None:
             return run_cycle(folder,**kwargs)
-        if request["run_id"] is not None:
+        # The completed first-pass native campaign distils the teacher's
+        # answer itself, not a student answer produced after coaching.
+        # Legacy non-native guided practice is unchanged.
+        native=practice.get("dataset_version","").startswith("direct-native-")
+        if request["run_id"] is not None and not native:
             return run_case_teaching_cycle(folder,submit=submit_available,**kwargs)
         return run_direct_teacher_case(folder,submit=submit_available,**kwargs)
     finished={"TEACHER_CASE_REGISTERED","BASELINE_RETRY_LIMIT_REACHED",
@@ -2324,7 +2349,7 @@ class NativeEducationContinuation:
         history=journal.get("completed_runs",{})
         pending=[(run,owner) for run,owner in history.items()
                  if run.startswith("direct-native-") and not run.startswith("direct-native-decision-")
-                 and owner["model"] in ("qwen35","coder") and run not in self.confirmed]
+                 and owner["model"]=="qwen35" and run not in self.confirmed]
         if not pending:
             return False
         required={"read_next_native_training","read_direct_teacher_case_input",
@@ -2520,7 +2545,8 @@ def main(argv=None):
             if args.practice_next:
                 cycle=run_selected_teaching_cases(folder,request=request,read_practice=read_practice)
             else:
-                cycle_runner=run_case_teaching_cycle if request["run_id"] is not None else run_direct_teacher_case
+                native=read_practice()["dataset_version"].startswith("direct-native-")
+                cycle_runner=run_case_teaching_cycle if request["run_id"] is not None and not native else run_direct_teacher_case
                 cycle=cycle_runner(folder,request={**request,"case_id":args.practice_case},read_practice=read_practice)
             if continue_training and (cycle["status"]=="TEACHER_CASE_REGISTERED" or
                                       (args.practice_next and cycle.get("registered",0)>0)):

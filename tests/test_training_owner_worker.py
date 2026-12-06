@@ -448,6 +448,18 @@ class StudentPracticeTests(unittest.TestCase):
             with self.assertRaises(type(failure)):
                 worker.run_selected_teaching_cases(Path("."),request=request,read_practice=lambda:practice,run_cycle=cycle)
 
+    def test_native_completed_first_pass_uses_teacher_answer_not_guided_student(self):
+        req={"run_id":"direct-native-fixture","dataset_version":None,"dev_digest":None,"model_key":"qwen35"}
+        practice={"dataset_version":req["run_id"],"exercises":[{"case_id":"a"},{"case_id":"b"}]}
+        def teacher(folder,*,request,read_practice,submit):
+            self.assertEqual(read_practice(),practice)
+            return {"case_id":request["case_id"],"status":"TEACHER_CASE_REGISTERED","training_execution_authorized":False}
+        with patch.object(worker,"run_direct_teacher_case",side_effect=teacher) as direct, \
+             patch.object(worker,"run_case_teaching_cycle",side_effect=AssertionError("guided student not required")):
+            out=worker.run_selected_teaching_cases(Path("."),request=req,read_practice=lambda:practice)
+        self.assertEqual(out["registered"],2)
+        self.assertEqual(direct.call_count,2)
+
     def test_provider_credit_exhaustion_keeps_settled_cases_and_stops_new_dispatch(self):
         request={"run_id":None,"dataset_version":"selected","dev_digest":"a"*64,"model_key":"qwen35"}
         practice={"exercises":[{"case_id":x} for x in ("a","b","c","d")]}
