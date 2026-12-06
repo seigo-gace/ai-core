@@ -245,7 +245,17 @@ def bridge_stdio(folder=Path("/run/ai-core"), *, stdin=None, stdout=None, probe=
     stdin = sys.stdin.buffer if stdin is None else stdin
     stdout = sys.stdout.buffer if stdout is None else stdout
     uid = os.geteuid()
-    with _socket(folder, uid) as sock, sock.makefile("rwb") as stream:
+    try:
+        sock = _socket(folder, uid)
+    except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+        # Owner recreation can temporarily remove the socket or leave a
+        # non-listening socket. No RPC was dispatched; the existing KB
+        # supervisor may reconnect. Do not reinterpret UID/mode/admission
+        # failures as transient or expose a traceback for expected startup.
+        write_frame(stdout, {"schema": SCHEMA, "state": "REJECTED",
+                             "error": "TRAINING_KB_SESSION_UNAVAILABLE"})
+        return 1
+    with sock, sock.makefile("rwb") as stream:
         write_message(stream, {"op": "kb_session", "schema": SCHEMA})
         ready = read_frame(stream)
         if (set(ready) == {"status", "error"} and type(ready["status"]) is int

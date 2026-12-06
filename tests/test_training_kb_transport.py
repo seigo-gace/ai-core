@@ -32,6 +32,32 @@ class KBTransportTests(unittest.TestCase):
         self.addCleanup(sock.close);self.addCleanup(stream.close)
         return sock,stream
 
+    def test_bridge_owner_restart_missing_or_stale_socket_is_reconnectable(self):
+        import io
+        import socket
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = owner.OwnerClient(root, self.uid).path
+            for stale in (False, True):
+                with self.subTest(stale=stale):
+                    if stale:
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                            sock.bind(str(path))
+                            path.chmod(0o600)
+                    sink = io.BytesIO()
+                    self.assertEqual(kb.bridge_stdio(root, stdin=io.BytesIO(), stdout=sink), 1)
+                    sink.seek(0)
+                    self.assertEqual(kb.read_frame(sink), {"schema": kb.SCHEMA,
+                        "state": "REJECTED", "error": "TRAINING_KB_SESSION_UNAVAILABLE"})
+                    self.assertEqual(sink.read(), b"")
+            path.unlink()
+            path.write_text("not a socket")
+            path.chmod(0o600)
+            sink = io.BytesIO()
+            with self.assertRaisesRegex(AdmissionError, "TRAINING_OWNER_SOCKET_INVALID"):
+                kb.bridge_stdio(root, stdin=io.BytesIO(), stdout=sink)
+            self.assertEqual(sink.getvalue(), b"")
+
     def test_bridge_reports_duplicate_peer_without_displacing_it(self):
         import io
         sock, stream = self.connect()
