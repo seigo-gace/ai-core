@@ -123,6 +123,25 @@ class DecisionJobTests(unittest.TestCase):
             with patch("runtime.decision_job.resource_snapshot",return_value={"current":30*GIB,"high":34*GIB}):
                 self.assertIsNone(decision_step_boundary(writer,root,"b"*64,None,0,4))
 
+    def test_interval_checkpoint_only_on_actual_pause(self):
+        import tempfile
+        from pathlib import Path
+        from runtime.decision_job import decision_step_boundary
+        from runtime.training_writer import GIB
+        from runtime.model_gate import AdmissionError
+        writer=Mock(spec=__import__("runtime.training_writer",fromlist=["TrainingWriter"]).TrainingWriter)
+        writer.record={"epoch":3,"writer_id":"writer","run_id":"decision-unit","binding_sha256":"a"*64}
+        ref={"epoch":3,"writer_id":"writer","step":2}
+        save=Mock(return_value=ref)
+        with tempfile.TemporaryDirectory() as d,patch("runtime.decision_job.resource_snapshot",return_value={"current":20*GIB,"high":34*GIB}) as snapshot:
+            root=Path(d)
+            decision_step_boundary(writer,root,"b"*64,None,2,5,checkpoint_now=save)
+            save.assert_not_called()
+            snapshot.return_value={"current":33*GIB,"high":34*GIB}
+            with self.assertRaisesRegex(AdmissionError,"RESOURCE_PAUSE"):
+                decision_step_boundary(writer,root,"b"*64,None,2,5,checkpoint_now=save)
+            save.assert_called_once_with()
+
     def test_inference_yield_uses_same_model_queue_only_and_committed_step(self):
         import tempfile
         from pathlib import Path

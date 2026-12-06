@@ -372,6 +372,42 @@ class DecisionCPU(unittest.TestCase):
                     writer=writer_for("decision-bad",4),checkpoint_root=root/"bad",
                     previous_checkpoint=(root/"first",bad))
 
+    def test_interval_checkpoint_preserves_updates_and_saves_on_demand(self):
+        import copy
+        from runtime.training_writer import TrainingWriter
+        from runtime.qwen_distillation import OptimizerCheckpoint
+        writer=Mock(spec=TrainingWriter)
+        writer.model="qwen35"
+        writer.record={"binding_sha256":"a"*64,"run_id":"decision-test"}
+        writer.assert_current.return_value=True
+        writer.checkpoint_state.side_effect=lambda p:{"root":p,"writer_id":"writer1","epoch":1,"assert_current":writer.assert_current}
+        initial_body=copy.deepcopy(self.body.state_dict())
+        initial_head=copy.deepcopy(self.head.state_dict())
+        rng=torch.get_rng_state()
+        batches=[[row()] for _ in range(5)]
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            expected=train_cpu_batches(self.body,self.head,self.tok,batches,writer=writer,checkpoint_root=root/"legacy")
+            self.body.load_state_dict(initial_body);self.head.load_state_dict(initial_head);torch.set_rng_state(rng)
+            saved=[]
+            def boundary(ref,step,total,*,checkpoint_now):
+                if step==1:
+                    self.assertIsNone(ref)
+                if step==2:
+                    saved.append(checkpoint_now()["step"])
+            actual=train_cpu_batches(self.body,self.head,self.tok,batches,writer=writer,checkpoint_root=root/"interval",save_state_every=3,step_boundary=boundary)
+            self.assertEqual(saved,[2])
+            self.assertEqual(actual["optimizer_checkpoint"]["step"],5)
+            self.assertEqual(actual["optimizer_checkpoint"]["previous"]["step"],3)
+            self.assertEqual(actual["weights_sha256"],expected["weights_sha256"])
+            self.assertEqual(actual["metrics"],expected["metrics"])
+            self.body.load_state_dict(initial_body);self.head.load_state_dict(initial_head);torch.set_rng_state(rng)
+            resumed=train_cpu_batches(self.body,self.head,self.tok,batches,writer=writer,checkpoint_root=root/"interval",save_state_every=3,resume=True)
+            self.assertEqual(resumed["weights_sha256"],expected["weights_sha256"])
+            self.body.load_state_dict(initial_body);self.head.load_state_dict(initial_head);torch.set_rng_state(rng)
+            with self.assertRaisesRegex(ValueError,"BINDING_MISMATCH"):
+                train_cpu_batches(self.body,self.head,self.tok,batches,writer=writer,checkpoint_root=root/"interval",resume=True)
+
     def test_batch_driver_requires_existing_writer(self):
         with self.assertRaisesRegex(ValueError, "WRITER_REQUIRED"):
             train_cpu_batches(self.body, self.head, self.tok, [[row()]],

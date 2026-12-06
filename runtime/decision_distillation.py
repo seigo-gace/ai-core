@@ -418,7 +418,7 @@ def predict_prepared_cpu(body, head, tokenizer, rows, ids, *, temperatures=None)
 def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root,
                       resume=False, max_length=2048, max_batch_tokens=2048,
                       lora_lr=1e-4, head_lr=2e-4, previous_checkpoint=None, step_boundary=None,
-                      partition_input=False, microbatch_tokens=None):
+                      partition_input=False, microbatch_tokens=None, save_state_every=1):
     """Reuse existing writer and durable state; caller supplies authorized rows.
 
     Formal owner may supply flat rows for one-pass tokenization and packing.
@@ -455,7 +455,12 @@ def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root
         "max_length": max_length, "max_batch_tokens": max_batch_tokens,
         "lora_lr": lora_lr, "head_lr": head_lr,
     }
-    cp = OptimizerCheckpoint(binding=binding, **state)
+    if type(save_state_every) is not int or save_state_every < 1:
+        raise ValueError("DECISION_CHECKPOINT_INTERVAL_INVALID")
+    # Keep the legacy binding byte-for-byte for already admitted jobs.
+    if save_state_every != 1:
+        binding["save_state_every"] = save_state_every
+    cp = OptimizerCheckpoint(binding=binding, allow_step_gaps=save_state_every != 1, **state)
     optimizer = cpu_optimizer(body, head, lora_lr=lora_lr, head_lr=head_lr)
     saved = cp.load(resume=resume)
     start, metrics = 0, []
@@ -498,9 +503,29 @@ def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root
         optimizer.load_state_dict(saved["optimizer"])
         torch.set_rng_state(saved["torch_rng"])
         del saved
+    last_saved = start
+    def save_now():
+        nonlocal last_saved
+        step = len(metrics)
+        if step <= 0:
+            return None
+        if step != last_saved:
+            cp.save({"step": step, "metrics": list(metrics),
+                "parameters": {n: p.detach().cpu().clone() for n, p in params},
+                "weights_sha256": adapter_digest(params),
+                "optimizer": optimizer.state_dict(), "torch_rng": torch.get_rng_state()})
+            last_saved = step
+        return cp.completed_reference()
+    def boundary(step):
+        if step_boundary is None:
+            return
+        ref = cp.completed_reference() if last_saved else None
+        if save_state_every == 1:
+            step_boundary(ref, step, len(prepared))
+        else:
+            step_boundary(ref, step, len(prepared), checkpoint_now=save_now)
     for i in range(start, len(prepared)):
-        if step_boundary is not None:
-            step_boundary(cp.completed_reference() if i else None, i, len(prepared))
+        boundary(i)
         rows, ids = prepared[i]
         wall_start,cpu_start=time.perf_counter(),time.process_time()
         metric = _train_prepared_cpu_step(body, head, tokenizer, rows, ids, optimizer,
@@ -509,22 +534,18 @@ def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root
         compute_cpu=time.process_time()-cpu_start
         metrics.append(metric)
         save_start=time.perf_counter()
-        cp.save({
-            "step": i + 1, "metrics": list(metrics),
-            "parameters": {n: p.detach().cpu().clone() for n, p in params},
-            "weights_sha256": adapter_digest(params),
-            "optimizer": optimizer.state_dict(), "torch_rng": torch.get_rng_state(),
-        })
+        if (i + 1) % save_state_every == 0 or i + 1 == len(prepared):
+            save_now()
         # Operational evidence stays outside immutable checkpoint metrics.
         # No dataset content or weights enter the log.
-        print({"status":"DECISION_CPU_STEP_COMMITTED","step":i+1,"total":len(prepared),
+        print({"status":("DECISION_CPU_STEP_COMMITTED" if last_saved == i+1 else
+                         "DECISION_CPU_STEP_UNSAVED"),"step":i+1,"total":len(prepared),
                "tokens":metric["tokens"],"compute_ms":round(compute_wall*1000,1),
                "cpu_ms":round(compute_cpu*1000,1),
                "cpu_cores":round(compute_cpu/max(compute_wall,1e-9),3),
                "checkpoint_ms":round((time.perf_counter()-save_start)*1000,1),
                "threads":torch.get_num_threads()},flush=True)
-    if step_boundary is not None:
-        step_boundary(cp.completed_reference(), len(prepared), len(prepared))
+    boundary(len(prepared))
     fence()
     return {"steps": len(metrics), "metrics": metrics,
             "weights_sha256": adapter_digest(params), "optimizer_checkpoint": cp.completed_reference()}

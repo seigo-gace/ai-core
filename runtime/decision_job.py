@@ -38,13 +38,17 @@ def dev_projection(dev):
 
 def validate_params(params):
     fields=set(FIXED)|{"projection_digest","dev_projection_digest","max_length","max_batch_tokens"}
-    if (not isinstance(params,dict) or set(params) not in (fields,fields|{"previous_decision"}) or any(params.get(k)!=v for k,v in FIXED.items() if k not in ("dtype","cpu_threads"))
+    allowed = (fields, fields|{"previous_decision"}, fields|{"save_state_every"},
+               fields|{"previous_decision","save_state_every"})
+    if (not isinstance(params,dict) or set(params) not in allowed or any(params.get(k)!=v for k,v in FIXED.items() if k not in ("dtype","cpu_threads"))
             or params.get("dtype") not in ("bfloat16","float32")
             or type(params.get("cpu_threads")) is not int or params["cpu_threads"] not in (3,6)
             or not _sha(params["projection_digest"]) or not _sha(params["dev_projection_digest"])
             or type(params["max_length"]) is not int or not 2048<=params["max_length"]<=8192
             or params["max_length"]!=params["max_batch_tokens"]):
         raise ValueError("DECISION_JOB_PARAMS_INVALID")
+    if "save_state_every" in params and (type(params["save_state_every"]) is not int or params["save_state_every"] < 1):
+        raise ValueError("DECISION_CHECKPOINT_INTERVAL_INVALID")
     if "previous_decision" in params:
         from .training_control import identifier
         prior=params["previous_decision"]
@@ -207,7 +211,7 @@ def qwen_inference_demand(status):
     return q["qwen35"],a["qwen35"]
 
 
-def decision_step_boundary(writer, checkpoint, packet_digest, reference, step, total, *, gate_status=None):
+def decision_step_boundary(writer, checkpoint, packet_digest, reference, step, total, *, gate_status=None, checkpoint_now=None):
     """Yield only on actual memory pressure or verified same-model inference
     demand at a committed step boundary. Coder inference is independent.
 
@@ -229,6 +233,8 @@ def decision_step_boundary(writer, checkpoint, packet_digest, reference, step, t
     if not pressure and not queued:
         return
     record=writer.record
+    if step > 0 and (not isinstance(reference,dict) or reference.get("step")!=step) and checkpoint_now is not None:
+        reference=checkpoint_now()
     if (not isinstance(reference,dict) or reference.get("step")!=step or step<=0
             or not pause_checkpoint_lineage(getattr(writer,"folder",None),checkpoint,packet_digest,record,reference)):
         raise AdmissionError(429,"TRAINING_DECISION_HEADROOM_UNQUALIFIED")
@@ -469,7 +475,8 @@ def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_b
             microbatch_tokens=lambda:decision_microbatch_tokens(writer,min(1024,params["max_batch_tokens"])),
             checkpoint_root=checkpoint,resume=recover,max_length=params["max_length"],
             max_batch_tokens=params["max_batch_tokens"],lora_lr=params["lora_lr"],head_lr=params["head_lr"],
-            step_boundary=lambda ref,step,total:decision_step_boundary(writer,checkpoint,job["packet_digest"],ref,step,total,gate_status=writer.check_gate),
+            save_state_every=params.get("save_state_every",1),
+            step_boundary=lambda ref,step,total,**kw:decision_step_boundary(writer,checkpoint,job["packet_digest"],ref,step,total,gate_status=writer.check_gate,**kw),
             **({"previous_checkpoint":previous_checkpoint} if previous_checkpoint is not None else {}))
         after=dev_score(body,head,tok,dev,params,fence) if dev else None
         fence()

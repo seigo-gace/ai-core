@@ -823,10 +823,12 @@ class OptimizerCheckpoint:
     """
     SCHEMA = "gace.qwen-optimizer-checkpoint/v1"
 
-    def __init__(self, root, *, binding, writer_id, epoch, assert_current):
+    def __init__(self, root, *, binding, writer_id, epoch, assert_current, allow_step_gaps=False):
         require(isinstance(binding, dict) and binding and isinstance(writer_id, str)
                 and writer_id.strip() and type(epoch) is int and epoch >= 0
                 and callable(assert_current), "DISTILLATION_CHECKPOINT_OWNER_REQUIRED")
+        require(type(allow_step_gaps) is bool, "DISTILLATION_RESUME_POLICY_INVALID")
+        self.allow_step_gaps = allow_step_gaps
         self.root, self.binding = Path(root), digest(binding)
         self.writer_id, self.epoch, self.assert_current = writer_id, epoch, assert_current
         self._fence()
@@ -866,7 +868,8 @@ class OptimizerCheckpoint:
         prior = row.get("previous")
         if prior is not None:
             require(isinstance(prior, dict) and set(prior) == {"step", "directory", "state_sha256"}
-                    and type(prior["step"]) is int and prior["step"] == row["step"] - 1
+                    and type(prior["step"]) is int and 0 < prior["step"] < row["step"]
+                    and (self.allow_step_gaps or prior["step"] == row["step"] - 1)
                     and isinstance(prior["state_sha256"], str) and HASH.fullmatch(prior["state_sha256"])
                     and prior["directory"] == f"step-{prior['step']:08d}-{prior['state_sha256']}",
                     "DISTILLATION_RESUME_PREVIOUS_INVALID")
@@ -947,7 +950,9 @@ class OptimizerCheckpoint:
         import torch
         self._fence()
         previous = self._latest()
-        require(state["step"] == (previous["step"] if previous else 0) + 1,
+        last_step = previous["step"] if previous else 0
+        require(type(state["step"]) is int and state["step"] > last_step
+                and (self.allow_step_gaps or state["step"] == last_step + 1),
                 "DISTILLATION_RESUME_STEP_CONFLICT")
         state = {**state, "binding": self.binding, "epoch": self.epoch, "writer_id": self.writer_id}
         staging = Path(tempfile.mkdtemp(prefix=".step-", dir=self.root))
