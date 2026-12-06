@@ -1057,6 +1057,15 @@ class Coordinator:
             # A model-specific caller obtains its own kernel lease.
             if model is not None and model not in self.specs:
                 raise AdmissionError(404, "UNKNOWN_MODEL")
+            # Distilled serving-only models cannot share the training owner.
+            # Reuse its writer scope as a shared exclusion lease instead of
+            # requesting a nonexistent model-specific training lock.
+            if model in PUBLIC_DISTILLED_MODELS:
+                with model_resource_lock(self.resource_folder, scope="writer"):
+                    if pending_training_model(self.resource_folder) is not None:
+                        raise AdmissionError(429, "TRAINING_DISPATCH_PENDING")
+                    yield
+                return
             with model_resource_lock(self.resource_folder, scope=model if model is not None else "writer"):
                 # Re-read after acquiring the model lease. A reservation may
                 # have been committed while this caller waited for that lease.

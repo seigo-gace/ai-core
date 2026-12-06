@@ -82,3 +82,26 @@ class PublicDistilledPolicyTests(unittest.TestCase):
                     "model_id": self.specs[name]["model_id"],
                     "status": "NOT_VERIFIED",
                 })
+
+    def test_distilled_leases_on_existing_scoped_training_volume(self):
+        from test_model_gate import FakeDriver
+        from runtime.model_gate import TRAINING_LOCK_SCOPES, model_resource_lock, training_execution_lock
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            with model_resource_lock(folder, initialize=True):
+                pass
+            for scope in TRAINING_LOCK_SCOPES:
+                with model_resource_lock(folder, initialize=True, scope=scope):
+                    pass
+            controller = Coordinator(self.specs, FakeDriver(tuple(self.specs)), max_loaded=4, max_active=2)
+            controller.configure_recovery(folder)
+            with controller.lease("deepseek4b"), controller.lease("mimo9b"):
+                self.assertEqual(sum(controller.active.values()), 2)
+                with self.assertRaisesRegex(AdmissionError, "MODEL_RESOURCE_LEASE_BUSY"):
+                    with training_execution_lock(folder, "qwen35"):
+                        self.fail("training overlapped distilled inference")
+            with training_execution_lock(folder, "qwen35"):
+                with self.assertRaisesRegex(AdmissionError, "MODEL_RESOURCE_LEASE_BUSY"):
+                    controller.acquire("qwen38")
+            with controller.lease("qwen38"):
+                self.assertEqual(controller.active["qwen38"], 1)
