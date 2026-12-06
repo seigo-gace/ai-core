@@ -109,7 +109,7 @@ def native_prior_params(folder,model_key,prior_run_id):
     return {**INITIAL_SFT_PARAMS,"previous_adapter":str(root),"previous_adapter_sha256":artifacts}
 
 
-def validate_sft_params(folder,model_key,params,*,direct=False):
+def validate_sft_params(folder,model_key,params,*,direct=False,education=False):
     require(isinstance(params,dict),"TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
     base=dict(INITIAL_SFT_PARAMS)
     if direct:
@@ -124,6 +124,11 @@ def validate_sft_params(folder,model_key,params,*,direct=False):
                     "TRAINING_DIRECT_NATIVE_SEQUENCE_BUDGET_INVALID",403)
             base["chunked_positions"]=NATIVE_CHUNKED_POSITIONS
         base["max_length"]=params["max_length"]
+        if "native_education_selective_logits" in params:
+            require(education and model_key=="qwen35" and params["native_education_selective_logits"] is True
+                    and isinstance(params.get("previous_adapter"),str),
+                    "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
+            base["native_education_selective_logits"]=True
         # Keep already approved six-thread job bindings readable; new Qwen
         # native generation jobs below use the allocated three training cores.
         if model_key=="qwen35":
@@ -144,6 +149,8 @@ def validate_sft_params(folder,model_key,params,*,direct=False):
     expected["cpu_threads"]=base["cpu_threads"]
     if "chunked_positions" in base:
         expected["chunked_positions"]=base["chunked_positions"]
+    if "native_education_selective_logits" in base:
+        expected["native_education_selective_logits"]=True
     require(params==expected,
             "TRAINING_NATIVE_PREDECESSOR_BINDING_INVALID",409)
 
@@ -197,7 +204,7 @@ def direct_native_sequence_budget(base,normalized,dev,model,*,education=False,co
     return min(context_limit,((longest+255)//256)*256)
 
 
-def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=None,decision=False,native_generation_cpu_threads=3):
+def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=None,decision=False,native_generation_cpu_threads=3,native_education_fast_path=True):
     require(model_key in ("qwen35","coder") and identifier(run_id) and identifier(version)
             and sha(dev_digest) and ((type(reservation) is int and 0<reservation<34*1024**3)
                                      or (decision and reservation is None)),
@@ -232,6 +239,8 @@ def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=
         education=version.startswith("native-education-")
         if education:
             require(isinstance(params.get("previous_adapter"),str),"TRAINING_NATIVE_PREDECESSOR_NOT_COMPLETED",409)
+            if model_key=="qwen35" and native_education_fast_path:
+                params["native_education_selective_logits"]=True
         context_limit=(native_context_limit(base,manifest["sha256"]) if model_key=="qwen35"
                        else NATIVE_LEGACY_SEQUENCE_LIMIT)
         params["max_length"]=direct_native_sequence_budget(base,normalized,dev,model,
@@ -298,8 +307,11 @@ def prepare(folder,*,model_key,run_id,version,dev_digest,reservation,request_id,
                     existing["action"]=="start" and previous["dataset_version"]==version and
                     previous["binding_sha256"]==existing["binding_sha256"],
                     "TRAINING_FORMAL_JOB_CONFLICT",409)
-            validate_sft_params(folder,model_key,previous["params"],direct=True)
+            education=version.startswith("native-education-")
+            validate_sft_params(folder,model_key,previous["params"],direct=True,**({"education":True} if education else {}))
             generation_options["native_generation_cpu_threads"]=previous["params"]["cpu_threads"]
+            if education:
+                generation_options["native_education_fast_path"]=previous["params"].get("native_education_selective_logits",False)
     job=build_job(model_key=model_key,run_id=run_id,version=version,dev_digest=dev_digest,
                   reservation=reservation,prepared=prepared,params=params,**({"decision":True} if decision else {}),**generation_options)
     current=read_bound_batch(job)

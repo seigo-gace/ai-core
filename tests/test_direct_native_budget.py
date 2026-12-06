@@ -73,6 +73,20 @@ class DirectNativeBudgetTests(unittest.TestCase):
         with self.assertRaises(AdmissionError):
             training_job.validate_sft_params("/unused","qwen35",{**params,"max_length":8193},direct=True)
 
+    def test_native_education_fast_path_is_scoped_and_preserves_legacy_params(self):
+        from unittest.mock import patch
+        prior={**training_job.INITIAL_SFT_PARAMS,"previous_adapter":"/unused/qwen35-formal-direct-native-first",
+               "previous_adapter_sha256":{"adapter_config.json":"a"*64,"adapter_model.safetensors":"b"*64}}
+        params={**prior,"cpu_threads":3,"max_length":4096}
+        with patch.object(training_job,"native_prior_params",return_value=dict(prior)):
+            training_job.validate_sft_params("/unused","qwen35",params,direct=True,education=True)
+        fast={**params,"native_education_selective_logits":True}
+        with patch.object(training_job,"native_prior_params",return_value=dict(prior)):
+            training_job.validate_sft_params("/unused","qwen35",fast,direct=True,education=True)
+        for invalid in ({**fast,"native_education_selective_logits":False},fast):
+            with self.assertRaises(training_job.AdmissionError):
+                training_job.validate_sft_params("/unused","qwen35",invalid,direct=True)
+
     def test_native_qwen_generation_accepts_three_threads_without_rebinding_existing_jobs(self):
         params={**training_job.INITIAL_SFT_PARAMS,"max_length":4096,"cpu_threads":3}
         training_job.validate_sft_params("/unused","qwen35",params,direct=True)
