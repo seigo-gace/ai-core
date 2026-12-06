@@ -213,23 +213,29 @@ def make_qwen_runtime(*,checkpoint,revision,manifest_sha256,fence,max_prompt_tok
               "EVAL_BASE_WEIGHTS_INCOMPLETE")
         fence()
         return model
-    def infer(model,messages,max_new_tokens,*,details=False):
+    def infer(model,messages,max_new_tokens,*,details=False,measure=False):
         fence()
         check(isinstance(messages,list) and messages and type(max_new_tokens) is int and 1<=max_new_tokens<=4096,
               "EVAL_INFERENCE_INPUT_INVALID")
         ids=tokenizer.apply_chat_template(messages,tokenize=True,add_generation_prompt=True,
                                            return_dict=True,return_tensors="pt",enable_thinking=False)
         check(0<ids["input_ids"].shape[-1]<=max_prompt_tokens,"EVAL_PROMPT_TOO_LONG")
+        generation_started=time.perf_counter()
         with torch.inference_mode():
             result=model.generate(**ids,do_sample=False,max_new_tokens=max_new_tokens)
+        generation_seconds=time.perf_counter()-generation_started
         fence()
         generated=result[0,ids["input_ids"].shape[-1]:]
         answer=tokenizer.decode(generated,skip_special_tokens=True)
-        if details:
+        if details or measure:
             eos=model.generation_config.eos_token_id
             eos_ids=set(eos if isinstance(eos,(list,tuple)) else [eos])
             complete=bool(len(generated)) and (len(generated)<max_new_tokens or int(generated[-1]) in eos_ids)
-            return {"answer":answer,"finish_reason":"stop" if complete else "length"}
+            out={"answer":answer,"finish_reason":"stop" if complete else "length"}
+            if measure:
+                out.update(prompt_tokens=int(ids["input_ids"].shape[-1]),
+                           generated_tokens=int(len(generated)),generation_seconds=generation_seconds)
+            return out
         return answer
     def smoke(model):
         answer=infer(model,[{"role":"user","content":"Reply with OK."}],min(8,max_new_tokens))
@@ -311,10 +317,22 @@ def paired_result(rows,plan):
     return {"cases":len(rows),"families":len(means),"delta":observed,"lower_95_one_sided":lower,
             "critical_failures":critical,"passed":observed>=plan["min_improvement"] and lower>=-plan["margin"] and critical==0}
 
-def score_cases(cases,plan,infer,oracle):
+def score_cases(cases,plan,infer,oracle,*,measure=False):
     rows=[]
     for c in cases:
-        answer=infer(c["messages"],plan["max_new_tokens"])
+        started=time.perf_counter()
+        result=infer(c["messages"],plan["max_new_tokens"],measure=True) if measure else infer(c["messages"],plan["max_new_tokens"])
+        wall_seconds=time.perf_counter()-started
+        measurement={}
+        if measure:
+            check(isinstance(result,dict) and set(result)=={"answer","finish_reason","prompt_tokens","generated_tokens","generation_seconds"},
+                  "EVAL_INFERENCE_MEASUREMENT_INVALID")
+            answer=result["answer"]
+            measurement={k:v for k,v in result.items() if k!="answer"}
+            measurement["wall_seconds"]=wall_seconds
+            validate_inference_measurement(measurement)
+        else:
+            answer=result
         check(isinstance(answer,str),"EVAL_INFERENCE_FAILED")
         verdict=oracle(plan["oracle_sha256"],c["oracle_ref"],answer)
         check(isinstance(verdict,dict) and set(verdict)=={"passed","evidence_sha256"} and
@@ -322,8 +340,29 @@ def score_cases(cases,plan,infer,oracle):
               "EVAL_ORACLE_RECEIPT_INVALID")
         rows.append({"case_id":c["case_id"],"family_id":c["family_id"],"category":c["category"],"critical":c["critical"],
                      "passed":int(verdict["passed"]),"evidence_sha256":verdict["evidence_sha256"],
-                     "answer_sha256":hashlib.sha256(answer.encode()).hexdigest()})
+                     "answer_sha256":hashlib.sha256(answer.encode()).hexdigest(),
+                     **({"inference":measurement} if measure else {})})
     return rows
+
+def validate_inference_measurement(value):
+    check(isinstance(value,dict) and set(value)=={"finish_reason","prompt_tokens","generated_tokens","generation_seconds","wall_seconds"}
+          and value["finish_reason"] in ("stop","length")
+          and type(value["prompt_tokens"]) is int and value["prompt_tokens"]>0
+          and type(value["generated_tokens"]) is int and value["generated_tokens"]>=0
+          and all(type(value[k]) in (int,float) and math.isfinite(value[k]) and value[k]>0
+                  for k in ("generation_seconds","wall_seconds"))
+          and value["generation_seconds"]<=value["wall_seconds"],"EVAL_INFERENCE_MEASUREMENT_INVALID")
+
+def inference_performance(rows):
+    values=[r["inference"] for r in rows]
+    for value in values:validate_inference_measurement(value)
+    wall=math.fsum(v["wall_seconds"] for v in values)
+    generation=math.fsum(v["generation_seconds"] for v in values)
+    tokens=sum(v["generated_tokens"] for v in values)
+    return {"cases":len(values),"prompt_tokens":sum(v["prompt_tokens"] for v in values),
+            "generated_tokens":tokens,"wall_seconds":wall,"generation_seconds":generation,
+            "generated_tokens_per_second":tokens/generation,
+            "length_limited_cases":sum(v["finish_reason"]=="length" for v in values)}
 
 def compare_scores(reference,candidate,plan):
     keys=("case_id","family_id","category","critical")
@@ -340,7 +379,15 @@ def compare_scores(reference,candidate,plan):
     overall=paired_result(rows,plan)
     strata={category:paired_result([r for r in rows if r["category"]==category],{**plan,**limits})
             for category,limits in plan["strata"].items()}
-    return {"overall":overall,"strata":strata,"passed":overall["passed"] and all(v["passed"] for v in strata.values())}
+    result={"overall":overall,"strata":strata,"passed":overall["passed"] and all(v["passed"] for v in strata.values())}
+    measured=["inference" in r for r in reference+candidate]
+    if any(measured):
+        check(all(measured),"EVAL_INFERENCE_MEASUREMENT_MISSING")
+        baseline_perf=inference_performance(reference)
+        candidate_perf=inference_performance(candidate)
+        result["performance"]={"baseline":baseline_perf,"candidate":candidate_perf,
+                               "wall_speed_ratio":baseline_perf["wall_seconds"]/candidate_perf["wall_seconds"]}
+    return result
 
 def run_independent_evaluation(*,folder,api_key,reservation_bytes,run_dir,binding,checkpoint,
                                expected_plan_digest,read_plan,read_cases,oracle,reference=None,before_inference=None):
@@ -385,13 +432,13 @@ def run_independent_evaluation(*,folder,api_key,reservation_bytes,run_dir,bindin
                               max_prompt_tokens=plan["max_prompt_tokens"],max_new_tokens=plan["max_new_tokens"],model_id=binding.model)
         try:
             base_identity=runtime.load()
-            base=score_cases(cases,plan,infer,oracle)
+            base=score_cases(cases,plan,infer,oracle,measure=True)
             old=None;old_identity=None
             if previous is not None:
                 old_identity=runtime.load(previous)
-                old=score_cases(cases,plan,infer,oracle)
+                old=score_cases(cases,plan,infer,oracle,measure=True)
             candidate_identity=runtime.load(target)
-            candidate=score_cases(cases,plan,infer,oracle)
+            candidate=score_cases(cases,plan,infer,oracle,measure=True)
             base_metrics=compare_scores(base,candidate,plan)
             old_metrics=None if old is None else compare_scores(old,candidate,plan)
             check(runtime.readback()==candidate_identity,"EVAL_RUNTIME_IDENTITY_CHANGED")

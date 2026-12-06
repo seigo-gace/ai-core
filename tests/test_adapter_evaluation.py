@@ -30,6 +30,29 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(rows[0]["passed"],1);self.assertNotIn("answer",rows[0])
         with self.assertRaisesRegex(ReceiptError,"ORACLE_RECEIPT_INVALID"):
             score_cases(cases,plan,lambda m,n:"ok",lambda *args:{"passed":True})
+    def test_formal_evaluation_measures_actual_inference_separately_from_oracle(self):
+        from unittest.mock import patch
+        plan={**self.plan(),"oracle_sha256":"a"*64,"max_new_tokens":16,
+              "strata":{"test":{"min_cases":4,"min_families":2,"margin":0.1,"min_improvement":0.0}}}
+        cases=[{"case_id":str(i),"family_id":str(i%2),"category":"test","critical":False,
+                "oracle_ref":"b"*64,"messages":[{"role":"user","content":"test "+str(i)}]} for i in range(4)]
+        def infer(messages,n,*,measure):
+            self.assertTrue(measure)
+            return {"answer":"ok","finish_reason":"stop","prompt_tokens":7,"generated_tokens":2,"generation_seconds":0.5}
+        def oracle(*args):return {"passed":True,"evidence_sha256":"a"*64}
+        with patch("runtime.adapter_evaluation.time.perf_counter",side_effect=[0,1,2,3,4,5,6,7]):
+            rows=score_cases(cases,plan,infer,oracle,measure=True)
+        self.assertEqual(rows[0]["inference"]["wall_seconds"],1)
+        self.assertNotIn("answer",rows[0]["inference"])
+        result=compare_scores(rows,rows,plan)
+        self.assertEqual(result["performance"]["baseline"]["generated_tokens_per_second"],4)
+        self.assertEqual(result["performance"]["wall_speed_ratio"],1)
+        self.assertEqual(result["performance"]["candidate"]["generated_tokens"],8)
+        with self.assertRaisesRegex(ReceiptError,"MEASUREMENT_MISSING"):
+            compare_scores(rows,[{k:v for k,v in row.items() if k!="inference"} for row in rows],plan)
+        with self.assertRaisesRegex(ReceiptError,"MEASUREMENT_INVALID"):
+            compare_scores(rows,[{**row,"inference":{**row["inference"],"generation_seconds":2}} for row in rows],plan)
+
     def test_sealed_holdout_must_differ_from_dev_and_be_exact(self):
         import time
         binding=CandidateBinding("fixture","fixture","rev","v","a"*64,"b"*64)
