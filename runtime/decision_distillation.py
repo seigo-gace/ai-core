@@ -106,7 +106,7 @@ def iter_prepared_batches(tokenizer, rows, *, max_length, max_batch_tokens):
 
 
 def enable_frozen_bf16_cpu_projection(body, *, cpu_capability=None, cache_budget_bytes=0,
-                                      native_attention_forward=False):
+                                      native_attention_forward=False, native_attention_only=False):
     """Avoid the measured AVX2 BF16 backward GEMM fallback.
 
     Keep frozen BF16 parameters, output/gradient dtype, trainable adapters and
@@ -115,6 +115,8 @@ def enable_frozen_bf16_cpu_projection(body, *, cpu_capability=None, cache_budget
     the cache is not a model parameter or checkpoint artifact. Optional native
     attention forward is qualification-only and preserves the original BF16
     forward while retaining FP32 backward; the production loader leaves it off.
+    Generation qualification can select attention only, leaving all other
+    native projections unchanged. Neither option enables production training.
     Do not alter
     native BF16 hardware or trainable/bias parameters.
     """
@@ -124,7 +126,8 @@ def enable_frozen_bf16_cpu_projection(body, *, cpu_capability=None, cache_budget
 
     if type(cache_budget_bytes) is not int or cache_budget_bytes < 0:
         raise ValueError("DECISION_PROJECTION_CACHE_BUDGET_INVALID")
-    if type(native_attention_forward) is not bool:
+    if (type(native_attention_forward) is not bool or type(native_attention_only) is not bool
+            or (native_attention_only and not native_attention_forward)):
         raise ValueError("DECISION_NATIVE_ATTENTION_MODE_INVALID")
     cache = {}
     used = 0
@@ -169,6 +172,9 @@ def enable_frozen_bf16_cpu_projection(body, *, cpu_capability=None, cache_budget
     count = 0
     native_attention_layers = set()
     for name, layer in body.named_modules():
+        is_attention = bool({"self_attn", "linear_attn"} & set(name.split(".")))
+        if native_attention_only and not is_attention:
+            continue
         # Only plain Linear base layers; never override a PEFT wrapper,
         # custom projection, trainable weight or previously installed path.
         if (type(layer) is torch.nn.Linear and layer.weight.device.type == "cpu"
@@ -184,7 +190,7 @@ def enable_frozen_bf16_cpu_projection(body, *, cpu_capability=None, cache_budget
                     exact = weight.detach().float()
                 cache[id(layer)] = (weight, weight._version, weight.data_ptr(), exact)
                 used += size
-            if native_attention_forward and ({"self_attn", "linear_attn"} & set(name.split("."))):
+            if native_attention_forward and is_attention:
                 native_attention_layers.add(id(layer))
             layer.forward = types.MethodType(accelerated, layer)
             count += 1

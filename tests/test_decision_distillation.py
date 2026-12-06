@@ -472,6 +472,34 @@ class FrozenBF16ProjectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "NATIVE_ATTENTION_MODE_INVALID"):
             enable_frozen_bf16_cpu_projection(model, native_attention_forward=1)
 
+    def test_generation_attention_only_keeps_native_forward_and_unselected_layers(self):
+        from runtime.decision_distillation import enable_frozen_bf16_cpu_projection
+        import copy
+        torch.manual_seed(91)
+        baseline = torch.nn.ModuleDict({key: torch.nn.Linear(32, 24, dtype=torch.bfloat16).requires_grad_(False)
+                                        for key in ("self_attn", "linear_attn", "mlp", "lm_head")})
+        candidate = copy.deepcopy(baseline)
+        self.assertEqual(enable_frozen_bf16_cpu_projection(candidate, cpu_capability="AVX2",
+                         native_attention_forward=True, native_attention_only=True), 2)
+        self.assertEqual(enable_frozen_bf16_cpu_projection(candidate, cpu_capability="AVX2",
+                         native_attention_forward=True, native_attention_only=True), 0)
+        for key in ("mlp", "lm_head"):
+            self.assertIs(candidate[key].forward.__func__, torch.nn.Linear.forward)
+        x = torch.randn(2, 5, 32, dtype=torch.bfloat16)
+        dy = torch.randn(2, 5, 24, dtype=torch.bfloat16)
+        for key in baseline:
+            a = x.clone().requires_grad_(True)
+            b = x.clone().requires_grad_(True)
+            expected, actual = baseline[key](a), candidate[key](b)
+            self.assertTrue(torch.equal(actual, expected))
+            expected.backward(dy)
+            actual.backward(dy)
+            torch.testing.assert_close(b.grad.float(), a.grad.float(), rtol=.02, atol=.02)
+            self.assertTrue(torch.equal(candidate[key].weight, baseline[key].weight))
+            self.assertIsNone(candidate[key].weight.grad)
+        with self.assertRaisesRegex(ValueError, "NATIVE_ATTENTION_MODE_INVALID"):
+            enable_frozen_bf16_cpu_projection(candidate, native_attention_only=True)
+
     def test_no_native_cpu_or_trainable_weight_override(self):
         from runtime.decision_distillation import enable_frozen_bf16_cpu_projection
         import torch

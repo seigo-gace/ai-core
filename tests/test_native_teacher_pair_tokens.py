@@ -148,5 +148,64 @@ class PublicCPUGenerationRoutingTests(unittest.TestCase):
         self.assertFalse(public_cpu_generation_fast_path(MODEL, "cpu", "VERIFIED_KB_TEACHER"))
 
 
+class GenerationCheckpointResourceTests(unittest.TestCase):
+    def test_release_gradients_before_checkpoint_preserves_optimizer_and_callback(self):
+        import tempfile
+        import copy
+        from pathlib import Path
+        from types import SimpleNamespace
+        import torch
+        from runtime.qwen_distillation import optimize, OptimizerCheckpoint
+
+        class Fixture(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lora_weight = torch.nn.Parameter(torch.randn(8, 8) / 10)
+
+            def forward(self, input_ids, attention_mask, use_cache, labels=None, logits_to_keep=None):
+                logits = torch.nn.functional.one_hot(input_ids, num_classes=8).float() @ self.lora_weight
+                if logits_to_keep is not None:
+                    return SimpleNamespace(logits=logits.index_select(1, logits_to_keep))
+                return SimpleNamespace(loss=torch.nn.functional.cross_entropy(logits[0, :-1], labels[0, 1:]))
+
+        rows = [
+            ("a", "a", [1, 2, 3, 4], [-100, -100, 3, 4]),
+            ("b", "b", [2, 3, 4, 5], [-100, 3, 4, 5]),
+            ("c", "c", [3, 4, 5, 6], [-100, -100, 5, 6]),
+        ]
+        for selective in (False, True):
+            with self.subTest(selective=selective), tempfile.TemporaryDirectory() as folder:
+                torch.manual_seed(33)
+                original = Fixture()
+                model = copy.deepcopy(original)
+                reference = copy.deepcopy(original)
+                steps = []
+
+                class ObservedCheckpoint(OptimizerCheckpoint):
+                    def save(self, state):
+                        self_outer.assertIsNone(model.lora_weight.grad)
+                        steps.append(state["step"])
+                        return super().save(state)
+
+                self_outer = self
+                def callback(m, step):
+                    self.assertIsNotNone(m.lora_weight.grad)
+
+                kw = dict(device="cpu", epochs=2, accumulation=2, seed=17,
+                          learning_rate=1e-3, selective_logits=selective)
+                expected = optimize(reference, rows, on_step=callback, **kw)
+                owner = ObservedCheckpoint(Path(folder) / "checkpoint", binding={"fixture": "generation"},
+                                           writer_id="writer", epoch=1, assert_current=lambda *_: True)
+                actual = optimize(model, rows, checkpoint=owner, **kw)
+                self.assertEqual(steps, [1, 2, 3, 4])
+                self.assertEqual(actual, expected)
+                self.assertTrue(torch.equal(model.lora_weight, reference.lora_weight))
+                self.assertIsNone(model.lora_weight.grad)
+                restored = copy.deepcopy(original)
+                recovered = optimize(restored, rows, checkpoint=owner, resume_checkpoint=True, **kw)
+                self.assertEqual(recovered, actual)
+                self.assertTrue(torch.equal(restored.lora_weight, model.lora_weight))
+
+
 if __name__ == "__main__":
     unittest.main()

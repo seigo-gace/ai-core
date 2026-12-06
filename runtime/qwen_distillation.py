@@ -1079,11 +1079,17 @@ def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rat
                 (loss * (n / count)).backward()
                 loss_sum += value * n
                 supervised += n
+                del loss, inputs, targets
             norm = torch.nn.utils.clip_grad_norm_([p for _, p in params], 1.0, error_if_nonfinite=True)
             require(torch.isfinite(norm).item(), "DISTILLATION_NONFINITE_GRADIENT")
             if checkpoint is not None:
                 checkpoint._fence()
             optimizer.step()
+            # Match the decision trainer's committed-step resource release.
+            # A legacy explicit step callback may inspect the just-used gradients;
+            # preserve that contract, but do not retain them in the normal owner path.
+            if on_step is None:
+                optimizer.zero_grad(set_to_none=True)
             updates += 1
             next_start = start + accumulation
             next_epoch = epoch
@@ -1101,6 +1107,7 @@ def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rat
             checkpoint_finished = time.perf_counter()
             if on_step is not None:
                 on_step(model, updates)
+                optimizer.zero_grad(set_to_none=True)
             if step_observer is not None:
                 finished = time.perf_counter()
                 step_observer({"step": updates, "supervised_tokens": count,
