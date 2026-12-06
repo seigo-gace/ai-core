@@ -116,6 +116,12 @@ def validate_sft_params(folder,model_key,params,*,direct=False):
         require(type(params.get("max_length")) is int and 2048<=params["max_length"]<=8192,
                 "TRAINING_DIRECT_NATIVE_SEQUENCE_BUDGET_INVALID",403)
         base["max_length"]=params["max_length"]
+        # Keep already approved six-thread job bindings readable; new Qwen
+        # native generation jobs below use the allocated three training cores.
+        if model_key=="qwen35":
+            require(type(params.get("cpu_threads")) is int and params["cpu_threads"] in (3,6),
+                    "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
+            base["cpu_threads"]=params["cpu_threads"]
     if params==base:
         return
     require(set(params)==set(base)|{"previous_adapter","previous_adapter_sha256"}
@@ -127,6 +133,7 @@ def validate_sft_params(folder,model_key,params,*,direct=False):
     require(name.startswith(prefix),"TRAINING_NATIVE_PREDECESSOR_INVALID",409)
     expected=native_prior_params(folder,model_key,name[len(prefix):])
     expected["max_length"]=base["max_length"]
+    expected["cpu_threads"]=base["cpu_threads"]
     require(params==expected,
             "TRAINING_NATIVE_PREDECESSOR_BINDING_INVALID",409)
 
@@ -205,6 +212,8 @@ def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=
         params=build_params(base,b["rows"],normalized,dev,**({"previous":params["previous_decision"]} if params is not None else {}))
     else:
         params=dict(INITIAL_SFT_PARAMS if params is None else params)
+    if not decision and model_key=="qwen35" and version.startswith(("direct-native-","native-education-")):
+        params["cpu_threads"]=3
     if not decision and version.startswith("native-education-"):
         require(isinstance(params.get("previous_adapter"),str),"TRAINING_NATIVE_PREDECESSOR_NOT_COMPLETED",409)
         params["max_length"]=direct_native_sequence_budget(base,normalized,dev,model,education=True)

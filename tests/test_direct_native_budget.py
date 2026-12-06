@@ -38,3 +38,13 @@ class DirectNativeBudgetTests(unittest.TestCase):
             training_job.validate_sft_params("/unused","qwen35",params)
         with self.assertRaises(AdmissionError):
             training_job.validate_sft_params("/unused","qwen35",{**params,"max_length":8193},direct=True)
+
+    def test_native_qwen_generation_accepts_three_threads_without_rebinding_existing_jobs(self):
+        params={**training_job.INITIAL_SFT_PARAMS,"max_length":4096,"cpu_threads":3}
+        training_job.validate_sft_params("/unused","qwen35",params,direct=True)
+        training_job.validate_sft_params("/unused","qwen35",{**params,"cpu_threads":6},direct=True)
+        for model,direct in (("coder",True),("qwen35",False)):
+            with self.assertRaises(AdmissionError):
+                training_job.validate_sft_params("/unused",model,params,direct=direct)
+        with self.assertRaises(AdmissionError):
+            training_job.validate_sft_params("/unused","qwen35",{**params,"cpu_threads":4},direct=True)
