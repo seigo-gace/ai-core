@@ -105,13 +105,17 @@ def iter_prepared_batches(tokenizer, rows, *, max_length, max_batch_tokens):
         yield current_rows, current_ids
 
 
-def enable_frozen_bf16_cpu_projection(body, *, cpu_capability=None, cache_budget_bytes=0):
+def enable_frozen_bf16_cpu_projection(body, *, cpu_capability=None, cache_budget_bytes=0,
+                                      native_attention_forward=False):
     """Avoid the measured AVX2 BF16 backward GEMM fallback.
 
     Keep frozen BF16 parameters, output/gradient dtype, trainable adapters and
     checkpoint identity. By default FP32 casts remain temporary. An explicitly
     budgeted qualification may retain exact FP32 copies of frozen projections;
-    the cache is not a model parameter or checkpoint artifact. Do not alter
+    the cache is not a model parameter or checkpoint artifact. Optional native
+    attention forward is qualification-only and preserves the original BF16
+    forward while retaining FP32 backward; the production loader leaves it off.
+    Do not alter
     native BF16 hardware or trainable/bias parameters.
     """
     import types
@@ -120,6 +124,8 @@ def enable_frozen_bf16_cpu_projection(body, *, cpu_capability=None, cache_budget
 
     if type(cache_budget_bytes) is not int or cache_budget_bytes < 0:
         raise ValueError("DECISION_PROJECTION_CACHE_BUDGET_INVALID")
+    if type(native_attention_forward) is not bool:
+        raise ValueError("DECISION_NATIVE_ATTENTION_MODE_INVALID")
     cache = {}
     used = 0
     capability = (torch.backends.cpu.get_cpu_capability()
@@ -129,9 +135,11 @@ def enable_frozen_bf16_cpu_projection(body, *, cpu_capability=None, cache_budget
 
     class FrozenBF16Linear(torch.autograd.Function):
         @staticmethod
-        def forward(ctx, value, weight, bias, converted):
+        def forward(ctx, value, weight, bias, converted, native_forward):
             ctx.save_for_backward(weight, converted)
             with torch.autocast(device_type="cpu", enabled=False):
+                if native_forward:
+                    return F.linear(value, weight, bias)
                 return F.linear(value.float(), weight.float() if converted is None else converted,
                                 None if bias is None else bias.float()).to(value.dtype)
 
@@ -140,7 +148,7 @@ def enable_frozen_bf16_cpu_projection(body, *, cpu_capability=None, cache_budget
             weight, converted = ctx.saved_tensors
             with torch.autocast(device_type="cpu", enabled=False):
                 grad_input = (grad_output.float() @ (weight.float() if converted is None else converted)).to(grad_output.dtype)
-            return grad_input, None, None, None
+            return grad_input, None, None, None, None
 
     def accelerated(self, value):
         if (value.device.type == "cpu" and value.dtype == torch.bfloat16
@@ -154,11 +162,13 @@ def enable_frozen_bf16_cpu_projection(body, *, cpu_capability=None, cache_budget
                 original, version, pointer, exact = entry
                 if original is self.weight and version == self.weight._version and pointer == self.weight.data_ptr():
                     converted = exact
-            return FrozenBF16Linear.apply(value, self.weight, self.bias, converted)
+            return FrozenBF16Linear.apply(value, self.weight, self.bias, converted,
+                                          id(self) in native_attention_layers)
         return F.linear(value, self.weight, self.bias)
 
     count = 0
-    for layer in body.modules():
+    native_attention_layers = set()
+    for name, layer in body.named_modules():
         # Only plain Linear base layers; never override a PEFT wrapper,
         # custom projection, trainable weight or previously installed path.
         if (type(layer) is torch.nn.Linear and layer.weight.device.type == "cpu"
@@ -174,6 +184,8 @@ def enable_frozen_bf16_cpu_projection(body, *, cpu_capability=None, cache_budget
                     exact = weight.detach().float()
                 cache[id(layer)] = (weight, weight._version, weight.data_ptr(), exact)
                 used += size
+            if native_attention_forward and ({"self_attn", "linear_attn"} & set(name.split("."))):
+                native_attention_layers.add(id(layer))
             layer.forward = types.MethodType(accelerated, layer)
             count += 1
     return count

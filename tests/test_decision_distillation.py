@@ -442,6 +442,36 @@ class FrozenBF16ProjectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "CACHE_BUDGET_INVALID"):
             enable_frozen_bf16_cpu_projection(cached, cache_budget_bytes=-1)
 
+    def test_opt_in_native_attention_forward_preserves_scope_and_gradients(self):
+        from runtime.decision_distillation import enable_frozen_bf16_cpu_projection
+        import copy
+        import torch
+        torch.manual_seed(41)
+        model = torch.nn.ModuleDict({k: torch.nn.Linear(128, 96, dtype=torch.bfloat16).requires_grad_(False)
+                                     for k in ("self_attn", "linear_attn", "mlp")})
+        current = copy.deepcopy(model)
+        candidate = copy.deepcopy(model)
+        self.assertEqual(enable_frozen_bf16_cpu_projection(current, cpu_capability="AVX2"), 3)
+        self.assertEqual(enable_frozen_bf16_cpu_projection(candidate, cpu_capability="AVX2",
+                         native_attention_forward=True, cache_budget_bytes=128*96*4), 3)
+        x = torch.randn(2, 7, 128, dtype=torch.bfloat16)
+        dy = torch.randn(2, 7, 96, dtype=torch.bfloat16)
+        for name, layer in candidate.items():
+            def run(m):
+                v = x.clone().requires_grad_(True)
+                y = m(v); y.backward(dy)
+                return y.detach(), v.grad.detach()
+            baseline_y, baseline_g = run(model[name])
+            current_y, current_g = run(current[name])
+            y, g = run(layer)
+            self.assertTrue(torch.equal(y, current_y if name == "mlp" else baseline_y))
+            torch.testing.assert_close(g.float(), current_g.float(), rtol=.02, atol=.02)
+            torch.testing.assert_close(g.float(), baseline_g.float(), rtol=.02, atol=.02)
+            self.assertTrue(torch.equal(layer.weight, model[name].weight))
+            self.assertIsNone(layer.weight.grad)
+        with self.assertRaisesRegex(ValueError, "NATIVE_ATTENTION_MODE_INVALID"):
+            enable_frozen_bf16_cpu_projection(model, native_attention_forward=1)
+
     def test_no_native_cpu_or_trainable_weight_override(self):
         from runtime.decision_distillation import enable_frozen_bf16_cpu_projection
         import torch
