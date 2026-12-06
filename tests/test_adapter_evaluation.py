@@ -95,7 +95,9 @@ class ActualPeftLoadTests(unittest.TestCase):
         torch.set_num_threads(1)
         config=LlamaConfig(vocab_size=32,hidden_size=16,intermediate_size=32,
                            num_hidden_layers=1,num_attention_heads=2,num_key_value_heads=2)
+        base_loads=[]
         def base():
+            base_loads.append(True)
             torch.manual_seed(11);return LlamaForCausalLM(config)
         def smoke(model):
             with torch.inference_mode():
@@ -120,11 +122,20 @@ class ActualPeftLoadTests(unittest.TestCase):
             rt=AdapterRuntime(model_id="fixture/tiny",revision="fixture-revision",
                 base_manifest_sha256="a"*64,load_base=base,smoke=smoke,fence=lambda:True)
             try:
-                old=rt.load(targets[0])
-                candidate=rt.load(targets[1])
+                baseline=rt.load()
+                calls=len(base_loads)
+                old=rt.load(targets[0],reuse_verified_base=True)
+                self.assertEqual(len(base_loads),calls)
+                self.assertNotEqual(old["runtime_id"],baseline["runtime_id"])
+                self.assertEqual(rt.readback(),old)
+                candidate=rt.load(targets[1],reuse_verified_base=True)
+                self.assertEqual(len(base_loads),calls+1)
                 self.assertNotEqual(candidate["artifact_sha256"],old["artifact_sha256"])
                 self.assertNotEqual(candidate["smoke_sha256"],old["smoke_sha256"])
                 self.assertEqual(rt.readback(),candidate)
+                # A fresh independent load must produce identical inference.
+                fresh=rt.load(targets[1])
+                self.assertEqual(fresh["smoke_sha256"],candidate["smoke_sha256"])
                 self.assertEqual(verify_loaded_adapter(rt.model,targets[1]),targets[1].artifact_sha256)
                 restored=rt.restore(targets[0],old)
                 self.assertEqual(restored["artifact_sha256"],old["artifact_sha256"])
@@ -136,6 +147,11 @@ class ActualPeftLoadTests(unittest.TestCase):
             finally:rt.close()
 
 class IndependentModelBoundaryTests(unittest.TestCase):
+    def test_formal_evaluator_default_respects_three_core_allocation(self):
+        import inspect
+        from runtime.adapter_evaluation import make_qwen_runtime
+        self.assertEqual(inspect.signature(make_qwen_runtime).parameters["cpu_threads"].default,3)
+
     def test_idle_resident_evaluation_guard_never_relaxes_training(self):
         from unittest.mock import patch
         from runtime.training_writer import TrainingWriter

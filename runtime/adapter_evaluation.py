@@ -73,16 +73,27 @@ class AdapterRuntime:
     def close(self):
         self.model=None;self.target=None;self.identity=None;gc.collect()
 
-    def load(self,target=None):
+    def load(self,target=None,*,reuse_verified_base=False):
         from peft import PeftModel
         self.fence()
         if target is not None:
             check(isinstance(target,AdapterTarget) and (target.model,target.revision)==(self.model_id,self.revision),
                   "EVAL_RUNTIME_MODEL_IDENTITY_MISMATCH")
             target.validate()
-        self.close()
+        # Only the already verified, unadapted resident base can be reused.
+        # Never unload/merge an old adapter or reuse a failed/unknown model.
+        reuse=(reuse_verified_base is True and target is not None and self.model is not None
+               and self.target is None and self.identity is not None
+               and self.identity["artifact_sha256"] is None)
+        if reuse:
+            self.readback()
+            base=self.model
+            self.model=None;self.target=None;self.identity=None
+        else:
+            self.close()
+            base=None
         try:
-            base=self.load_base()
+            if base is None:base=self.load_base()
             self.fence()
             if target is not None:
                 self.model=PeftModel.from_pretrained(base,target.path,is_trainable=False,
@@ -179,7 +190,7 @@ def independent_resource(folder,api_key,reservation_bytes,run_dir,binding,*,allo
         yield fence
         fence()
 
-def make_qwen_runtime(*,checkpoint,revision,manifest_sha256,fence,max_prompt_tokens,max_new_tokens,cpu_threads=6,model_id=MODEL):
+def make_qwen_runtime(*,checkpoint,revision,manifest_sha256,fence,max_prompt_tokens,max_new_tokens,cpu_threads=3,model_id=MODEL):
     """Formal base loader: read exact checkpoint, tokenizer and actual tensors.
     Resource admission must precede this function. No real load in tests.
     """
@@ -435,9 +446,9 @@ def run_independent_evaluation(*,folder,api_key,reservation_bytes,run_dir,bindin
             base=score_cases(cases,plan,infer,oracle,measure=True)
             old=None;old_identity=None
             if previous is not None:
-                old_identity=runtime.load(previous)
+                old_identity=runtime.load(previous,reuse_verified_base=True)
                 old=score_cases(cases,plan,infer,oracle,measure=True)
-            candidate_identity=runtime.load(target)
+            candidate_identity=runtime.load(target,reuse_verified_base=previous is None)
             candidate=score_cases(cases,plan,infer,oracle,measure=True)
             base_metrics=compare_scores(base,candidate,plan)
             old_metrics=None if old is None else compare_scores(old,candidate,plan)
