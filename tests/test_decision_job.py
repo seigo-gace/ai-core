@@ -123,6 +123,34 @@ class DecisionJobTests(unittest.TestCase):
             with patch("runtime.decision_job.resource_snapshot",return_value={"current":30*GIB,"high":34*GIB}):
                 self.assertIsNone(decision_step_boundary(writer,root,"b"*64,None,0,4))
 
+    def test_inference_yield_uses_same_model_queue_only_and_committed_step(self):
+        import tempfile
+        from pathlib import Path
+        from runtime.decision_job import decision_step_boundary,qwen_inference_demand
+        from runtime.training_writer import GIB
+        from runtime.training_control import read_intent
+        from runtime.model_gate import AdmissionError
+        writer=Mock(spec=__import__("runtime.training_writer",fromlist=["TrainingWriter"]).TrainingWriter)
+        writer.record={"epoch":3,"writer_id":"writer","run_id":"decision-unit","binding_sha256":"a"*64}
+        ref={"epoch":3,"writer_id":"writer","step":1}
+        status={"queued_by_model":{"coder":1,"qwen35":0},"active":{"coder":1,"qwen35":0},"queued":1}
+        with tempfile.TemporaryDirectory() as d,patch("runtime.decision_job.resource_snapshot",return_value={"current":20*GIB,"high":34*GIB}):
+            root=Path(d);read=lambda:status
+            self.assertIsNone(decision_step_boundary(writer,root,"b"*64,ref,1,2,gate_status=read))
+            status["queued_by_model"]["qwen35"]=1;status["queued"]=2
+            self.assertIsNone(decision_step_boundary(writer,root,"b"*64,None,0,2,gate_status=read))
+            self.assertIsNone(decision_step_boundary(writer,root,"b"*64,ref,2,2,gate_status=read))
+            self.assertFalse(list(root.iterdir()))
+            with self.assertRaisesRegex(AdmissionError,"RESOURCE_PAUSE"):
+                decision_step_boundary(writer,root,"b"*64,ref,1,2,gate_status=read)
+            marker=read_intent(root/"resource-pause-3.json")
+            self.assertEqual(marker["scope"],"inference")
+            self.assertEqual(marker["queued"],1)
+            self.assertEqual(marker["checkpoint"],ref)
+            self.assertNotIn("margin_bytes",marker)
+            with self.assertRaisesRegex(AdmissionError,"QUEUE_UNVERIFIED"):
+                qwen_inference_demand({**status,"queued":1})
+
     def test_repeat_pause_retains_earlier_immutable_checkpoint(self):
         import tempfile,time
         from pathlib import Path
@@ -244,6 +272,18 @@ class DecisionJobTests(unittest.TestCase):
                 self.assertEqual(prepare_resource_recovery(folder,before,readers,clock=lambda:now),result)
                 resources.return_value={**resources.return_value,"current":33*GIB}
                 self.assertEqual(prepare_resource_recovery(folder,before,readers,clock=lambda:now),{"state":"WAIT"})
+                # Same job/checkpoint identity, distinct verified inference pause.
+                marker_path=checkpoint/"resource-pause-3.json"
+                marker=read_intent(marker_path)
+                marker_path.unlink()
+                reserve_intent(marker_path,{**{k:v for k,v in marker.items() if k not in ("current_bytes","high_bytes","margin_bytes")},"schema":"gace.decision-resource-pause/v3","scope":"inference","queued":1})
+                resources.return_value={**resources.return_value,"current":23*GIB}
+                with patch("runtime.decision_job.recovery_inference_demand",return_value=(1,0)) as demand:
+                    self.assertEqual(prepare_resource_recovery(folder,before,readers,clock=lambda:now),{"state":"WAIT"})
+                    demand.return_value=(0,1)
+                    self.assertEqual(prepare_resource_recovery(folder,before,readers,clock=lambda:now),{"state":"WAIT"})
+                    demand.return_value=(0,0)
+                    self.assertEqual(prepare_resource_recovery(folder,before,readers,clock=lambda:now),result)
                 stop.return_value=True
                 self.assertEqual(prepare_resource_recovery(folder,before,readers,clock=lambda:now),{"state":"WAIT"})
                 stop.return_value=False;state_file.write_bytes(b"changed")

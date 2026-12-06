@@ -161,7 +161,7 @@ def pause_checkpoint_lineage(folder, checkpoint, packet_digest, record, referenc
     for g in range(origin,epoch):
         old=read_intent(checkpoint/("resource-pause-%d.json"%g))
         if (not isinstance(old,dict) or old.get("schema") not in
-                ("gace.decision-resource-pause/v1","gace.decision-resource-pause/v2")
+                ("gace.decision-resource-pause/v1","gace.decision-resource-pause/v2","gace.decision-resource-pause/v3")
                 or old.get("generation")!=g or old.get("run_id")!=record["run_id"]
                 or old.get("binding_sha256")!=record["binding_sha256"]
                 or old.get("packet_digest")!=packet_digest or old.get("checkpoint")!=reference
@@ -197,8 +197,19 @@ def decision_microbatch_tokens(writer, maximum):
     return maximum
 
 
-def decision_step_boundary(writer, checkpoint, packet_digest, reference, step, total):
-    """Stop only on actual memory pressure at committed step boundaries.
+def qwen_inference_demand(status):
+    """Read only the existing Gate queue; never invent a waiter or lease."""
+    q=status.get("queued_by_model") if isinstance(status,dict) else None
+    a=status.get("active") if isinstance(status,dict) else None
+    require(isinstance(q,dict) and isinstance(a,dict) and set(q)==set(a)=={"qwen35","coder"}
+            and all(type(n) is int and 0<=n<=64 for n in (*q.values(),*a.values()))
+            and sum(q.values())==status.get("queued"),"TRAINING_INFERENCE_QUEUE_UNVERIFIED",503)
+    return q["qwen35"],a["qwen35"]
+
+
+def decision_step_boundary(writer, checkpoint, packet_digest, reference, step, total, *, gate_status=None):
+    """Yield only on actual memory pressure or verified same-model inference
+    demand at a committed step boundary. Coder inference is independent.
 
     The existing hard writer/cgroup fence remains authoritative.
     No checkpointless auto-retry.
@@ -211,7 +222,11 @@ def decision_step_boundary(writer, checkpoint, packet_digest, reference, step, t
     own_limit=current.get("owner_max")
     scope="owner" if type(own) is int and type(own_limit) is int and own+margin>own_limit else "parent"
     used,high=(own,own_limit) if scope=="owner" else (current["current"],current["high"])
-    if used+margin<=high:
+    pressure=used+margin>high
+    queued=0
+    if not pressure and gate_status is not None and 0<step<total:
+        queued,_=qwen_inference_demand(gate_status())
+    if not pressure and not queued:
         return
     record=writer.record
     if (not isinstance(reference,dict) or reference.get("step")!=step or step<=0
@@ -222,7 +237,11 @@ def decision_step_boundary(writer, checkpoint, packet_digest, reference, step, t
             "generation":record["epoch"],"writer_id":record["writer_id"],
             "checkpoint":reference,"total_steps":total,"current_bytes":used,
             "high_bytes":high,"margin_bytes":margin}
-    if scope=="owner":
+    if not pressure:
+        marker={k:v for k,v in marker.items() if k not in ("current_bytes","high_bytes","margin_bytes")}
+        marker.update(schema="gace.decision-resource-pause/v3",scope="inference",queued=queued)
+        scope="inference"
+    elif scope=="owner":
         marker.update(schema="gace.decision-resource-pause/v2",scope="owner")
     path=checkpoint/("resource-pause-%d.json"%record["epoch"])
     reserve_intent(path,marker)
@@ -232,6 +251,18 @@ def decision_step_boundary(writer, checkpoint, packet_digest, reference, step, t
                       "step":step,"total":total,"generation":record["epoch"],
                       "current_bytes":used,"high_bytes":high,"scope":scope,"margin_bytes":margin}),flush=True)
     raise AdmissionError(409,"TRAINING_DECISION_RESOURCE_PAUSE")
+
+
+def recovery_inference_demand(folder):
+    from .training_writer import live_status
+    from .model_gate import load_policy,DEFAULT_POLICY
+    port=load_policy(DEFAULT_POLICY)["models"]["qwen35"]["gate_port"]
+    d=live_status(port,os.environ.get("AI_CORE_API_KEY",""))
+    lock=os.stat(Path(folder)/"model-resource-v1.lock",follow_symlinks=False)
+    require(d.get("schema")==1 and d.get("source_sha256")==file_digest(Path(__file__).with_name("model_gate.py"))
+            and (d.get("lock_device"),d.get("lock_inode"))==(lock.st_dev,lock.st_ino),
+            "TRAINING_GATE_IDENTITY_MISMATCH",503)
+    return qwen_inference_demand(d)
 
 
 def prepare_resource_recovery(folder, before, readers, *, clock):
@@ -256,12 +287,20 @@ def prepare_resource_recovery(folder, before, readers, *, clock):
     marker=read_intent(checkpoint/("resource-pause-%d.json"%epoch))
     if marker is None:return {"state":"WAIT"}
     owner_scope=marker.get("schema")=="gace.decision-resource-pause/v2"
-    identity={"schema":"gace.decision-resource-pause/v2" if owner_scope else "gace.decision-resource-pause/v1",
-              **({"scope":"owner"} if owner_scope else {}),"run_id":record["run_id"],
+    inference_scope=marker.get("schema")=="gace.decision-resource-pause/v3"
+    identity={"schema":"gace.decision-resource-pause/v3" if inference_scope else "gace.decision-resource-pause/v2" if owner_scope else "gace.decision-resource-pause/v1",
+              **({"scope":"inference"} if inference_scope else {"scope":"owner"} if owner_scope else {}),"run_id":record["run_id"],
               "binding_sha256":record["binding_sha256"],"generation":epoch,"writer_id":record["writer_id"]}
-    require(set(marker)==set(identity)|{"packet_digest","checkpoint","total_steps","current_bytes","high_bytes","margin_bytes"}
-            and all(marker.get(k)==v for k,v in identity.items()) and _sha(marker.get("packet_digest"))
-            and all(type(marker.get(k)) is int for k in ("total_steps","current_bytes","high_bytes","margin_bytes"))
+    require(all(marker.get(k)==v for k,v in identity.items()) and _sha(marker.get("packet_digest"))
+            and type(marker.get("total_steps")) is int and marker["total_steps"]>0,
+            "TRAINING_DECISION_PAUSE_RECEIPT_INVALID",503)
+    fields=set(identity)|{"packet_digest","checkpoint","total_steps"}
+    if inference_scope:
+        require(set(marker)==fields|{"queued"} and type(marker["queued"]) is int and 0<marker["queued"]<=64,
+                "TRAINING_DECISION_PAUSE_RECEIPT_INVALID",503)
+    else:
+        require(set(marker)==fields|{"current_bytes","high_bytes","margin_bytes"}
+            and all(type(marker.get(k)) is int for k in ("current_bytes","high_bytes","margin_bytes"))
             and (0<marker["high_bytes"]<34*GIB if owner_scope else marker["high_bytes"]==34*GIB)
             and marker["current_bytes"]>0
             and (owner_scope or marker["current_bytes"]<=marker["high_bytes"])
@@ -312,6 +351,7 @@ def prepare_resource_recovery(folder, before, readers, *, clock):
         require(marker["high_bytes"] in (job.get("memory_reservation_bytes"),current.get("owner_max")),
                 "TRAINING_DECISION_PAUSE_OWNER_LIMIT_CHANGED",503)
     if not decision_live_memory_ready(current):return {"state":"WAIT"}
+    if inference_scope and any(recovery_inference_demand(folder)):return {"state":"WAIT"}
     if writer_status(folder)!=before or stop_requested(folder,record):return {"state":"WAIT"}
     expires=(int(clock())//3600+1)*3600
     request_id="auto-decision-recovery-"+digest([epoch,packet,ref,expires])[:32]
@@ -406,7 +446,7 @@ def execute(folder,generation,*,dispatch,job,read_job,read_authorized_verified_b
             microbatch_tokens=lambda:decision_microbatch_tokens(writer,min(1024,params["max_batch_tokens"])),
             checkpoint_root=checkpoint,resume=recover,max_length=params["max_length"],
             max_batch_tokens=params["max_batch_tokens"],lora_lr=params["lora_lr"],head_lr=params["head_lr"],
-            step_boundary=lambda ref,step,total:decision_step_boundary(writer,checkpoint,job["packet_digest"],ref,step,total),
+            step_boundary=lambda ref,step,total:decision_step_boundary(writer,checkpoint,job["packet_digest"],ref,step,total,gate_status=writer.check_gate),
             **({"previous_checkpoint":previous_checkpoint} if previous_checkpoint is not None else {}))
         after=dev_score(body,head,tok,dev,params,fence) if dev else None
         fence()
