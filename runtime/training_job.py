@@ -185,7 +185,7 @@ def direct_native_sequence_budget(base,normalized,dev,model,*,education=False):
     return min(8192,((longest+255)//256)*256)
 
 
-def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=None,decision=False):
+def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=None,decision=False,native_generation_cpu_threads=3):
     require(model_key in ("qwen35","coder") and identifier(run_id) and identifier(version)
             and sha(dev_digest) and ((type(reservation) is int and 0<reservation<34*1024**3)
                                      or (decision and reservation is None)),
@@ -213,7 +213,9 @@ def build_job(*,model_key,run_id,version,dev_digest,reservation,prepared,params=
     else:
         params=dict(INITIAL_SFT_PARAMS if params is None else params)
     if not decision and model_key=="qwen35" and version.startswith(("direct-native-","native-education-")):
-        params["cpu_threads"]=3
+        require(type(native_generation_cpu_threads) is int and native_generation_cpu_threads in (3,6),
+                "TRAINING_FORMAL_PACKET_NOT_ADMITTED",403)
+        params["cpu_threads"]=native_generation_cpu_threads
     if not decision and version.startswith("native-education-"):
         require(isinstance(params.get("previous_adapter"),str),"TRAINING_NATIVE_PREDECESSOR_NOT_COMPLETED",409)
         params["max_length"]=direct_native_sequence_budget(base,normalized,dev,model,education=True)
@@ -268,8 +270,21 @@ def prepare(folder,*,model_key,run_id,version,dev_digest,reservation,request_id,
                     previous["params"].get("objective")=="decision-v1",
                     "TRAINING_FORMAL_JOB_CONFLICT",409)
             reservation=previous.get("memory_reservation_bytes")
+    # A previously approved native job must retain its original optimizer
+    # and request binding. Only newly admitted jobs receive the new default.
+    generation_options={}
+    if not decision and model_key=="qwen35" and version.startswith(("direct-native-","native-education-")):
+        existing=read_intent(folder/"training-owner"/"approvals"/(request_id+".json"))
+        if existing is not None:
+            previous=read_job(folder,existing["packet_digest"])
+            require(existing["run_id"]==run_id and existing["model"]==model_key and
+                    existing["action"]=="start" and previous["dataset_version"]==version and
+                    previous["binding_sha256"]==existing["binding_sha256"],
+                    "TRAINING_FORMAL_JOB_CONFLICT",409)
+            validate_sft_params(folder,model_key,previous["params"],direct=True)
+            generation_options["native_generation_cpu_threads"]=previous["params"]["cpu_threads"]
     job=build_job(model_key=model_key,run_id=run_id,version=version,dev_digest=dev_digest,
-                  reservation=reservation,prepared=prepared,params=params,**({"decision":True} if decision else {}))
+                  reservation=reservation,prepared=prepared,params=params,**({"decision":True} if decision else {}),**generation_options)
     current=read_bound_batch(job)
     require(current==prepared["batch"] and read_dev(version,dev_digest)==prepared["dev_rows"],
             "TRAINING_FORMAL_PACKET_OR_RIGHTS_CHANGED",403)

@@ -31,6 +31,20 @@ class FormalJobTests(unittest.TestCase):
         approval=j.read_intent(self.root/"training-owner"/"approvals"/"request1.json")
         self.assertEqual(approval["binding_sha256"],self.job["binding_sha256"])
         self.assertEqual(approval["expected_generation"],0)
+    def test_existing_native_approval_reuses_its_thread_binding(self):
+        version="direct-native-fixture"
+        self.batch["dataset_version"]=version
+        self.job["dataset_version"]=version
+        self.job["packet_digest"]=j.job_digest(self.job)
+        expires=int(time.time())+100
+        first=self.prepare(version=version,expires_at=expires)
+        with patch.object(j,"build_job",return_value=self.job) as build:
+            again=j.prepare(self.root,model_key="qwen35",run_id="run1",version=version,
+                dev_digest="c"*64,reservation=100,request_id="request1",expires_at=expires,
+                read_prepared=lambda *_:{"batch":self.batch,"dev_rows":self.dev},
+                read_bound_batch=lambda _:self.batch,read_dev=lambda *_:self.dev)
+        self.assertEqual(first,again)
+        self.assertEqual(build.call_args.kwargs["native_generation_cpu_threads"],6)
     def test_reservation_free_decision_packet_preserves_legacy_identity(self):
         old=dict(self.job)
         self.assertTrue(j.valid_job_fields(old))
