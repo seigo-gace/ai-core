@@ -34,6 +34,10 @@ import yaml
 DEFAULT_POLICY = Path(__file__).with_name('model-policy.yaml')
 MAX_REQUEST_BYTES = 1024 * 1024
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+# Serving-only models use the same inference identity and exact local token
+# budget as the existing pair, but cannot inherit their trained adapters.
+PUBLIC_DISTILLED_MODELS = frozenset(('deepseek4b','qwen38','mimo9b','dasd4b'))
+LOCAL_CHAT_MODELS = PUBLIC_DISTILLED_MODELS | {'qwen35','coder'}
 BACKEND_UNIX_DIRECTORY = '/run/ai-core-backend'
 
 
@@ -1615,7 +1619,7 @@ class Coordinator:
             route = None
             if self.resource_folder is not None and isinstance(self.driver,ExistingContainerDriver):
                 route = self.driver.verify_adapter_route(self.specs[model],self.resource_folder)
-            if inference_identity is not None and model in ('qwen35','coder'):
+            if inference_identity is not None and model in LOCAL_CHAT_MODELS:
                 # Identity is captured from the backend verified under this
                 # inference lease, never from a separate status request.
                 inference_identity.update({'schema':'gace.ai-core.inference-weight/v1',
@@ -2164,7 +2168,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                 target_id = coordinator.specs[model]['model_id']
                 if obj.get('model') not in (target_id,model+'/'+target_id):
                     raise AdmissionError(422,'WRONG_MODEL_FOR_ENDPOINT')
-                if model in ('qwen35','coder') and 'lora' in obj:
+                if model in LOCAL_CHAT_MODELS and 'lora' in obj:
                     raise AdmissionError(422,'ADAPTER_OVERRIDE_NOT_AUTHORIZED')
                 obj['model'] = target_id
                 metric_model = model
@@ -2192,7 +2196,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                         practice_budget = student_practice_token_budget(spec, obj)
                         obj['max_tokens'] = practice_budget[1]
                         body = json.dumps(obj,ensure_ascii=False).encode('utf-8')
-                    elif (client == 'debug-ai' and model in ('qwen35','coder')
+                    elif (client == 'debug-ai' and model in LOCAL_CHAT_MODELS
                           and type(obj.get('max_tokens')) is int and obj['max_tokens'] > 0):
                         local_budget = local_chat_token_budget(spec, obj, diagnostic=local_token_diagnostic)
                         obj['max_tokens'] = local_budget[1]
@@ -2343,7 +2347,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             # Local DQ needs to distinguish a backend rejection from a
                             # Gate admission/validation failure without exposing raw
                             # backend diagnostics or treating a rejection as retryable.
-                            if (client == 'debug-ai' and model in ('qwen35','coder')
+                            if (client == 'debug-ai' and model in LOCAL_CHAT_MODELS
                                     and 400 <= response.status <= 599):
                                 raise AdmissionError(response.status,'LOCAL_CHAT_UPSTREAM_REJECTED')
                             self.send_response(response.status)

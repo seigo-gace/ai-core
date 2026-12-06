@@ -68,3 +68,17 @@ class PublicDistilledPolicyTests(unittest.TestCase):
         now[0] += 121
         controller.reap()
         self.assertEqual(driver.loaded, warm)
+
+    def test_distilled_models_report_exact_physical_identity_under_lease(self):
+        from test_model_gate import FakeDriver
+        driver = FakeDriver(tuple(self.specs))
+        controller = Coordinator(self.specs, driver, max_loaded=4, max_active=2)
+        for name in self.specs:
+            identity = {}
+            with controller.lease(name, inference_identity=identity):
+                self.assertEqual(identity, {
+                    "schema": "gace.ai-core.inference-weight/v1",
+                    "gate_model": name,
+                    "model_id": self.specs[name]["model_id"],
+                    "status": "NOT_VERIFIED",
+                })
