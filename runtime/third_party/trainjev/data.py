@@ -21,6 +21,7 @@ Choices with more than 16 options continue with the tokenizer's single-token lab
 """
 import json
 import random
+from concurrent.futures import ThreadPoolExecutor
 
 LABELS = list("ABCDEFGHIJKLMNOP")
 
@@ -87,3 +88,23 @@ def micro_batches(items, max_tokens):
     if cur:
         out.append(cur)
     return out
+
+
+# From pinned trainjev/train.py; optional prepare preserves full original context.
+def step_batches(a, tok, step_rows, augment, rank, world, start, stop, *, prepare=None):
+    """Yield ``(step, rows, token ids)`` of this rank for ``start .. stop - 1``. Sampling, augmentation and
+    tokenisation of step ``s + 1`` run in a background thread while step ``s`` trains; both are seeded by the step,
+    so the result does not depend on timing."""
+
+    def build(s):
+        rng = random.Random(a.seed * 7919 + s * 131 + rank)
+        rows = [augment(r, rng) for r in step_rows(s)[rank::world]]
+        return (rows, encode_many(tok, rows, a.max_len)) if prepare is None else prepare(tok, rows, a.max_len)
+
+    with ThreadPoolExecutor(1) as ex:
+        fut = ex.submit(build, start) if start < stop else None
+        for s in range(start, stop):
+            rows, ids = fut.result()
+            if s + 1 < stop:
+                fut = ex.submit(build, s + 1)
+            yield s, rows, ids

@@ -420,6 +420,41 @@ class DecisionCPU(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"BINDING_MISMATCH"):
                 train_cpu_batches(self.body,self.head,self.tok,batches,writer=writer,checkpoint_root=root/"interval",resume=True)
 
+    def test_continuous_stream_prefetch_and_exact_resume_without_whole_corpus(self):
+        import copy
+        from runtime.training_writer import TrainingWriter
+        writer=Mock(spec=TrainingWriter)
+        writer.model="qwen35"
+        writer.record={"binding_sha256":"a"*64,"run_id":"decision-stream-test"}
+        writer.assert_current.return_value=True
+        writer.checkpoint_state.side_effect=lambda p:{"root":p,"writer_id":"writer1","epoch":1,"assert_current":writer.assert_current}
+        initial_body=copy.deepcopy(self.body.state_dict())
+        initial_head=copy.deepcopy(self.head.state_dict())
+        rng=torch.get_rng_state()
+        rows=[{**row(),"state":str(i)} for i in range(7)]
+        calls=[]
+        def read(offset,size):
+            calls.append((offset,size))
+            return rows[offset:offset+size]
+        stream={"source_digest":"c"*64,"row_count":7,"batch_rows":3,"read_rows":read}
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            expected=train_cpu_batches(self.body,self.head,self.tok,[rows[:3],rows[3:6],rows[6:]],writer=writer,checkpoint_root=root/"reference")
+            self.body.load_state_dict(initial_body);self.head.load_state_dict(initial_head);torch.set_rng_state(rng)
+            def boundary(ref,step,total,*,checkpoint_now):
+                if step==1:
+                    self.assertEqual(checkpoint_now()["step"],1)
+                    raise RuntimeError("safe pause")
+            with self.assertRaisesRegex(RuntimeError,"safe pause"):
+                train_cpu_batches(self.body,self.head,self.tok,stream,writer=writer,checkpoint_root=root/"stream",save_state_every=2,batch_policy="token-budget",step_boundary=boundary)
+            self.body.load_state_dict(initial_body);self.head.load_state_dict(initial_head);torch.set_rng_state(rng)
+            calls.clear()
+            actual=train_cpu_batches(self.body,self.head,self.tok,stream,writer=writer,checkpoint_root=root/"stream",save_state_every=2,batch_policy="token-budget",resume=True)
+            self.assertEqual(calls,[(3,3),(6,1)])
+            self.assertEqual(actual["metrics"],expected["metrics"])
+            self.assertEqual(actual["weights_sha256"],expected["weights_sha256"])
+            self.assertEqual(actual["optimizer_checkpoint"]["step"],3)
+
     def test_batch_driver_requires_existing_writer(self):
         with self.assertRaisesRegex(ValueError, "WRITER_REQUIRED"):
             train_cpu_batches(self.body, self.head, self.tok, [[row()]],

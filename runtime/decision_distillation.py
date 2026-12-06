@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from .qwen_distillation import MODEL, OptimizerCheckpoint, adapter_digest, digest, verify_checkpoint
-from .third_party.trainjev.data import prompt
+from .third_party.trainjev.data import prompt, step_batches
 from .third_party.trainjev.modeling import (
     DecisionHead, LORA_TARGETS, VERBALIZER_IDS, check_verbalizers, last_hidden,
 )
@@ -435,17 +435,56 @@ def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root
     fence = lambda: writer.assert_current(state["writer_id"], state["epoch"])
     if fence() is not True:
         raise ValueError("DECISION_STALE_WRITER")
-    if not isinstance(batches, (list, tuple)) or not batches:
-        raise ValueError("DECISION_BATCH_INVALID")
     if batch_policy not in ("legacy-16", "token-budget"):
         raise ValueError("DECISION_BATCH_POLICY_INVALID")
-    prepared = (list(iter_prepared_batches(tokenizer, batches, max_length=max_length,
-                                           max_batch_tokens=max_batch_tokens,
-                                           max_rows=None if batch_policy == "token-budget" else 16))
-                if partition_input else
-                [prepare_batch(tokenizer, rows, max_length=max_length,
-                               max_batch_tokens=max_batch_tokens, training=True)
-                 for rows in batches])
+    stream = batches if isinstance(batches, dict) else None
+    if stream is not None:
+        # The owning job binds the verified, immutable source descriptor.
+        # Only one logical batch plus upstream's one-step prefetch is materialized.
+        from types import SimpleNamespace
+        import re
+        if (set(stream)!={"source_digest","row_count","batch_rows","read_rows"}
+                or batch_policy!="token-budget" or partition_input
+                or not isinstance(stream["source_digest"],str)
+                or not re.fullmatch("[a-f0-9]{64}",stream["source_digest"])
+                or type(stream["row_count"]) is not int or stream["row_count"]<1
+                or type(stream["batch_rows"]) is not int or stream["batch_rows"]<1
+                or not callable(stream["read_rows"])):
+            raise ValueError("DECISION_STREAM_INVALID")
+        count, logical = stream["row_count"], stream["batch_rows"]
+        total = (count + logical - 1) // logical
+        data_binding = digest({k:stream[k] for k in ("source_digest","row_count","batch_rows")})
+        def rows_at(step):
+            offset=step*logical
+            size=min(logical,count-offset)
+            rows=stream["read_rows"](offset,size)
+            if not isinstance(rows,list) or len(rows)!=size:
+                raise ValueError("DECISION_STREAM_RANGE_MISMATCH")
+            return rows
+        def prepare_stream(tok, rows, length):
+            # The logical optimizer batch is independent of its physical
+            # microbatch; the whole original sequence is still preserved.
+            return prepare_batch(tok,rows,max_length=length,
+                                 max_batch_tokens=length*len(rows),training=True)
+        def iterate(start):
+            return step_batches(SimpleNamespace(seed=0,max_len=max_length),tokenizer,
+                                rows_at,lambda row,rng:row,0,1,start,total,prepare=prepare_stream)
+        physical_limit = max_batch_tokens if microbatch_tokens is None else microbatch_tokens
+    else:
+        if not isinstance(batches, (list, tuple)) or not batches:
+            raise ValueError("DECISION_BATCH_INVALID")
+        prepared = (list(iter_prepared_batches(tokenizer, batches, max_length=max_length,
+                                               max_batch_tokens=max_batch_tokens,
+                                               max_rows=None if batch_policy == "token-budget" else 16))
+                    if partition_input else
+                    [prepare_batch(tokenizer, rows, max_length=max_length,
+                                   max_batch_tokens=max_batch_tokens, training=True)
+                     for rows in batches])
+        total = len(prepared)
+        data_binding = digest(prepared)
+        def iterate(start):
+            return ((i,*prepared[i]) for i in range(start,total))
+        physical_limit = microbatch_tokens
     params = [("body." + n, p) for n, p in body.named_parameters() if p.requires_grad]
     if not params or not all("lora_" in n for n, _ in params):
         raise ValueError("DECISION_LORA_TARGET_INVALID")
@@ -454,7 +493,7 @@ def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root
         "kind": "decision-distillation/v1",
         "owner_binding": writer.record["binding_sha256"],
         "run_id": writer.record["run_id"],
-        "data": digest(prepared),
+        "data": data_binding,
         "initial_weights": adapter_digest(params),
         "parameters": [(n, list(p.shape), str(p.dtype)) for n, p in params],
         "max_length": max_length, "max_batch_tokens": max_batch_tokens,
@@ -467,6 +506,8 @@ def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root
         binding["save_state_every"] = save_state_every
     if batch_policy != "legacy-16":
         binding["batch_policy"] = batch_policy
+    if stream is not None:
+        binding["stream_source_digest"]=stream["source_digest"]
     cp = OptimizerCheckpoint(binding=binding, allow_step_gaps=save_state_every != 1, **state)
     optimizer = cpu_optimizer(body, head, lora_lr=lora_lr, head_lr=head_lr)
     saved = cp.load(resume=resume)
@@ -494,7 +535,7 @@ def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root
         del inherited
     if saved is not None:
         start, metrics = saved["step"], saved["metrics"]
-        if not 0 < start <= len(prepared) or len(metrics) != start:
+        if not 0 < start <= total or len(metrics) != start:
             raise ValueError("DECISION_RESUME_CURSOR_INVALID")
         if set(saved["parameters"]) != {n for n, _ in params}:
             raise ValueError("DECISION_RESUME_PARAMETER_MISMATCH")
@@ -528,31 +569,37 @@ def train_cpu_batches(body, head, tokenizer, batches, *, writer, checkpoint_root
             return
         ref = cp.completed_reference() if last_saved else None
         if save_state_every == 1:
-            step_boundary(ref, step, len(prepared))
+            step_boundary(ref, step, total)
         else:
-            step_boundary(ref, step, len(prepared), checkpoint_now=save_now)
-    for i in range(start, len(prepared)):
-        boundary(i)
-        rows, ids = prepared[i]
-        wall_start,cpu_start=time.perf_counter(),time.process_time()
-        metric = _train_prepared_cpu_step(body, head, tokenizer, rows, ids, optimizer,
-                                          assert_current=fence, microbatch_tokens=microbatch_tokens)
-        compute_wall=time.perf_counter()-wall_start
-        compute_cpu=time.process_time()-cpu_start
-        metrics.append(metric)
-        save_start=time.perf_counter()
-        if (i + 1) % save_state_every == 0 or i + 1 == len(prepared):
-            save_now()
-        # Operational evidence stays outside immutable checkpoint metrics.
-        # No dataset content or weights enter the log.
-        print({"status":("DECISION_CPU_STEP_COMMITTED" if last_saved == i+1 else
-                         "DECISION_CPU_STEP_UNSAVED"),"step":i+1,"total":len(prepared),
-               "tokens":metric["tokens"],"compute_ms":round(compute_wall*1000,1),
-               "cpu_ms":round(compute_cpu*1000,1),
-               "cpu_cores":round(compute_cpu/max(compute_wall,1e-9),3),
-               "checkpoint_ms":round((time.perf_counter()-save_start)*1000,1),
-               "threads":torch.get_num_threads()},flush=True)
-    boundary(len(prepared))
+            step_boundary(ref, step, total, checkpoint_now=save_now)
+    iterator = iterate(start)
+    try:
+        for i in range(start,total):
+            boundary(i)
+            step, rows, ids = next(iterator)
+            if step != i:
+                raise ValueError("DECISION_STREAM_CURSOR_INVALID")
+            wall_start,cpu_start=time.perf_counter(),time.process_time()
+            metric = _train_prepared_cpu_step(body, head, tokenizer, rows, ids, optimizer,
+                                              assert_current=fence, microbatch_tokens=physical_limit)
+            compute_wall=time.perf_counter()-wall_start
+            compute_cpu=time.process_time()-cpu_start
+            metrics.append(metric)
+            save_start=time.perf_counter()
+            if (i + 1) % save_state_every == 0 or i + 1 == total:
+                save_now()
+            # Operational evidence stays outside immutable checkpoint metrics.
+            # No dataset content or weights enter the log.
+            print({"status":("DECISION_CPU_STEP_COMMITTED" if last_saved == i+1 else
+                             "DECISION_CPU_STEP_UNSAVED"),"step":i+1,"total":total,
+                   "tokens":metric["tokens"],"compute_ms":round(compute_wall*1000,1),
+                   "cpu_ms":round(compute_cpu*1000,1),
+                   "cpu_cores":round(compute_cpu/max(compute_wall,1e-9),3),
+                   "checkpoint_ms":round((time.perf_counter()-save_start)*1000,1),
+                   "threads":torch.get_num_threads()},flush=True)
+    finally:
+        iterator.close()
+    boundary(total)
     fence()
     return {"steps": len(metrics), "metrics": metrics,
             "weights_sha256": adapter_digest(params), "optimizer_checkpoint": cp.completed_reference()}
