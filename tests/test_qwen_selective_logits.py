@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 import torch
-from runtime.qwen_distillation import supervised_causal_loss, chunked_supervised_causal_loss, optimize, OptimizerCheckpoint, DistillationError
+from runtime.qwen_distillation import supervised_causal_loss, chunked_supervised_causal_loss, optimize, OptimizerCheckpoint, DistillationError, _mean_loss
 
 
 class SelectiveLogitsTests(unittest.TestCase):
@@ -80,3 +80,32 @@ class SelectiveLogitsTests(unittest.TestCase):
             self.assertNotEqual(result["adapter_before_sha256"],result["adapter_after_sha256"])
             with self.assertRaisesRegex(DistillationError,"OPTIMIZER_MISMATCH"):
                 optimize(copy.deepcopy(seed),rows,resume_checkpoint=True,**params)
+
+    def test_chunked_optimizer_updates_and_resume_binding(self):
+        with tempfile.TemporaryDirectory() as root:
+            seed=self.model()
+            rows=[("a","a",[1,7,9,10,11,2],[-100,-100,9,10,11,2]),
+                  ("b","b",[1,4,5,6,2],[-100,-100,5,6,2])]
+            checkpoint=OptimizerCheckpoint(Path(root)/"state",binding={"fixture":True},
+                writer_id="job",epoch=0,assert_current=lambda w,e:(w,e)==("job",0))
+            opts=dict(device="cpu",epochs=1,accumulation=1,seed=19,learning_rate=.001,selective_logits=True)
+            reference=copy.deepcopy(seed)
+            candidate=copy.deepcopy(seed)
+            expected=optimize(reference,rows,**opts)
+            actual=optimize(candidate,rows,checkpoint=checkpoint,chunked_positions=2,**opts)
+            self.assertEqual(actual["optimizer_steps"],2)
+            self.assertEqual(actual["supervised_tokens"],expected["supervised_tokens"])
+            self.assertNotEqual(actual["adapter_before_sha256"],actual["adapter_after_sha256"])
+            for (n,p),(m,q) in zip(reference.named_parameters(),candidate.named_parameters()):
+                self.assertEqual(n,m)
+                if p.requires_grad:
+                    torch.testing.assert_close(p,q,rtol=1e-4,atol=1e-6)
+            self.assertAlmostEqual(_mean_loss(reference,rows,"cpu",selective_logits=True),
+                _mean_loss(candidate,rows,"cpu",selective_logits=True,chunked_positions=2),places=5)
+            restored=optimize(copy.deepcopy(seed),rows,checkpoint=checkpoint,resume_checkpoint=True,
+                chunked_positions=2,**opts)
+            self.assertEqual(restored["adapter_after_sha256"],actual["adapter_after_sha256"])
+            for block in (None,3):
+                with self.assertRaisesRegex(DistillationError,"OPTIMIZER_MISMATCH"):
+                    optimize(copy.deepcopy(seed),rows,checkpoint=checkpoint,resume_checkpoint=True,
+                        chunked_positions=block,**opts)

@@ -1039,7 +1039,7 @@ def chunked_supervised_causal_loss(model, inputs, targets, *, positions_per_bloc
 
 
 def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rate, on_step=None,
-             checkpoint=None, resume_checkpoint=False, step_observer=None, selective_logits=False):
+             checkpoint=None, resume_checkpoint=False, step_observer=None, selective_logits=False, chunked_positions=None):
     """Actual optimizer steps; durable resume only at committed accumulation boundaries."""
     import torch
     params = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
@@ -1049,6 +1049,8 @@ def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rat
     require(not resume_checkpoint or isinstance(checkpoint, OptimizerCheckpoint), "DISTILLATION_RESUME_STATE_REQUIRED")
     require(type(selective_logits) is bool and (not selective_logits or device == "cpu"),
             "DISTILLATION_SELECTIVE_LOGITS_CONFIG_INVALID")
+    require(chunked_positions is None or (selective_logits and type(chunked_positions) is int and chunked_positions>0),
+            "DISTILLATION_CHUNKED_LOGITS_CONFIG_INVALID")
     before = adapter_digest(params)
     optimizer = torch.optim.AdamW([p for _, p in params], lr=learning_rate)
     order, rng = list(range(len(encoded))), random.Random(seed)
@@ -1057,7 +1059,9 @@ def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rat
                                 "accumulation": accumulation, "seed": seed, "learning_rate": learning_rate,
                                 "parameters": [(name, list(p.shape), str(p.dtype)) for name, p in params],
                                 "initial_adapter": before,
-                                **({"loss_mode": "supervised_logits_v1"} if selective_logits else {})})
+                                **({"loss_mode": "chunked_supervised_logits_v1", "positions_per_block": chunked_positions}
+                                   if chunked_positions is not None else
+                                   {"loss_mode": "supervised_logits_v1"} if selective_logits else {})})
     if checkpoint is not None:
         require(isinstance(checkpoint, OptimizerCheckpoint), "DISTILLATION_CHECKPOINT_OWNER_REQUIRED")
         saved = checkpoint.load(resume=resume_checkpoint)
@@ -1110,7 +1114,8 @@ def optimize(model, encoded, *, device, epochs, accumulation, seed, learning_rat
                 require(n > 0, "DISTILLATION_NO_SUPERVISION")
                 inputs = torch.tensor([ids], dtype=torch.long, device=device)
                 targets = torch.tensor([labels], dtype=torch.long, device=device)
-                loss = (supervised_causal_loss(model, inputs, targets) if selective_logits else
+                loss = (chunked_supervised_causal_loss(model, inputs, targets, positions_per_block=chunked_positions)
+                        if chunked_positions is not None else supervised_causal_loss(model, inputs, targets) if selective_logits else
                         model(input_ids=inputs, attention_mask=torch.ones_like(inputs),
                               labels=targets, use_cache=False).loss)
                 value = float(loss.detach().cpu())
@@ -1247,7 +1252,9 @@ def qualify_local_cpu_optimizer(*, checkpoint_dir, checkpoint_revision,
                          previous_adapter=None, previous_adapter_sha256=None)
 
 
-def _mean_loss(model, encoded, device, *, selective_logits=False):
+def _mean_loss(model, encoded, device, *, selective_logits=False, chunked_positions=None):
+    require(chunked_positions is None or (selective_logits and device=="cpu" and type(chunked_positions) is int and chunked_positions>0),
+            "DISTILLATION_CHUNKED_LOGITS_CONFIG_INVALID")
     import torch
     model.eval()
     total, seen = 0.0, 0
@@ -1256,7 +1263,8 @@ def _mean_loss(model, encoded, device, *, selective_logits=False):
             n = sum(v != -100 for v in labels[1:])
             inputs = torch.tensor([ids], dtype=torch.long, device=device)
             targets = torch.tensor([labels], dtype=torch.long, device=device)
-            loss = (supervised_causal_loss(model, inputs, targets) if selective_logits else
+            loss = (chunked_supervised_causal_loss(model, inputs, targets, positions_per_block=chunked_positions)
+                    if chunked_positions is not None else supervised_causal_loss(model, inputs, targets) if selective_logits else
                     model(input_ids=inputs, attention_mask=torch.ones_like(inputs),
                           labels=targets, use_cache=False).loss)
             value = float(loss.detach().cpu())
