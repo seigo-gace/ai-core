@@ -192,6 +192,27 @@ idle || exit 2
             self.assertEqual(proc.returncode,expected,proc.stdout+proc.stderr)
             self.assertEqual("AI_CORE_PAIR_PREFLIGHT=PASS" in proc.stdout,preflight=="true" and idle_ok=="true")
 
+    def test_cutover_cleanup_survives_closed_child_pipe(self):
+        root=pathlib.Path(__file__).resolve().parents[1]
+        script=(root/"scripts"/"host_gate_refresh.sh").read_text()
+        release=script[script.index("release_cutover_fence() {"):script.index("acquire_cutover_fence() {")]
+        # Duplicate the coprocess descriptor so its closed read end remains
+        # observable even after bash unsets the coprocess array. No Docker.
+        body=r'''
+set -Eeuo pipefail
+coproc CHILD { read -r ignored; exit 1; }
+cutover_fence_pid="$CHILD_PID"
+exec {cutover_fence_in}>&"${CHILD[1]}"
+printf 'finish\n' >&"$cutover_fence_in"
+wait "$cutover_fence_pid" || true
+release_cutover_fence
+[[ -z "$cutover_fence_pid" ]]
+echo CLEANUP_RETURNED
+'''
+        result=subprocess.run(["bash","-c",release+body],capture_output=True,text=True,timeout=5)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertIn("CLEANUP_RETURNED",result.stdout)
+
     def test_cutover_uses_existing_common_lease_before_stopping_gate(self):
         root=pathlib.Path(__file__).resolve().parents[1]
         script=(root/"scripts"/"host_gate_refresh.sh").read_text()

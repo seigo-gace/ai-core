@@ -324,7 +324,11 @@ cutover_fence_in=""
 cutover_fence_out=""
 release_cutover_fence() {
   if [[ -n "$cutover_fence_pid" ]]; then
-    printf 'release\n' >&"$cutover_fence_in" 2>/dev/null || true
+    # A fence child may have already closed its stdin (e.g. a rejected
+    # lease or timeout). SIGPIPE from a builtin must not terminate this
+    # shell before the failed acquisition is reported. Isolate the write;
+    # acquisition still requires the exact HELD marker and a live child.
+    (printf 'release\n' >&"$cutover_fence_in") 2>/dev/null || true
     wait "$cutover_fence_pid" 2>/dev/null || true
     cutover_fence_pid=""
   fi
