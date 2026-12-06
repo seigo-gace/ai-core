@@ -1,0 +1,19 @@
+# Serving-only public-distilled candidate. Keep two warm, other models on demand.
+schema: ai-core/model-policy/v1
+max_resident: 2
+max_active: 2
+idle_seconds: 120
+restore_warm: true
+models:
+  deepseek4b:
+    gate_port: 18187
+    warm: true
+  qwen38:
+    gate_port: 18188
+    warm: false
+  mimo9b:
+    gate_port: 18189
+    warm: true
+  dasd4b:
+    gate_port: 18190
+    warm: false

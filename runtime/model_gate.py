@@ -374,6 +374,15 @@ class ExistingContainerDriver:
 
     def assert_retired_backends_stopped(self, specs):
         """The two-model production policy must not hide legacy residents."""
+        if set(specs) == {"deepseek4b","qwen38","mimo9b","dasd4b"}:
+            # A serving-only replacement must not run beside the old writer
+            # or unaccounted legacy backends. Never stop them implicitly.
+            running=set(self._run("ps","--format","{{.Names}}").splitlines())
+            if "ai-core-training-owner" in running:
+                raise AdmissionError(409,"TRAINING_OWNER_STILL_RUNNING")
+            if running & {"ai-granite","ai-qwen3","ai-ministral","ai-coder","ai-qwen35"}:
+                raise AdmissionError(409,"RETIRED_BACKEND_STILL_RUNNING")
+            return
         if set(specs) != {"coder","qwen35"}:
             return
         running=set(self._run("ps","--filter","label=com.docker.compose.project=ai-core",
