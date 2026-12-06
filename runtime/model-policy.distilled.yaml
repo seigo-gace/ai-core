@@ -1,6 +1,6 @@
-# Serving-only public-distilled candidate. Keep two warm, other models on demand.
+# Serving-only public-distilled candidate. Keep three warm; specialist is on demand.
 schema: ai-core/model-policy/v1
-max_resident: 2
+max_resident: 4
 max_active: 2
 idle_seconds: 120
 restore_warm: true
@@ -10,7 +10,7 @@ models:
     warm: true
   qwen38:
     gate_port: 18188
-    warm: false
+    warm: true
   mimo9b:
     gate_port: 18189
     warm: true

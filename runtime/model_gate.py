@@ -279,7 +279,7 @@ def verify_parent_budget(specs, policy, *, cgroup_root=Path('/sys/fs/cgroup'),
     maximum_memory = sum(sorted((x['memory_limit_bytes'] for x in specs.values()),
                                 reverse=True)[:count])
     maximum_cpu = sum(sorted((x['cpu_limit'] for x in specs.values()),
-                             reverse=True)[:count])
+                             reverse=True)[:policy.get('max_active',count)])
     if maximum_memory > mem_max or maximum_cpu > cpu_cores + 0.01:
         raise AdmissionError(409, 'CONFIGURED_RESIDENTS_EXCEED_PARENT_BUDGET')
     return {'parent_memory_max':mem_max, 'parent_memory_high':mem_high,
@@ -1642,7 +1642,7 @@ class Coordinator:
             self.specs, {'max_resident': self.max_active})
         projected = sum(sorted(
             (item['memory_limit_bytes'] for item in self.specs.values()),
-            reverse=True)[:3])
+            reverse=True)[:max(3,self.max_loaded)])
         if projected > budget['parent_memory_max']:
             raise AdmissionError(409, 'HANDOFF_MEMORY_CEILING_EXCEEDED')
         # A theoretical 3-container ceiling is insufficient when other
@@ -1715,7 +1715,7 @@ class Coordinator:
             if len(loaded) > self.max_loaded:
                 raise AdmissionError(409, 'HANDOFF_RESIDENCY_NOT_READY')
             needs_start = target not in loaded
-            if len(loaded) + int(needs_start) > 3:
+            if len(loaded) + int(needs_start) > max(3,self.max_loaded):
                 raise AdmissionError(409, 'HANDOFF_CAPACITY_EXCEEDED')
             # Reserve under the mutex; the potentially slow parent cgroup
             # probe happens after unlocking so ready inference can proceed.
@@ -1746,7 +1746,7 @@ class Coordinator:
                 else:
                     raise AdmissionError(503, 'HANDOFF_TARGET_NOT_READY')
             with self.lock:
-                if len(self.running()) > 3:
+                if len(self.running()) > max(3,self.max_loaded):
                     raise AdmissionError(503, 'HANDOFF_CAPACITY_EXCEEDED')
                 self.handoff['expires'] = self.clock() + self.handoff.pop('ready_ttl')
                 self._persist_handoff()
@@ -1812,7 +1812,12 @@ class Coordinator:
             if state.get('final_action') not in (None, action):
                 raise AdmissionError(409, 'HANDOFF_OUTCOME_ALREADY_COMMITTED')
             victim = state['from'] if completed else (state['to'] if state.get('started_target') else None)
-            if completed and victim not in self.running():
+            if (completed and self.max_loaded >= 3 and self.restore_warm
+                    and self.specs[victim]['warm'] and len(self.running()) <= self.max_loaded):
+                # Handoff changes the caller's model, not the configured
+                # permanent warm set when both fit in the normal budget.
+                victim = None
+            if completed and victim is not None and victim not in self.running():
                 # The source model can be nonresident in a general handoff.
                 # Reclaim an idle unrelated resident only if a third exists.
                 loaded = self.running()
