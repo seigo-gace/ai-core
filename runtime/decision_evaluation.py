@@ -54,12 +54,17 @@ def evaluate(*, cases, predictions, confidence_threshold, training_families,
         row = validate_row(case["row"], training=True)
         n = len(row["options"])
         p = _probabilities(p, n)
+        # Evaluate a normalized distribution; leave sealed predictions intact.
+        p_total = math.fsum(p)
+        p = [v / p_total for v in p]
         gold = case["gold_index"]
         if gold is not None and (type(gold) is not int or not 0 <= gold < n):
             raise ValueError("DECISION_EVAL_GOLD_INVALID")
         if case["critical"] and gold is None:
             raise ValueError("DECISION_EVAL_CRITICAL_GOLD_REQUIRED")
-        target = row["target"]
+        # Match train-jev pack_targets without changing the original row/digest.
+        target_total = math.fsum(row["target"])
+        target = [v / target_total for v in row["target"]]
         guessed = _argmax(p)
         accepted = guessed is not None and max(p) >= confidence_threshold
         totals["cases"] += 1

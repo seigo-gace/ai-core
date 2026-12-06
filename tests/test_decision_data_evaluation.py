@@ -56,6 +56,26 @@ class DecisionEvalTests(unittest.TestCase):
         self.assertEqual(out["critical_errors"], 1)
         self.assertEqual(out["coverage"], .5)
 
+    def test_rounded_teacher_kl_matches_training_normalization(self):
+        for target, prediction in (
+            ([.3333] * 3, [1 / 3] * 3),
+            ([.3333] * 3, [.333333] * 3),
+            ([.3334, .3333, .3334], [v / 1.0001 for v in [.3334, .3333, .3334]]),
+        ):
+            with self.subTest(target=target, prediction=prediction):
+                cases = [self.case("rounded", "eval-rounded", 0)]
+                cases[0]["row"] = {**query(), "options": ["a", "b", "c"],
+                                   "target": target[:]}
+                before = digest(cases)
+                original_prediction = prediction[:]
+                out = evaluate(cases=cases, predictions=[prediction],
+                               confidence_threshold=.8, training_families=[],
+                               expected_cases_digest=before)
+                self.assertAlmostEqual(out["teacher_kl"], 0., places=12)
+                self.assertEqual(digest(cases), before)
+                self.assertEqual(prediction, original_prediction)
+                self.assertEqual(cases[0]["row"]["target"], target)
+
     def test_reject_family_leak_and_invalid_prediction(self):
         cases = [self.case("1","train",1)]
         for families, preds in [(["train"],[[.2,.8]]),([],[[.2,.2]])]:
