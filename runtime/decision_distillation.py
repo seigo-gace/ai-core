@@ -37,7 +37,17 @@ def validate_row(row, *, training):
         target, weight = row.get("target"), row.get("weight", 1.0)
         if not isinstance(target, list) or len(target) != len(options) or not all(
             type(x) in (int, float) and math.isfinite(x) and 0 <= x <= 1 for x in target
-        ) or not math.isclose(sum(target), 1.0, abs_tol=1e-5):
+        ):
+            raise ValueError("DECISION_TARGET_INVALID")
+        # Published Jev rows may contain probabilities rounded to four
+        # decimal places (e.g. three copies of 0.3333). Permit only the
+        # accumulated half-unit rounding error, not arbitrary weights.
+        # Keep the original targets and projection digest unchanged:
+        # upstream pack_targets already normalizes for the loss.
+        total = math.fsum(target)
+        rounded = all(x == round(x, 4) for x in target)
+        tolerance = max(1e-5, len(target) * 0.00005 + 1e-12) if rounded else 1e-5
+        if not math.isclose(total, 1.0, rel_tol=0.0, abs_tol=tolerance):
             raise ValueError("DECISION_TARGET_INVALID")
         if type(weight) not in (int, float) or not math.isfinite(weight) or weight <= 0:
             raise ValueError("DECISION_WEIGHT_INVALID")
