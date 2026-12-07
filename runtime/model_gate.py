@@ -158,6 +158,8 @@ def load_policy(path):
             raise ValueError('INVALID_SERVICE_NAME')
         if not isinstance(item, dict) or not isinstance(item.get('warm'), bool):
             raise ValueError('INVALID_MODEL_POLICY:' + model)
+        if type(item.get('exclusive_inference', False)) is not bool:
+            raise ValueError('INVALID_EXCLUSIVE_INFERENCE_POLICY:' + model)
         port = item.get('gate_port')
         if type(port) is not int or not (1024 <= port <= 65535):
             raise ValueError('INVALID_GATE_PORT:' + model)
@@ -233,6 +235,8 @@ def model_specs_from_compose(path, policy):
         specs[model] = {'model_id':cmd[idx+1], 'gate_port':item['gate_port'],
                         'service':model, 'memory_limit_bytes':limit_bytes,
                         'cpu_limit':cpus, 'warm':item['warm']}
+        if item.get('exclusive_inference', False):
+            specs[model]['exclusive_inference'] = True
         if unix:
             specs[model]['backend_socket'] = expected_socket
         else:
@@ -1402,6 +1406,16 @@ class Coordinator:
             guard.__exit__(None, None, None)
             raise
 
+    def _assert_inference_compatibility(self, model):
+        # Under self.lock. Active, orphaned and cold-loading backends all
+        # occupy the exclusion boundary; idle resident weights do not.
+        occupied = ({m for m, n in self.active.items() if n}
+                    | self.orphaned | self.transitioning) - {model}
+        if occupied and (self.specs[model].get('exclusive_inference', False)
+                         or any(self.specs[m].get('exclusive_inference', False)
+                                for m in occupied)):
+            raise AdmissionError(429, 'MODEL_EXCLUSIVE_INFERENCE_BUSY')
+
     def _acquire(self, model, *, warm_only=False):
         if model not in self.specs:
             raise AdmissionError(404, 'UNKNOWN_MODEL')
@@ -1418,6 +1432,7 @@ class Coordinator:
                 raise AdmissionError(503, 'ORPHANED_LEASE_RECOVERY_PENDING')
             if self.active[model]:
                 raise AdmissionError(429, 'MODEL_CONCURRENCY_LIMIT')
+            self._assert_inference_compatibility(model)
             # After Gate restart, an orphaned backend may still be executing
             # a detached inference. Its unknown lease reserves one GLOBAL
             # inference slot until /slots proves that model idle. The local
@@ -1460,6 +1475,7 @@ class Coordinator:
             else:
                 raise AdmissionError(503, 'MODEL_START_TIMEOUT')
             with self.lock:
+                self._assert_inference_compatibility(model)
                 if not self.semaphore.acquire(blocking=False):
                     raise AdmissionError(429, 'GLOBAL_CONCURRENCY_LIMIT')
                 semaphore_acquired = True
@@ -2061,6 +2077,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             'cpu_stat': cpu_stat, 'memory_events': memory_events,
                             'pressure': pressure,
                             'active': active, 'queued': queued,
+                            'exclusive_inference_models': sorted(m for m, s in coordinator.specs.items() if s.get('exclusive_inference', False)),
                             'admission_inflight': inflight,
                             'transitioning': transitioning,
                             'recovery_pending': recovery_pending}

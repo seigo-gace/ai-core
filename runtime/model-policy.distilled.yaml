@@ -14,6 +14,7 @@ models:
   mimo9b:
     gate_port: 18189
     warm: true
+    exclusive_inference: true
   dasd4b:
     gate_port: 18190
     warm: false
