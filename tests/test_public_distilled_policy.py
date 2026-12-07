@@ -19,8 +19,9 @@ class PublicDistilledPolicyTests(unittest.TestCase):
         self.assertEqual(set(self.specs), {"deepseek4b", "qwen38", "mimo9b", "dasd4b"})
         self.assertEqual({m for m, s in self.specs.items() if s["warm"]}, {"deepseek4b", "qwen38", "mimo9b"})
         self.assertEqual(self.policy["max_resident"], 4)
-        self.assertEqual(self.policy["max_active"], 2)
-        self.assertEqual({m for m,s in self.specs.items() if s.get("exclusive_inference")}, {"mimo9b"})
+        self.assertEqual(self.policy["max_active"], 4)
+        self.assertTrue(self.policy["parent_cpu_shared"])
+        self.assertFalse(any(s.get("exclusive_inference") for s in self.specs.values()))
         self.assertEqual(len({s["gate_port"] for s in self.specs.values()}), 4)
         for name, spec in self.specs.items():
             self.assertEqual(spec["model_id"], "/models/" + weights[name]["file"])
@@ -61,7 +62,7 @@ class PublicDistilledPolicyTests(unittest.TestCase):
         warm = {"deepseek4b", "qwen38", "mimo9b"}
         now = [100.0]
         driver = FakeDriver(tuple(warm))
-        controller = Coordinator(self.specs, driver, max_loaded=4, max_active=2,
+        controller = Coordinator(self.specs, driver, max_loaded=4, max_active=4,
                                  restore_warm=True, idle_seconds=120, clock=lambda: now[0])
         controller.preflight()
         with controller.lease("dasd4b"):
@@ -73,7 +74,7 @@ class PublicDistilledPolicyTests(unittest.TestCase):
     def test_distilled_models_report_exact_physical_identity_under_lease(self):
         from test_model_gate import FakeDriver
         driver = FakeDriver(tuple(self.specs))
-        controller = Coordinator(self.specs, driver, max_loaded=4, max_active=2)
+        controller = Coordinator(self.specs, driver, max_loaded=4, max_active=4)
         for name in self.specs:
             identity = {}
             with controller.lease(name, inference_identity=identity):
@@ -94,7 +95,7 @@ class PublicDistilledPolicyTests(unittest.TestCase):
             for scope in TRAINING_LOCK_SCOPES:
                 with model_resource_lock(folder, initialize=True, scope=scope):
                     pass
-            controller = Coordinator(self.specs, FakeDriver(tuple(self.specs)), max_loaded=4, max_active=2)
+            controller = Coordinator(self.specs, FakeDriver(tuple(self.specs)), max_loaded=4, max_active=4)
             controller.configure_recovery(folder)
             with controller.lease("deepseek4b"), controller.lease("qwen38"):
                 self.assertEqual(sum(controller.active.values()), 2)
@@ -107,42 +108,71 @@ class PublicDistilledPolicyTests(unittest.TestCase):
             with controller.lease("qwen38"):
                 self.assertEqual(controller.active["qwen38"], 1)
 
-    def test_mimo_exclusive_and_four_b_models_can_overlap(self):
+    def test_all_distinct_models_can_overlap_and_release_independently(self):
         from test_model_gate import FakeDriver
-        controller = Coordinator(self.specs, FakeDriver(tuple(self.specs)), max_loaded=4, max_active=2)
-        for first, second in (("deepseek4b","qwen38"),("deepseek4b","dasd4b"),("qwen38","dasd4b")):
-            with controller.lease(first), controller.lease(second):
-                self.assertEqual(sum(controller.active.values()),2)
-                with self.assertRaisesRegex(AdmissionError,"MODEL_EXCLUSIVE_INFERENCE_BUSY"):
-                    controller.acquire("mimo9b")
-        for other in ("deepseek4b","qwen38","dasd4b"):
-            with controller.lease("mimo9b"):
-                with self.assertRaisesRegex(AdmissionError,"MODEL_EXCLUSIVE_INFERENCE_BUSY"):
-                    controller.acquire(other)
-            with controller.lease(other):
-                with self.assertRaisesRegex(AdmissionError,"MODEL_EXCLUSIVE_INFERENCE_BUSY"):
-                    controller.acquire("mimo9b")
-        self.assertEqual(sum(controller.active.values()),0)
-        self.assertEqual(set(controller.running()),set(self.specs))
-
-    def test_exclusive_orphan_and_cold_transition_reserve_boundary(self):
-        from test_model_gate import FakeDriver
-        controller = Coordinator(self.specs, FakeDriver(("deepseek4b","qwen38","mimo9b")), max_loaded=4, max_active=2)
-        for occupied in (controller.orphaned, controller.transitioning):
-            occupied.add("mimo9b")
-            with self.assertRaisesRegex(AdmissionError,"MODEL_EXCLUSIVE_INFERENCE_BUSY"):
-                controller.acquire("deepseek4b")
-            occupied.clear()
-            occupied.add("dasd4b")
-            with self.assertRaisesRegex(AdmissionError,"MODEL_EXCLUSIVE_INFERENCE_BUSY"):
+        from contextlib import ExitStack
+        controller = Coordinator(self.specs, FakeDriver(tuple(self.specs)), max_loaded=4, max_active=4)
+        with ExitStack() as stack:
+            for name in self.specs:
+                stack.enter_context(controller.lease(name))
+            self.assertEqual(sum(controller.active.values()), 4)
+            with self.assertRaisesRegex(AdmissionError, "MODEL_CONCURRENCY_LIMIT"):
                 controller.acquire("mimo9b")
-            occupied.clear()
-        with controller.lease("mimo9b"):
-            self.assertEqual(controller.active["mimo9b"],1)
+        self.assertEqual(sum(controller.active.values()), 0)
+
+    def test_on_demand_model_loads_during_three_warm_leases(self):
+        from test_model_gate import FakeDriver
+        from contextlib import ExitStack
+        warm = ("deepseek4b", "qwen38", "mimo9b")
+        driver = FakeDriver(warm)
+        controller = Coordinator(self.specs, driver, max_loaded=4, max_active=4)
+        with ExitStack() as stack:
+            for model in warm:
+                stack.enter_context(controller.lease(model))
+            stack.enter_context(controller.lease("dasd4b"))
+            self.assertEqual(sum(controller.active.values()), 4)
+            self.assertEqual(driver.loaded, set(self.specs))
+
+    def test_orphan_reserves_own_model_not_unrelated_models(self):
+        from test_model_gate import FakeDriver
+        controller = Coordinator(self.specs, FakeDriver(tuple(self.specs)), max_loaded=4, max_active=4)
+        controller.orphaned.add("mimo9b")
+        with controller.lease("deepseek4b"), controller.lease("qwen38"), controller.lease("dasd4b"):
+            with self.assertRaisesRegex(AdmissionError, "ORPHANED_LEASE_RECOVERY_PENDING"):
+                controller.acquire("mimo9b")
+
+    def test_busy_model_queue_does_not_block_other_model(self):
+        from test_model_gate import FakeDriver
+        controller = Coordinator(self.specs, FakeDriver(tuple(self.specs)), max_loaded=4, max_active=4)
+        ticket = object()
+        controller.waiters.append(ticket)
+        controller.waiter_models[ticket] = "mimo9b"
+        controller.waiter_clients[ticket] = "client"
+        with controller.lease("qwen38"):
+            self.assertEqual(controller.active["qwen38"], 1)
+        self.assertIs(controller._next_waiter("mimo9b"), ticket)
+
+    def test_shared_cpu_rejects_wrong_parent_quota_or_memory_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "ai"
+            folder.mkdir()
+            for quota, high, maximum in ((9,34,36),(6,35,36),(6,34,40),(6,26,36)):
+                (folder / "cpu.max").write_text(f"{quota*100000} 100000")
+                (folder / "memory.high").write_text(str(high * 1024**3))
+                (folder / "memory.max").write_text(str(maximum * 1024**3))
+                with self.assertRaisesRegex(AdmissionError,"SHARED_PARENT_BUDGET_INVALID"):
+                    verify_parent_budget(self.specs, self.policy, cgroup_root=Path(tmp), control_group="/ai")
+
+    def test_shared_cpu_requires_parent_bound_compose(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "compose.yaml"
+            p.write_text((ROOT/"compose.runtime.distilled.yml").read_text().replace("cgroup_parent: ai-core.slice", "cgroup_parent: other.slice", 1))
+            with self.assertRaisesRegex(ValueError,"SHARED_CPU_BACKEND_NOT_PARENT_BOUND"):
+                model_specs_from_compose(p,self.policy)
 
     def test_exclusive_policy_rejects_non_boolean(self):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/"policy.yaml"
-            p.write_text((ROOT/"runtime/model-policy.distilled.yaml").read_text().replace("exclusive_inference: true","exclusive_inference: 1"))
+            p.write_text((ROOT/"runtime/model-policy.distilled.yaml").read_text().replace("    warm: true","    warm: true\n    exclusive_inference: 1",1))
             with self.assertRaisesRegex(ValueError,"INVALID_EXCLUSIVE_INFERENCE_POLICY"):
                 load_policy(p)

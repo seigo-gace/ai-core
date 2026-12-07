@@ -163,6 +163,10 @@ def load_policy(path):
         port = item.get('gate_port')
         if type(port) is not int or not (1024 <= port <= 65535):
             raise ValueError('INVALID_GATE_PORT:' + model)
+    shared = policy.get('parent_cpu_shared', False)
+    if type(shared) is not bool or (shared and (set(models) != PUBLIC_DISTILLED_MODELS
+            or any(item.get('exclusive_inference', False) for item in models.values()))):
+        raise ValueError('INVALID_SHARED_PARENT_CPU_POLICY')
     ports = [item['gate_port'] for item in models.values()]
     if len(set(ports)) != len(ports):
         raise ValueError('DUPLICATE_GATE_PORT')
@@ -235,6 +239,10 @@ def model_specs_from_compose(path, policy):
         specs[model] = {'model_id':cmd[idx+1], 'gate_port':item['gate_port'],
                         'service':model, 'memory_limit_bytes':limit_bytes,
                         'cpu_limit':cpus, 'warm':item['warm']}
+        if policy.get('parent_cpu_shared', False):
+            if svc.get('cgroup_parent') != 'ai-core.slice' or svc.get('cpuset') != '0-5':
+                raise ValueError('SHARED_CPU_BACKEND_NOT_PARENT_BOUND:' + model)
+            specs[model]['parent_cpu_shared'] = True
         if item.get('exclusive_inference', False):
             specs[model]['exclusive_inference'] = True
         if unix:
@@ -288,6 +296,17 @@ def verify_parent_budget(specs, policy, *, cgroup_root=Path('/sys/fs/cgroup'),
                                 reverse=True)[:count])
     maximum_cpu = sum(sorted((x['cpu_limit'] for x in specs.values()),
                              reverse=True)[:policy.get('max_active',count)])
+    if policy.get('parent_cpu_shared', False):
+        # Only this serving profile may share child CPU ceilings. The kernel
+        # parent quota is authoritative, and each child is checked at inspect.
+        if (set(specs) != PUBLIC_DISTILLED_MODELS
+                or not all(s.get('parent_cpu_shared') for s in specs.values())
+                or quota != 6 * period or period <= 0
+                or mem_high > 34 * 1024**3 or mem_max > 36 * 1024**3
+                or maximum_memory > mem_high
+                or any(s['cpu_limit'] > cpu_cores for s in specs.values())):
+            raise AdmissionError(409, 'SHARED_PARENT_BUDGET_INVALID')
+        maximum_cpu = min(maximum_cpu, cpu_cores)
     if maximum_memory > mem_max or maximum_cpu > cpu_cores + 0.01:
         raise AdmissionError(409, 'CONFIGURED_RESIDENTS_EXCEED_PARENT_BUDGET')
     return {'parent_memory_max':mem_max, 'parent_memory_high':mem_high,
@@ -420,6 +439,8 @@ class ExistingContainerDriver:
             raise AdmissionError(409, 'BACKEND_MEMORY_LIMIT_MISMATCH')
         if int(hc.get('NanoCpus') or 0) != round(spec['cpu_limit']*1_000_000_000):
             raise AdmissionError(409, 'BACKEND_CPU_LIMIT_MISMATCH')
+        if spec.get('parent_cpu_shared') and hc.get('CpusetCpus') != '0-5':
+            raise AdmissionError(409, 'BACKEND_CPUSET_MISMATCH')
         ports = (hc.get('PortBindings') or {}).get('8080/tcp') or []
         if spec.get('backend_socket'):
             if any(value for value in (hc.get('PortBindings') or {}).values()):
@@ -762,6 +783,7 @@ class Coordinator:
         if not (1 <= max_loaded <= len(specs) and 1 <= max_active <= max_loaded):
             raise ValueError('INVALID_ADMISSION_LIMITS')
         self.specs, self.driver = specs, driver
+        self.parent_cpu_shared = bool(specs) and all(s.get('parent_cpu_shared') for s in specs.values())
         self.restore_warm = restore_warm
         self.max_loaded, self.max_active = max_loaded, max_active
         self.transitioning = set()  # cold-loading model; prohibit another cold transition
@@ -1532,7 +1554,7 @@ class Coordinator:
         # Client labels are advisory; authentication remains the API key.
         if not self.waiters:
             return None
-        scoped = self.scoped_training and model in self.specs
+        scoped = (self.scoped_training or self.parent_cpu_shared) and model in self.specs
         available = [ticket for ticket in self.waiters
                      if ticket not in self.waiter_inflight and
                      (not scoped or self.waiter_models.get(ticket)==model)]
@@ -1668,7 +1690,9 @@ class Coordinator:
         # Parent CPU quota governs active inference, not the number of
         # idle-but-resident models during a short handoff.
         budget = verify_parent_budget(
-            self.specs, {'max_resident': self.max_active})
+            self.specs, {'max_resident': self.max_loaded if self.parent_cpu_shared else self.max_active,
+                         'max_active': self.max_active,
+                         'parent_cpu_shared': self.parent_cpu_shared})
         projected = sum(sorted(
             (item['memory_limit_bytes'] for item in self.specs.values()),
             reverse=True)[:max(3,self.max_loaded)])
@@ -2078,6 +2102,8 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             'pressure': pressure,
                             'active': active, 'queued': queued,
                             'exclusive_inference_models': sorted(m for m, s in coordinator.specs.items() if s.get('exclusive_inference', False)),
+                            'parent_cpu_shared': coordinator.parent_cpu_shared,
+                            'max_active': coordinator.max_active,
                             'admission_inflight': inflight,
                             'transitioning': transitioning,
                             'recovery_pending': recovery_pending}
