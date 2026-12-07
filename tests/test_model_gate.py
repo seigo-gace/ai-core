@@ -1491,8 +1491,9 @@ class GateHttpTests(unittest.TestCase):
             server.server_close()
         for thread in self.threads:
             thread.join(timeout=1)
-    def req(self,path,body=None,auth=True):
+    def req(self,path,body=None,auth=True,wait_ms=None):
         headers={'Content-Type':'application/json'}
+        if wait_ms is not None: headers['X-AI-Core-Wait-Ms']=str(wait_ms)
         if auth: headers['Authorization']='Bearer EXISTING_TEST_KEY_12345'
         r=request.Request(self.base+path,headers=headers,
                           method='POST' if body is not None else 'GET',
@@ -1634,10 +1635,18 @@ class GateHttpTests(unittest.TestCase):
         self.assertEqual(status, 200)
         status, _ = self.req('/v1/chat/completions', {
             'model': '/models/coder.gguf',
-            'messages': [{'role': 'user', 'content': 'invalid-json'}]})
+            'messages': [{'role': 'user', 'content': 'invalid-json'}]}, wait_ms=2000)
         self.assertEqual(status, 502)
-        status, data = self.req('/internal/metrics/status')
-        self.assertEqual(status, 200)
+        # HTTP response delivery may precede lease/metrics finalization. Wait
+        # for the actual completed samples, not a fixed sleep or another request.
+        import time
+        deadline = time.monotonic() + 2
+        while True:
+            status, data = self.req('/internal/metrics/status')
+            self.assertEqual(status, 200)
+            if data['window_completed'] == 2 or time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
         result = data['model_metrics']['coder']
         self.assertEqual((result['completed'], result['success'], result['failed']),
                          (2, 1, 1))
