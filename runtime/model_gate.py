@@ -301,7 +301,7 @@ def verify_parent_budget(specs, policy, *, cgroup_root=Path('/sys/fs/cgroup'),
         # parent quota is authoritative, and each child is checked at inspect.
         if (set(specs) != PUBLIC_DISTILLED_MODELS
                 or not all(s.get('parent_cpu_shared') for s in specs.values())
-                or quota != 6 * period or period <= 0
+                or int(period) <= 0 or int(quota) != 6 * int(period)
                 or mem_high > 34 * 1024**3 or mem_max > 36 * 1024**3
                 or maximum_memory > mem_high
                 or any(s['cpu_limit'] > cpu_cores for s in specs.values())):
