@@ -38,6 +38,16 @@ MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 # budget as the existing pair, but cannot inherit their trained adapters.
 PUBLIC_DISTILLED_MODELS = frozenset(('deepseek4b','qwen38','mimo9b','dasd4b'))
 LOCAL_CHAT_MODELS = PUBLIC_DISTILLED_MODELS | {'qwen35','coder'}
+PUBLIC_DISTILLED_WARM_MODELS = PUBLIC_DISTILLED_MODELS - {'dasd4b'}
+
+
+def valid_shared_parent_models(models):
+    """Accept the exact four-model profile or its existing cold legacy bridge."""
+    return (set(models) in (PUBLIC_DISTILLED_MODELS, LOCAL_CHAT_MODELS)
+            and {m for m, item in models.items() if item.get('warm')} == PUBLIC_DISTILLED_WARM_MODELS
+            and not any(item.get('exclusive_inference', False) for item in models.values()))
+
+
 BACKEND_UNIX_DIRECTORY = '/run/ai-core-backend'
 
 
@@ -164,8 +174,7 @@ def load_policy(path):
         if type(port) is not int or not (1024 <= port <= 65535):
             raise ValueError('INVALID_GATE_PORT:' + model)
     shared = policy.get('parent_cpu_shared', False)
-    if type(shared) is not bool or (shared and (set(models) != PUBLIC_DISTILLED_MODELS
-            or any(item.get('exclusive_inference', False) for item in models.values()))):
+    if type(shared) is not bool or (shared and not valid_shared_parent_models(models)):
         raise ValueError('INVALID_SHARED_PARENT_CPU_POLICY')
     ports = [item['gate_port'] for item in models.values()]
     if len(set(ports)) != len(ports):
@@ -181,6 +190,8 @@ def load_policy(path):
         raise ValueError("INVALID_WARM_RESTORE_POLICY")
     if policy.get("restore_warm") and sum(x["warm"] for x in models.values())>max_loaded:
         raise ValueError("WARM_RESIDENCY_EXCEEDS_POLICY")
+    if shared and (max_loaded != 4 or max_active != 4 or not policy.get("restore_warm")):
+        raise ValueError("INVALID_SHARED_PARENT_CPU_POLICY")
     return policy
 
 
@@ -299,7 +310,8 @@ def verify_parent_budget(specs, policy, *, cgroup_root=Path('/sys/fs/cgroup'),
     if policy.get('parent_cpu_shared', False):
         # Only this serving profile may share child CPU ceilings. The kernel
         # parent quota is authoritative, and each child is checked at inspect.
-        if (set(specs) != PUBLIC_DISTILLED_MODELS
+        if (not valid_shared_parent_models(specs)
+                or policy.get('max_resident') != 4 or policy.get('max_active') != 4
                 or not all(s.get('parent_cpu_shared') for s in specs.values())
                 or int(period) <= 0 or int(quota) != 6 * int(period)
                 or mem_high > 34 * 1024**3 or mem_max > 36 * 1024**3
@@ -401,13 +413,15 @@ class ExistingContainerDriver:
 
     def assert_retired_backends_stopped(self, specs):
         """The two-model production policy must not hide legacy residents."""
-        if set(specs) == {"deepseek4b","qwen38","mimo9b","dasd4b"}:
-            # A serving-only replacement must not run beside the old writer
-            # or unaccounted legacy backends. Never stop them implicitly.
+        if PUBLIC_DISTILLED_MODELS <= set(specs):
+            # The existing transition may keep both legacy listeners cold.
+            # No unaccounted legacy backend or training owner may run beside it.
             running=set(self._run("ps","--format","{{.Names}}").splitlines())
             if "ai-core-training-owner" in running:
                 raise AdmissionError(409,"TRAINING_OWNER_STILL_RUNNING")
-            if running & {"ai-granite","ai-qwen3","ai-ministral","ai-coder","ai-qwen35"}:
+            retired={"ai-granite","ai-qwen3","ai-ministral","ai-coder","ai-qwen35"}
+            retired -= {"ai-"+m for m in specs}
+            if running & retired:
                 raise AdmissionError(409,"RETIRED_BACKEND_STILL_RUNNING")
             return
         if set(specs) != {"coder","qwen35"}:
@@ -1383,7 +1397,8 @@ class Coordinator:
         if target in loaded:
             return evicted
         while len(loaded) >= self.max_loaded:
-            idle = [m for m in loaded if self.active[m] == 0 and m != target and m not in self.orphaned]
+            idle = [m for m in loaded if self.active[m] == 0 and m != target and m not in self.orphaned
+                    and not (self.parent_cpu_shared and self.restore_warm and self.specs[m]['warm'])]
             if not idle:
                 raise AdmissionError(429, 'ALL_RESIDENT_MODELS_LEASED')
             victim = min(idle,key=lambda m:(self.specs[m]['warm'],self.used[m] or 0,m))

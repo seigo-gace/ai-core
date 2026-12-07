@@ -176,3 +176,84 @@ class PublicDistilledPolicyTests(unittest.TestCase):
             p.write_text((ROOT/"runtime/model-policy.distilled.yaml").read_text().replace("    warm: true","    warm: true\n    exclusive_inference: 1",1))
             with self.assertRaisesRegex(ValueError,"INVALID_EXCLUSIVE_INFERENCE_POLICY"):
                 load_policy(p)
+
+    def transition_profile(self, folder):
+        import yaml
+        policy = yaml.safe_load((ROOT / "runtime/model-policy.distilled.yaml").read_text())
+        old = yaml.safe_load((ROOT / "runtime/model-policy.yaml").read_text())
+        policy["models"].update({m: {**item, "warm": False} for m, item in old["models"].items()})
+        compose = yaml.safe_load((ROOT / "compose.runtime.distilled.yml").read_text())
+        compose["services"].update(yaml.safe_load((ROOT / "compose.runtime.yml").read_text())["services"])
+        policy_path = folder / "policy.yaml"
+        compose_path = folder / "compose.yaml"
+        policy_path.write_text(yaml.safe_dump(policy))
+        compose_path.write_text(yaml.safe_dump(compose))
+        return policy_path, compose_path
+
+    def test_existing_transition_profile_keeps_four_model_leases_and_cold_legacy_routes(self):
+        from contextlib import ExitStack
+        from test_model_gate import FakeDriver
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            policy_path, compose_path = self.transition_profile(folder)
+            policy = load_policy(policy_path)
+            specs = model_specs_from_compose(compose_path, policy)
+            self.assertEqual(set(specs), set(self.specs) | {"coder", "qwen35"})
+            self.assertEqual({m for m, s in specs.items() if s["warm"]}, {"deepseek4b","qwen38","mimo9b"})
+            cg = folder / "ai"
+            cg.mkdir()
+            (cg / "memory.max").write_text(str(36 * 1024**3))
+            (cg / "memory.high").write_text(str(34 * 1024**3))
+            (cg / "cpu.max").write_text("600000 100000")
+            budget = verify_parent_budget(specs, policy, cgroup_root=folder, control_group="/ai")
+            self.assertEqual(budget["selected_cpu_ceiling"], 6)
+            self.assertLessEqual(budget["selected_memory_ceiling"], 34 * 1024**3)
+            warm = {m for m, s in specs.items() if s["warm"]}
+            driver = FakeDriver(tuple(warm))
+            controller = Coordinator(specs, driver, max_loaded=4, max_active=4, restore_warm=True)
+            with ExitStack() as stack:
+                for m in self.specs:
+                    stack.enter_context(controller.lease(m))
+                self.assertEqual(sum(controller.active.values()), 4)
+                self.assertEqual(driver.loaded, set(self.specs))
+            with controller.lease("dasd4b"):
+                with self.assertRaisesRegex(AdmissionError,"ALL_RESIDENT_MODELS_LEASED"):
+                    controller.acquire("coder")
+                self.assertEqual(driver.loaded, set(self.specs))
+            with controller.lease("coder"):
+                self.assertEqual(driver.loaded, warm | {"coder"})
+                with self.assertRaisesRegex(AdmissionError,"ALL_RESIDENT_MODELS_LEASED"):
+                    controller.acquire("dasd4b")
+            with controller.lease("dasd4b"):
+                self.assertEqual(driver.loaded, set(self.specs))
+
+    def test_shared_transition_rejects_unapproved_models_legacy_warm_and_wrong_slots(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            p, _ = self.transition_profile(folder)
+            original = p.read_text()
+            for change in ("legacy_warm", "unexpected", "slots"):
+                policy = yaml.safe_load(original)
+                if change == "legacy_warm":
+                    policy["models"]["coder"]["warm"] = True
+                elif change == "unexpected":
+                    policy["models"]["other"] = {"warm": False, "gate_port": 18199}
+                else:
+                    policy["max_active"] = 2
+                p.write_text(yaml.safe_dump(policy))
+                with self.assertRaisesRegex(ValueError, "INVALID_SHARED_PARENT_CPU_POLICY"):
+                    load_policy(p)
+
+    def test_transition_does_not_admit_unaccounted_backends_or_training(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p, compose = self.transition_profile(Path(tmp))
+            specs = model_specs_from_compose(compose, load_policy(p))
+            driver = ExistingContainerDriver(compose)
+            driver._run = Mock(return_value="ai-coder\nai-deepseek4b")
+            driver.assert_retired_backends_stopped(specs)
+            for running, error in (("ai-granite", "RETIRED_BACKEND_STILL_RUNNING"),
+                                   ("ai-core-training-owner", "TRAINING_OWNER_STILL_RUNNING")):
+                driver._run = Mock(return_value=running)
+                with self.assertRaisesRegex(AdmissionError, error):
+                    driver.assert_retired_backends_stopped(specs)
