@@ -2225,6 +2225,19 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
             metric_first_token_ms = None
             metric_output_tokens = None
             local_token_diagnostic = {}
+            response_started = False
+
+            def send_inference_error(status, payload):
+                # A disconnected downstream client cannot receive a second
+                # response. Preserve failure accounting and lease release.
+                if response_started:
+                    self.close_connection = True
+                    return
+                try:
+                    self._send(status, payload)
+                except OSError:
+                    self.close_connection = True
+
             try:
                 length = int(self.headers.get('Content-Length','-1'))
                 if length < 1 or length > MAX_REQUEST_BYTES:
@@ -2240,7 +2253,6 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                 obj['model'] = target_id
                 metric_model = model
                 body = json.dumps(obj,ensure_ascii=False).encode('utf-8')
-                stream_headers_sent = False
                 wait_raw = self.headers.get('X-AI-Core-Wait-Ms', '0')
                 if not re.fullmatch(r'[0-9]{1,5}', wait_raw):
                     raise AdmissionError(422, 'INVALID_WAIT_DEADLINE')
@@ -2278,6 +2290,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                 raise AdmissionError(502,'UPSTREAM_STREAM_CONTRACT_INVALID')
                             # Keep the shared model lease until the upstream SSE
                             # stream terminates (including client disconnect).
+                            response_started = True
                             self.send_response(200)
                             self.send_header('Content-Type','text/event-stream')
                             if inference_identity:
@@ -2287,7 +2300,6 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             self.send_header('Cache-Control','no-cache')
                             self.send_header('Connection','close')
                             self.end_headers()
-                            stream_headers_sent = True
                             self.close_connection = True
                             # Do not publish [DONE] until upstream reaches EOF.
                             # An error after a terminal marker must never look
@@ -2417,6 +2429,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             if (client == 'debug-ai' and model in LOCAL_CHAT_MODELS
                                     and 400 <= response.status <= 599):
                                 raise AdmissionError(response.status,'LOCAL_CHAT_UPSTREAM_REJECTED')
+                            response_started = True
                             self.send_response(response.status)
                             self.send_header('Content-Type','application/json')
                             if response.status == 200 and inference_identity:
@@ -2426,6 +2439,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             self.send_header('Content-Length',str(len(upstream)))
                             self.end_headers()
                             self.wfile.write(upstream)
+                            self.wfile.flush()
                             metric_success = response.status == 200
                             usage = decoded.get('usage', {})
                             if isinstance(usage, dict):
@@ -2435,27 +2449,18 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                     finally:
                         conn.close()
             except AdmissionError as error:
-                if not locals().get('stream_headers_sent', False):
-                    payload = {'error': {'code': error.code}}
-                    if local_token_diagnostic and error.code in ('LOCAL_CHAT_CONTEXT_INSUFFICIENT', 'LOCAL_CHAT_UPSTREAM_REJECTED'):
-                        # Exact local counts only; never expose backend text or request content.
-                        payload['token_budget'] = local_token_diagnostic
-                    self._send(error.status,payload)
-                else:
-                    self.close_connection = True
+                payload = {'error': {'code': error.code}}
+                if local_token_diagnostic and error.code in ('LOCAL_CHAT_CONTEXT_INSUFFICIENT', 'LOCAL_CHAT_UPSTREAM_REJECTED'):
+                    # Exact local counts only; never expose backend text or request content.
+                    payload['token_budget'] = local_token_diagnostic
+                send_inference_error(error.status, payload)
             except (ValueError,UnicodeDecodeError):
-                if not locals().get('stream_headers_sent', False):
-                    self._send(400,{'error':{'code':'BAD_REQUEST'}})
-                else:
-                    self.close_connection = True
+                send_inference_error(400, {'error':{'code':'BAD_REQUEST'}})
             except (OSError,TimeoutError,subprocess.TimeoutExpired,UpstreamHTTPException):
-                # An upstream HTTP protocol disconnect is an unavailable backend,
-                # not an unhandled handler failure. The lease exits in finally.
-                # HTTP headers cannot be sent twice after SSE has started.
-                if not locals().get('stream_headers_sent', False):
-                    self._send(503,{'error':{'code':'UPSTREAM_UNAVAILABLE'}})
-                else:
-                    self.close_connection = True
+                # Before a response, retain the upstream error contract.
+                # After response start (JSON or SSE), close the downstream
+                # connection without emitting a second status or error body.
+                send_inference_error(503, {'error':{'code':'UPSTREAM_UNAVAILABLE'}})
             finally:
                 coordinator.record_inference(
                     metric_model, int((time.monotonic()-metric_started)*1000),
