@@ -1778,6 +1778,64 @@ class GateHttpTests(unittest.TestCase):
         self.assertEqual(data['error']['code'],'UPSTREAM_UNAVAILABLE')
         self.assertEqual(self.coord.active['coder'],0)
 
+    def disconnected_handler(self, *, stream=False, model='/models/coder.gguf'):
+        from io import BytesIO
+        from unittest.mock import Mock
+        cls = make_handler(self.coord, 'coder', 'EXISTING_TEST_KEY_12345')
+        handler = cls.__new__(cls)
+        body = json.dumps({'model':model, 'messages':[{'role':'user','content':'ping'}],
+                           'stream':stream}).encode()
+        handler.path = '/v1/chat/completions'
+        handler.headers = {'Authorization':'Bearer EXISTING_TEST_KEY_12345',
+                           'Content-Length':str(len(body))}
+        handler.rfile = BytesIO(body)
+        handler.wfile = Mock()
+        handler.send_response = Mock()
+        handler.send_header = Mock()
+        handler.end_headers = Mock()
+        handler.close_connection = False
+        return handler
+
+    def test_downstream_disconnect_never_sends_second_http_status(self):
+        # Reproduce the observed JSON body write -> erroneous 503 sequence,
+        # plus SSE and partial header delivery. The backend is the existing
+        # local synthetic HTTP fixture, never a live model.
+        from unittest.mock import call
+        for stream in (False, True):
+            for boundary in ('headers', 'body', 'flush'):
+                with self.subTest(stream=stream, boundary=boundary):
+                    h = self.disconnected_handler(stream=stream)
+                    target = (h.end_headers if boundary == 'headers' else
+                              h.wfile.write if boundary == 'body' else h.wfile.flush)
+                    target.side_effect = BrokenPipeError('synthetic downstream disconnect')
+                    h.do_POST()
+                    self.assertEqual(h.send_response.call_args_list, [call(200)])
+                    self.assertTrue(h.close_connection)
+                    self.assertEqual(self.coord.active['coder'], 0)
+        result = self.coord.metrics_snapshot()['model_metrics']['coder']
+        self.assertEqual((result['completed'], result['success'], result['failed']),
+                         (6, 0, 6))
+
+    def test_disconnected_client_cannot_receive_error_response(self):
+        from unittest.mock import call
+        from http.client import RemoteDisconnected
+        h = self.disconnected_handler(model='/models/wrong.gguf')
+        h.wfile.write.side_effect = BrokenPipeError('synthetic downstream disconnect')
+        h.do_POST()
+        self.assertEqual(h.send_response.call_args_list, [call(422)])
+        self.assertTrue(h.close_connection)
+        h = self.disconnected_handler()
+        h.wfile.write.side_effect = BrokenPipeError('synthetic downstream disconnect')
+        with patch('runtime.model_gate.UpstreamConnection') as connection:
+            connection.return_value.getresponse.side_effect = RemoteDisconnected('upstream closed')
+            h.do_POST()
+        self.assertEqual(h.send_response.call_args_list, [call(503)])
+        self.assertTrue(h.close_connection)
+        self.assertEqual(self.coord.active['coder'], 0)
+        result = self.coord.metrics_snapshot()['model_metrics']['coder']
+        self.assertEqual((result['completed'], result['success'], result['failed']),
+                         (2, 0, 2))
+
     def test_four_existing_model_apis_share_one_coordinator(self):
         # Four model-local gates, not four independent resource managers.
         # Reuse the same mocked backend while verifying model IDs,
