@@ -30,6 +30,16 @@ class PublicDistilledPolicyTests(unittest.TestCase):
             self.assertEqual(spec["cpu_limit"], 3)
             self.assertEqual(spec["memory_limit_bytes"], (9 if name == "mimo9b" else 6) * 1024**3)
 
+    def test_healthcheck_uses_the_same_private_socket_as_the_gate(self):
+        import yaml
+        services = yaml.safe_load((ROOT / "compose.runtime.distilled.yml").read_text())["services"]
+        for name, spec in self.specs.items():
+            with self.subTest(model=name):
+                self.assertEqual(services[name]["healthcheck"]["test"], [
+                    "CMD", "curl", "--fail", "--silent", "--show-error",
+                    "--unix-socket", spec["backend_socket"], "http://localhost/health",
+                ])
+
     def test_legacy_and_writer_must_be_stopped_before_replacement(self):
         driver = ExistingContainerDriver(ROOT / "compose.runtime.distilled.yml")
         for name, code in (("ai-qwen35", "RETIRED_BACKEND_STILL_RUNNING"),
