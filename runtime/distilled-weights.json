@@ -1,0 +1,26 @@
+{
+  "schema": "ai-core/public-distilled-weights/v1",
+  "quantization": "Q4_K_M",
+  "models": {
+    "deepseek4b": {
+      "repo": "mradermacher/DeepSeek-V4-Pro-Qwen3.5-4B-GGUF",
+      "file": "DeepSeek-V4-Pro-Qwen3.5-4B.Q4_K_M.gguf",
+      "sha256": "533c6a3c834ee4ba1779871f4f991b4eb1e6e48cf26db304ce8646675b8916a2"
+    },
+    "qwen38": {
+      "repo": "empero-ai/Qwen3.8-4B-Distill-GGUF",
+      "file": "Qwen3.8-4B-Q4_K_M.gguf",
+      "sha256": "dec96e8cf2e11b613bb46513dec485377f9ca5a351e71712ee0e244f287c6790"
+    },
+    "mimo9b": {
+      "repo": "bartowski/MiMo-V2.6-Distill-Qwen-9B-GGUF",
+      "file": "MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+      "sha256": "4bca6f18c73f72270c7a20c2ea2bea581de8246e318714277120369d34048c81"
+    },
+    "dasd4b": {
+      "repo": "mradermacher/DASD-4B-Thinking-GGUF",
+      "file": "DASD-4B-Thinking.Q4_K_M.gguf",
+      "sha256": "11e95b9455d84dff393e43d161c238ab65ded003bc85c3f29b628e2461c8879d"
+    }
+  }
+}

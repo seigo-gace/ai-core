@@ -34,6 +34,20 @@ import yaml
 DEFAULT_POLICY = Path(__file__).with_name('model-policy.yaml')
 MAX_REQUEST_BYTES = 1024 * 1024
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+# Serving-only models use the same inference identity and exact local token
+# budget as the existing pair, but cannot inherit their trained adapters.
+PUBLIC_DISTILLED_MODELS = frozenset(('deepseek4b','qwen38','mimo9b','dasd4b'))
+LOCAL_CHAT_MODELS = PUBLIC_DISTILLED_MODELS | {'qwen35','coder'}
+PUBLIC_DISTILLED_WARM_MODELS = PUBLIC_DISTILLED_MODELS - {'dasd4b'}
+
+
+def valid_shared_parent_models(models):
+    """Accept the exact four-model profile or its existing cold legacy bridge."""
+    return (set(models) in (PUBLIC_DISTILLED_MODELS, LOCAL_CHAT_MODELS)
+            and {m for m, item in models.items() if item.get('warm')} == PUBLIC_DISTILLED_WARM_MODELS
+            and not any(item.get('exclusive_inference', False) for item in models.values()))
+
+
 BACKEND_UNIX_DIRECTORY = '/run/ai-core-backend'
 
 
@@ -154,9 +168,14 @@ def load_policy(path):
             raise ValueError('INVALID_SERVICE_NAME')
         if not isinstance(item, dict) or not isinstance(item.get('warm'), bool):
             raise ValueError('INVALID_MODEL_POLICY:' + model)
+        if type(item.get('exclusive_inference', False)) is not bool:
+            raise ValueError('INVALID_EXCLUSIVE_INFERENCE_POLICY:' + model)
         port = item.get('gate_port')
         if type(port) is not int or not (1024 <= port <= 65535):
             raise ValueError('INVALID_GATE_PORT:' + model)
+    shared = policy.get('parent_cpu_shared', False)
+    if type(shared) is not bool or (shared and not valid_shared_parent_models(models)):
+        raise ValueError('INVALID_SHARED_PARENT_CPU_POLICY')
     ports = [item['gate_port'] for item in models.values()]
     if len(set(ports)) != len(ports):
         raise ValueError('DUPLICATE_GATE_PORT')
@@ -171,6 +190,8 @@ def load_policy(path):
         raise ValueError("INVALID_WARM_RESTORE_POLICY")
     if policy.get("restore_warm") and sum(x["warm"] for x in models.values())>max_loaded:
         raise ValueError("WARM_RESIDENCY_EXCEEDS_POLICY")
+    if shared and (max_loaded != 4 or max_active != 4 or not policy.get("restore_warm")):
+        raise ValueError("INVALID_SHARED_PARENT_CPU_POLICY")
     return policy
 
 
@@ -229,6 +250,12 @@ def model_specs_from_compose(path, policy):
         specs[model] = {'model_id':cmd[idx+1], 'gate_port':item['gate_port'],
                         'service':model, 'memory_limit_bytes':limit_bytes,
                         'cpu_limit':cpus, 'warm':item['warm']}
+        if policy.get('parent_cpu_shared', False):
+            if svc.get('cgroup_parent') != 'ai-core.slice' or svc.get('cpuset') != '0-5':
+                raise ValueError('SHARED_CPU_BACKEND_NOT_PARENT_BOUND:' + model)
+            specs[model]['parent_cpu_shared'] = True
+        if item.get('exclusive_inference', False):
+            specs[model]['exclusive_inference'] = True
         if unix:
             specs[model]['backend_socket'] = expected_socket
         else:
@@ -279,7 +306,19 @@ def verify_parent_budget(specs, policy, *, cgroup_root=Path('/sys/fs/cgroup'),
     maximum_memory = sum(sorted((x['memory_limit_bytes'] for x in specs.values()),
                                 reverse=True)[:count])
     maximum_cpu = sum(sorted((x['cpu_limit'] for x in specs.values()),
-                             reverse=True)[:count])
+                             reverse=True)[:policy.get('max_active',count)])
+    if policy.get('parent_cpu_shared', False):
+        # Only this serving profile may share child CPU ceilings. The kernel
+        # parent quota is authoritative, and each child is checked at inspect.
+        if (not valid_shared_parent_models(specs)
+                or policy.get('max_resident') != 4 or policy.get('max_active') != 4
+                or not all(s.get('parent_cpu_shared') for s in specs.values())
+                or int(period) <= 0 or int(quota) != 6 * int(period)
+                or mem_high > 34 * 1024**3 or mem_max > 36 * 1024**3
+                or maximum_memory > mem_high
+                or any(s['cpu_limit'] > cpu_cores for s in specs.values())):
+            raise AdmissionError(409, 'SHARED_PARENT_BUDGET_INVALID')
+        maximum_cpu = min(maximum_cpu, cpu_cores)
     if maximum_memory > mem_max or maximum_cpu > cpu_cores + 0.01:
         raise AdmissionError(409, 'CONFIGURED_RESIDENTS_EXCEED_PARENT_BUDGET')
     return {'parent_memory_max':mem_max, 'parent_memory_high':mem_high,
@@ -374,6 +413,17 @@ class ExistingContainerDriver:
 
     def assert_retired_backends_stopped(self, specs):
         """The two-model production policy must not hide legacy residents."""
+        if PUBLIC_DISTILLED_MODELS <= set(specs):
+            # The existing transition may keep both legacy listeners cold.
+            # No unaccounted legacy backend or training owner may run beside it.
+            running=set(self._run("ps","--format","{{.Names}}").splitlines())
+            if "ai-core-training-owner" in running:
+                raise AdmissionError(409,"TRAINING_OWNER_STILL_RUNNING")
+            retired={"ai-granite","ai-qwen3","ai-ministral","ai-coder","ai-qwen35"}
+            retired -= {"ai-"+m for m in specs}
+            if running & retired:
+                raise AdmissionError(409,"RETIRED_BACKEND_STILL_RUNNING")
+            return
         if set(specs) != {"coder","qwen35"}:
             return
         running=set(self._run("ps","--filter","label=com.docker.compose.project=ai-core",
@@ -403,6 +453,8 @@ class ExistingContainerDriver:
             raise AdmissionError(409, 'BACKEND_MEMORY_LIMIT_MISMATCH')
         if int(hc.get('NanoCpus') or 0) != round(spec['cpu_limit']*1_000_000_000):
             raise AdmissionError(409, 'BACKEND_CPU_LIMIT_MISMATCH')
+        if spec.get('parent_cpu_shared') and hc.get('CpusetCpus') != '0-5':
+            raise AdmissionError(409, 'BACKEND_CPUSET_MISMATCH')
         ports = (hc.get('PortBindings') or {}).get('8080/tcp') or []
         if spec.get('backend_socket'):
             if any(value for value in (hc.get('PortBindings') or {}).values()):
@@ -745,6 +797,7 @@ class Coordinator:
         if not (1 <= max_loaded <= len(specs) and 1 <= max_active <= max_loaded):
             raise ValueError('INVALID_ADMISSION_LIMITS')
         self.specs, self.driver = specs, driver
+        self.parent_cpu_shared = bool(specs) and all(s.get('parent_cpu_shared') for s in specs.values())
         self.restore_warm = restore_warm
         self.max_loaded, self.max_active = max_loaded, max_active
         self.transitioning = set()  # cold-loading model; prohibit another cold transition
@@ -1044,6 +1097,15 @@ class Coordinator:
             # A model-specific caller obtains its own kernel lease.
             if model is not None and model not in self.specs:
                 raise AdmissionError(404, "UNKNOWN_MODEL")
+            # Distilled serving-only models cannot share the training owner.
+            # Reuse its writer scope as a shared exclusion lease instead of
+            # requesting a nonexistent model-specific training lock.
+            if model in PUBLIC_DISTILLED_MODELS:
+                with model_resource_lock(self.resource_folder, scope="writer"):
+                    if pending_training_model(self.resource_folder) is not None:
+                        raise AdmissionError(429, "TRAINING_DISPATCH_PENDING")
+                    yield
+                return
             with model_resource_lock(self.resource_folder, scope=model if model is not None else "writer"):
                 # Re-read after acquiring the model lease. A reservation may
                 # have been committed while this caller waited for that lease.
@@ -1335,7 +1397,8 @@ class Coordinator:
         if target in loaded:
             return evicted
         while len(loaded) >= self.max_loaded:
-            idle = [m for m in loaded if self.active[m] == 0 and m != target and m not in self.orphaned]
+            idle = [m for m in loaded if self.active[m] == 0 and m != target and m not in self.orphaned
+                    and not (self.parent_cpu_shared and self.restore_warm and self.specs[m]['warm'])]
             if not idle:
                 raise AdmissionError(429, 'ALL_RESIDENT_MODELS_LEASED')
             victim = min(idle,key=lambda m:(self.specs[m]['warm'],self.used[m] or 0,m))
@@ -1380,6 +1443,16 @@ class Coordinator:
             guard.__exit__(None, None, None)
             raise
 
+    def _assert_inference_compatibility(self, model):
+        # Under self.lock. Active, orphaned and cold-loading backends all
+        # occupy the exclusion boundary; idle resident weights do not.
+        occupied = ({m for m, n in self.active.items() if n}
+                    | self.orphaned | self.transitioning) - {model}
+        if occupied and (self.specs[model].get('exclusive_inference', False)
+                         or any(self.specs[m].get('exclusive_inference', False)
+                                for m in occupied)):
+            raise AdmissionError(429, 'MODEL_EXCLUSIVE_INFERENCE_BUSY')
+
     def _acquire(self, model, *, warm_only=False):
         if model not in self.specs:
             raise AdmissionError(404, 'UNKNOWN_MODEL')
@@ -1396,6 +1469,7 @@ class Coordinator:
                 raise AdmissionError(503, 'ORPHANED_LEASE_RECOVERY_PENDING')
             if self.active[model]:
                 raise AdmissionError(429, 'MODEL_CONCURRENCY_LIMIT')
+            self._assert_inference_compatibility(model)
             # After Gate restart, an orphaned backend may still be executing
             # a detached inference. Its unknown lease reserves one GLOBAL
             # inference slot until /slots proves that model idle. The local
@@ -1438,6 +1512,7 @@ class Coordinator:
             else:
                 raise AdmissionError(503, 'MODEL_START_TIMEOUT')
             with self.lock:
+                self._assert_inference_compatibility(model)
                 if not self.semaphore.acquire(blocking=False):
                     raise AdmissionError(429, 'GLOBAL_CONCURRENCY_LIMIT')
                 semaphore_acquired = True
@@ -1494,7 +1569,7 @@ class Coordinator:
         # Client labels are advisory; authentication remains the API key.
         if not self.waiters:
             return None
-        scoped = self.scoped_training and model in self.specs
+        scoped = (self.scoped_training or self.parent_cpu_shared) and model in self.specs
         available = [ticket for ticket in self.waiters
                      if ticket not in self.waiter_inflight and
                      (not scoped or self.waiter_models.get(ticket)==model)]
@@ -1606,7 +1681,7 @@ class Coordinator:
             route = None
             if self.resource_folder is not None and isinstance(self.driver,ExistingContainerDriver):
                 route = self.driver.verify_adapter_route(self.specs[model],self.resource_folder)
-            if inference_identity is not None and model in ('qwen35','coder'):
+            if inference_identity is not None and model in LOCAL_CHAT_MODELS:
                 # Identity is captured from the backend verified under this
                 # inference lease, never from a separate status request.
                 inference_identity.update({'schema':'gace.ai-core.inference-weight/v1',
@@ -1630,10 +1705,12 @@ class Coordinator:
         # Parent CPU quota governs active inference, not the number of
         # idle-but-resident models during a short handoff.
         budget = verify_parent_budget(
-            self.specs, {'max_resident': self.max_active})
+            self.specs, {'max_resident': self.max_loaded if self.parent_cpu_shared else self.max_active,
+                         'max_active': self.max_active,
+                         'parent_cpu_shared': self.parent_cpu_shared})
         projected = sum(sorted(
             (item['memory_limit_bytes'] for item in self.specs.values()),
-            reverse=True)[:3])
+            reverse=True)[:max(3,self.max_loaded)])
         if projected > budget['parent_memory_max']:
             raise AdmissionError(409, 'HANDOFF_MEMORY_CEILING_EXCEEDED')
         # A theoretical 3-container ceiling is insufficient when other
@@ -1706,7 +1783,7 @@ class Coordinator:
             if len(loaded) > self.max_loaded:
                 raise AdmissionError(409, 'HANDOFF_RESIDENCY_NOT_READY')
             needs_start = target not in loaded
-            if len(loaded) + int(needs_start) > 3:
+            if len(loaded) + int(needs_start) > max(3,self.max_loaded):
                 raise AdmissionError(409, 'HANDOFF_CAPACITY_EXCEEDED')
             # Reserve under the mutex; the potentially slow parent cgroup
             # probe happens after unlocking so ready inference can proceed.
@@ -1737,7 +1814,7 @@ class Coordinator:
                 else:
                     raise AdmissionError(503, 'HANDOFF_TARGET_NOT_READY')
             with self.lock:
-                if len(self.running()) > 3:
+                if len(self.running()) > max(3,self.max_loaded):
                     raise AdmissionError(503, 'HANDOFF_CAPACITY_EXCEEDED')
                 self.handoff['expires'] = self.clock() + self.handoff.pop('ready_ttl')
                 self._persist_handoff()
@@ -1803,7 +1880,12 @@ class Coordinator:
             if state.get('final_action') not in (None, action):
                 raise AdmissionError(409, 'HANDOFF_OUTCOME_ALREADY_COMMITTED')
             victim = state['from'] if completed else (state['to'] if state.get('started_target') else None)
-            if completed and victim not in self.running():
+            if (completed and self.max_loaded >= 3 and self.restore_warm
+                    and self.specs[victim]['warm'] and len(self.running()) <= self.max_loaded):
+                # Handoff changes the caller's model, not the configured
+                # permanent warm set when both fit in the normal budget.
+                victim = None
+            if completed and victim is not None and victim not in self.running():
                 # The source model can be nonresident in a general handoff.
                 # Reclaim an idle unrelated resident only if a third exists.
                 loaded = self.running()
@@ -2034,6 +2116,9 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             'cpu_stat': cpu_stat, 'memory_events': memory_events,
                             'pressure': pressure,
                             'active': active, 'queued': queued,
+                            'exclusive_inference_models': sorted(m for m, s in coordinator.specs.items() if s.get('exclusive_inference', False)),
+                            'parent_cpu_shared': coordinator.parent_cpu_shared,
+                            'max_active': coordinator.max_active,
                             'admission_inflight': inflight,
                             'transitioning': transitioning,
                             'recovery_pending': recovery_pending}
@@ -2140,6 +2225,19 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
             metric_first_token_ms = None
             metric_output_tokens = None
             local_token_diagnostic = {}
+            response_started = False
+
+            def send_inference_error(status, payload):
+                # A disconnected downstream client cannot receive a second
+                # response. Preserve failure accounting and lease release.
+                if response_started:
+                    self.close_connection = True
+                    return
+                try:
+                    self._send(status, payload)
+                except OSError:
+                    self.close_connection = True
+
             try:
                 length = int(self.headers.get('Content-Length','-1'))
                 if length < 1 or length > MAX_REQUEST_BYTES:
@@ -2150,12 +2248,11 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                 target_id = coordinator.specs[model]['model_id']
                 if obj.get('model') not in (target_id,model+'/'+target_id):
                     raise AdmissionError(422,'WRONG_MODEL_FOR_ENDPOINT')
-                if model in ('qwen35','coder') and 'lora' in obj:
+                if model in LOCAL_CHAT_MODELS and 'lora' in obj:
                     raise AdmissionError(422,'ADAPTER_OVERRIDE_NOT_AUTHORIZED')
                 obj['model'] = target_id
                 metric_model = model
                 body = json.dumps(obj,ensure_ascii=False).encode('utf-8')
-                stream_headers_sent = False
                 wait_raw = self.headers.get('X-AI-Core-Wait-Ms', '0')
                 if not re.fullmatch(r'[0-9]{1,5}', wait_raw):
                     raise AdmissionError(422, 'INVALID_WAIT_DEADLINE')
@@ -2178,7 +2275,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                         practice_budget = student_practice_token_budget(spec, obj)
                         obj['max_tokens'] = practice_budget[1]
                         body = json.dumps(obj,ensure_ascii=False).encode('utf-8')
-                    elif (client == 'debug-ai' and model in ('qwen35','coder')
+                    elif (client == 'debug-ai' and model in LOCAL_CHAT_MODELS
                           and type(obj.get('max_tokens')) is int and obj['max_tokens'] > 0):
                         local_budget = local_chat_token_budget(spec, obj, diagnostic=local_token_diagnostic)
                         obj['max_tokens'] = local_budget[1]
@@ -2187,12 +2284,18 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                     try:
                         conn.request('POST','/v1/chat/completions',body=body,
                                      headers={'Content-Type':'application/json'})
-                        response = conn.getresponse()
+                        try:
+                            response = conn.getresponse()
+                        except TimeoutError as error:
+                            # The request was sent; only the response-header wait expired.
+                            # This is not proof of model execution or permission to replay.
+                            raise AdmissionError(503,'UPSTREAM_RESPONSE_HEADER_TIMEOUT') from error
                         if obj.get('stream',False):
                             if response.status != 200 or not response.getheader('Content-Type','').lower().startswith('text/event-stream'):
                                 raise AdmissionError(502,'UPSTREAM_STREAM_CONTRACT_INVALID')
                             # Keep the shared model lease until the upstream SSE
                             # stream terminates (including client disconnect).
+                            response_started = True
                             self.send_response(200)
                             self.send_header('Content-Type','text/event-stream')
                             if inference_identity:
@@ -2202,7 +2305,6 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             self.send_header('Cache-Control','no-cache')
                             self.send_header('Connection','close')
                             self.end_headers()
-                            stream_headers_sent = True
                             self.close_connection = True
                             # Do not publish [DONE] until upstream reaches EOF.
                             # An error after a terminal marker must never look
@@ -2329,9 +2431,10 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             # Local DQ needs to distinguish a backend rejection from a
                             # Gate admission/validation failure without exposing raw
                             # backend diagnostics or treating a rejection as retryable.
-                            if (client == 'debug-ai' and model in ('qwen35','coder')
+                            if (client == 'debug-ai' and model in LOCAL_CHAT_MODELS
                                     and 400 <= response.status <= 599):
                                 raise AdmissionError(response.status,'LOCAL_CHAT_UPSTREAM_REJECTED')
+                            response_started = True
                             self.send_response(response.status)
                             self.send_header('Content-Type','application/json')
                             if response.status == 200 and inference_identity:
@@ -2341,6 +2444,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             self.send_header('Content-Length',str(len(upstream)))
                             self.end_headers()
                             self.wfile.write(upstream)
+                            self.wfile.flush()
                             metric_success = response.status == 200
                             usage = decoded.get('usage', {})
                             if isinstance(usage, dict):
@@ -2350,27 +2454,18 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                     finally:
                         conn.close()
             except AdmissionError as error:
-                if not locals().get('stream_headers_sent', False):
-                    payload = {'error': {'code': error.code}}
-                    if local_token_diagnostic and error.code in ('LOCAL_CHAT_CONTEXT_INSUFFICIENT', 'LOCAL_CHAT_UPSTREAM_REJECTED'):
-                        # Exact local counts only; never expose backend text or request content.
-                        payload['token_budget'] = local_token_diagnostic
-                    self._send(error.status,payload)
-                else:
-                    self.close_connection = True
+                payload = {'error': {'code': error.code}}
+                if local_token_diagnostic and error.code in ('LOCAL_CHAT_CONTEXT_INSUFFICIENT', 'LOCAL_CHAT_UPSTREAM_REJECTED'):
+                    # Exact local counts only; never expose backend text or request content.
+                    payload['token_budget'] = local_token_diagnostic
+                send_inference_error(error.status, payload)
             except (ValueError,UnicodeDecodeError):
-                if not locals().get('stream_headers_sent', False):
-                    self._send(400,{'error':{'code':'BAD_REQUEST'}})
-                else:
-                    self.close_connection = True
+                send_inference_error(400, {'error':{'code':'BAD_REQUEST'}})
             except (OSError,TimeoutError,subprocess.TimeoutExpired,UpstreamHTTPException):
-                # An upstream HTTP protocol disconnect is an unavailable backend,
-                # not an unhandled handler failure. The lease exits in finally.
-                # HTTP headers cannot be sent twice after SSE has started.
-                if not locals().get('stream_headers_sent', False):
-                    self._send(503,{'error':{'code':'UPSTREAM_UNAVAILABLE'}})
-                else:
-                    self.close_connection = True
+                # Before a response, retain the upstream error contract.
+                # After response start (JSON or SSE), close the downstream
+                # connection without emitting a second status or error body.
+                send_inference_error(503, {'error':{'code':'UPSTREAM_UNAVAILABLE'}})
             finally:
                 coordinator.record_inference(
                     metric_model, int((time.monotonic()-metric_started)*1000),

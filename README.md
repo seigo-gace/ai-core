@@ -31,3 +31,7 @@ The four existing llama.cpp backends and their Docker/cgroup protection are reus
 5. Validate the generic API with distinct consumers without implementing their product-specific roles, prompts, workflow or adapters in this repository. Keep Source, Host and consumer E2E evidence separate.
 
 **Source or synthetic test PASS is not production deployment.**
+
+## Public-distilled serving candidate (PR #12)
+
+See [the proposed replacement profile](docs/PUBLIC_DISTILLED_RUNTIME.md). Three primary warm models and one optional cold specialist reuse the same Coordinator. Existing policy remains the rollback baseline until real qualification and cutover.

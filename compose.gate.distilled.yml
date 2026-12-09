@@ -1,0 +1,9 @@
+# Explicit alternative to the existing Gate; never start a second Gate.
+# Do not combine with the formal-training or remote teacher overlays.
+services:
+  gate:
+    command: ["python3","/app/runtime/model_gate.py","--serve","--exclusive-traffic","--state-dir","/run/ai-core","--compose","/app/compose.runtime.distilled.yml","--policy","/app/runtime/model-policy.distilled.yaml"]
+    environment:
+      AI_CORE_TRAINING_OWNER_UID: ""
+    healthcheck:
+      test: ["CMD","python3","-c","import urllib.request,yaml; p=yaml.safe_load(open('/app/runtime/model-policy.distilled.yaml',encoding='utf-8')); [urllib.request.urlopen('http://127.0.0.1:%d/health'%m['gate_port'],timeout=2).close() for m in p['models'].values()]"]

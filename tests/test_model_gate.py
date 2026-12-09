@@ -1491,8 +1491,9 @@ class GateHttpTests(unittest.TestCase):
             server.server_close()
         for thread in self.threads:
             thread.join(timeout=1)
-    def req(self,path,body=None,auth=True):
+    def req(self,path,body=None,auth=True,wait_ms=None):
         headers={'Content-Type':'application/json'}
+        if wait_ms is not None: headers['X-AI-Core-Wait-Ms']=str(wait_ms)
         if auth: headers['Authorization']='Bearer EXISTING_TEST_KEY_12345'
         r=request.Request(self.base+path,headers=headers,
                           method='POST' if body is not None else 'GET',
@@ -1634,10 +1635,18 @@ class GateHttpTests(unittest.TestCase):
         self.assertEqual(status, 200)
         status, _ = self.req('/v1/chat/completions', {
             'model': '/models/coder.gguf',
-            'messages': [{'role': 'user', 'content': 'invalid-json'}]})
+            'messages': [{'role': 'user', 'content': 'invalid-json'}]}, wait_ms=2000)
         self.assertEqual(status, 502)
-        status, data = self.req('/internal/metrics/status')
-        self.assertEqual(status, 200)
+        # HTTP response delivery may precede lease/metrics finalization. Wait
+        # for the actual completed samples, not a fixed sleep or another request.
+        import time
+        deadline = time.monotonic() + 2
+        while True:
+            status, data = self.req('/internal/metrics/status')
+            self.assertEqual(status, 200)
+            if data['window_completed'] == 2 or time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
         result = data['model_metrics']['coder']
         self.assertEqual((result['completed'], result['success'], result['failed']),
                          (2, 1, 1))
@@ -1768,6 +1777,78 @@ class GateHttpTests(unittest.TestCase):
         self.assertEqual(status,503)
         self.assertEqual(data['error']['code'],'UPSTREAM_UNAVAILABLE')
         self.assertEqual(self.coord.active['coder'],0)
+
+    def test_upstream_header_timeout_distinct_from_send_timeout(self):
+        for phase, expected in [('getresponse','UPSTREAM_RESPONSE_HEADER_TIMEOUT'),
+                                ('request','UPSTREAM_UNAVAILABLE')]:
+            with self.subTest(phase=phase):
+                with patch('runtime.model_gate.UpstreamConnection') as connection:
+                    getattr(connection.return_value,phase).side_effect = TimeoutError('deadline')
+                    status,data=self.req('/v1/chat/completions',
+                                         {'model':'/models/coder.gguf',
+                                          'messages':[{'role':'user','content':'ping'}],
+                                          'stream':False})
+                self.assertEqual(status,503)
+                self.assertEqual(data['error']['code'],expected)
+                self.assertEqual(self.coord.active['coder'],0)
+
+    def disconnected_handler(self, *, stream=False, model='/models/coder.gguf'):
+        from io import BytesIO
+        from unittest.mock import Mock
+        cls = make_handler(self.coord, 'coder', 'EXISTING_TEST_KEY_12345')
+        handler = cls.__new__(cls)
+        body = json.dumps({'model':model, 'messages':[{'role':'user','content':'ping'}],
+                           'stream':stream}).encode()
+        handler.path = '/v1/chat/completions'
+        handler.headers = {'Authorization':'Bearer EXISTING_TEST_KEY_12345',
+                           'Content-Length':str(len(body))}
+        handler.rfile = BytesIO(body)
+        handler.wfile = Mock()
+        handler.send_response = Mock()
+        handler.send_header = Mock()
+        handler.end_headers = Mock()
+        handler.close_connection = False
+        return handler
+
+    def test_downstream_disconnect_never_sends_second_http_status(self):
+        # Reproduce the observed JSON body write -> erroneous 503 sequence,
+        # plus SSE and partial header delivery. The backend is the existing
+        # local synthetic HTTP fixture, never a live model.
+        from unittest.mock import call
+        for stream in (False, True):
+            for boundary in ('headers', 'body', 'flush'):
+                with self.subTest(stream=stream, boundary=boundary):
+                    h = self.disconnected_handler(stream=stream)
+                    target = (h.end_headers if boundary == 'headers' else
+                              h.wfile.write if boundary == 'body' else h.wfile.flush)
+                    target.side_effect = BrokenPipeError('synthetic downstream disconnect')
+                    h.do_POST()
+                    self.assertEqual(h.send_response.call_args_list, [call(200)])
+                    self.assertTrue(h.close_connection)
+                    self.assertEqual(self.coord.active['coder'], 0)
+        result = self.coord.metrics_snapshot()['model_metrics']['coder']
+        self.assertEqual((result['completed'], result['success'], result['failed']),
+                         (6, 0, 6))
+
+    def test_disconnected_client_cannot_receive_error_response(self):
+        from unittest.mock import call
+        from http.client import RemoteDisconnected
+        h = self.disconnected_handler(model='/models/wrong.gguf')
+        h.wfile.write.side_effect = BrokenPipeError('synthetic downstream disconnect')
+        h.do_POST()
+        self.assertEqual(h.send_response.call_args_list, [call(422)])
+        self.assertTrue(h.close_connection)
+        h = self.disconnected_handler()
+        h.wfile.write.side_effect = BrokenPipeError('synthetic downstream disconnect')
+        with patch('runtime.model_gate.UpstreamConnection') as connection:
+            connection.return_value.getresponse.side_effect = RemoteDisconnected('upstream closed')
+            h.do_POST()
+        self.assertEqual(h.send_response.call_args_list, [call(503)])
+        self.assertTrue(h.close_connection)
+        self.assertEqual(self.coord.active['coder'], 0)
+        result = self.coord.metrics_snapshot()['model_metrics']['coder']
+        self.assertEqual((result['completed'], result['success'], result['failed']),
+                         (2, 0, 2))
 
     def test_four_existing_model_apis_share_one_coordinator(self):
         # Four model-local gates, not four independent resource managers.

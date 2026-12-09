@@ -1,0 +1,21 @@
+# Serving-only public-distilled candidate. Keep three warm; specialist is on demand.
+schema: ai-core/model-policy/v1
+max_resident: 4
+max_active: 4
+# Kernel parent quota shares CPU time; child quotas are ceilings, not reservations.
+parent_cpu_shared: true
+idle_seconds: 120
+restore_warm: true
+models:
+  deepseek4b:
+    gate_port: 18187
+    warm: true
+  qwen38:
+    gate_port: 18188
+    warm: true
+  mimo9b:
+    gate_port: 18189
+    warm: true
+  dasd4b:
+    gate_port: 18190
+    warm: false

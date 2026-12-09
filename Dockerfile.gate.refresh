@@ -10,6 +10,7 @@ WORKDIR /app
 
 FROM refresh-base AS full-refresh
 COPY compose.runtime.yml /app/compose.runtime.yml
+COPY compose.runtime.distilled.yml /app/compose.runtime.distilled.yml
 COPY runtime/ /app/runtime/
 
 FROM refresh-base AS runtime-only
