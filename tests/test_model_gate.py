@@ -1778,6 +1778,20 @@ class GateHttpTests(unittest.TestCase):
         self.assertEqual(data['error']['code'],'UPSTREAM_UNAVAILABLE')
         self.assertEqual(self.coord.active['coder'],0)
 
+    def test_upstream_header_timeout_distinct_from_send_timeout(self):
+        for phase, expected in [('getresponse','UPSTREAM_RESPONSE_HEADER_TIMEOUT'),
+                                ('request','UPSTREAM_UNAVAILABLE')]:
+            with self.subTest(phase=phase):
+                with patch('runtime.model_gate.UpstreamConnection') as connection:
+                    getattr(connection.return_value,phase).side_effect = TimeoutError('deadline')
+                    status,data=self.req('/v1/chat/completions',
+                                         {'model':'/models/coder.gguf',
+                                          'messages':[{'role':'user','content':'ping'}],
+                                          'stream':False})
+                self.assertEqual(status,503)
+                self.assertEqual(data['error']['code'],expected)
+                self.assertEqual(self.coord.active['coder'],0)
+
     def disconnected_handler(self, *, stream=False, model='/models/coder.gguf'):
         from io import BytesIO
         from unittest.mock import Mock

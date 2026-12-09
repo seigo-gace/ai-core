@@ -2284,7 +2284,12 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                     try:
                         conn.request('POST','/v1/chat/completions',body=body,
                                      headers={'Content-Type':'application/json'})
-                        response = conn.getresponse()
+                        try:
+                            response = conn.getresponse()
+                        except TimeoutError as error:
+                            # The request was sent; only the response-header wait expired.
+                            # This is not proof of model execution or permission to replay.
+                            raise AdmissionError(503,'UPSTREAM_RESPONSE_HEADER_TIMEOUT') from error
                         if obj.get('stream',False):
                             if response.status != 200 or not response.getheader('Content-Type','').lower().startswith('text/event-stream'):
                                 raise AdmissionError(502,'UPSTREAM_STREAM_CONTRACT_INVALID')
