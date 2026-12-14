@@ -28,3 +28,5 @@ A controlled 16,384-context candidate used the same GGUF, llama.cpp image, Gate,
 ## Acceptance
 
 A MiMo task is not qualified by a short chat or mock. Qualification requires a real dedicated Docker harness with only the target repository mounted at `/workspace`, tool use, an actual test, at least one continuation or compaction boundary, a saved receipt, and measured input/output/wall-time evidence. Lord integration is a later phase.
+
+The next clean-source run kept the same 16K configuration and the bounded eight-step budget. It generated a two-file candidate but stopped at `LimitsExceeded`; independent execution exposed a path/export contract failure. The saved candidate was then supplied to the public MiMo loop for local repair only: the repair reached `Idle` in five steps, used 38,884 input and 668 output tokens, and changed only the two candidate files. A separate read-only Node 22 Docker test passed 3/3. This establishes the intended completion path as generate -> independent test -> bounded local repair -> independent retest; increasing the step cap or regenerating the whole candidate is not the acceptance mechanism.
