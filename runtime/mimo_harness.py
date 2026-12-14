@@ -225,6 +225,103 @@ def build_receipt(
     }
 
 
+def _register_capability_tools() -> tuple[str, ...]:
+    """Register on-demand MiMo capability tools in the public registry.
+
+    The pinned agent still owns parsing, execution, trajectory, and compaction.
+    These two tools only expose bounded selection/loading of local capability
+    content; they do not start another agent or persist another state machine.
+    """
+    from mimoagent.tools import BaseTool, ToolException, ToolOutput
+    import mimoagent.tools.mimocode as mimo_tools
+    try:
+        from mimo_capabilities import CapabilityCatalog
+    except ModuleNotFoundError:
+        from runtime.mimo_capabilities import CapabilityCatalog
+
+    class CapabilitySearchTool(BaseTool):
+        @property
+        def name(self) -> str:
+            return "skill_search"
+
+        @property
+        def description(self) -> str:
+            return (
+                "Search approved development capabilities by exact name or relevance. "
+                "Use before loading a capability; results are advisory and bounded. "
+                "Do not load every capability when one is sufficient."
+            )
+
+        def get_function_parameters(self) -> dict[str, Any]:
+            return {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "The development need to match."},
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            }
+
+        def execute(self, params: Any, context: dict[str, Any] | None = None) -> ToolOutput:
+            if not isinstance(params, dict) or not str(params.get("query", "")).strip():
+                raise ToolException("skill_search requires a non-empty query")
+            catalog = CapabilityCatalog("/workspace")
+            results = catalog.search(str(params["query"]))
+            payload = {
+                "schema": "ai-core.mimo-capability-search/v1",
+                "status": "matched" if results else "no_match",
+                "results": results,
+            }
+            return ToolOutput(
+                output=json.dumps(payload, ensure_ascii=False),
+                metadata={"capability_search": True, "result_count": len(results)},
+            )
+
+    class CapabilityLoadTool(BaseTool):
+        @property
+        def name(self) -> str:
+            return "skill_load"
+
+        @property
+        def description(self) -> str:
+            return (
+                "Load one selected development capability by exact ID. "
+                "Only bounded content from the container workspace or the pinned public catalog is returned."
+            )
+
+        def get_function_parameters(self) -> dict[str, Any]:
+            return {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Exact capability_id from skill_search."},
+                },
+                "required": ["name"],
+                "additionalProperties": False,
+            }
+
+        def execute(self, params: Any, context: dict[str, Any] | None = None) -> ToolOutput:
+            if not isinstance(params, dict) or not str(params.get("name", "")).strip():
+                raise ToolException("skill_load requires an exact name")
+            catalog = CapabilityCatalog("/workspace")
+            item = catalog.load(str(params["name"]))
+            if item is None:
+                return ToolOutput(output="Capability not found", success=False, metadata={"capability_load": True})
+            payload = {
+                "schema": "ai-core.mimo-capability/v1",
+                "name": item.name,
+                "description": item.description,
+                "source": item.source,
+                "revision": item.revision,
+                "content": item.content,
+            }
+            return ToolOutput(
+                output=json.dumps(payload, ensure_ascii=False),
+                metadata={"capability_load": True, "name": item.name, "revision": item.revision},
+            )
+
+    mimo_tools.MIMOCODE_TOOL_CLASSES.setdefault("skill_search", CapabilitySearchTool)
+    mimo_tools.MIMOCODE_TOOL_CLASSES.setdefault("skill_load", CapabilityLoadTool)
+    return ("skill_search", "skill_load")
 def run_task(
     *,
     task: str,
@@ -305,12 +402,24 @@ def run_task(
     revision = _prepare_workspace(source, work)
     candidate_dir = Path(os.environ.get("MIMO_CANDIDATE_DIR", "/candidate")).resolve()
     preflights: list[dict[str, Any]] = []
-    tool_names = tuple(dict.fromkeys((*MIMOCODE_CORE_TOOL_NAMES, "compact")))
+    capability_tools = _register_capability_tools()
+    try:
+        from mimo_capabilities import CapabilityCatalog
+    except ModuleNotFoundError:
+        from runtime.mimo_capabilities import CapabilityCatalog
+    capability_catalog = CapabilityCatalog("/workspace")
+    tool_names = tuple(dict.fromkeys((*MIMOCODE_CORE_TOOL_NAMES, "compact", *capability_tools)))
     compaction_buffer = min(1024, max(256, context_window // 16))
     capability_profile = {
         "schema": "ai-core.mimo-capability-profile/v1",
         "public_asset": {"name": "mimoagent", "revision": MIMOAGENT_COMMIT},
         "tool_catalogue": list(tool_names),
+        "skill_retrieval": {
+            "public_asset": {"name": "MiMoCode", "revision": "044040f973cdcfbc0dc56ca89e68e1930e305ddc"},
+            "selection": "exact-name-or-token-relevance",
+            "load_mode": "on-demand",
+            "available": capability_catalog.summary(),
+        },
         "native_tool_loop": True,
         "model_decided_compaction": {
             "enabled": True,

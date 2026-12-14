@@ -1,0 +1,185 @@
+"""On-demand development capability discovery for the local MiMo harness.
+
+The public MiMoCode implementation uses exact/alias matching followed by
+relevance ranking and loads skill content only after selection.  This module
+adapts that small, useful part for AI Core.  It does not create an agent loop,
+persist a second state machine, or access paths outside the mounted workspace.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+from pathlib import Path
+from typing import Any
+
+
+MIMOCODE_REVISION = "044040f973cdcfbc0dc56ca89e68e1930e305ddc"
+MAX_RESULTS = 4
+MAX_CONTENT_CHARS = 8_000
+STOP_WORDS = {
+    "a", "an", "and", "for", "from", "in", "of", "on", "the", "to", "with",
+}
+
+
+@dataclass(frozen=True)
+class Capability:
+    name: str
+    aliases: tuple[str, ...]
+    description: str
+    content: str
+    source: str
+    revision: str
+    path: str | None = None
+
+
+_BUILTIN = (
+    Capability(
+        name="repository-debug",
+        aliases=("code investigation", "debug", "root cause", "repo analysis"),
+        description="Trace a defect through a repository, dependencies, callers, tests, and runtime evidence.",
+        content=(
+            "Start with the repository tree and package manifests. Locate the failing symbol, "
+            "trace direct callers and reverse dependencies, then read only relevant source and tests. "
+            "Reproduce the public failure before editing. State the smallest hypothesis, change the "
+            "narrowest file, and rerun the public test plus a separate boundary check."
+        ),
+        source="MiMoCode skill discovery plus native read/grep/glob/bash/edit tools",
+        revision=MIMOCODE_REVISION,
+    ),
+    Capability(
+        name="root-cause-analysis",
+        aliases=("causal debugging", "failure diagnosis", "regression analysis"),
+        description="Separate symptom, trigger, mechanism, and contributing configuration from a real failure.",
+        content=(
+            "Preserve the original failure and its inputs. Compare the observed output with the contract, "
+            "identify the first divergent state, and test one causal hypothesis at a time. Do not repair "
+            "a symptom by weakening validation. Keep successful work and use failure evidence for local correction."
+        ),
+        source="MiMoCode super-research root-cause reference pattern",
+        revision=MIMOCODE_REVISION,
+    ),
+    Capability(
+        name="test-and-verify",
+        aliases=("testing", "holdout", "verification", "quality check"),
+        description="Use a narrow public test, an independent boundary check, and a protected holdout to validate a change.",
+        content=(
+            "Run the smallest relevant public test first. Inspect the changed-file boundary, then run an "
+            "independent case that was not used to write the patch. Preserve the exact command and result. "
+            "A model-generated test passing is insufficient when an independent oracle is available."
+        ),
+        source="MiMoCode skill/eval workflow pattern and native bash tool",
+        revision=MIMOCODE_REVISION,
+    ),
+    Capability(
+        name="context-recovery",
+        aliases=("checkpoint", "memory", "long task", "continuation"),
+        description="Keep long development work resumable with compact state, current goal, and bounded context injection.",
+        content=(
+            "Keep the original request, current repository revision, candidate changes, latest test result, "
+            "and the next unfinished action. Retrieve only the relevant checkpoint or memory slice; do not "
+            "inject the complete history. Compact at the configured context boundary and continue from the saved state."
+        ),
+        source="MiMoCode checkpoint, memory, and context-budget implementation pattern",
+        revision=MIMOCODE_REVISION,
+    ),
+)
+
+
+def _tokens(value: str) -> list[str]:
+    words = re.findall(r"[\w]+|[\u3040-\u30ff\u3400-\u9fff]", value.casefold(), flags=re.UNICODE)
+    return [word for word in words if word and word not in STOP_WORDS]
+
+
+def _frontmatter_value(text: str, key: str) -> str | None:
+    for line in text.splitlines()[:32]:
+        if line.startswith(f"{key}:"):
+            value = line.split(":", 1)[1].strip().strip('"').strip("'")
+            return value or None
+    return None
+
+
+class CapabilityCatalog:
+    """Bounded, workspace-only catalog with on-demand content loading."""
+
+    def __init__(self, workspace: str | Path):
+        self.workspace = Path(workspace).resolve()
+        self._entries: dict[str, Capability] = {item.name: item for item in _BUILTIN}
+        self._discover_local()
+
+    def _discover_local(self) -> None:
+        roots = (
+            self.workspace / ".mimocode" / "skills",
+            self.workspace / ".agents" / "skills",
+            self.workspace / "skills",
+        )
+        for root in roots:
+            if not root.is_dir():
+                continue
+            for path in sorted(root.rglob("SKILL.md"))[:64]:
+                try:
+                    resolved = path.resolve(strict=True)
+                    resolved.relative_to(self.workspace)
+                    text = resolved.read_text(encoding="utf-8", errors="replace")
+                except (OSError, ValueError):
+                    continue
+                name = _frontmatter_value(text, "name") or resolved.parent.name
+                description = _frontmatter_value(text, "description") or "Workspace-provided development skill."
+                self._entries[name] = Capability(
+                    name=name,
+                    aliases=(),
+                    description=description,
+                    content=text[:MAX_CONTENT_CHARS],
+                    source="workspace SKILL.md",
+                    revision="workspace",
+                    path=str(resolved),
+                )
+
+    def summary(self) -> list[dict[str, Any]]:
+        return [
+            {"name": item.name, "description": item.description, "source": item.source, "revision": item.revision}
+            for item in sorted(self._entries.values(), key=lambda value: value.name)
+        ]
+
+    def search(self, query: str, limit: int = MAX_RESULTS) -> list[dict[str, Any]]:
+        query_tokens = set(_tokens(query))
+        normalized = query.casefold().strip()
+        scored: list[tuple[float, Capability, str]] = []
+        for item in self._entries.values():
+            labels = " ".join((item.name, *item.aliases, item.description))
+            label_tokens = set(_tokens(labels))
+            if normalized and normalized in {item.name.casefold(), *(alias.casefold() for alias in item.aliases)}:
+                score, reason = 1.0, "exact capability name or alias"
+            else:
+                overlap = query_tokens & label_tokens
+                if not overlap:
+                    continue
+                score = min(0.94, 0.35 + (len(overlap) / max(len(query_tokens), 1)) * 0.55)
+                reason = "matching terms: " + ", ".join(sorted(overlap))
+            scored.append((score, item, reason))
+        scored.sort(key=lambda row: (-row[0], row[1].name))
+        return [
+            {
+                "capability_id": item.name,
+                "name": item.name,
+                "score": round(score, 3),
+                "reason": reason,
+                "source": item.source,
+                "revision": item.revision,
+                "loadable": True,
+            }
+            for score, item, reason in scored[: max(1, min(limit, MAX_RESULTS))]
+        ]
+
+    def load(self, name: str) -> Capability | None:
+        item = self._entries.get(name)
+        if item is None:
+            return None
+        if item.path is None:
+            return item
+        try:
+            resolved = Path(item.path).resolve(strict=True)
+            resolved.relative_to(self.workspace)
+            content = resolved.read_text(encoding="utf-8", errors="replace")[:MAX_CONTENT_CHARS]
+        except (OSError, ValueError):
+            return None
+        return Capability(item.name, item.aliases, item.description, content, item.source, item.revision, str(resolved))

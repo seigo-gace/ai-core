@@ -7,4 +7,5 @@ RUN apt-get update \
 COPY runtime/requirements-mimo.txt /tmp/requirements-mimo.txt
 RUN pip install --no-cache-dir -r /tmp/requirements-mimo.txt
 COPY runtime/mimo_harness.py /app/runtime/mimo_harness.py
+COPY runtime/mimo_capabilities.py /app/runtime/mimo_capabilities.py
 ENTRYPOINT ["python3", "/app/runtime/mimo_harness.py"]
