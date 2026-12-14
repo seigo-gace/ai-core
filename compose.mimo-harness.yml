@@ -9,7 +9,7 @@ services:
     network_mode: host
     volumes:
       - ${MIMO_SOURCE_HOST:-/home/admin1/projects/debug-ai}:/source:ro
-      - /tmp/mimo-candidates:/candidate:rw
+      - ${MIMO_CANDIDATE_HOST:-/tmp/mimo-candidates}:/candidate:rw
     environment:
       MIMO_SOURCE_DIR: /source
       MIMO_CONTEXT_WINDOW: ${MIMO_CONTEXT_WINDOW:-16384}
