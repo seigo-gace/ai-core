@@ -147,9 +147,17 @@ class MimoHarnessTests(unittest.TestCase):
             preflight=[],
             generation={"temperature": 1.0, "max_tokens": 512, "stream": False},
             capability_profile={"schema": "ai-core.mimo-capability-profile/v1", "tool_catalogue": ["compact"]},
+            request_metrics=[{"status": "ok", "phase": "tool_turn", "wall_seconds": 1.25,
+                              "input_tokens": 120, "requested_max_tokens": 512,
+                              "effective_max_tokens": 512}],
+            started_at="2026-12-14T00:00:00+00:00",
+            finished_at="2026-12-14T00:00:01+00:00",
         )
         self.assertEqual(receipt["generation"]["temperature"], 1.0)
         self.assertEqual(receipt["capability_profile"]["tool_catalogue"], ["compact"])
+        self.assertEqual(receipt["performance"]["request_metrics"][0]["input_tokens"], 120)
+        self.assertEqual(receipt["performance"]["started_at"], "2026-12-14T00:00:00+00:00")
+        self.assertIsNone(receipt["performance"]["ttft_seconds"])
 
 
 if __name__ == "__main__":

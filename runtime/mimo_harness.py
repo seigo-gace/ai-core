@@ -10,6 +10,7 @@ DebugAI/Lord role and output contracts.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 import subprocess
@@ -199,6 +200,9 @@ def build_receipt(
     preflight: list[dict[str, Any]],
     generation: dict[str, Any],
     capability_profile: dict[str, Any] | None = None,
+    request_metrics: list[dict[str, Any]] | None = None,
+    started_at: str | None = None,
+    finished_at: str | None = None,
 ) -> dict[str, Any]:
     stats = getattr(agent.model, "token_stats", None)
     return {
@@ -219,6 +223,15 @@ def build_receipt(
         },
         "generation": generation,
         "preflight": preflight,
+        "performance": {
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "request_metrics": request_metrics or [],
+            "ttft_seconds": None,
+            "prefill_seconds": None,
+            "decode_seconds": None,
+            "unknown_reason": "the current local Gate/client contract does not expose provider phase timings",
+        },
         # Additive public capability evidence; no hidden reasoning is stored.
         "capability_profile": capability_profile or {},
         "messages": _safe_messages(getattr(agent, "messages", [])),
@@ -393,6 +406,7 @@ def run_task(
         raise HarnessError("MIMOAGENT_DEPENDENCY_UNAVAILABLE") from error
 
     agent_ref: Any = None
+    request_metrics: list[dict[str, Any]] = []
     context_window = _context_window(
         context_window if context_window is not None else os.environ.get("MIMO_CONTEXT_WINDOW")
     )
@@ -422,6 +436,11 @@ def run_task(
                     or is_compaction
                     or agent_ref is None
                 ):
+                    request_metrics.append({
+                        "status": "preflight_error",
+                        "phase": "compaction" if is_compaction else "tool_turn",
+                        "error_code": error.code,
+                    })
                     raise
                 before = getattr(agent_ref, "_compact_count", 0)
                 agent_ref._do_compact()
@@ -440,7 +459,26 @@ def run_task(
                 result["phase"] = "tool_turn_after_compaction"
             result.setdefault("phase", "compaction" if is_compaction else "tool_turn")
             preflights.append(result)
-            return super().query(messages, **kwargs)
+            request_started = time.monotonic()
+            try:
+                response = super().query(messages, **kwargs)
+            except Exception as error:
+                request_metrics.append({
+                    "status": "error",
+                    "phase": result["phase"],
+                    "wall_seconds": round(time.monotonic() - request_started, 6),
+                    "error_code": getattr(error, "code", type(error).__name__),
+                })
+                raise
+            request_metrics.append({
+                "status": "ok",
+                "phase": result["phase"],
+                "wall_seconds": round(time.monotonic() - request_started, 6),
+                "input_tokens": result.get("input_tokens"),
+                "requested_max_tokens": result.get("requested_max_tokens"),
+                "effective_max_tokens": result.get("effective_max_tokens"),
+            })
+            return response
 
     source = Path(os.environ.get("MIMO_SOURCE_DIR", "/source")).resolve()
     work = Path(repo).resolve()
@@ -520,8 +558,10 @@ def run_task(
     )
     agent_ref = agent
     started = time.monotonic()
+    run_started_at = datetime.now(timezone.utc).isoformat()
     try:
         status, message = agent.run(task)
+        run_finished_at = datetime.now(timezone.utc).isoformat()
         receipt = build_receipt(
             agent,
             status,
@@ -530,6 +570,9 @@ def run_task(
             preflight=preflights,
             generation={"temperature": temperature, "max_tokens": max_tokens, "stream": False},
             capability_profile=capability_profile,
+            request_metrics=request_metrics,
+            started_at=run_started_at,
+            finished_at=run_finished_at,
         )
         receipt["source_revision"] = revision
         receipt["candidate"] = _collect_candidate(work, candidate_dir, revision)

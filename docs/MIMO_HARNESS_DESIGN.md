@@ -90,3 +90,11 @@ The preserved real RepoMap run was not restarted. Its receipt is `/tmp/mimo-repo
 The fixed fixture's declared `npm test` was also run in Docker independently and failed before candidate execution because Node does not resolve a directory containing only `index.cjs` from `require("../src")`. This is recorded as a fixture-baseline failure, not as model or RepoMap evidence; a future practical case must use a valid package entrypoint while preserving the original task contract.
 
 This remains P1 capability evidence, not individual MiMo qualification. Autonomous continuation/recovery, real-repository practical coverage, independent review, prefill/decode/TTFT and wall-time comparison remain open. No P2-P6 or Lord integration claim is made.
+
+## Performance receipt instrumentation (2026-12-14)
+
+The harness receipt now records UTC run start/end timestamps and per-request wall time, preflight input-token count, requested output budget, effective output budget, phase, and non-secret error codes. Successful and failed native model calls use the same record; a preflight HTTP 503 is therefore preserved as a failure reason rather than being mistaken for a model-quality result.
+
+TTFT, prefill, and decode durations remain explicitly `null` with an `unknown_reason` because the current local AI Core Gate/client contract does not expose provider phase timings. The harness does not infer those values from total wall time. This keeps the performance comparison honest and identifies the next measurement boundary: expose phase timings in the existing Gate metrics contract or leave them unknown.
+
+Docker verification after this change passed the MiMo Harness/Capability/RepoMap suite (15/15) and the existing AI Core Gate suite (107/107). No live model container, existing Run, source checkout, or Lord integration was changed.
