@@ -1,12 +1,15 @@
 import json
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from runtime.mimo_harness import HarnessError, _request_kwargs, preflight_budget, _safe_messages
+from runtime.mimo_harness import (HarnessError, _collect_candidate, _prepare_workspace, _request_kwargs,
+                                 preflight_budget, _safe_messages)
 
 
 class FakeResponse:
@@ -64,6 +67,37 @@ class MimoHarnessTests(unittest.TestCase):
                     messages=[], request_kwargs={"max_tokens": 512},
                 )
         self.assertEqual(opened.call_count, 1)
+
+    def test_clean_source_is_cloned_and_candidate_is_saved_separately(self):
+        with tempfile.TemporaryDirectory() as source_dir, tempfile.TemporaryDirectory() as work_dir, tempfile.TemporaryDirectory() as candidate_dir:
+            source = Path(source_dir)
+            work = Path(work_dir) / "workspace"
+            candidate = Path(candidate_dir)
+            subprocess.run(["git", "init", "-q", str(source)], check=True)
+            subprocess.run(["git", "-C", str(source), "config", "user.email", "test@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(source), "config", "user.name", "test"], check=True)
+            (source / "main.py").write_text("value = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(source), "add", "main.py"], check=True)
+            subprocess.run(["git", "-C", str(source), "commit", "-qm", "fixture"], check=True)
+            revision = _prepare_workspace(source, work)
+            self.assertEqual(revision, subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip())
+            (work / "main.py").write_text("value = 2\n", encoding="utf-8")
+            result = _collect_candidate(work, candidate, revision)
+            self.assertTrue(Path(result["patch"]).read_bytes())
+            self.assertEqual((source / "main.py").read_text(encoding="utf-8"), "value = 1\n")
+
+    def test_dirty_source_is_rejected(self):
+        with tempfile.TemporaryDirectory() as source_dir, tempfile.TemporaryDirectory() as work_dir:
+            source = Path(source_dir)
+            subprocess.run(["git", "init", "-q", str(source)], check=True)
+            subprocess.run(["git", "-C", str(source), "config", "user.email", "test@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(source), "config", "user.name", "test"], check=True)
+            (source / "main.py").write_text("value = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(source), "add", "main.py"], check=True)
+            subprocess.run(["git", "-C", str(source), "commit", "-qm", "fixture"], check=True)
+            (source / "main.py").write_text("value = 2\n", encoding="utf-8")
+            with self.assertRaisesRegex(HarnessError, "MIMO_SOURCE_NOT_CLEAN"):
+                _prepare_workspace(source, Path(work_dir) / "workspace")
 
     def test_receipt_removes_reasoning_fields_only(self):
         result = _safe_messages([{

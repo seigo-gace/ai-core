@@ -8,13 +8,17 @@ services:
     image: ai-core-mimo-harness:local
     network_mode: host
     volumes:
-      - /home/admin1/projects/debug-ai:/workspace:rw
+      - ${MIMO_SOURCE_HOST:-/home/admin1/projects/debug-ai}:/source:ro
+      - /tmp/mimo-candidates:/candidate:rw
     environment:
+      MIMO_SOURCE_DIR: /source
+      MIMO_CANDIDATE_DIR: /candidate
       AI_CORE_BASE_URL: ${AI_CORE_BASE_URL:-http://127.0.0.1:18189/v1}
       AI_CORE_API_KEY: ${AI_CORE_API_KEY:?existing_AI_CORE_API_KEY_required}
       MIMO_MODEL: ${MIMO_MODEL:-/models/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf}
     read_only: true
     tmpfs:
       - /tmp:mode=1777,size=256m
+      - /workspace:mode=1777,size=2g
     security_opt:
       - no-new-privileges:true

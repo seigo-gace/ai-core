@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -112,6 +113,61 @@ def _safe_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
+def _prepare_workspace(source_repo: Path, work_repo: Path) -> str:
+    """Clone the clean pinned source into the writable container workspace."""
+    if not source_repo.is_dir():
+        raise HarnessError("MIMO_SOURCE_REPOSITORY_NOT_FOUND")
+    try:
+        revision = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=source_repo, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        dirty = subprocess.check_output(
+            ["git", "status", "--porcelain"], cwd=source_repo, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise HarnessError("MIMO_SOURCE_GIT_UNAVAILABLE") from error
+    if not revision or dirty:
+        raise HarnessError("MIMO_SOURCE_NOT_CLEAN", {"revision": revision})
+    work_repo.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.run(
+            ["git", "clone", "--no-local", str(source_repo), str(work_repo)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise HarnessError("MIMO_WORKSPACE_PREPARE_FAILED") from error
+    return revision
+
+
+def _collect_candidate(work_repo: Path, candidate_dir: Path, revision: str) -> dict[str, Any]:
+    """Persist only the isolated candidate patch and status, never the source Repo."""
+    candidate_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.run(
+            ["git", "add", "--intent-to-add", "--", "."],
+            cwd=work_repo,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        patch = subprocess.check_output(
+            ["git", "diff", "--binary", revision], cwd=work_repo, stderr=subprocess.DEVNULL
+        )
+        status = subprocess.check_output(
+            ["git", "status", "--short"], cwd=work_repo, text=True, stderr=subprocess.DEVNULL
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise HarnessError("MIMO_CANDIDATE_COLLECTION_FAILED") from error
+    patch_path = candidate_dir / "candidate.patch"
+    status_path = candidate_dir / "candidate.status"
+    patch_path.write_bytes(patch)
+    status_path.write_text(status, encoding="utf-8")
+    return {"revision": revision, "patch": str(patch_path), "status": str(status_path), "bytes": len(patch)}
+
+
 def build_receipt(agent: Any, status: str, message: str, *, task: str, preflight: list[dict[str, Any]]) -> dict[str, Any]:
     stats = getattr(agent.model, "token_stats", None)
     return {
@@ -168,9 +224,12 @@ def run_task(
             preflights.append(result)
             return super().query(messages, **kwargs)
 
-    source = str(Path(repo).resolve())
-    if not Path(source).is_dir():
-        raise HarnessError("MIMO_REPOSITORY_NOT_FOUND")
+    source = Path(os.environ.get("MIMO_SOURCE_DIR", "/source")).resolve()
+    work = Path(repo).resolve()
+    if work != Path("/workspace"):
+        raise HarnessError("MIMO_REPOSITORY_MUST_BE_CONTAINER_WORKSPACE")
+    revision = _prepare_workspace(source, work)
+    candidate_dir = Path(os.environ.get("MIMO_CANDIDATE_DIR", "/candidate")).resolve()
     preflights: list[dict[str, Any]] = []
     model = BudgetedOpenAIChatModel(
         model_name=model_name,
@@ -185,10 +244,8 @@ def run_task(
         timeout=timeout,
         max_retries=0,
     )
-    if source != "/workspace":
-        raise HarnessError("MIMO_REPOSITORY_MUST_BE_CONTAINER_WORKSPACE")
     # The harness process itself is the Docker component. The compose profile
-    # mounts only this repository at /workspace; LocalEnvironment therefore
+    # mounts the source read-only and clones it into /workspace; LocalEnvironment therefore
     # cannot reach the host filesystem or create nested containers.
     env = LocalEnvironment(cwd="/workspace", timeout=300)
     env.start()
@@ -208,6 +265,8 @@ def run_task(
     try:
         status, message = agent.run(task)
         receipt = build_receipt(agent, status, message, task=task, preflight=preflights)
+        receipt["source_revision"] = revision
+        receipt["candidate"] = _collect_candidate(work, candidate_dir, revision)
         receipt["wall_seconds"] = round(time.monotonic() - started, 3)
         if receipt_path:
             Path(receipt_path).write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
