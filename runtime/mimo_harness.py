@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""MiMo-first local development harness.
+
+The agent loop, MiMo tool catalogue, compaction, and trajectory semantics come
+from the pinned ``mimoagent`` release. This module owns only the AI Core
+adapter: exact token preflight, local Gate headers, Docker environment setup,
+and a CoT-safe completion receipt. It is intentionally independent from the
+DebugAI/Lord role and output contracts.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+MIMOAGENT_COMMIT = "c3df8469f250b15e7906487a6d52be4c1827a509"
+DEFAULT_MODEL = "/models/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf"
+
+
+class HarnessError(RuntimeError):
+    """A fail-closed harness error that does not trigger a model generation."""
+
+    def __init__(self, code: str, details: dict[str, Any] | None = None):
+        self.code = code
+        self.details = details or {}
+        super().__init__(code)
+
+
+def _request_kwargs(model_kwargs: dict[str, Any], query_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Build the exact chat body without client-only SDK options."""
+    merged = dict(model_kwargs)
+    merged.update(query_kwargs)
+    for key in ("api_key", "base_url", "api_base", "timeout", "max_retries", "extra_headers"):
+        merged.pop(key, None)
+    return merged
+
+
+def _preflight_url(base_url: str) -> str:
+    return base_url.rstrip("/") + "/chat/completions/input_tokens"
+
+
+def preflight_budget(
+    *,
+    base_url: str,
+    api_key: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    request_kwargs: dict[str, Any],
+    timeout: float = 30.0,
+    wait_ms: int = 30000,
+) -> dict[str, Any]:
+    """Ask AI Core for native template/token accounting before generation.
+
+    No character estimate is used for admission. A response with less output
+    room than requested is rejected so the caller can compact or adjust the
+    task deliberately; it is never silently clamped into a different task.
+    """
+    requested = request_kwargs.get("max_tokens")
+    if type(requested) is not int or requested < 1:
+        raise HarnessError("MIMO_OUTPUT_BUDGET_REQUIRED")
+    payload = {"model": model, "messages": messages, **request_kwargs, "stream": False}
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "X-AI-Core-Client": "mimo-harness",
+        "X-AI-Core-Wait-Ms": str(wait_ms),
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    request = urllib.request.Request(_preflight_url(base_url), data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            result = json.load(response)
+    except urllib.error.HTTPError as error:
+        try:
+            result = json.loads(error.read().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            result = {}
+        code = ((result.get("error") or {}).get("code") if isinstance(result, dict) else None)
+        raise HarnessError(str(code or f"MIMO_PREFLIGHT_HTTP_{error.code}"), result if isinstance(result, dict) else {}) from error
+    except (OSError, TimeoutError, json.JSONDecodeError) as error:
+        raise HarnessError("MIMO_PREFLIGHT_UNAVAILABLE") from error
+    if not isinstance(result, dict):
+        raise HarnessError("MIMO_PREFLIGHT_INVALID")
+    effective = result.get("effective_max_tokens")
+    input_tokens = result.get("input_tokens")
+    context_tokens = result.get("context_tokens")
+    if any(type(value) is not int or value < 0 for value in (effective, input_tokens, context_tokens)):
+        raise HarnessError("MIMO_PREFLIGHT_INVALID", result)
+    if effective < requested:
+        raise HarnessError(
+            "MIMO_CONTEXT_BUDGET_EXCEEDED",
+            {"requested_max_tokens": requested, "effective_max_tokens": effective,
+             "input_tokens": input_tokens, "context_tokens": context_tokens},
+        )
+    return result
+
+
+def _safe_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Remove hidden reasoning fields from persisted receipts."""
+    hidden = {"reasoning_content", "reasoning_signature", "encrypted_content", "thinking_blocks"}
+    result = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        result.append({key: value for key, value in message.items() if key not in hidden})
+    return result
+
+
+def build_receipt(agent: Any, status: str, message: str, *, task: str, preflight: list[dict[str, Any]]) -> dict[str, Any]:
+    stats = getattr(agent.model, "token_stats", None)
+    return {
+        "schema": "ai-core.mimo-harness-receipt/v1",
+        "public_asset": {"name": "mimoagent", "revision": MIMOAGENT_COMMIT},
+        "model": getattr(getattr(agent.model, "config", None), "model_name", DEFAULT_MODEL),
+        "task": task,
+        "status": status,
+        "message": message,
+        "steps": getattr(agent, "_steps_taken", None),
+        "model_calls": getattr(agent.model, "n_calls", None),
+        "token_usage": {
+            "input_tokens": getattr(stats, "input_tokens", None),
+            "output_tokens": getattr(stats, "output_tokens", None),
+            "cache_read_tokens": getattr(stats, "cache_read_tokens", None),
+            "cache_creation_tokens": getattr(stats, "cache_creation_tokens", None),
+        },
+        "preflight": preflight,
+        "messages": _safe_messages(getattr(agent, "messages", [])),
+    }
+
+
+def run_task(
+    *,
+    task: str,
+    repo: str,
+    base_url: str,
+    api_key: str,
+    model_name: str = DEFAULT_MODEL,
+    step_limit: int = 32,
+    max_tokens: int = 512,
+    timeout: float = 3600.0,
+    receipt_path: str | None = None,
+) -> dict[str, Any]:
+    """Run one MiMo task in the pinned public native loop and Docker sandbox."""
+    try:
+        from mimoagent.agents.mimocode import MimocodeAgent, MimocodeAgentConfig
+        from mimoagent.environments import LocalEnvironment
+        from mimoagent.models.openai_chat import OpenAIChatModel
+    except ImportError as error:
+        raise HarnessError("MIMOAGENT_DEPENDENCY_UNAVAILABLE") from error
+
+    class BudgetedOpenAIChatModel(OpenAIChatModel):
+        def query(self, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+            call_kwargs = _request_kwargs(self.config.model_kwargs, kwargs)
+            result = preflight_budget(
+                base_url=self.config.model_kwargs.get("base_url") or self.config.base_url or base_url,
+                api_key=self.config.model_kwargs.get("api_key") or self.config.api_key or api_key,
+                model=self.config.model_name,
+                messages=messages,
+                request_kwargs=call_kwargs,
+                timeout=min(timeout, 60.0),
+            )
+            preflights.append(result)
+            return super().query(messages, **kwargs)
+
+    source = str(Path(repo).resolve())
+    if not Path(source).is_dir():
+        raise HarnessError("MIMO_REPOSITORY_NOT_FOUND")
+    preflights: list[dict[str, Any]] = []
+    model = BudgetedOpenAIChatModel(
+        model_name=model_name,
+        model_kwargs={
+            "base_url": base_url,
+            "api_key": api_key,
+            "temperature": 0,
+            "max_tokens": max_tokens,
+            "stream": False,
+            "extra_headers": {"X-AI-Core-Client": "mimo-harness"},
+        },
+        timeout=timeout,
+        max_retries=0,
+    )
+    if source != "/workspace":
+        raise HarnessError("MIMO_REPOSITORY_MUST_BE_CONTAINER_WORKSPACE")
+    # The harness process itself is the Docker component. The compose profile
+    # mounts only this repository at /workspace; LocalEnvironment therefore
+    # cannot reach the host filesystem or create nested containers.
+    env = LocalEnvironment(cwd="/workspace", timeout=300)
+    env.start()
+    agent = MimocodeAgent(
+        model=model,
+        env=env,
+        config_class=MimocodeAgentConfig,
+        step_limit=step_limit,
+        compaction_context_window=8192,
+        compaction_buffer_tokens=1024,
+        compaction_threshold_tokens=7168,
+        context_usage_warn_fraction=0.82,
+        show_context_usage=True,
+        msg_path=None,
+    )
+    started = time.monotonic()
+    try:
+        status, message = agent.run(task)
+        receipt = build_receipt(agent, status, message, task=task, preflight=preflights)
+        receipt["wall_seconds"] = round(time.monotonic() - started, 3)
+        if receipt_path:
+            Path(receipt_path).write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
+        return receipt
+    finally:
+        cleanup = getattr(env, "cleanup", None)
+        if callable(cleanup):
+            cleanup()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run the pinned local MiMo development harness")
+    parser.add_argument("--task", required=True)
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--base-url", default=os.environ.get("AI_CORE_BASE_URL", "http://127.0.0.1:18189/v1"))
+    parser.add_argument("--api-key", default=os.environ.get("AI_CORE_API_KEY", ""))
+    parser.add_argument("--model", default=os.environ.get("MIMO_MODEL", DEFAULT_MODEL))
+    parser.add_argument("--step-limit", type=int, default=32)
+    parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument("--receipt", default=None)
+    args = parser.parse_args()
+    try:
+        receipt = run_task(
+            task=args.task, repo=args.repo, base_url=args.base_url, api_key=args.api_key,
+            model_name=args.model,
+            step_limit=args.step_limit, max_tokens=args.max_tokens, receipt_path=args.receipt,
+        )
+    except HarnessError as error:
+        print(json.dumps({"schema": "ai-core.mimo-harness-error/v1", "code": error.code, "details": error.details}, ensure_ascii=False))
+        return 2
+    print(json.dumps({key: value for key, value in receipt.items() if key != "messages"}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

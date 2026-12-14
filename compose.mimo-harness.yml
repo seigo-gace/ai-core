@@ -1,0 +1,20 @@
+# Optional local MiMo harness. It is never part of the production Lord service.
+services:
+  mimo-harness:
+    profiles: ["mimo-harness"]
+    build:
+      context: .
+      dockerfile: Dockerfile.mimo-harness
+    image: ai-core-mimo-harness:local
+    network_mode: host
+    volumes:
+      - /home/admin1/projects/debug-ai:/workspace:rw
+    environment:
+      AI_CORE_BASE_URL: ${AI_CORE_BASE_URL:-http://127.0.0.1:18189/v1}
+      AI_CORE_API_KEY: ${AI_CORE_API_KEY:?existing_AI_CORE_API_KEY_required}
+      MIMO_MODEL: ${MIMO_MODEL:-/models/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf}
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=256m
+    security_opt:
+      - no-new-privileges:true

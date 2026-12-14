@@ -1,0 +1,2 @@
+# Public MiMo execution kernel; revision is part of the product evidence.
+git+https://github.com/XiaomiMiMo/mimoagent.git@c3df8469f250b15e7906487a6d52be4c1827a509

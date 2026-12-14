@@ -1566,6 +1566,22 @@ class GateHttpTests(unittest.TestCase):
         self.assertEqual(raised.exception.code,422)
         self.assertEqual(json.load(raised.exception)['error']['code'],'LOCAL_CHAT_CONTEXT_INSUFFICIENT')
 
+    def test_mimo_harness_preflight_reuses_native_budget_without_generation(self):
+        body = {'model':'/models/coder.gguf','messages':[{'role':'user','content':'native-count'}],
+                'max_tokens':512,'stream':False}
+        req = request.Request(self.base+'/v1/chat/completions/input_tokens',
+            data=json.dumps(body).encode(), headers={'Content-Type':'application/json',
+            'Authorization':'Bearer EXISTING_TEST_KEY_12345', 'X-AI-Core-Client':'mimo-harness'})
+        with request.urlopen(req, timeout=3) as response:
+            data=json.load(response)
+        self.assertEqual(data, {'object':'chat.completion.input_tokens','model':'/models/coder.gguf',
+            'context_tokens':8192,'input_tokens':3000,'output_tokens_available':5160,
+            'requested_max_tokens':512,'effective_max_tokens':512,'margin_tokens':32})
+        self.assertEqual(self.coord.active['coder'],0)
+        status, data = self.req('/v1/chat/completions/input_tokens', body)
+        self.assertEqual(status,403)
+        self.assertEqual(data['error']['code'],'MIMO_HARNESS_CLIENT_REQUIRED')
+
     def test_local_dq_backend_rejection_preserves_status_and_redacts_body(self):
         body = {'model':'/models/coder.gguf','messages':[{'role':'user','content':'backend-rejection'}],
                 'max_tokens':64,'stream':False}

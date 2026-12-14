@@ -2051,6 +2051,49 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
             if not self._auth():
                 self._send(401,{'error':{'code':'UNAUTHORIZED'}})
                 return
+            if self.path == '/v1/chat/completions/input_tokens':
+                # Read-only preflight for the local MiMo harness. The
+                # measurement is performed under the same model lease and by
+                # the same native llama.cpp tokenizer path as generation; the
+                # harness therefore never guesses from characters or spends a
+                # generation just to discover that the context is full.
+                if self.headers.get('X-AI-Core-Client') != 'mimo-harness':
+                    self._send(403, {'error': {'code': 'MIMO_HARNESS_CLIENT_REQUIRED'}})
+                    return
+                try:
+                    length = int(self.headers.get('Content-Length', '-1'))
+                    if not 1 <= length <= MAX_REQUEST_BYTES:
+                        raise AdmissionError(413, 'INVALID_REQUEST_SIZE')
+                    obj = json.loads(self.rfile.read(length).decode('utf-8'))
+                    if not isinstance(obj, dict) or obj.get('stream', False) is not False:
+                        raise AdmissionError(422, 'MIMO_HARNESS_PREFLIGHT_INVALID')
+                    target_id = coordinator.specs[model]['model_id']
+                    if obj.get('model') not in (target_id, model + '/' + target_id):
+                        raise AdmissionError(422, 'WRONG_MODEL_FOR_ENDPOINT')
+                    wait_raw = self.headers.get('X-AI-Core-Wait-Ms', '0')
+                    if not re.fullmatch(r'[0-9]{1,5}', wait_raw) or int(wait_raw) > 30000:
+                        raise AdmissionError(422, 'INVALID_WAIT_DEADLINE')
+                    diagnostic = {}
+                    with coordinator.lease(model, wait_seconds=int(wait_raw) / 1000,
+                                           client='mimo-harness') as spec:
+                        context, effective = local_chat_token_budget(
+                            spec, obj, diagnostic=diagnostic)
+                    available = context - diagnostic['input_tokens'] - 32
+                    self._send(200, {
+                        'object': 'chat.completion.input_tokens',
+                        'model': target_id,
+                        'context_tokens': context,
+                        'input_tokens': diagnostic['input_tokens'],
+                        'output_tokens_available': available,
+                        'requested_max_tokens': obj['max_tokens'],
+                        'effective_max_tokens': effective,
+                        'margin_tokens': 32,
+                    })
+                except AdmissionError as error:
+                    self._send(error.status, {'error': {'code': error.code}})
+                except (ValueError, UnicodeDecodeError, TypeError, KeyError):
+                    self._send(400, {'error': {'code': 'BAD_REQUEST'}})
+                return
             if self.path == '/internal/decision/qualify':
                 callback=getattr(training_owner,'decision_qualify',None)
                 if model!='qwen35':
