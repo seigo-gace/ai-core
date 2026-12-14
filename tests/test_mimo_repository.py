@@ -52,6 +52,15 @@ class RepositoryMapTests(unittest.TestCase):
         self.assertEqual([item["path"] for item in result["files"]], ["src/cache.cjs"])
         self.assertTrue(result["symbols"])
 
+    def test_path_query_requires_all_path_tokens(self):
+        holder, root = self._repo()
+        self.addCleanup(holder.cleanup)
+        result = build_repo_map(root, query="src/access.cjs")
+        self.assertEqual([item["path"] for item in result["files"]], ["src/access.cjs", "src/roles.cjs"])
+        self.assertEqual(result["impact"]["matched"], ["src/access.cjs"])
+        self.assertEqual(result["impact"]["dependencies"], ["src/roles.cjs"])
+        self.assertEqual(result["impact"]["dependents"], [])
+
     def test_output_is_bounded(self):
         holder, root = self._repo()
         self.addCleanup(holder.cleanup)

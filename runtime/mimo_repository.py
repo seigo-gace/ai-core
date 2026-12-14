@@ -125,6 +125,7 @@ def _render(result: dict[str, Any], max_files: int, max_symbols: int, max_edges:
     value["edges"] = result["edges"][:max_edges]
     value["impact"] = {
         "matched": result["impact"]["matched"][:max_files],
+        "dependencies": result["impact"]["dependencies"][:max_files],
         "dependents": result["impact"]["dependents"][:max_files],
     }
     value["truncated"] = (
@@ -175,21 +176,26 @@ def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFA
     matched_paths = {
         relative
         for relative in known_paths
-        if query_tokens & (_tokens(relative) | _tokens(" ".join(symbol_by_file.get(relative, []))))
+        if query_tokens <= (_tokens(relative) | _tokens(" ".join(symbol_by_file.get(relative, []))))
     }
     dependents = {
         edge["source"]
         for edge in edge_items
         if edge.get("target") in matched_paths
     }
+    dependencies = {
+        edge["target"]
+        for edge in edge_items
+        if edge["source"] in matched_paths and edge.get("target")
+    }
     if query_tokens:
-        selected = matched_paths | dependents
+        selected = matched_paths | dependencies | dependents
         file_items = [item for item in file_items if item["path"] in selected]
         symbol_items = [item for item in symbol_items if item["file"] in selected]
         edge_items = [edge for edge in edge_items if edge["source"] in selected or edge.get("target") in selected]
     file_items.sort(key=lambda item: (0 if item["path"] in matched_paths else 1, item["path"]))
     edge_items.sort(key=lambda item: (item["source"], item.get("target") or item["import"]))
-    impact = {"matched": sorted(matched_paths), "dependents": sorted(dependents)}
+    impact = {"matched": sorted(matched_paths), "dependencies": sorted(dependencies), "dependents": sorted(dependents)}
 
     result: dict[str, Any] = {
         "schema": "ai-core.mimo-repository-map/v1",
