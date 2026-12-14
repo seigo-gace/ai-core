@@ -387,6 +387,21 @@ def _register_capability_tools() -> tuple[str, ...]:
     mimo_tools.MIMOCODE_TOOL_CLASSES.setdefault("skill_load", CapabilityLoadTool)
     mimo_tools.MIMOCODE_TOOL_CLASSES.setdefault("repo_map", RepositoryMapTool)
     return ("skill_search", "skill_load", "repo_map")
+
+
+def _mimocode_tool_specs(tool_names: tuple[str, ...], max_output_bytes: int = 16_384) -> list[dict[str, Any]]:
+    """Use MiMoCode's native per-tool budgets without changing its tool protocol."""
+    if type(max_output_bytes) is not int or max_output_bytes < 4_096:
+        raise ValueError("max_output_bytes must be an integer >= 4096")
+    specs: list[dict[str, Any]] = []
+    for name in tool_names:
+        spec: dict[str, Any] = {"tool": name}
+        if name == "read":
+            spec["config"] = {"max_output_bytes": max_output_bytes, "max_view_lines": 1200}
+        elif name == "bash":
+            spec["config"] = {"max_output_bytes": max_output_bytes, "max_output_lines": 800}
+        specs.append(spec)
+    return specs
 def run_task(
     *,
     task: str,
@@ -499,6 +514,7 @@ def run_task(
         from runtime.mimo_capabilities import CapabilityCatalog
     capability_catalog = CapabilityCatalog("/workspace")
     tool_names = tuple(dict.fromkeys((*MIMOCODE_CORE_TOOL_NAMES, "compact", *capability_tools)))
+    tool_specs = _mimocode_tool_specs(tool_names)
     compaction_buffer = min(1024, max(256, context_window // 16))
     capability_profile = {
         "schema": "ai-core.mimo-capability-profile/v1",
@@ -509,6 +525,11 @@ def run_task(
             "selection": "exact-name-or-token-relevance",
             "load_mode": "on-demand",
             "available": capability_catalog.summary(),
+        },
+        "tool_output_budget": {
+            "read_bash_max_output_bytes": 16_384,
+            "read_max_view_lines": 1200,
+            "bash_max_output_lines": 800,
         },
         "repository_analysis": {
             "tool": "repo_map",
@@ -558,7 +579,7 @@ def run_task(
         compaction_threshold_tokens=context_window - compaction_buffer,
         context_usage_warn_fraction=0.82,
         show_context_usage=True,
-        tools=[{"tool": name} for name in tool_names],
+        tools=tool_specs,
         msg_path=None,
     )
     agent_ref = agent

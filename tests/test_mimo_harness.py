@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from runtime.mimo_harness import (HarnessError, _collect_candidate, _context_window, _is_compaction_retryable,
+from runtime.mimo_harness import (HarnessError, _collect_candidate, _context_window, _is_compaction_retryable, _mimocode_tool_specs,
                                  _prepare_workspace, _request_kwargs, build_receipt,
                                  preflight_budget, _safe_messages)
 
@@ -43,6 +43,13 @@ class MimoHarnessTests(unittest.TestCase):
     def test_context_insufficient_is_recovered_by_existing_compaction(self):
         self.assertTrue(_is_compaction_retryable("LOCAL_CHAT_CONTEXT_INSUFFICIENT"))
         self.assertTrue(_is_compaction_retryable("MIMO_CONTEXT_BUDGET_EXCEEDED"))
+        self.assertFalse(_is_compaction_retryable("LOCAL_CHAT_TOKEN_BUDGET_UNAVAILABLE"))
+
+    def test_mimocode_tool_output_budget_reuses_native_configs(self):
+        specs = _mimocode_tool_specs(("read", "bash", "repo_map"))
+        self.assertEqual(specs[0]["config"]["max_output_bytes"], 16_384)
+        self.assertEqual(specs[1]["config"]["max_output_lines"], 800)
+        self.assertNotIn("config", specs[2])
 
     def test_request_body_drops_client_only_options(self):
         result = _request_kwargs(
