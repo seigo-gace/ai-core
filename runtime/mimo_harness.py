@@ -25,6 +25,11 @@ MIMOAGENT_COMMIT = "c3df8469f250b15e7906487a6d52be4c1827a509"
 DEFAULT_MODEL = "/models/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf"
 DEFAULT_CONTEXT_WINDOW = 16_384
 
+COMPACTION_RETRY_CODES = frozenset({"MIMO_CONTEXT_BUDGET_EXCEEDED", "LOCAL_CHAT_CONTEXT_INSUFFICIENT"})
+
+def _is_compaction_retryable(code: str) -> bool:
+    return code in COMPACTION_RETRY_CODES
+
 
 class HarnessError(RuntimeError):
     """A fail-closed harness error that does not trigger a model generation."""
@@ -432,7 +437,7 @@ def run_task(
                 )
             except HarnessError as error:
                 if (
-                    error.code != "MIMO_CONTEXT_BUDGET_EXCEEDED"
+                    not _is_compaction_retryable(error.code)
                     or is_compaction
                     or agent_ref is None
                 ):

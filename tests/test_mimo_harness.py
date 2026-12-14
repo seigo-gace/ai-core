@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from runtime.mimo_harness import (HarnessError, _collect_candidate, _context_window,
+from runtime.mimo_harness import (HarnessError, _collect_candidate, _context_window, _is_compaction_retryable,
                                  _prepare_workspace, _request_kwargs, build_receipt,
                                  preflight_budget, _safe_messages)
 
@@ -39,6 +39,10 @@ class MimoHarnessTests(unittest.TestCase):
             _context_window("not-a-number")
         with self.assertRaisesRegex(HarnessError, "MIMO_CONTEXT_WINDOW_INVALID"):
             _context_window(512)
+
+    def test_context_insufficient_is_recovered_by_existing_compaction(self):
+        self.assertTrue(_is_compaction_retryable("LOCAL_CHAT_CONTEXT_INSUFFICIENT"))
+        self.assertTrue(_is_compaction_retryable("MIMO_CONTEXT_BUDGET_EXCEEDED"))
 
     def test_request_body_drops_client_only_options(self):
         result = _request_kwargs(
