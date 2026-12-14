@@ -98,3 +98,11 @@ The harness receipt now records UTC run start/end timestamps and per-request wal
 TTFT, prefill, and decode durations remain explicitly `null` with an `unknown_reason` because the current local AI Core Gate/client contract does not expose provider phase timings. The harness does not infer those values from total wall time. This keeps the performance comparison honest and identifies the next measurement boundary: expose phase timings in the existing Gate metrics contract or leave them unknown.
 
 Docker verification after this change passed the MiMo Harness/Capability/RepoMap suite (15/15) and the existing AI Core Gate suite (107/107). No live model container, existing Run, source checkout, or Lord integration was changed.
+
+## Natural tool-choice practical case (2026-12-14)
+
+A fresh URL-boundary defect fixture was run after the previous RepoMap failure; the fixed source revision was `8142bec12ae1b085148112da43ceaa33e47bc09a`, the Harness image was `sha256:bb51c1f8fd1679e127325a7064993f23314b6387799e2d3133f07bcf7dff2952`, and the Q4_K_M model used the 16,384-token Gate. The task did not force `repo_map` or Skill retrieval. MiMo selected native `read` and `bash` for the small repository, inspected the dependency path, reproduced `api///users`, and used the existing edit tool to change only `src/url.cjs`.
+
+The run reached `Idle` in 7 steps and 7 model calls with no compaction: 60,989 input tokens, 1,105 output tokens, and 705.615 seconds wall time. The saved receipt SHA-256 is `d16ce57de2d37ab8e13a849ac9fdbfe25609c7ddf2f73b0b31bac56d217b8e32`; the candidate patch SHA-256 is `8ae685aca934511b1bfdccadcbcf9ec14679af6c2eb8800629d6679881baf7bd`. Per-request wall and budget evidence is recorded; TTFT/prefill/decode remain UNKNOWN by the contract stated above.
+
+The candidate was applied to a separate verification copy. Docker Node execution passed the declared public test (1/1) and four independent boundary holdouts (4/4), including protocol preservation, empty route, and repeated boundary slashes. The source fixture remained unchanged. This demonstrates model-decided native-tool selection and a completed local code correction; independent reviewer judgment, autonomous recovery, broader corpus qualification, and Lord integration remain open.
