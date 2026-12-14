@@ -9,8 +9,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from runtime.mimo_harness import (HarnessError, _collect_candidate, _prepare_workspace, _request_kwargs,
-                                 build_receipt, preflight_budget, _safe_messages)
+from runtime.mimo_harness import (HarnessError, _collect_candidate, _context_window,
+                                 _prepare_workspace, _request_kwargs, build_receipt,
+                                 preflight_budget, _safe_messages)
 
 
 class FakeResponse:
@@ -31,6 +32,14 @@ def fake_json_load(response):
 
 
 class MimoHarnessTests(unittest.TestCase):
+    def test_context_window_is_explicit_and_bounded(self):
+        self.assertEqual(_context_window(None), 16384)
+        self.assertEqual(_context_window("16384"), 16384)
+        with self.assertRaisesRegex(HarnessError, "MIMO_CONTEXT_WINDOW_INVALID"):
+            _context_window("not-a-number")
+        with self.assertRaisesRegex(HarnessError, "MIMO_CONTEXT_WINDOW_INVALID"):
+            _context_window(512)
+
     def test_request_body_drops_client_only_options(self):
         result = _request_kwargs(
             {"base_url": "http://gate/v1", "api_key": "secret", "max_tokens": 512,
@@ -66,6 +75,20 @@ class MimoHarnessTests(unittest.TestCase):
                 preflight_budget(
                     base_url="http://gate/v1", api_key="x", model="mimo",
                     messages=[], request_kwargs={"max_tokens": 512},
+                )
+        self.assertEqual(opened.call_count, 1)
+
+    def test_preflight_rejects_stale_context_configuration(self):
+        with patch("runtime.mimo_harness.urllib.request.urlopen", return_value=FakeResponse({
+            "context_tokens": 8192, "input_tokens": 100,
+            "output_tokens_available": 8060, "requested_max_tokens": 512,
+            "effective_max_tokens": 512, "margin_tokens": 32,
+        })) as opened, patch("runtime.mimo_harness.json.load", side_effect=fake_json_load):
+            with self.assertRaisesRegex(HarnessError, "MIMO_CONTEXT_WINDOW_MISMATCH"):
+                preflight_budget(
+                    base_url="http://gate/v1", api_key="x", model="mimo",
+                    messages=[], request_kwargs={"max_tokens": 512},
+                    expected_context_window=16384,
                 )
         self.assertEqual(opened.call_count, 1)
 
@@ -123,8 +146,10 @@ class MimoHarnessTests(unittest.TestCase):
             task="task",
             preflight=[],
             generation={"temperature": 1.0, "max_tokens": 512, "stream": False},
+            capability_profile={"schema": "ai-core.mimo-capability-profile/v1", "tool_catalogue": ["compact"]},
         )
         self.assertEqual(receipt["generation"]["temperature"], 1.0)
+        self.assertEqual(receipt["capability_profile"]["tool_catalogue"], ["compact"])
 
 
 if __name__ == "__main__":

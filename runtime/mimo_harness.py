@@ -22,6 +22,7 @@ from typing import Any
 
 MIMOAGENT_COMMIT = "c3df8469f250b15e7906487a6d52be4c1827a509"
 DEFAULT_MODEL = "/models/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf"
+DEFAULT_CONTEXT_WINDOW = 16_384
 
 
 class HarnessError(RuntimeError):
@@ -42,6 +43,19 @@ def _request_kwargs(model_kwargs: dict[str, Any], query_kwargs: dict[str, Any]) 
     return merged
 
 
+def _context_window(value: int | str | None) -> int:
+    """Return the configured model context without silently accepting junk."""
+    if value is None:
+        value = DEFAULT_CONTEXT_WINDOW
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as error:
+        raise HarnessError("MIMO_CONTEXT_WINDOW_INVALID") from error
+    if parsed < 1024 or parsed > 262_144:
+        raise HarnessError("MIMO_CONTEXT_WINDOW_INVALID", {"context_window": parsed})
+    return parsed
+
+
 def _preflight_url(base_url: str) -> str:
     return base_url.rstrip("/") + "/chat/completions/input_tokens"
 
@@ -53,6 +67,7 @@ def preflight_budget(
     model: str,
     messages: list[dict[str, Any]],
     request_kwargs: dict[str, Any],
+    expected_context_window: int | None = None,
     timeout: float = 30.0,
     wait_ms: int = 30000,
 ) -> dict[str, Any]:
@@ -94,6 +109,12 @@ def preflight_budget(
     context_tokens = result.get("context_tokens")
     if any(type(value) is not int or value < 0 for value in (effective, input_tokens, context_tokens)):
         raise HarnessError("MIMO_PREFLIGHT_INVALID", result)
+    if expected_context_window is not None and context_tokens != expected_context_window:
+        raise HarnessError(
+            "MIMO_CONTEXT_WINDOW_MISMATCH",
+            {"configured_context_tokens": expected_context_window,
+             "observed_context_tokens": context_tokens},
+        )
     if effective < requested:
         raise HarnessError(
             "MIMO_CONTEXT_BUDGET_EXCEEDED",
@@ -177,6 +198,7 @@ def build_receipt(
     task: str,
     preflight: list[dict[str, Any]],
     generation: dict[str, Any],
+    capability_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     stats = getattr(agent.model, "token_stats", None)
     return {
@@ -197,6 +219,8 @@ def build_receipt(
         },
         "generation": generation,
         "preflight": preflight,
+        # Additive public capability evidence; no hidden reasoning is stored.
+        "capability_profile": capability_profile or {},
         "messages": _safe_messages(getattr(agent, "messages", [])),
     }
 
@@ -211,6 +235,7 @@ def run_task(
     step_limit: int = 32,
     max_tokens: int = 512,
     temperature: float = 1.0,
+    context_window: int | None = None,
     timeout: float = 3600.0,
     receipt_path: str | None = None,
 ) -> dict[str, Any]:
@@ -224,6 +249,9 @@ def run_task(
         raise HarnessError("MIMOAGENT_DEPENDENCY_UNAVAILABLE") from error
 
     agent_ref: Any = None
+    context_window = _context_window(
+        context_window if context_window is not None else os.environ.get("MIMO_CONTEXT_WINDOW")
+    )
 
     class BudgetedOpenAIChatModel(OpenAIChatModel):
         def query(self, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
@@ -241,6 +269,7 @@ def run_task(
                     model=self.config.model_name,
                     messages=messages,
                     request_kwargs=call_kwargs,
+                    expected_context_window=context_window,
                     timeout=min(timeout, 60.0),
                 )
             except HarnessError as error:
@@ -261,6 +290,7 @@ def run_task(
                     model=self.config.model_name,
                     messages=messages,
                     request_kwargs=call_kwargs,
+                    expected_context_window=context_window,
                     timeout=min(timeout, 60.0),
                 )
                 result["phase"] = "tool_turn_after_compaction"
@@ -275,6 +305,25 @@ def run_task(
     revision = _prepare_workspace(source, work)
     candidate_dir = Path(os.environ.get("MIMO_CANDIDATE_DIR", "/candidate")).resolve()
     preflights: list[dict[str, Any]] = []
+    tool_names = tuple(dict.fromkeys((*MIMOCODE_CORE_TOOL_NAMES, "compact")))
+    compaction_buffer = min(1024, max(256, context_window // 16))
+    capability_profile = {
+        "schema": "ai-core.mimo-capability-profile/v1",
+        "public_asset": {"name": "mimoagent", "revision": MIMOAGENT_COMMIT},
+        "tool_catalogue": list(tool_names),
+        "native_tool_loop": True,
+        "model_decided_compaction": {
+            "enabled": True,
+            "context_window": context_window,
+            "buffer_tokens": compaction_buffer,
+            "threshold_tokens": context_window - compaction_buffer,
+            "adapter_retry_limit": 1,
+        },
+        "trajectory_state": True,
+        "native_token_preflight": True,
+        "context_window_configured": context_window,
+        "container_execution": {"workspace": "/workspace", "node_host_execution": False},
+    }
     model = BudgetedOpenAIChatModel(
         model_name=model_name,
         model_kwargs={
@@ -298,12 +347,12 @@ def run_task(
         env=env,
         config_class=MimocodeAgentConfig,
         step_limit=step_limit,
-        compaction_context_window=8192,
-        compaction_buffer_tokens=1024,
-        compaction_threshold_tokens=7168,
+        compaction_context_window=context_window,
+        compaction_buffer_tokens=compaction_buffer,
+        compaction_threshold_tokens=context_window - compaction_buffer,
         context_usage_warn_fraction=0.82,
         show_context_usage=True,
-        tools=[{"tool": name} for name in (*MIMOCODE_CORE_TOOL_NAMES, "compact")],
+        tools=[{"tool": name} for name in tool_names],
         msg_path=None,
     )
     agent_ref = agent
@@ -317,6 +366,7 @@ def run_task(
             task=task,
             preflight=preflights,
             generation={"temperature": temperature, "max_tokens": max_tokens, "stream": False},
+            capability_profile=capability_profile,
         )
         receipt["source_revision"] = revision
         receipt["candidate"] = _collect_candidate(work, candidate_dir, revision)
@@ -340,6 +390,7 @@ def main() -> int:
     parser.add_argument("--step-limit", type=int, default=32)
     parser.add_argument("--max-tokens", type=int, default=512)
     parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument("--context-window", type=int, default=None)
     parser.add_argument("--receipt", default=None)
     args = parser.parse_args()
     try:
@@ -347,6 +398,7 @@ def main() -> int:
             task=args.task, repo=args.repo, base_url=args.base_url, api_key=args.api_key,
             model_name=args.model,
             step_limit=args.step_limit, max_tokens=args.max_tokens, temperature=args.temperature,
+            context_window=args.context_window,
             receipt_path=args.receipt,
         )
     except HarnessError as error:
