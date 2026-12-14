@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import subprocess
+import shutil
 import time
 import urllib.error
 import urllib.request
@@ -130,12 +131,12 @@ def _prepare_workspace(source_repo: Path, work_repo: Path) -> str:
         raise HarnessError("MIMO_SOURCE_NOT_CLEAN", {"revision": revision})
     work_repo.parent.mkdir(parents=True, exist_ok=True)
     try:
-        subprocess.run(
-            ["git", "clone", "--no-local", str(source_repo), str(work_repo)],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
+        shutil.copytree(
+            source_repo,
+            work_repo,
+            symlinks=True,
+            copy_function=shutil.copyfile,
+            dirs_exist_ok=True,
         )
     except (OSError, subprocess.CalledProcessError) as error:
         raise HarnessError("MIMO_WORKSPACE_PREPARE_FAILED") from error
