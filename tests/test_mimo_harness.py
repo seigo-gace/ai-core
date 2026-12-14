@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from runtime.mimo_harness import (HarnessError, _collect_candidate, _prepare_workspace, _request_kwargs,
-                                 preflight_budget, _safe_messages)
+                                 build_receipt, preflight_budget, _safe_messages)
 
 
 class FakeResponse:
@@ -106,6 +106,21 @@ class MimoHarnessTests(unittest.TestCase):
             "tool_calls": [{"id": "call-1"}],
         }])
         self.assertEqual(result, [{"role": "assistant", "content": "answer", "tool_calls": [{"id": "call-1"}]}])
+
+    def test_receipt_records_effective_generation_settings(self):
+        class FakeModel:
+            token_stats = None
+            config = type("Config", (), {"model_name": "mimo"})()
+
+        receipt = build_receipt(
+            type("Agent", (), {"model": FakeModel(), "messages": []})(),
+            "DONE",
+            "ok",
+            task="task",
+            preflight=[],
+            generation={"temperature": 1.0, "max_tokens": 512, "stream": False},
+        )
+        self.assertEqual(receipt["generation"]["temperature"], 1.0)
 
 
 if __name__ == "__main__":

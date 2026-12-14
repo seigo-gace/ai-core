@@ -168,7 +168,15 @@ def _collect_candidate(work_repo: Path, candidate_dir: Path, revision: str) -> d
     return {"revision": revision, "patch": str(patch_path), "status": str(status_path), "bytes": len(patch)}
 
 
-def build_receipt(agent: Any, status: str, message: str, *, task: str, preflight: list[dict[str, Any]]) -> dict[str, Any]:
+def build_receipt(
+    agent: Any,
+    status: str,
+    message: str,
+    *,
+    task: str,
+    preflight: list[dict[str, Any]],
+    generation: dict[str, Any],
+) -> dict[str, Any]:
     stats = getattr(agent.model, "token_stats", None)
     return {
         "schema": "ai-core.mimo-harness-receipt/v1",
@@ -185,6 +193,7 @@ def build_receipt(agent: Any, status: str, message: str, *, task: str, preflight
             "cache_read_tokens": getattr(stats, "cache_read_tokens", None),
             "cache_creation_tokens": getattr(stats, "cache_creation_tokens", None),
         },
+        "generation": generation,
         "preflight": preflight,
         "messages": _safe_messages(getattr(agent, "messages", [])),
     }
@@ -199,6 +208,7 @@ def run_task(
     model_name: str = DEFAULT_MODEL,
     step_limit: int = 32,
     max_tokens: int = 512,
+    temperature: float = 1.0,
     timeout: float = 3600.0,
     receipt_path: str | None = None,
 ) -> dict[str, Any]:
@@ -236,7 +246,7 @@ def run_task(
         model_kwargs={
             "base_url": base_url,
             "api_key": api_key,
-            "temperature": 0,
+            "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": False,
             "extra_headers": {"X-AI-Core-Client": "mimo-harness"},
@@ -264,7 +274,14 @@ def run_task(
     started = time.monotonic()
     try:
         status, message = agent.run(task)
-        receipt = build_receipt(agent, status, message, task=task, preflight=preflights)
+        receipt = build_receipt(
+            agent,
+            status,
+            message,
+            task=task,
+            preflight=preflights,
+            generation={"temperature": temperature, "max_tokens": max_tokens, "stream": False},
+        )
         receipt["source_revision"] = revision
         receipt["candidate"] = _collect_candidate(work, candidate_dir, revision)
         receipt["wall_seconds"] = round(time.monotonic() - started, 3)
@@ -286,13 +303,15 @@ def main() -> int:
     parser.add_argument("--model", default=os.environ.get("MIMO_MODEL", DEFAULT_MODEL))
     parser.add_argument("--step-limit", type=int, default=32)
     parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--receipt", default=None)
     args = parser.parse_args()
     try:
         receipt = run_task(
             task=args.task, repo=args.repo, base_url=args.base_url, api_key=args.api_key,
             model_name=args.model,
-            step_limit=args.step_limit, max_tokens=args.max_tokens, receipt_path=args.receipt,
+            step_limit=args.step_limit, max_tokens=args.max_tokens, temperature=args.temperature,
+            receipt_path=args.receipt,
         )
     except HarnessError as error:
         print(json.dumps({"schema": "ai-core.mimo-harness-error/v1", "code": error.code, "details": error.details}, ensure_ascii=False))

@@ -14,6 +14,7 @@ This component completes MiMo as an individual local development AI before any L
 - Authenticated read-only `/v1/chat/completions/input_tokens` preflight, measured by the existing Gate lease and native llama.cpp tokenizer/template path.
 - Harness rejects a request when the requested output budget does not fit; it does not silently shorten the task.
 - Receipt persistence strips reasoning fields while retaining execution status, tool messages, token usage, and preflight evidence.
+- The MiMo initial sampling profile is explicit (`temperature=1.0`, bounded `max_tokens`, non-streaming) and is recorded in each receipt so measured runs cannot be confused with the legacy greedy profile.
 
 ## Acceptance
 
