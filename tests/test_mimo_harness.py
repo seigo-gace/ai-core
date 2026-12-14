@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from runtime.mimo_harness import (HarnessError, _collect_candidate, _context_window, _is_compaction_retryable, _mimocode_tool_specs,
+from runtime.mimo_harness import (HarnessError, _collect_candidate, _context_window, _failure_class, _is_compaction_retryable, _mimocode_tool_specs,
                                  _prepare_workspace, _request_kwargs, build_receipt,
                                  preflight_budget, _safe_messages)
 
@@ -44,6 +44,23 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertTrue(_is_compaction_retryable("LOCAL_CHAT_CONTEXT_INSUFFICIENT"))
         self.assertTrue(_is_compaction_retryable("MIMO_CONTEXT_BUDGET_EXCEEDED"))
         self.assertFalse(_is_compaction_retryable("LOCAL_CHAT_TOKEN_BUDGET_UNAVAILABLE"))
+    def test_failure_classes_keep_preflight_and_inference_distinct(self):
+        self.assertEqual(
+            _failure_class(stage="token_preflight", code="LOCAL_CHAT_TOKEN_BUDGET_UNAVAILABLE", http_status=503),
+            "tokenizer_or_preflight_backend",
+        )
+        self.assertEqual(
+            _failure_class(stage="token_preflight", code="LOCAL_CHAT_CONTEXT_INSUFFICIENT", http_status=422),
+            "context_budget",
+        )
+        self.assertEqual(
+            _failure_class(stage="inference", code="UPSTREAM_UNAVAILABLE", http_status=503),
+            "inference_transport",
+        )
+        self.assertEqual(
+            _failure_class(stage="inference", code="TimeoutError"),
+            "inference_timeout",
+        )
 
     def test_mimocode_tool_output_budget_reuses_native_configs(self):
         specs = _mimocode_tool_specs(("read", "bash", "repo_map"))

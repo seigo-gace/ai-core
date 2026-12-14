@@ -18,6 +18,7 @@ import shutil
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,56 @@ COMPACTION_RETRY_CODES = frozenset({"MIMO_CONTEXT_BUDGET_EXCEEDED", "LOCAL_CHAT_
 
 def _is_compaction_retryable(code: str) -> bool:
     return code in COMPACTION_RETRY_CODES
+
+
+def _failure_class(*, stage: str, code: str | None, http_status: int | None = None,
+                   exception_type: str | None = None) -> str:
+    """Classify an observed failure without deciding that it is retryable."""
+    text = (code or "").upper()
+    if text in COMPACTION_RETRY_CODES or "CONTEXT_INSUFFICIENT" in text:
+        return "context_budget"
+    if stage.endswith("preflight"):
+        if "TOKEN" in text or "TEMPLATE" in text or "COUNT" in text:
+            return "tokenizer_or_preflight_backend"
+        if http_status is not None and http_status >= 500:
+            return "tokenizer_or_preflight_backend"
+        if http_status is not None and 400 <= http_status < 500:
+            return "preflight_contract"
+        return "preflight_unknown"
+    if "TIMEOUT" in text or http_status in (408, 504) or exception_type in {"TimeoutError", "URLError"}:
+        return "inference_timeout"
+    if text.startswith("UPSTREAM_") or http_status in (502, 503):
+        return "inference_transport"
+    if http_status is not None and 400 <= http_status < 500:
+        return "inference_rejected"
+    if text:
+        return "inference_failure"
+    return "unknown"
+
+
+def _error_observation(error: BaseException, *, stage: str, endpoint: str,
+                       correlation_id: str, started: float,
+                       code_override: str | None = None) -> dict[str, Any]:
+    """Return non-secret, durable failure evidence for a single wire call."""
+    status = getattr(error, "code", None)
+    if type(status) is not int:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    code = code_override or getattr(error, "code", None)
+    if not isinstance(code, str):
+        code = type(error).__name__
+    return {
+        "stage": stage,
+        "endpoint": endpoint,
+        "correlation_id": correlation_id,
+        "http_status": status if type(status) is int else None,
+        "error_code": code,
+        "failure_class": _failure_class(stage=stage, code=code,
+                                         http_status=status if type(status) is int else None,
+                                         exception_type=type(error).__name__),
+        "elapsed_seconds": round(time.monotonic() - started, 6),
+        "exception_type": type(error).__name__,
+        "retry_authorized": False,
+    }
 
 
 class HarnessError(RuntimeError):
@@ -79,6 +130,7 @@ def preflight_budget(
     expected_context_window: int | None = None,
     timeout: float = 30.0,
     wait_ms: int = 30000,
+    correlation_id: str | None = None,
 ) -> dict[str, Any]:
     """Ask AI Core for native template/token accounting before generation.
 
@@ -95,10 +147,13 @@ def preflight_budget(
         "Content-Type": "application/json",
         "X-AI-Core-Client": "mimo-harness",
         "X-AI-Core-Wait-Ms": str(wait_ms),
+        "X-AI-Core-Correlation-ID": correlation_id or uuid.uuid4().hex,
     }
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     request = urllib.request.Request(_preflight_url(base_url), data=body, headers=headers, method="POST")
+    started = time.monotonic()
+    correlation_id = headers["X-AI-Core-Correlation-ID"]
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             result = json.load(response)
@@ -108,9 +163,16 @@ def preflight_budget(
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             result = {}
         code = ((result.get("error") or {}).get("code") if isinstance(result, dict) else None)
-        raise HarnessError(str(code or f"MIMO_PREFLIGHT_HTTP_{error.code}"), result if isinstance(result, dict) else {}) from error
+        details = result if isinstance(result, dict) else {}
+        details = {**details, "failure": _error_observation(
+            error, stage="token_preflight", endpoint=_preflight_url(base_url),
+            correlation_id=correlation_id, started=started,
+            code_override=str(code or f"MIMO_PREFLIGHT_HTTP_{error.code}"))}
+        raise HarnessError(str(code or f"MIMO_PREFLIGHT_HTTP_{error.code}"), details) from error
     except (OSError, TimeoutError, json.JSONDecodeError) as error:
-        raise HarnessError("MIMO_PREFLIGHT_UNAVAILABLE") from error
+        raise HarnessError("MIMO_PREFLIGHT_UNAVAILABLE", {"failure": _error_observation(
+            error, stage="token_preflight", endpoint=_preflight_url(base_url),
+            correlation_id=correlation_id, started=started)}) from error
     if not isinstance(result, dict):
         raise HarnessError("MIMO_PREFLIGHT_INVALID")
     effective = result.get("effective_max_tokens")
@@ -211,9 +273,10 @@ def build_receipt(
     request_metrics: list[dict[str, Any]] | None = None,
     started_at: str | None = None,
     finished_at: str | None = None,
+    failure: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     stats = getattr(agent.model, "token_stats", None)
-    return {
+    receipt = {
         "schema": "ai-core.mimo-harness-receipt/v1",
         "public_asset": {"name": "mimoagent", "revision": MIMOAGENT_COMMIT},
         "model": getattr(getattr(agent.model, "config", None), "model_name", DEFAULT_MODEL),
@@ -244,6 +307,9 @@ def build_receipt(
         "capability_profile": capability_profile or {},
         "messages": _safe_messages(getattr(agent, "messages", [])),
     }
+    if failure is not None:
+        receipt["failure"] = failure
+    return receipt
 
 
 def _register_capability_tools() -> tuple[str, ...]:
@@ -500,6 +566,7 @@ def run_task(
         def query(self, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
             call_kwargs = _request_kwargs(self.config.model_kwargs, kwargs)
             is_compaction = not kwargs
+            correlation_id = uuid.uuid4().hex
             if is_compaction:
                 # The pinned public agent uses a plain model query for its
                 # summary turn. Reserve a bounded summary budget so the
@@ -514,18 +581,52 @@ def run_task(
                     request_kwargs=call_kwargs,
                     expected_context_window=context_window,
                     timeout=min(timeout, 60.0),
+                    correlation_id=correlation_id,
                 )
             except HarnessError as error:
+                if _is_compaction_retryable(error.code) and not is_compaction and agent_ref is not None:
+                    retry_failure = error.details.get("failure") if isinstance(error.details, dict) else None
+                    if not isinstance(retry_failure, dict):
+                        retry_failure = {
+                            "stage": "token_preflight",
+                            "endpoint": _preflight_url(base_url),
+                            "correlation_id": correlation_id,
+                            "error_code": error.code,
+                            "failure_class": _failure_class(stage="token_preflight", code=error.code),
+                            "elapsed_seconds": None,
+                            "retry_authorized": True,
+                        }
+                    request_metrics.append({
+                        "status": "preflight_error",
+                        "phase": "tool_turn",
+                        "error_code": error.code,
+                        "failure": retry_failure,
+                        "recovery": "native_compact",
+                        "retry_authorized": True,
+                    })
                 if (
                     not _is_compaction_retryable(error.code)
                     or is_compaction
                     or agent_ref is None
                 ):
-                    request_metrics.append({
+                    failure = error.details.get("failure") if isinstance(error.details, dict) else None
+                    if not isinstance(failure, dict):
+                        failure = {
+                            "stage": "token_preflight",
+                            "endpoint": _preflight_url(base_url),
+                            "correlation_id": correlation_id,
+                            "error_code": error.code,
+                            "failure_class": _failure_class(stage="token_preflight", code=error.code),
+                            "elapsed_seconds": None,
+                            "retry_authorized": False,
+                        }
+                    metric = {
                         "status": "preflight_error",
                         "phase": "compaction" if is_compaction else "tool_turn",
                         "error_code": error.code,
-                    })
+                        "failure": failure,
+                    }
+                    request_metrics.append(metric)
                     raise
                 before = getattr(agent_ref, "_compact_count", 0)
                 agent_ref._do_compact()
@@ -540,6 +641,7 @@ def run_task(
                     request_kwargs=call_kwargs,
                     expected_context_window=context_window,
                     timeout=min(timeout, 60.0),
+                    correlation_id=correlation_id,
                 )
                 result["phase"] = "tool_turn_after_compaction"
             result.setdefault("phase", "compaction" if is_compaction else "tool_turn")
@@ -548,11 +650,16 @@ def run_task(
             try:
                 response = super().query(messages, **kwargs)
             except Exception as error:
+                failure = _error_observation(
+                    error, stage="inference",
+                    endpoint=(self.config.model_kwargs.get("base_url") or self.config.base_url or base_url).rstrip("/") + "/chat/completions",
+                    correlation_id=correlation_id, started=request_started)
                 request_metrics.append({
                     "status": "error",
                     "phase": result["phase"],
                     "wall_seconds": round(time.monotonic() - request_started, 6),
                     "error_code": getattr(error, "code", type(error).__name__),
+                    "failure": failure,
                 })
                 raise
             request_metrics.append({
@@ -652,7 +759,18 @@ def run_task(
     started = time.monotonic()
     run_started_at = datetime.now(timezone.utc).isoformat()
     try:
-        status, message = agent.run(task)
+        try:
+            status, message = agent.run(task)
+            failure = None
+        except Exception as error:
+            status = "FAILED"
+            message = getattr(error, "code", type(error).__name__)
+            failure = _error_observation(
+                error, stage="agent_run",
+                endpoint=base_url.rstrip("/") + "/chat/completions",
+                correlation_id=uuid.uuid4().hex, started=started)
+            if request_metrics and isinstance(request_metrics[-1].get("failure"), dict):
+                failure = request_metrics[-1]["failure"]
         run_finished_at = datetime.now(timezone.utc).isoformat()
         receipt = build_receipt(
             agent,
@@ -665,6 +783,7 @@ def run_task(
             request_metrics=request_metrics,
             started_at=run_started_at,
             finished_at=run_finished_at,
+            failure=failure,
         )
         receipt["source_revision"] = revision
         receipt["candidate"] = _collect_candidate(work, candidate_dir, revision)
@@ -703,7 +822,7 @@ def main() -> int:
         print(json.dumps({"schema": "ai-core.mimo-harness-error/v1", "code": error.code, "details": error.details}, ensure_ascii=False))
         return 2
     print(json.dumps({key: value for key, value in receipt.items() if key != "messages"}, ensure_ascii=False))
-    return 0
+    return 1 if receipt.get("status") == "FAILED" else 0
 
 
 if __name__ == "__main__":
