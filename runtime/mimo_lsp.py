@@ -170,11 +170,11 @@ const client = new TypeScript7LspClient({
         "results": results,
         "truncated": truncated,
     }
-    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     while len(encoded) > MAX_OUTPUT_CHARS and len(payload["results"]) > 1:
         payload["results"] = payload["results"][: max(1, len(payload["results"]) // 2)]
         payload["truncated"] = True
-        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(encoded) > MAX_OUTPUT_CHARS:
         payload["results"] = []
         payload["truncated"] = True
