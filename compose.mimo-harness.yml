@@ -19,9 +19,11 @@ services:
       HOME: /tmp
       XDG_CONFIG_HOME: /tmp/config
       XDG_CACHE_HOME: /tmp/cache
-      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_COUNT: "2"
       GIT_CONFIG_KEY_0: safe.directory
       GIT_CONFIG_VALUE_0: /source
+      GIT_CONFIG_KEY_1: safe.directory
+      GIT_CONFIG_VALUE_1: /source/.git
     read_only: true
     tmpfs:
       - /tmp:mode=1777,size=256m
