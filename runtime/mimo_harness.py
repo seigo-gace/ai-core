@@ -24,6 +24,9 @@ from typing import Any
 MIMOAGENT_COMMIT = "c3df8469f250b15e7906487a6d52be4c1827a509"
 DEFAULT_MODEL = "/models/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf"
 DEFAULT_CONTEXT_WINDOW = 16_384
+DEFAULT_TOOL_OUTPUT_BYTES = 16_384
+DEFAULT_READ_MAX_VIEW_LINES = 1_200
+DEFAULT_BASH_MAX_OUTPUT_LINES = 800
 
 COMPACTION_RETRY_CODES = frozenset({"MIMO_CONTEXT_BUDGET_EXCEEDED", "LOCAL_CHAT_CONTEXT_INSUFFICIENT"})
 
@@ -389,7 +392,7 @@ def _register_capability_tools() -> tuple[str, ...]:
     return ("skill_search", "skill_load", "repo_map")
 
 
-def _mimocode_tool_specs(tool_names: tuple[str, ...], max_output_bytes: int = 16_384) -> list[dict[str, Any]]:
+def _mimocode_tool_specs(tool_names: tuple[str, ...], max_output_bytes: int = DEFAULT_TOOL_OUTPUT_BYTES) -> list[dict[str, Any]]:
     """Use MiMoCode's native per-tool budgets without changing its tool protocol."""
     if type(max_output_bytes) is not int or max_output_bytes < 4_096:
         raise ValueError("max_output_bytes must be an integer >= 4096")
@@ -397,11 +400,12 @@ def _mimocode_tool_specs(tool_names: tuple[str, ...], max_output_bytes: int = 16
     for name in tool_names:
         spec: dict[str, Any] = {"tool": name}
         if name == "read":
-            spec["config"] = {"max_output_bytes": max_output_bytes, "max_view_lines": 1200}
+            spec["config"] = {"max_output_bytes": max_output_bytes, "max_view_lines": DEFAULT_READ_MAX_VIEW_LINES}
         elif name == "bash":
-            spec["config"] = {"max_output_bytes": max_output_bytes, "max_output_lines": 800}
+            spec["config"] = {"max_output_bytes": max_output_bytes, "max_output_lines": DEFAULT_BASH_MAX_OUTPUT_LINES}
         specs.append(spec)
     return specs
+
 def run_task(
     *,
     task: str,
@@ -527,9 +531,9 @@ def run_task(
             "available": capability_catalog.summary(),
         },
         "tool_output_budget": {
-            "read_bash_max_output_bytes": 16_384,
-            "read_max_view_lines": 1200,
-            "bash_max_output_lines": 800,
+            "read_bash_max_output_bytes": DEFAULT_TOOL_OUTPUT_BYTES,
+            "read_max_view_lines": DEFAULT_READ_MAX_VIEW_LINES,
+            "bash_max_output_lines": DEFAULT_BASH_MAX_OUTPUT_LINES,
         },
         "repository_analysis": {
             "tool": "repo_map",

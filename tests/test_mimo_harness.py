@@ -48,6 +48,7 @@ class MimoHarnessTests(unittest.TestCase):
     def test_mimocode_tool_output_budget_reuses_native_configs(self):
         specs = _mimocode_tool_specs(("read", "bash", "repo_map"))
         self.assertEqual(specs[0]["config"]["max_output_bytes"], 16_384)
+        self.assertEqual(specs[0]["config"]["max_view_lines"], 1_200)
         self.assertEqual(specs[1]["config"]["max_output_lines"], 800)
         self.assertNotIn("config", specs[2])
 
