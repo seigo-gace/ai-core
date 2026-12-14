@@ -1,0 +1,181 @@
+"""Read-only bridge to an existing repository TypeScript LSP adapter.
+
+The harness does not ship a second language server. When the mounted
+repository already owns the DebugAI TypeScript LSP adapter and its pinned
+TypeScript dependency, this module reuses them for exact definitions,
+references, or document symbols. Missing workspace assets remain explicit
+UNKNOWN instead of being replaced with lexical guesses.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+from typing import Any
+
+
+MAX_RESULTS = 100
+MAX_OUTPUT_CHARS = 8_000
+_OPERATIONS = {"definition", "references", "documentSymbols"}
+
+
+def _inside(root: Path, candidate: Path) -> bool:
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def _unavailable(reason: str, operation: str, file_path: str) -> dict[str, Any]:
+    return {
+        "schema": "ai-core.mimo-lsp/v1",
+        "available": False,
+        "reason": reason,
+        "operation": operation,
+        "file_path": file_path,
+        "results": [],
+    }
+
+
+def _relative_location(root: Path, value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    raw = value.get("path")
+    if not isinstance(raw, str):
+        return None
+    candidate = Path(raw).resolve()
+    if not _inside(root, candidate):
+        return None
+    result = dict(value)
+    result["path"] = candidate.relative_to(root).as_posix()
+    return result
+
+
+def _normalize_results(root: Path, operation: str, result: Any) -> tuple[list[Any], bool]:
+    if not isinstance(result, list):
+        return [], False
+    if operation == "documentSymbols":
+        compact = []
+        for item in result[:MAX_RESULTS]:
+            if not isinstance(item, dict):
+                continue
+            row = {key: item[key] for key in ("name", "kind", "range", "selectionRange") if key in item}
+            children = item.get("children")
+            if isinstance(children, list) and children:
+                row["children_count"] = len(children)
+            compact.append(row)
+        return compact, len(result) > MAX_RESULTS
+    locations = []
+    for item in result[:MAX_RESULTS]:
+        normalized = _relative_location(root, item)
+        if normalized is not None:
+            locations.append(normalized)
+    return locations, len(result) > MAX_RESULTS
+
+
+def lookup_lsp(
+    workspace: str | Path,
+    *,
+    file_path: str,
+    operation: str,
+    symbol: str | None = None,
+    offset_chars: int | None = None,
+    timeout_seconds: int = 15,
+) -> dict[str, Any]:
+    """Use the workspace-owned TypeScript LSP when its assets are present."""
+    if operation not in _OPERATIONS:
+        raise ValueError("LSP_OPERATION_UNSUPPORTED")
+    if operation in {"definition", "references"} and not str(symbol or "").strip() and offset_chars is None:
+        raise ValueError("LSP_SYMBOL_OR_OFFSET_REQUIRED")
+    root = Path(workspace).resolve()
+    target = (root / file_path).resolve() if not Path(file_path).is_absolute() else Path(file_path).resolve()
+    if not _inside(root, target):
+        raise ValueError("LSP_PATH_OUTSIDE_WORKSPACE")
+    if not target.is_file():
+        raise ValueError("LSP_FILE_NOT_FOUND")
+    adapter = root / "server" / "adapters" / "typescript-lsp.js"
+    if not adapter.is_file():
+        return _unavailable("LSP_ADAPTER_UNAVAILABLE", operation, file_path)
+    command = root / "node_modules" / ".bin" / "tsc"
+    if not command.is_file():
+        return _unavailable("LSP_TYPESCRIPT_DEPENDENCY_UNAVAILABLE", operation, file_path)
+
+    bridge = r"""
+const fs = require("node:fs");
+const { TypeScript7LspClient } = require(process.env.MIMO_LSP_ADAPTER);
+const request = JSON.parse(fs.readFileSync(0, "utf8"));
+const client = new TypeScript7LspClient({
+  rootDir: request.rootDir,
+  command: request.command,
+  timeoutMs: request.timeoutMs,
+});
+(async () => {
+  try {
+    await client.start();
+    client.open(request.filePath);
+    let result;
+    if (request.operation === "documentSymbols") {
+      result = await client.documentSymbols(request.filePath);
+    } else if (request.operation === "definition") {
+      result = await client.definition(request.filePath, request.symbol, request.offsetChars);
+    } else {
+      result = await client.references(request.filePath, request.symbol, request.offsetChars);
+    }
+    process.stdout.write(JSON.stringify({ ok: true, result }));
+  } catch (error) {
+    process.stdout.write(JSON.stringify({ ok: false, error: String(error && error.message || error) }));
+  } finally {
+    await client.stop();
+  }
+})();
+"""
+    request = {
+        "rootDir": str(root),
+        "filePath": str(target),
+        "command": str(command),
+        "operation": operation,
+        "symbol": symbol,
+        "offsetChars": offset_chars,
+        "timeoutMs": max(1_000, min(int(timeout_seconds) * 1_000, 30_000)),
+    }
+    env = os.environ.copy()
+    env["MIMO_LSP_ADAPTER"] = str(adapter)
+    try:
+        completed = subprocess.run(
+            ["node", "-e", bridge],
+            cwd=root,
+            input=json.dumps(request),
+            text=True,
+            capture_output=True,
+            timeout=max(2, min(int(timeout_seconds) + 2, 35)),
+            check=False,
+            env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return _unavailable("LSP_PROCESS_UNAVAILABLE", operation, file_path)
+    try:
+        response = json.loads(completed.stdout)
+    except (TypeError, ValueError):
+        return _unavailable("LSP_RESPONSE_INVALID", operation, file_path)
+    if completed.returncode != 0 or not response.get("ok"):
+        return _unavailable("LSP_QUERY_FAILED", operation, file_path)
+    results, truncated = _normalize_results(root, operation, response.get("result"))
+    payload: dict[str, Any] = {
+        "schema": "ai-core.mimo-lsp/v1",
+        "available": True,
+        "operation": operation,
+        "file_path": file_path,
+        "results": results,
+        "truncated": truncated,
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    while len(encoded) > MAX_OUTPUT_CHARS and len(payload["results"]) > 1:
+        payload["results"] = payload["results"][: max(1, len(payload["results"]) // 2)]
+        payload["truncated"] = True
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    if len(encoded) > MAX_OUTPUT_CHARS:
+        payload["results"] = []
+        payload["truncated"] = True
+    return payload

@@ -264,6 +264,11 @@ def _register_capability_tools() -> tuple[str, ...]:
         from mimo_repository import build_repo_map
     except ModuleNotFoundError:
         from runtime.mimo_repository import build_repo_map
+    try:
+        from mimo_lsp import lookup_lsp
+    except ModuleNotFoundError:
+        from runtime.mimo_lsp import lookup_lsp
+
 
     class CapabilitySearchTool(BaseTool):
         @property
@@ -389,7 +394,63 @@ def _register_capability_tools() -> tuple[str, ...]:
     mimo_tools.MIMOCODE_TOOL_CLASSES.setdefault("skill_search", CapabilitySearchTool)
     mimo_tools.MIMOCODE_TOOL_CLASSES.setdefault("skill_load", CapabilityLoadTool)
     mimo_tools.MIMOCODE_TOOL_CLASSES.setdefault("repo_map", RepositoryMapTool)
-    return ("skill_search", "skill_load", "repo_map")
+
+    class RepositoryLspTool(BaseTool):
+        @property
+        def name(self) -> str:
+            return "lsp_lookup"
+
+        @property
+        def description(self) -> str:
+            return (
+                "Use the mounted repository's existing read-only TypeScript LSP adapter for exact definitions, "
+                "references, or document symbols when its own adapter and dependency are available. "
+                "If unavailable, preserve UNKNOWN and use repo_map/read/grep; do not infer semantic edges."
+            )
+
+        def get_function_parameters(self) -> dict[str, Any]:
+            return {
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "Workspace-relative source file."},
+                    "operation": {"type": "string", "enum": ["definition", "references", "documentSymbols"]},
+                    "symbol": {"type": "string", "description": "Symbol name for definition/references."},
+                    "offset_chars": {"type": "integer", "minimum": 0},
+                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 30},
+                },
+                "required": ["file_path", "operation"],
+                "additionalProperties": False,
+            }
+
+        def execute(self, params: Any, context: dict[str, Any] | None = None) -> ToolOutput:
+            if not isinstance(params, dict):
+                raise ToolException("lsp_lookup requires an object")
+            file_path = str(params.get("file_path", ""))
+            operation = str(params.get("operation", ""))
+            if not file_path or not operation:
+                raise ToolException("lsp_lookup requires file_path and operation")
+            offset = params.get("offset_chars")
+            if offset is not None and (type(offset) is not int or offset < 0):
+                raise ToolException("offset_chars must be a non-negative integer")
+            try:
+                payload = lookup_lsp(
+                    "/workspace",
+                    file_path=file_path,
+                    operation=operation,
+                    symbol=str(params["symbol"]) if params.get("symbol") is not None else None,
+                    offset_chars=offset,
+                    timeout_seconds=int(params.get("timeout_seconds", 15)),
+                )
+            except ValueError as error:
+                raise ToolException(str(error)) from error
+            return ToolOutput(
+                output=json.dumps(payload, ensure_ascii=False),
+                success=bool(payload.get("available")),
+                metadata={"repository_lsp": True, "available": payload.get("available", False)},
+            )
+
+    mimo_tools.MIMOCODE_TOOL_CLASSES.setdefault("lsp_lookup", RepositoryLspTool)
+    return ("skill_search", "skill_load", "repo_map", "lsp_lookup")
 
 
 def _mimocode_tool_specs(tool_names: tuple[str, ...], max_output_bytes: int = DEFAULT_TOOL_OUTPUT_BYTES) -> list[dict[str, Any]]:
@@ -538,7 +599,8 @@ def run_task(
         "repository_analysis": {
             "tool": "repo_map",
             "mode": "bounded-static-index",
-            "semantic_lsp": "unavailable-in-harness",
+            "semantic_lsp": "optional-existing-repo-adapter",
+            "semantic_lsp_tool": "lsp_lookup",
             "public_basis": {"name": "MiMoCode LSP tool and Aider RepoMap principles", "revision": "044040f973cdcfbc0dc56ca89e68e1930e305ddc / 5dc9490bb35f9729ef2c95d00a19ccd30c26339c"},
             "follow_up": "targeted native read/grep after map selection",
         },
