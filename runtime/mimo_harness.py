@@ -215,7 +215,7 @@ def run_task(
     """Run one MiMo task in the pinned public native loop and Docker sandbox."""
     try:
         from mimoagent.agents.mimocode import MimocodeAgent, MimocodeAgentConfig
-        from mimoagent.environments import LocalEnvironment
+        from mimoagent.environments.local import LocalEnvironment
         from mimoagent.models.openai_chat import OpenAIChatModel
     except ImportError as error:
         raise HarnessError("MIMOAGENT_DEPENDENCY_UNAVAILABLE") from error
