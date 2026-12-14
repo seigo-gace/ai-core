@@ -16,6 +16,9 @@ services:
       AI_CORE_BASE_URL: ${AI_CORE_BASE_URL:-http://127.0.0.1:18189/v1}
       AI_CORE_API_KEY: ${AI_CORE_API_KEY:?existing_AI_CORE_API_KEY_required}
       MIMO_MODEL: ${MIMO_MODEL:-/models/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf}
+      HOME: /tmp
+      XDG_CONFIG_HOME: /tmp/config
+      XDG_CACHE_HOME: /tmp/cache
     read_only: true
     tmpfs:
       - /tmp:mode=1777,size=256m
