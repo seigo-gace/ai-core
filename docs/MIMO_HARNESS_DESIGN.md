@@ -15,6 +15,15 @@ This component completes MiMo as an individual local development AI before any L
 - Harness rejects a request when the requested output budget does not fit; it does not silently shorten the task.
 - Receipt persistence strips reasoning fields while retaining execution status, tool messages, token usage, and preflight evidence.
 - The MiMo initial sampling profile is explicit (`temperature=1.0`, bounded `max_tokens`, non-streaming) and is recorded in each receipt so measured runs cannot be confused with the legacy greedy profile.
+- The optional public `compact` tool is enabled. When native preflight rejects a normal turn for insufficient context, the adapter invokes the pinned agent's existing `_do_compact()` once and re-admits the compacted history; it does not add a second agent loop or silently reduce a normal task budget.
+- Source materialization uses metadata-preserving copies so executable bits remain part of the candidate diff.
+- The Harness image includes the Node.js runtime required by repository tests; Node remains container-only and is not installed on the host.
+
+## Measured context decision
+
+The MiMo GGUF declares a 262,144-token context length, while the prior backend was explicitly started at 8,192. With the complete public tool catalogue, the 8,192 backend admitted the first two turns but rejected the next turn after the tool definitions and history filled the window. Enabling the public compaction path alone was insufficient when the post-compaction system prompt and tool catalogue still exceeded that window.
+
+A controlled 16,384-context candidate used the same GGUF, llama.cpp image, Gate, socket, 3 CPU limit, and 9 GiB memory limit. It loaded with `n_ctx_slot=16384`, peaked at approximately 6.9 GiB, and removed the preflight context failures for the practical coding task. It produced the requested two-file candidate; independent Node verification in a Docker component passed all three tests. The run reached the eight-step limit before the model returned normally, so this is a measured candidate improvement, not full MiMo qualification. Keep 16,384 as the current qualification candidate; do not claim the model's declared 262,144 as available runtime capacity without a separate resource and quality benchmark.
 
 ## Acceptance
 

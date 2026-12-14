@@ -3,6 +3,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import os
 from unittest.mock import patch
 from pathlib import Path
 
@@ -77,10 +78,13 @@ class MimoHarnessTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(source), "config", "user.email", "test@example.invalid"], check=True)
             subprocess.run(["git", "-C", str(source), "config", "user.name", "test"], check=True)
             (source / "main.py").write_text("value = 1\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(source), "add", "main.py"], check=True)
+            (source / "run.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(source / "run.sh", 0o755)
+            subprocess.run(["git", "-C", str(source), "add", "main.py", "run.sh"], check=True)
             subprocess.run(["git", "-C", str(source), "commit", "-qm", "fixture"], check=True)
             revision = _prepare_workspace(source, work)
             self.assertEqual(revision, subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip())
+            self.assertEqual((work / "run.sh").stat().st_mode & 0o777, 0o755)
             (work / "main.py").write_text("value = 2\n", encoding="utf-8")
             result = _collect_candidate(work, candidate, revision)
             self.assertTrue(Path(result["patch"]).read_bytes())

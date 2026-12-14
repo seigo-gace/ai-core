@@ -135,7 +135,7 @@ def _prepare_workspace(source_repo: Path, work_repo: Path) -> str:
             source_repo,
             work_repo,
             symlinks=True,
-            copy_function=shutil.copyfile,
+            copy_function=shutil.copy2,
             dirs_exist_ok=True,
         )
     except (OSError, subprocess.CalledProcessError) as error:
@@ -188,6 +188,7 @@ def build_receipt(
         "message": message,
         "steps": getattr(agent, "_steps_taken", None),
         "model_calls": getattr(agent.model, "n_calls", None),
+        "compactions": getattr(agent, "_compact_count", None),
         "token_usage": {
             "input_tokens": getattr(stats, "input_tokens", None),
             "output_tokens": getattr(stats, "output_tokens", None),
@@ -216,22 +217,54 @@ def run_task(
     """Run one MiMo task in the pinned public native loop and Docker sandbox."""
     try:
         from mimoagent.agents.mimocode import MimocodeAgent, MimocodeAgentConfig
+        from mimoagent.tools.mimocode import MIMOCODE_CORE_TOOL_NAMES
         from mimoagent.environments.local import LocalEnvironment
         from mimoagent.models.openai_chat import OpenAIChatModel
     except ImportError as error:
         raise HarnessError("MIMOAGENT_DEPENDENCY_UNAVAILABLE") from error
 
+    agent_ref: Any = None
+
     class BudgetedOpenAIChatModel(OpenAIChatModel):
         def query(self, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
             call_kwargs = _request_kwargs(self.config.model_kwargs, kwargs)
-            result = preflight_budget(
-                base_url=self.config.model_kwargs.get("base_url") or self.config.base_url or base_url,
-                api_key=self.config.model_kwargs.get("api_key") or self.config.api_key or api_key,
-                model=self.config.model_name,
-                messages=messages,
-                request_kwargs=call_kwargs,
-                timeout=min(timeout, 60.0),
-            )
+            is_compaction = not kwargs
+            if is_compaction:
+                # The pinned public agent uses a plain model query for its
+                # summary turn. Reserve a bounded summary budget so the
+                # native preflight can admit compaction near the window edge.
+                call_kwargs["max_tokens"] = min(int(call_kwargs["max_tokens"]), 512)
+            try:
+                result = preflight_budget(
+                    base_url=self.config.model_kwargs.get("base_url") or self.config.base_url or base_url,
+                    api_key=self.config.model_kwargs.get("api_key") or self.config.api_key or api_key,
+                    model=self.config.model_name,
+                    messages=messages,
+                    request_kwargs=call_kwargs,
+                    timeout=min(timeout, 60.0),
+                )
+            except HarnessError as error:
+                if (
+                    error.code != "MIMO_CONTEXT_BUDGET_EXCEEDED"
+                    or is_compaction
+                    or agent_ref is None
+                ):
+                    raise
+                before = getattr(agent_ref, "_compact_count", 0)
+                agent_ref._do_compact()
+                if getattr(agent_ref, "_compact_count", 0) <= before:
+                    raise
+                messages = agent_ref.messages
+                result = preflight_budget(
+                    base_url=self.config.model_kwargs.get("base_url") or self.config.base_url or base_url,
+                    api_key=self.config.model_kwargs.get("api_key") or self.config.api_key or api_key,
+                    model=self.config.model_name,
+                    messages=messages,
+                    request_kwargs=call_kwargs,
+                    timeout=min(timeout, 60.0),
+                )
+                result["phase"] = "tool_turn_after_compaction"
+            result.setdefault("phase", "compaction" if is_compaction else "tool_turn")
             preflights.append(result)
             return super().query(messages, **kwargs)
 
@@ -270,8 +303,10 @@ def run_task(
         compaction_threshold_tokens=7168,
         context_usage_warn_fraction=0.82,
         show_context_usage=True,
+        tools=[{"tool": name} for name in (*MIMOCODE_CORE_TOOL_NAMES, "compact")],
         msg_path=None,
     )
+    agent_ref = agent
     started = time.monotonic()
     try:
         status, message = agent.run(task)
