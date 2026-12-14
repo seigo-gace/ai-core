@@ -8,6 +8,7 @@ and implementation to MiMo. It never writes the workspace or starts a second loo
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 import subprocess
 from pathlib import Path
@@ -103,17 +104,34 @@ def _manifest(path: Path, relative: str) -> dict[str, Any]:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return item
-    preview = [line.strip() for line in lines[:80] if line.strip() and not line.lstrip().startswith(("#", "//"))]
+    preview = []
+    for line in lines[:80]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", "//")):
+            continue
+        preview.append(re.sub(r"(?i)(password|secret|token|api[_-]?key)\s*[:=]\s*[^\s,;]+", r"\1=<redacted>", stripped))
+        if len(preview) >= 16:
+            break
     if preview:
-        item["preview"] = preview[:16]
+        item["preview"] = preview
     return item
 
 
-def _render(result: dict[str, Any], max_files: int, max_symbols: int) -> str:
+def _render(result: dict[str, Any], max_files: int, max_symbols: int, max_edges: int | None = None) -> str:
     value = dict(result)
+    max_edges = max_edges if max_edges is not None else max(20, max_files * 4)
     value["files"] = result["files"][:max_files]
     value["symbols"] = result["symbols"][:max_symbols]
-    value["truncated"] = len(value["files"]) < len(result["files"]) or len(value["symbols"]) < len(result["symbols"])
+    value["edges"] = result["edges"][:max_edges]
+    value["impact"] = {
+        "matched": result["impact"]["matched"][:max_files],
+        "dependents": result["impact"]["dependents"][:max_files],
+    }
+    value["truncated"] = (
+        len(value["files"]) < len(result["files"])
+        or len(value["symbols"]) < len(result["symbols"])
+        or len(value["edges"]) < len(result["edges"])
+    )
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -130,26 +148,48 @@ def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFA
         raise ValueError("repository git metadata unavailable") from error
 
     query_tokens = _tokens(query)
+    known_paths = set(paths)
     file_items: list[dict[str, Any]] = []
     symbol_items: list[dict[str, Any]] = []
+    edge_items: list[dict[str, Any]] = []
     manifests: list[dict[str, Any]] = []
+    symbol_by_file: dict[str, list[str]] = {}
     for relative in paths:
         path = root / relative
-        if not path.is_file():
+        if not path.is_file() or root not in path.resolve().parents:
             continue
-        path_tokens = _tokens(relative)
         symbols = _symbols(path, relative)
-        symbol_tokens = _tokens(" ".join(item["name"] for item in symbols))
-        if query_tokens and not (query_tokens & (path_tokens | symbol_tokens)):
-            continue
+        symbol_by_file[relative] = [str(item["name"]) for item in symbols]
         try:
             size = path.stat().st_size
         except OSError:
             size = None
-        file_items.append({"path": relative, "bytes": size, "symbols": [item["name"] for item in symbols]})
+        imports = _local_imports(path, relative, known_paths)
+        for item in imports:
+            edge_items.append({"source": relative, **item})
+        file_items.append({"path": relative, "bytes": size, "symbols": [item["name"] for item in symbols], "imports": imports})
         symbol_items.extend(symbols)
         if path.name in _MANIFESTS:
             manifests.append(_manifest(path, relative))
+
+    matched_paths = {
+        relative
+        for relative in known_paths
+        if query_tokens & (_tokens(relative) | _tokens(" ".join(symbol_by_file.get(relative, []))))
+    }
+    dependents = {
+        edge["source"]
+        for edge in edge_items
+        if edge.get("target") in matched_paths
+    }
+    if query_tokens:
+        selected = matched_paths | dependents
+        file_items = [item for item in file_items if item["path"] in selected]
+        symbol_items = [item for item in symbol_items if item["file"] in selected]
+        edge_items = [edge for edge in edge_items if edge["source"] in selected or edge.get("target") in selected]
+    file_items.sort(key=lambda item: (0 if item["path"] in matched_paths else 1, item["path"]))
+    edge_items.sort(key=lambda item: (item["source"], item.get("target") or item["import"]))
+    impact = {"matched": sorted(matched_paths), "dependents": sorted(dependents)}
 
     result: dict[str, Any] = {
         "schema": "ai-core.mimo-repository-map/v1",
@@ -159,7 +199,15 @@ def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFA
         "files": file_items,
         "manifests": manifests[:32],
         "symbols": symbol_items,
-        "limits": {"max_chars": max_chars, "max_files": MAX_FILES, "max_symbols": MAX_SYMBOLS},
+        "edges": edge_items,
+        "impact": impact,
+        "analysis": {
+            "mode": "bounded-static",
+            "semantic_lsp": "unavailable-in-harness",
+            "unresolved_imports": sum(1 for edge in edge_items if not edge.get("resolved")),
+            "aider_basis": "definition/reference selection and token-budgeted ranking; no Aider runtime imported",
+        },
+        "limits": {"max_chars": max_chars, "max_files": MAX_FILES, "max_symbols": MAX_SYMBOLS, "max_edges": MAX_EDGES},
         "truncated": False,
     }
     max_chars = max(2_000, min(int(max_chars), 24_000))
@@ -174,6 +222,9 @@ def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFA
         "file_count": len(file_items),
         "manifest_count": len(manifests),
         "symbol_count": len(symbol_items),
+        "edge_count": len(edge_items),
+        "impact": impact,
+        "analysis": result["analysis"],
         "files": [item["path"] for item in file_items[:12]],
         "manifests": manifests[:8],
         "truncated": True,
@@ -213,7 +264,7 @@ def _local_imports(path: Path, relative: str, known_paths: set[str]) -> list[dic
             base = (parent / value).as_posix()
             candidates.extend(base + suffix for suffix in suffixes)
             candidates.extend((base + "/index" + suffix) for suffix in suffixes)
-        normalized = value.lstrip("./")
+        normalized = posixpath.normpath((parent / value).as_posix()) if value.startswith(".") else value.lstrip("./")
         if normalized in known_paths:
             candidates.append(normalized)
         target = next((candidate for candidate in candidates if candidate in known_paths), None)

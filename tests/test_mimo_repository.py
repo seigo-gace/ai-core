@@ -21,6 +21,14 @@ class RepositoryMapTests(unittest.TestCase):
             "module.exports = { keyFor };\n",
             encoding="utf-8",
         )
+        (root / "src" / "roles.cjs").write_text(
+            "function roleFor(role) { return role; }\n",
+            encoding="utf-8",
+        )
+        (root / "src" / "access.cjs").write_text(
+            'const { roleFor } = require("./roles.cjs");\nmodule.exports = { roleFor };\n',
+            encoding="utf-8",
+        )
         subprocess.run(["git", "init", "-q"], cwd=root, check=True)
         subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=root, check=True)
         subprocess.run(["git", "config", "user.name", "test"], cwd=root, check=True)

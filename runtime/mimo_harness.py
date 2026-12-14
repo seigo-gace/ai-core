@@ -229,8 +229,9 @@ def _register_capability_tools() -> tuple[str, ...]:
     """Register on-demand MiMo capability tools in the public registry.
 
     The pinned agent still owns parsing, execution, trajectory, and compaction.
-    These two tools only expose bounded selection/loading of local capability
-    content; they do not start another agent or persist another state machine.
+    These tools expose bounded selection/loading and repository mapping.
+    Content is workspace-bounded; they do not start another agent or persist
+    another state machine.
     """
     from mimoagent.tools import BaseTool, ToolException, ToolOutput
     import mimoagent.tools.mimocode as mimo_tools
@@ -238,6 +239,10 @@ def _register_capability_tools() -> tuple[str, ...]:
         from mimo_capabilities import CapabilityCatalog
     except ModuleNotFoundError:
         from runtime.mimo_capabilities import CapabilityCatalog
+    try:
+        from mimo_repository import build_repo_map
+    except ModuleNotFoundError:
+        from runtime.mimo_repository import build_repo_map
 
     class CapabilitySearchTool(BaseTool):
         @property
@@ -319,9 +324,51 @@ def _register_capability_tools() -> tuple[str, ...]:
                 metadata={"capability_load": True, "name": item.name, "revision": item.revision},
             )
 
+    class RepositoryMapTool(BaseTool):
+        @property
+        def name(self) -> str:
+            return "repo_map"
+
+        @property
+        def description(self) -> str:
+            return (
+                "Build a bounded read-only repository map with manifests, local dependency edges, "
+                "approximate definitions, and change-impact candidates. It is an index, not semantic "
+                "LSP truth; choose it or native read/grep based on the task, and inspect selected source."
+            )
+
+        def get_function_parameters(self) -> dict[str, Any]:
+            return {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Optional path or symbol terms to focus the map."},
+                    "max_chars": {"type": "integer", "minimum": 2000, "maximum": 24000},
+                },
+                "additionalProperties": False,
+            }
+
+        def execute(self, params: Any, context: dict[str, Any] | None = None) -> ToolOutput:
+            if not isinstance(params, dict):
+                params = {}
+            query = str(params.get("query", ""))
+            try:
+                max_chars = int(params.get("max_chars", 12000))
+            except (TypeError, ValueError) as error:
+                raise ToolException("repo_map max_chars must be an integer") from error
+            try:
+                payload = build_repo_map("/workspace", query=query, max_chars=max_chars)
+            except ValueError as error:
+                raise ToolException(str(error)) from error
+            return ToolOutput(
+                output=json.dumps(payload, ensure_ascii=False),
+                metadata={"repository_map": True, "query": query, "truncated": payload.get("truncated", False), "edge_count": len(payload.get("edges", [])), "semantic_lsp": payload.get("analysis", {}).get("semantic_lsp")},
+            )
+
+
     mimo_tools.MIMOCODE_TOOL_CLASSES.setdefault("skill_search", CapabilitySearchTool)
     mimo_tools.MIMOCODE_TOOL_CLASSES.setdefault("skill_load", CapabilityLoadTool)
-    return ("skill_search", "skill_load")
+    mimo_tools.MIMOCODE_TOOL_CLASSES.setdefault("repo_map", RepositoryMapTool)
+    return ("skill_search", "skill_load", "repo_map")
 def run_task(
     *,
     task: str,
@@ -419,6 +466,13 @@ def run_task(
             "selection": "exact-name-or-token-relevance",
             "load_mode": "on-demand",
             "available": capability_catalog.summary(),
+        },
+        "repository_analysis": {
+            "tool": "repo_map",
+            "mode": "bounded-static-index",
+            "semantic_lsp": "unavailable-in-harness",
+            "public_basis": {"name": "MiMoCode LSP tool and Aider RepoMap principles", "revision": "044040f973cdcfbc0dc56ca89e68e1930e305ddc / 5dc9490bb35f9729ef2c95d00a19ccd30c26339c"},
+            "follow_up": "targeted native read/grep after map selection",
         },
         "native_tool_loop": True,
         "model_decided_compaction": {
