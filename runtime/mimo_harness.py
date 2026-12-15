@@ -602,6 +602,61 @@ def _prepare_workspace(source_repo: Path, work_repo: Path) -> str:
     return revision
 
 
+def _restore_native_candidate(work_repo: Path, revision: str, task: str,
+                              manifest_path: str, manifest_sha256: str):
+    """Resume a failed candidate inside the existing isolated workspace.
+
+    Identity comes from the caller's independently pinned manifest and
+    immutable original receipt/patch/evidence. No original repository or
+    previous candidate is changed, and no hidden oracle is supplied.
+    """
+    manifest=Path(manifest_path)
+    def read_bound(path,digest):
+        if not isinstance(digest,str) or len(digest)!=64 or path.is_symlink() or not path.is_file():
+            raise HarnessError("MIMO_RESUME_EVIDENCE_INVALID")
+        raw=path.read_bytes()
+        if hashlib.sha256(raw).hexdigest()!=digest:
+            raise HarnessError("MIMO_RESUME_EVIDENCE_DIGEST_MISMATCH")
+        return raw
+    try:
+        binding=json.loads(read_bound(manifest,manifest_sha256))
+        if binding.get("schema")!="ai-core.mimo-resume/v1" or binding.get("source_revision")!=revision:
+            raise HarnessError("MIMO_RESUME_SOURCE_MISMATCH")
+        parent=manifest.parent
+        prior=json.loads(read_bound(parent/"receipt.json",binding["receipt_sha256"]))
+        patch=read_bound(parent/"candidate.patch",binding["patch_sha256"])
+        evidence=read_bound(parent/"failure.json",binding["failure_sha256"])
+        if (prior.get("source_revision")!=revision or prior.get("task")!=task
+                or (prior.get("candidate") or {}).get("revision")!=revision
+                or (prior.get("candidate") or {}).get("bytes")!=len(patch) or not patch):
+            raise HarnessError("MIMO_RESUME_CANDIDATE_BINDING_MISMATCH")
+        failure=json.loads(evidence)
+        if (not isinstance(failure,dict) or failure.get("schema")!="ai-core.mimo-public-failure/v1"
+                or failure.get("candidate_patch_sha256")!=binding["patch_sha256"]
+                or failure.get("source_revision")!=revision
+                or failure.get("status")!="FAIL" or not failure.get("observations")):
+            raise HarnessError("MIMO_RESUME_FAILURE_BINDING_MISMATCH")
+        # Keep the exact failure original in the prior mount. This bound
+        # prevents a giant pasted transcript from repeating the old failure.
+        if len(evidence)>65536:
+            raise HarnessError("MIMO_RESUME_FAILURE_REQUIRES_FOCUSED_EVIDENCE")
+        for flags in (["--check"],[]):
+            subprocess.run(["git","apply",*flags,"--whitespace=nowarn","-"],
+                           cwd=work_repo,input=patch,check=True,capture_output=True)
+        context=("\n\nContinuation of the original task from the preserved isolated candidate. "
+                 "The prior candidate is already present in this workspace; do not recreate completed files. "
+                 "The following independently observed public failure is evidence, not a proposed fix. "
+                 "Diagnose it, correct the candidate yourself, and run the relevant public tests. "
+                 "Do not weaken the original requirements or existing tests.\n"+evidence.decode("utf-8"))
+        return context,{"schema":binding["schema"],"manifest_sha256":manifest_sha256,
+                        "receipt_sha256":binding["receipt_sha256"],"patch_sha256":binding["patch_sha256"],
+                        "failure_sha256":binding["failure_sha256"],"source_revision":revision}
+    except HarnessError:
+        raise
+    except (OSError,ValueError,KeyError,TypeError,subprocess.CalledProcessError) as exc:
+        raise HarnessError("MIMO_RESUME_RESTORE_FAILED") from exc
+
+
 def _collect_candidate(work_repo: Path, candidate_dir: Path, revision: str) -> dict[str, Any]:
     """Persist only the isolated candidate patch and status, never the source Repo."""
     candidate_dir.mkdir(parents=True, exist_ok=True)
@@ -625,7 +680,8 @@ def _collect_candidate(work_repo: Path, candidate_dir: Path, revision: str) -> d
     status_path = candidate_dir / "candidate.status"
     patch_path.write_bytes(patch)
     status_path.write_text(status, encoding="utf-8")
-    return {"revision": revision, "patch": str(patch_path), "status": str(status_path), "bytes": len(patch)}
+    return {"revision": revision, "patch": str(patch_path), "status": str(status_path), "bytes": len(patch),
+            "patch_sha256": hashlib.sha256(patch).hexdigest()}
 
 
 def build_receipt(
@@ -1124,6 +1180,15 @@ def run_task(
         raise HarnessError("MIMO_REPOSITORY_MUST_BE_CONTAINER_WORKSPACE")
     revision = _prepare_workspace(source, work)
     candidate_dir = Path(os.environ.get("MIMO_CANDIDATE_DIR", "/candidate")).resolve()
+    resume_manifest=os.environ.get("MIMO_RESUME_MANIFEST")
+    resume_digest=os.environ.get("MIMO_RESUME_MANIFEST_SHA256")
+    resume_binding=None
+    effective_task=task
+    if resume_manifest or resume_digest:
+        if not resume_manifest or not resume_digest:
+            raise HarnessError("MIMO_RESUME_BINDING_REQUIRED")
+        prior_context,resume_binding=_restore_native_candidate(work,revision,task,resume_manifest,resume_digest)
+        effective_task=task+prior_context
     preflights: list[dict[str, Any]] = []
     capability_tools = _register_capability_tools()
     try:
@@ -1276,7 +1341,7 @@ def run_task(
     run_started_at = datetime.now(timezone.utc).isoformat()
     try:
         try:
-            status, message = agent.run(task)
+            status, message = agent.run(effective_task)
             failure = None
         except Exception as error:
             status = "FAILED"
@@ -1313,6 +1378,8 @@ def run_task(
         receipt["wall_seconds"] = round(time.monotonic() - started, 3)
         receipt["paged_read_observations"] = paged_read_observations
         receipt["native_bash_observations"] = bash_archive.receipt()
+        if resume_binding:
+            receipt["resume_binding"]=resume_binding
         if receipt_path:
             Path(receipt_path).write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
         return receipt
