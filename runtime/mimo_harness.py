@@ -270,13 +270,14 @@ def _page_read_observations(messages: list[dict[str, Any]], archive_dir: Path, *
                 or content.startswith(("[paged native ", "[verified observation "))):
             continue
         if name == "read":
-            if (not content.startswith("<path>") or not ("<type>file</type>" in content and "</content>" in content
+            path_start = content.find("<path>")
+            if (path_start < 0 or not ("<type>file</type>" in content and "</content>" in content
                     or "<type>directory</type>" in content and "</entries>" in content)):
                 continue
-            end = content.find("</path>")
-            if end < 6:
+            end = content.find("</path>", path_start + 6)
+            if end < path_start + 6:
                 continue
-            source = content[6:end]
+            source = content[path_start + 6:end]
             if not source.startswith("/workspace/") or ".." in Path(source).parts:
                 continue
             if i not in historical and len(content.encode("utf-8")) < 4096:

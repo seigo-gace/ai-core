@@ -700,3 +700,19 @@ class NativeStreamTerminalRegression(unittest.TestCase):
             self.assertEqual(archived[0]["tool_call_id"],"call_1")
             self.assertEqual(Path(archived[0]["archive_path"]).read_text(),messages[4]["content"])
             self.assertEqual(projected[-1],messages[-1])
+    def test_truncated_read_prefix_is_reversibly_paged(self):
+        import tempfile
+        from pathlib import Path
+        from runtime.mimo_harness import _page_read_observations
+        content = ("...output truncated...\n<path>/workspace/server/app.js</path>"
+                   "<type>file</type><content>" + "x" * 5000 + "</content>")
+        messages = [
+            {"role": "assistant", "tool_calls": [{"id": "call_1"}]},
+            {"role": "tool", "name": "read", "tool_call_id": "call_1", "content": content},
+            {"role": "user", "content": "continue"},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            projected, records = next(_page_read_observations(messages, Path(directory)))
+            self.assertEqual(records[0]["source"], "/workspace/server/app.js")
+            self.assertEqual(Path(records[0]["archive_path"]).read_text(), content)
+            self.assertNotEqual(projected[1]["content"], content)
