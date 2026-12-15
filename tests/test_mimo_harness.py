@@ -243,6 +243,40 @@ class MimoHarnessTests(unittest.TestCase):
         for status in ("ModelQueryError","LimitsExceeded","InfraError","FAILED",None,"UNKNOWN"):
             self.assertEqual(_native_run_exit_code(status),1)
 
+    def test_native_resume_restores_exact_candidate_without_changing_original(self):
+        from runtime.mimo_harness import _restore_native_candidate, HarnessError
+        from pathlib import Path
+        import tempfile, subprocess, hashlib, json, shutil
+        sha=lambda raw:hashlib.sha256(raw).hexdigest()
+        with tempfile.TemporaryDirectory() as value:
+            root=Path(value);src=root/"source";src.mkdir()
+            def git(*args,cwd=src):
+                return subprocess.check_output(["git",*args],cwd=cwd,stderr=subprocess.DEVNULL)
+            git("init","-q");(src/"a").write_text("original\n");git("add",".")
+            git("-c","user.name=test","-c","user.email=test@example.invalid","commit","-qm","base")
+            rev=git("rev-parse","HEAD").decode().strip()
+            work=root/"work";shutil.copytree(src,work)
+            (work/"a").write_text("candidate\n")
+            patch=git("diff","--binary",rev,cwd=work)
+            (work/"a").write_text("original\n")
+            prior=root/"prior";prior.mkdir()
+            receipt={"source_revision":rev,"task":"original task","candidate":{"revision":rev,"bytes":len(patch)}}
+            failure={"schema":"ai-core.mimo-public-failure/v1","source_revision":rev,"candidate_patch_sha256":sha(patch),"status":"FAIL","observations":[{"exit":1,"actual":"bad"}]}
+            contents={"receipt.json":json.dumps(receipt).encode(),"candidate.patch":patch,"failure.json":json.dumps(failure).encode()}
+            for name,raw in contents.items():(prior/name).write_bytes(raw)
+            binding={"schema":"ai-core.mimo-resume/v1","source_revision":rev,"receipt_sha256":sha(contents["receipt.json"]),"patch_sha256":sha(patch),"failure_sha256":sha(contents["failure.json"])}
+            m=prior/"manifest.json";m.write_text(json.dumps(binding))
+            digest=sha(m.read_bytes())
+            context,evidence=_restore_native_candidate(work,rev,"original task",str(m),digest)
+            self.assertEqual((work/"a").read_text(),"candidate\n")
+            self.assertEqual((src/"a").read_text(),"original\n")
+            self.assertEqual((prior/"candidate.patch").read_bytes(),patch)
+            self.assertIn('"actual": "bad"',context)
+            self.assertEqual(evidence["patch_sha256"],sha(patch))
+            with self.assertRaises(HarnessError):_restore_native_candidate(work,rev,"different task",str(m),digest)
+            (prior/"failure.json").write_text("{}")
+            with self.assertRaises(HarnessError):_restore_native_candidate(work,rev,"original task",str(m),digest)
+
     def test_context_window_is_explicit_and_bounded(self):
         self.assertEqual(_context_window(None), 16384)
         self.assertEqual(_context_window("16384"), 16384)
