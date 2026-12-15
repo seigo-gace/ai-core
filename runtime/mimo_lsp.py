@@ -166,7 +166,7 @@ def _reverse_candidates(root: Path, target: Path, symbol: str | None) -> list[di
     for row in sorted(repo.get("symbol_references", []), key=priority):
         if (row.get("symbol") != symbol or row.get("target") != relative
                 or row.get("reference_kind") != "call_syntax_candidate"
-                or row.get("binding_resolution") != "direct_import_syntax"):
+                or row.get("binding_resolution") not in {"direct_import_syntax", "direct_require_member_syntax"}):
             continue
         source = (root / row["source"]).resolve()
         if source == target or not _inside(root, source) or not source.is_file():
