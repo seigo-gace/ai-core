@@ -153,3 +153,5 @@ The saved correction run used the failing candidate at revision `e360563eae4e586
 ## Execution identity binding (2026-12-15)
 
 New receipts add the fixed source revision, Harness and Gate image identifiers/digests, model weight digest, chat-template revision, execution profile, weight binding, context window, capability-profile schema, and private base URL. Values not supplied by the container orchestration remain `UNKNOWN`; no digest or template identity is inferred. This makes Source/image/model/template mismatches auditable without adding another state owner or changing the existing agent loop.
+
+The optional Compose component now supplies image names and the corresponding identity fields through explicit environment variables. A digest must be supplied by the fixed build/launch procedure; the Harness never derives it from a mutable tag. The active distilled-model Compose used by the existing Host is a separate runtime source and currently has a false-negative default healthcheck (`curl localhost:8080/health`) while the backends bind their private Unix sockets; no restart or runtime replacement was performed in this work.
