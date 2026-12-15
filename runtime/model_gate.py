@@ -73,7 +73,12 @@ def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
     requested = payload.get("max_tokens")
     if type(requested) is not int or requested < 1:
         raise AdmissionError(422, scope + "_TOKEN_BUDGET_INVALID")
+    def mark(**values):
+        if isinstance(diagnostic, dict):
+            diagnostic.update(values)
+
     def read(method, path, body=None, *, optional=False):
+        mark(stage="token_preflight", operation=path, upstream_status=None, failure_kind=None)
         conn = backend_http_connection(spec, timeout=15)
         try:
             conn.request(method, path, body=None if body is None else
@@ -82,14 +87,22 @@ def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
             response = conn.getresponse()
             raw = response.read(MAX_RESPONSE_BYTES + 1)
             if optional and response.status in (404, 405):
+                mark(fallback="apply-template-tokenize", upstream_status=response.status)
                 return None
+            mark(upstream_status=response.status)
             if response.status != 200 or len(raw) > MAX_RESPONSE_BYTES:
+                mark(failure_kind="backend_http" if response.status != 200 else "response_too_large")
                 raise AdmissionError(503, scope + "_TOKEN_BUDGET_UNAVAILABLE")
-            value = json.loads(raw)
+            try:
+                value = json.loads(raw)
+            except (ValueError, UnicodeDecodeError) as exc:
+                mark(failure_kind="invalid_response", exception_type=type(exc).__name__)
             if not isinstance(value, dict):
+                mark(failure_kind="invalid_response")
                 raise AdmissionError(503, scope + "_TOKEN_BUDGET_INVALID")
             return value
         except (OSError, ValueError, TypeError, UpstreamHTTPException) as exc:
+            mark(failure_kind="backend_unavailable", exception_type=type(exc).__name__)
             raise AdmissionError(503, scope + "_TOKEN_BUDGET_UNAVAILABLE") from exc
         finally:
             conn.close()
@@ -98,6 +111,7 @@ def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
     settings = props.get("default_generation_settings")
     context = settings.get("n_ctx") if isinstance(settings, dict) else None
     if type(context) is not int or context < 1 or props.get("total_slots") != 1:
+        mark(failure_kind="context_unverified")
         raise AdmissionError(503, scope + "_CONTEXT_UNVERIFIED")
     # Preserve the adopted 8192-token context limit even if the live backend
     # reports a larger context. Allow a small margin for BOS/template variation.
@@ -111,10 +125,12 @@ def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
     if native is not None:
         input_tokens = native.get("input_tokens")
         if type(input_tokens) is not int or input_tokens < 1:
+            mark(failure_kind="invalid_response")
             raise AdmissionError(503, scope + "_TOKEN_COUNT_INVALID")
     else:
         rendered = read("POST", "/apply-template", payload).get("prompt")
         if not isinstance(rendered, str) or not rendered.strip():
+            mark(failure_kind="invalid_response")
             raise AdmissionError(503, scope + "_TEMPLATE_INVALID")
         tokens = read("POST", "/tokenize", {"content": rendered, "add_special": True,
                                            "parse_special": True}).get("tokens")
@@ -128,6 +144,7 @@ def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
                           requested_max_tokens=requested,
                           effective_max_tokens=min(requested, budget) if enough else 0)
     if not enough:
+        mark(failure_kind="context_budget")
         raise AdmissionError(422, scope + "_CONTEXT_INSUFFICIENT")
     return context, min(requested, budget)
 
@@ -2074,6 +2091,9 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                     if not re.fullmatch(r'[0-9]{1,5}', wait_raw) or int(wait_raw) > 30000:
                         raise AdmissionError(422, 'INVALID_WAIT_DEADLINE')
                     diagnostic = {}
+                    correlation_id = self.headers.get('X-AI-Core-Correlation-ID')
+                    if isinstance(correlation_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', correlation_id):
+                        diagnostic['correlation_id'] = correlation_id
                     with coordinator.lease(model, wait_seconds=int(wait_raw) / 1000,
                                            client='mimo-harness') as spec:
                         context, effective = local_chat_token_budget(
@@ -2090,7 +2110,13 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                         'margin_tokens': 32,
                     })
                 except AdmissionError as error:
-                    self._send(error.status, {'error': {'code': error.code}})
+                    payload = {'error': {'code': error.code}}
+                    if diagnostic:
+                        payload['failure'] = {key: value for key, value in diagnostic.items()
+                                              if key in ('stage', 'operation', 'upstream_status',
+                                                         'failure_kind', 'exception_type', 'correlation_id',
+                                                         'fallback') and value is not None}
+                    self._send(error.status, payload)
                 except (ValueError, UnicodeDecodeError, TypeError, KeyError):
                     self._send(400, {'error': {'code': 'BAD_REQUEST'}})
                 return
@@ -2397,7 +2423,17 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                     payload = {'error': {'code': error.code}}
                     if local_token_diagnostic and error.code in ('LOCAL_CHAT_CONTEXT_INSUFFICIENT', 'LOCAL_CHAT_UPSTREAM_REJECTED'):
                         # Exact local counts only; never expose backend text or request content.
-                        payload['token_budget'] = local_token_diagnostic
+                        payload['token_budget'] = {key: value for key, value in local_token_diagnostic.items()
+                                                  if key in ('context_tokens', 'input_tokens',
+                                                             'requested_max_tokens', 'effective_max_tokens')}
+                    if (local_token_diagnostic and error.code in ('LOCAL_CHAT_TOKEN_BUDGET_UNAVAILABLE',
+                                                                   'LOCAL_CHAT_TOKEN_BUDGET_INVALID',
+                                                                   'LOCAL_CHAT_TOKEN_COUNT_INVALID',
+                                                                   'LOCAL_CHAT_TEMPLATE_INVALID',
+                                                                   'LOCAL_CHAT_CONTEXT_UNVERIFIED')):
+                        payload['failure'] = {key: value for key, value in local_token_diagnostic.items()
+                                              if key in ('stage', 'operation', 'upstream_status',
+                                                         'failure_kind', 'exception_type', 'fallback') and value is not None}
                     self._send(error.status,payload)
                 else:
                     self.close_connection = True

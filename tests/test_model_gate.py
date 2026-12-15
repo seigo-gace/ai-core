@@ -1561,6 +1561,17 @@ class GateHttpTests(unittest.TestCase):
                 run(content)
             self.assertEqual(raised.exception.code,503)
             self.assertEqual(json.load(raised.exception)['error']['code'],code)
+        body={'model':'/models/coder.gguf','messages':[{'role':'user','content':'native-failure'}],
+              'max_tokens':64,'stream':False}
+        req=request.Request(self.base+'/v1/chat/completions/input_tokens',data=json.dumps(body).encode(),
+            headers={'Content-Type':'application/json','Authorization':'Bearer EXISTING_TEST_KEY_12345',
+                     'X-AI-Core-Client':'mimo-harness','X-AI-Core-Correlation-ID':'corr-native-503'})
+        with self.assertRaises(error.HTTPError) as raised:
+            request.urlopen(req,timeout=3)
+        failure=json.load(raised.exception)['failure']
+        self.assertEqual(failure, {'stage':'token_preflight','operation':'/v1/chat/completions/input_tokens',
+                                   'upstream_status':503,'failure_kind':'backend_http',
+                                   'correlation_id':'corr-native-503'})
         with self.assertRaises(error.HTTPError) as raised:
             run('too-long',True)
         self.assertEqual(raised.exception.code,422)
