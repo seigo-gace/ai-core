@@ -91,6 +91,18 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertFalse(_new_tool_observation(call, {"output": "", "metadata": {"cwd": "/workspace"}}, seen))
         self.assertFalse(seen)
 
+    def test_native_compaction_admission_uses_actual_generation_budget(self):
+        from runtime.mimo_harness import _preflight_and_wire_kwargs
+        defaults = {"max_tokens": 2048, "api_key": "not-on-wire", "temperature": 0.6}
+        measured, wire = _preflight_and_wire_kwargs(defaults, {})
+        self.assertEqual(measured["max_tokens"], 2048)
+        self.assertEqual(wire["max_tokens"], 2048)
+        self.assertNotIn("api_key", measured)
+        measured, wire = _preflight_and_wire_kwargs(defaults, {"max_tokens": 3072, "tools": []})
+        self.assertEqual(measured["max_tokens"], wire["max_tokens"])
+        self.assertEqual(wire["max_tokens"], 3072)
+        self.assertEqual(wire["tools"], [])
+
     def test_context_window_is_explicit_and_bounded(self):
         self.assertEqual(_context_window(None), 16384)
         self.assertEqual(_context_window("16384"), 16384)

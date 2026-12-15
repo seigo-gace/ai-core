@@ -164,6 +164,19 @@ def _request_kwargs(model_kwargs: dict[str, Any], query_kwargs: dict[str, Any]) 
     return merged
 
 
+def _preflight_and_wire_kwargs(model_kwargs: dict[str, Any], query_kwargs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Use identical requested generation capacity at admission and dispatch.
+
+    Native compaction is a model query too. Do not silently substitute a
+    smaller summary budget or admit a request different from its actual wire.
+    """
+    request = _request_kwargs(model_kwargs, query_kwargs)
+    wire = dict(query_kwargs)
+    if "max_tokens" in request:
+        wire["max_tokens"] = request["max_tokens"]
+    return request, wire
+
+
 def _context_window(value: int | str | None) -> int:
     """Return the configured model context without silently accepting junk."""
     if value is None:
@@ -659,14 +672,9 @@ def run_task(
             return _call_unwrapped_query(OpenAIChatModel, self, messages, kwargs)
 
         def query(self, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
-            call_kwargs = _request_kwargs(self.config.model_kwargs, kwargs)
+            call_kwargs, wire_kwargs = _preflight_and_wire_kwargs(self.config.model_kwargs, kwargs)
             is_compaction = not kwargs
             correlation_id = uuid.uuid4().hex
-            if is_compaction:
-                # The pinned public agent uses a plain model query for its
-                # summary turn. Reserve a bounded summary budget so the
-                # native preflight can admit compaction near the window edge.
-                call_kwargs["max_tokens"] = min(int(call_kwargs["max_tokens"]), 512)
             try:
                 result = preflight_budget(
                     base_url=self.config.model_kwargs.get("base_url") or self.config.base_url or base_url,
@@ -743,7 +751,7 @@ def run_task(
             preflights.append(result)
             request_started = time.monotonic()
             try:
-                response = super().query(messages, **kwargs)
+                response = super().query(messages, **wire_kwargs)
             except Exception as error:
                 failure = _error_observation(
                     error, stage="inference",
