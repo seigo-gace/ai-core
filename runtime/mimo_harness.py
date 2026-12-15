@@ -952,6 +952,8 @@ def _register_capability_tools() -> tuple[str, ...]:
         from runtime.mimo_lsp import lookup_lsp
 
 
+    catalog = CapabilityCatalog("/workspace")
+
     class CapabilitySearchTool(BaseTool):
         @property
         def name(self) -> str:
@@ -978,7 +980,6 @@ def _register_capability_tools() -> tuple[str, ...]:
         def execute(self, params: Any, context: dict[str, Any] | None = None) -> ToolOutput:
             if not isinstance(params, dict) or not str(params.get("query", "")).strip():
                 raise ToolException("skill_search requires a non-empty query")
-            catalog = CapabilityCatalog("/workspace")
             results = catalog.search(str(params["query"]))
             payload = {
                 "schema": "ai-core.mimo-capability-search/v1",
@@ -1007,6 +1008,8 @@ def _register_capability_tools() -> tuple[str, ...]:
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "description": "Exact capability_id from skill_search."},
+                    "offset": {"type": "integer", "minimum": 0, "description": "Next offset from preceding load."},
+                    "revision": {"type": "string", "description": "Exact revision returned by the preceding load, required for paging."},
                 },
                 "required": ["name"],
                 "additionalProperties": False,
@@ -1015,8 +1018,7 @@ def _register_capability_tools() -> tuple[str, ...]:
         def execute(self, params: Any, context: dict[str, Any] | None = None) -> ToolOutput:
             if not isinstance(params, dict) or not str(params.get("name", "")).strip():
                 raise ToolException("skill_load requires an exact name")
-            catalog = CapabilityCatalog("/workspace")
-            item = catalog.load(str(params["name"]))
+            item = catalog.load(str(params["name"]), params.get("offset", 0), params.get("revision"))
             if item is None:
                 return ToolOutput(output="Capability not found", success=False, metadata={"capability_load": True})
             payload = {
@@ -1026,6 +1028,8 @@ def _register_capability_tools() -> tuple[str, ...]:
                 "source": item.source,
                 "revision": item.revision,
                 "content": item.content,
+                "total_chars": item.total_chars,
+                "next_offset": item.next_offset,
             }
             return ToolOutput(
                 output=json.dumps(payload, ensure_ascii=False),
@@ -1073,8 +1077,8 @@ def _register_capability_tools() -> tuple[str, ...]:
             )
 
 
-    mimo_tools.MIMOCODE_TOOL_CLASSES.setdefault("skill_search", CapabilitySearchTool)
-    mimo_tools.MIMOCODE_TOOL_CLASSES.setdefault("skill_load", CapabilityLoadTool)
+    mimo_tools.MIMOCODE_TOOL_CLASSES["skill_search"] = CapabilitySearchTool
+    mimo_tools.MIMOCODE_TOOL_CLASSES["skill_load"] = CapabilityLoadTool
     mimo_tools.MIMOCODE_TOOL_CLASSES.setdefault("repo_map", RepositoryMapTool)
 
     class RepositoryLspTool(BaseTool):

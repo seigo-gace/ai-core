@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,8 @@ class Capability:
     source: str
     revision: str
     path: str | None = None
+    total_chars: int | None = None
+    next_offset: int | None = None
 
 
 _BUILTIN = (
@@ -104,6 +107,8 @@ class CapabilityCatalog:
     def __init__(self, workspace: str | Path):
         self.workspace = Path(workspace).resolve()
         self._entries: dict[str, Capability] = {item.name: item for item in _BUILTIN}
+        self._local_metadata = {}
+        self.collisions = []
         self._discover_local()
 
     def _discover_local(self) -> None:
@@ -112,6 +117,9 @@ class CapabilityCatalog:
             self.workspace / ".agents" / "skills",
             self.workspace / "skills",
         )
+        self._entries = {item.name: item for item in _BUILTIN}
+        self.collisions = []
+        seen = set()
         for root in roots:
             if not root.is_dir():
                 continue
@@ -119,20 +127,35 @@ class CapabilityCatalog:
                 try:
                     resolved = path.resolve(strict=True)
                     resolved.relative_to(self.workspace)
-                    text = resolved.read_text(encoding="utf-8", errors="replace")
+                    resolved.relative_to(root.resolve(strict=True))
+                    stat = resolved.stat()
+                    stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                    seen.add(resolved)
+                    cached = self._local_metadata.get(resolved)
+                    if cached is not None and cached[0] == stamp:
+                        text = cached[1]
+                    else:
+                        with resolved.open(encoding="utf-8", errors="replace") as stream:
+                            text = stream.read(8192)
+                        self._local_metadata[resolved] = (stamp, text)
                 except (OSError, ValueError):
                     continue
                 name = _frontmatter_value(text, "name") or resolved.parent.name
                 description = _frontmatter_value(text, "description") or "Workspace-provided development skill."
+                if name in self._entries:
+                    self.collisions.append(name)
+                    continue
                 self._entries[name] = Capability(
                     name=name,
                     aliases=(),
                     description=description,
-                    content=text[:MAX_CONTENT_CHARS],
+                    content="",
                     source="workspace SKILL.md",
-                    revision="workspace",
+                    revision="workspace-unloaded",
                     path=str(resolved),
                 )
+
+        self._local_metadata = {key: value for key, value in self._local_metadata.items() if key in seen}
 
     def summary(self) -> list[dict[str, Any]]:
         return [
@@ -141,6 +164,7 @@ class CapabilityCatalog:
         ]
 
     def search(self, query: str, limit: int = MAX_RESULTS) -> list[dict[str, Any]]:
+        self._discover_local()
         query_tokens = set(_tokens(query))
         normalized = query.casefold().strip()
         scored: list[tuple[float, Capability, str]] = []
@@ -170,16 +194,29 @@ class CapabilityCatalog:
             for score, item, reason in scored[: max(1, min(limit, MAX_RESULTS))]
         ]
 
-    def load(self, name: str) -> Capability | None:
+    def load(self, name: str, offset: int = 0, revision: str | None = None) -> Capability | None:
+        self._discover_local()
+        if type(offset) is not int or offset < 0 or (offset and not revision):
+            return None
         item = self._entries.get(name)
         if item is None:
             return None
         if item.path is None:
-            return item
+            return item if offset == 0 and revision in (None, item.revision) else None
         try:
             resolved = Path(item.path).resolve(strict=True)
             resolved.relative_to(self.workspace)
-            content = resolved.read_text(encoding="utf-8", errors="replace")[:MAX_CONTENT_CHARS]
+            if resolved != Path(item.path):
+                return None
+            raw = resolved.read_bytes()
+            version = "sha256:" + hashlib.sha256(raw).hexdigest()
+            if revision is not None and revision != version:
+                return None
+            content = raw.decode("utf-8", errors="replace")
+            if offset > len(content):
+                return None
         except (OSError, ValueError):
             return None
-        return Capability(item.name, item.aliases, item.description, content, item.source, item.revision, str(resolved))
+        end = min(len(content), offset + MAX_CONTENT_CHARS)
+        return Capability(item.name, item.aliases, item.description, content[offset:end], item.source,
+                          version, str(resolved), len(content), end if end < len(content) else None)

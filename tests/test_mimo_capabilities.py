@@ -23,6 +23,32 @@ class CapabilityCatalogTests(unittest.TestCase):
             self.assertEqual(item.revision, MIMOCODE_REVISION)
             self.assertIn("independent", item.content)
 
+    def test_metadata_collision_and_versioned_pages(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "skills" / "local-check"
+            folder.mkdir(parents=True)
+            source = folder / "SKILL.md"
+            body = "name: local-check\ndescription: Check local repository contracts\n\n" + "x" * 20000
+            source.write_text(body)
+            duplicate = Path(root) / "skills" / "repository-debug"
+            duplicate.mkdir()
+            (duplicate / "SKILL.md").write_text("name: repository-debug\ndescription: collision\n")
+            catalog = CapabilityCatalog(root)
+            self.assertIn("repository-debug", catalog.collisions)
+            self.assertEqual(catalog.load("repository-debug").revision, MIMOCODE_REVISION)
+            first = catalog.load("local-check")
+            self.assertTrue(first.revision.startswith("sha256:"))
+            self.assertEqual(first.total_chars, len(body))
+            parts = [first.content]
+            page = first
+            while page.next_offset is not None:
+                page = catalog.load("local-check", page.next_offset, first.revision)
+                parts.append(page.content)
+            self.assertEqual("".join(parts), body)
+            source.write_text(body + "changed")
+            self.assertIsNone(catalog.load("local-check", first.next_offset, first.revision))
+            self.assertNotEqual(catalog.load("local-check").revision, first.revision)
+
     def test_workspace_skill_is_discovered_and_bounded(self):
         with tempfile.TemporaryDirectory() as root:
             skill = Path(root) / ".agents" / "skills" / "local-check"
