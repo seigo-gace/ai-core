@@ -283,7 +283,8 @@ def _page_read_observations(messages: list[dict[str, Any]], archive_dir: Path, *
             if i not in historical and len(content.encode("utf-8")) < 4096:
                 continue
         elif (name == "bash" and i in historical
-              and content.startswith("[native bash observation; exit=0]")):
+              and len(content.encode("utf-8")) >= 4096
+              and not (content.startswith("[native bash observation") and "exit=1" in content[:256])):
             source = "historical bash result " + str(row.get("tool_call_id"))
         else:
             continue

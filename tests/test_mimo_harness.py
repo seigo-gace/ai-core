@@ -716,3 +716,16 @@ class NativeStreamTerminalRegression(unittest.TestCase):
             self.assertEqual(records[0]["source"], "/workspace/server/app.js")
             self.assertEqual(Path(records[0]["archive_path"]).read_text(), content)
             self.assertNotEqual(projected[1]["content"], content)
+
+    def test_large_historical_bash_is_reversibly_paged(self):
+        import tempfile
+        from pathlib import Path
+        from runtime.mimo_harness import _page_read_observations
+        old = "[native bash observation abc; exit=0]\n" + "x" * 6000
+        messages = [{"role": "assistant", "tool_calls": [{"id": "old"}]},
+                    {"role": "tool", "name": "bash", "tool_call_id": "old", "content": old},
+                    {"role": "assistant", "tool_calls": [{"id": "latest"}]},
+                    {"role": "tool", "name": "bash", "tool_call_id": "latest", "content": "latest"}]
+        with tempfile.TemporaryDirectory() as directory:
+            projected, records = next(_page_read_observations(messages, Path(directory)))
+            self.assertEqual(records[0]["tool_call_id"], "old")
