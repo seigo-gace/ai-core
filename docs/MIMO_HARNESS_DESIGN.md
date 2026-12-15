@@ -179,3 +179,9 @@ The behavior is covered by a Docker-only deterministic test of the unwrapped cal
 Adaptive step extension now observes the pinned public loop's actual tool outcomes through a thin adapter wrapper. A turn containing a tool exception or an explicit `success: false` result cannot purchase additional steps, even when the public loop reports no format error. Successful outcomes are counted in the existing adaptive-step receipt event. This preserves the public loop and native recovery path while preventing failed diagnostics or failed tests from being misclassified as productive progress.
 
 The change is a common execution policy, not an E01/L3-specific rule and not a completion claim. Deterministic Harness tests cover exception, failed-output, successful-output, and legacy dictionary outcomes. A fixed-identity real-model comparison remains required before measuring practical quality or wall-time impact.
+
+## Symbol call candidates for complex repository analysis (2026-12-15)
+
+The bounded RepoMap now includes static call-site candidates for symbols defined by matched files, with source path, line, target file, and target definition line. It expands the existing symbol scan to a bounded 64 definitions per file and caps references at 320. This supplies concrete caller candidates for complex design/debug work without claiming semantic LSP truth; exact meaning still requires targeted source inspection or the optional LSP adapter.
+
+The result remains read-only, workspace-bounded, and token-budgeted. It is intended to reduce caller omission and unsupported impact claims such as the preserved R2 review finding; it does not certify correctness, replace independent review, or change Lord integration status.

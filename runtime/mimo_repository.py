@@ -19,6 +19,7 @@ DEFAULT_MAX_CHARS = 12_000
 MAX_FILES = 96
 MAX_EDGES = 320
 MAX_SYMBOLS = 160
+MAX_SYMBOL_REFERENCES = 320
 _MANIFESTS = {
     "package.json",
     "pyproject.toml",
@@ -69,15 +70,47 @@ def _symbols(path: Path, relative: str) -> list[dict[str, Any]]:
         return []
     found: list[dict[str, Any]] = []
     for line_number, line in enumerate(text.splitlines()[:20_000], start=1):
-        for pattern in _SYMBOL_PATTERNS:
+        for pattern_index, pattern in enumerate(_SYMBOL_PATTERNS):
             match = pattern.match(line)
             if match:
-                found.append({"file": relative, "name": match.group(1), "line": line_number})
+                found.append({"file": relative, "name": match.group(1), "line": line_number, "kind": "callable" if pattern_index in (0, 2, 4, 5) else "binding"})
                 break
-        if len(found) >= 8:
+        if len(found) >= 64:
             break
     return found
 
+
+
+
+def _symbol_call_candidates(root: Path, paths: list[str], symbols: list[dict[str, Any]], matched_paths: set[str], priority_paths: set[str] | frozenset[str] = frozenset()) -> list[dict[str, Any]]:
+    """Find bounded call-site candidates for symbols defined by matched files."""
+    targets: dict[str, list[dict[str, Any]]] = {}
+    for symbol in symbols:
+        if symbol.get("file") in matched_paths and symbol.get("kind") == "callable" and isinstance(symbol.get("name"), str):
+            targets.setdefault(symbol["name"], []).append(symbol)
+    if not targets:
+        return []
+    pattern = re.compile(r"\b(?:" + "|".join(re.escape(name) for name in sorted(targets, key=len, reverse=True)) + r")\s*\(")
+    references: list[dict[str, Any]] = []
+    for relative in sorted(paths, key=lambda value: (0 if value in priority_paths and "/test" not in value else 1 if value in priority_paths else 2, value)):
+        path = root / relative
+        if not path.is_file() or path.suffix.casefold() not in _SOURCE_EXTENSIONS:
+            continue
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[:20_000]
+        except OSError:
+            continue
+        for line_number, line in enumerate(lines, start=1):
+            for match in pattern.finditer(line):
+                name = match.group(0).split("(", 1)[0].strip()
+                for target in targets.get(name, []):
+                    if relative == target["file"] and line_number == target["line"]:
+                        continue
+
+                    references.append({"source": relative, "symbol": name, "line": line_number, "target": target["file"], "target_line": target["line"]})
+                    if len(references) >= MAX_SYMBOL_REFERENCES:
+                        return references
+    return references
 
 def _manifest(path: Path, relative: str) -> dict[str, Any]:
     item: dict[str, Any] = {"file": relative, "kind": path.name}
@@ -122,6 +155,7 @@ def _render(result: dict[str, Any], max_files: int, max_symbols: int, max_edges:
     max_edges = max_edges if max_edges is not None else max(20, max_files * 4)
     value["files"] = result["files"][:max_files]
     value["symbols"] = result["symbols"][:max_symbols]
+    value["symbol_references"] = result["symbol_references"][:max_edges]
     value["edges"] = result["edges"][:max_edges]
     value["impact"] = {
         "matched": result["impact"]["matched"][:max_files],
@@ -131,6 +165,7 @@ def _render(result: dict[str, Any], max_files: int, max_symbols: int, max_edges:
     value["truncated"] = (
         len(value["files"]) < len(result["files"])
         or len(value["symbols"]) < len(result["symbols"])
+        or len(value["symbol_references"]) < len(result["symbol_references"])
         or len(value["edges"]) < len(result["edges"])
     )
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
@@ -195,6 +230,7 @@ def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFA
         edge_items = [edge for edge in edge_items if edge["source"] in selected or edge.get("target") in selected]
     file_items.sort(key=lambda item: (0 if item["path"] in matched_paths else 1, item["path"]))
     edge_items.sort(key=lambda item: (item["source"], item.get("target") or item["import"]))
+    symbol_references = _symbol_call_candidates(root, paths, symbol_items, matched_paths, set(dependents))
     impact = {"matched": sorted(matched_paths), "dependencies": sorted(dependencies), "dependents": sorted(dependents)}
 
     result: dict[str, Any] = {
@@ -206,6 +242,7 @@ def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFA
         "manifests": manifests[:32],
         "symbols": symbol_items,
         "edges": edge_items,
+        "symbol_references": symbol_references,
         "impact": impact,
         "analysis": {
             "mode": "bounded-static",
@@ -229,6 +266,7 @@ def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFA
         "manifest_count": len(manifests),
         "symbol_count": len(symbol_items),
         "edge_count": len(edge_items),
+        "symbol_references": symbol_references[:MAX_SYMBOL_REFERENCES],
         "impact": impact,
         "analysis": result["analysis"],
         "files": [item["path"] for item in file_items[:12]],

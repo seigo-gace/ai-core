@@ -29,6 +29,10 @@ class RepositoryMapTests(unittest.TestCase):
             'const { roleFor } = require("./roles.cjs");\nmodule.exports = { roleFor };\n',
             encoding="utf-8",
         )
+        (root / "src" / "consumer.cjs").write_text(
+            'const { keyFor } = require("./cache.cjs");\nmodule.exports = () => keyFor("a", "b");\n',
+            encoding="utf-8",
+        )
         subprocess.run(["git", "init", "-q"], cwd=root, check=True)
         subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=root, check=True)
         subprocess.run(["git", "config", "user.name", "test"], cwd=root, check=True)
@@ -49,9 +53,14 @@ class RepositoryMapTests(unittest.TestCase):
         holder, root = self._repo()
         self.addCleanup(holder.cleanup)
         result = build_repo_map(root, query="cache")
-        self.assertEqual([item["path"] for item in result["files"]], ["src/cache.cjs"])
+        self.assertEqual([item["path"] for item in result["files"]], ["src/cache.cjs", "src/consumer.cjs"])
         self.assertTrue(result["symbols"])
+    def test_query_reports_symbol_call_candidates(self):
+        holder, root = self._repo()
+        self.addCleanup(holder.cleanup)
+        result = build_repo_map(root, query="cache")
 
+        self.assertTrue(any(item["source"] == "src/consumer.cjs" and item["symbol"] == "keyFor" for item in result["symbol_references"]))
     def test_path_query_requires_all_path_tokens(self):
         holder, root = self._repo()
         self.addCleanup(holder.cleanup)
