@@ -181,6 +181,10 @@ def _preflight_and_wire_kwargs(model_kwargs: dict[str, Any], query_kwargs: dict[
     smaller summary budget or admit a request different from its actual wire.
     """
     request = _request_kwargs(model_kwargs, query_kwargs)
+    if request.get("stream") is True:
+        options = dict(request.get("stream_options") or {})
+        options["include_usage"] = True
+        request["stream_options"] = options
     wire = dict(query_kwargs)
     wire.update(request)
     # The native SDK merges extra_body into the JSON body (explicit keys win).
@@ -189,6 +193,35 @@ def _preflight_and_wire_kwargs(model_kwargs: dict[str, Any], query_kwargs: dict[
     if extra:
         body.update(extra)
     return body, wire
+
+
+def _validate_native_stream_result(token_count, payload, finish_reason):
+    """The pinned mimoagent collector assembles indexed chunks; authorize only
+    a terminal, fully accounted result. Gate owns SSE [DONE] and physical lease.
+    Never dispatch a partial tool request or implicitly resend an uncertain call.
+    """
+    if finish_reason == "length":
+        raise HarnessError("MIMO_STREAM_LENGTH_EXHAUSTED")
+    if finish_reason not in ("stop", "tool_calls"):
+        raise HarnessError("MIMO_STREAM_TERMINAL_MISSING")
+    if type(getattr(token_count, "input_tokens", None)) is not int or token_count.input_tokens <= 0:
+        raise HarnessError("MIMO_STREAM_USAGE_MISSING")
+    calls = payload.get("tool_calls") or []
+    if bool(calls) != (finish_reason == "tool_calls"):
+        raise HarnessError("MIMO_STREAM_TOOL_TERMINAL_MISMATCH")
+    ids = set()
+    for call in calls:
+        ident, fn = call.get("id"), call.get("function") or {}
+        if not isinstance(ident, str) or not ident or ident in ids or not fn.get("name"):
+            raise HarnessError("MIMO_STREAM_TOOL_INCOMPLETE")
+        ids.add(ident)
+        try:
+            arguments = json.loads(fn.get("arguments", ""))
+        except (TypeError, ValueError) as error:
+            raise HarnessError("MIMO_STREAM_TOOL_INCOMPLETE") from error
+        if not isinstance(arguments, dict):
+            raise HarnessError("MIMO_STREAM_TOOL_INCOMPLETE")
+    return token_count, payload, finish_reason
 
 
 def _historical_tool_results(messages):
@@ -209,7 +242,7 @@ def _historical_tool_results(messages):
 
 
 def _page_read_observations(messages: list[dict[str, Any]], archive_dir: Path, *, sensitive_values=()):
-    """Yield reversible, largest-first projections of source observations.
+    """Yield reversible, suffix-first projections of source observations.
 
     Preserve the original request, assistant calls and latest completed tool
     round. Older complete rounds can also contain medium-sized reads or Bash
@@ -246,7 +279,7 @@ def _page_read_observations(messages: list[dict[str, Any]], archive_dir: Path, *
         candidates.append((len(content.encode("utf-8")), i, source, content))
     projected = list(messages)
     records = []
-    for _, i, source, content in sorted(candidates, key=lambda item: (item[1] in historical, item[0]), reverse=True):
+    for _, i, source, content in sorted(candidates, key=lambda item: (item[1] in historical, item[1] if item[1] in historical else item[0]), reverse=True):
         raw = content.encode("utf-8")
         digest = hashlib.sha256(raw).hexdigest()
         path = archive_dir / (digest + ".txt")
@@ -640,7 +673,8 @@ def preflight_budget(
     requested = request_kwargs.get("max_tokens")
     if type(requested) is not int or requested < 1:
         raise HarnessError("MIMO_OUTPUT_BUDGET_REQUIRED")
-    payload = {"model": model, "messages": messages, **request_kwargs, "stream": False}
+    payload = {"model": model, "messages": messages, **request_kwargs}
+    payload.setdefault("stream", False)
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
@@ -1161,6 +1195,10 @@ def run_task(
         def _query(self, messages: list[dict[str, Any]], **kwargs: Any) -> tuple[Any, dict[str, Any]]:
             return _call_unwrapped_query(OpenAIChatModel, self, messages, kwargs)
 
+        def _query_streaming(self, messages, call_kwargs):
+            # Reuse the existing mimoagent SDK and indexed chunk aggregation.
+            return _validate_native_stream_result(*super()._query_streaming(messages, call_kwargs))
+
         def query(self, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
             call_kwargs, wire_kwargs = _preflight_and_wire_kwargs(self.config.model_kwargs, kwargs)
             is_compaction = not kwargs
@@ -1325,6 +1363,7 @@ def run_task(
                 "input_tokens": result.get("input_tokens"),
                 "requested_max_tokens": result.get("requested_max_tokens"),
                 "effective_max_tokens": result.get("effective_max_tokens"),
+                "stream": wire_kwargs.get("stream") is True,
             })
             return response
 
@@ -1394,6 +1433,10 @@ def run_task(
         "context_window_configured": context_window,
         "container_execution": {"workspace": "/workspace", "node_host_execution": False},
     }
+    stream_mode = os.environ.get("MIMO_STREAM_MODE", "1")
+    if stream_mode not in ("0", "1"):
+        raise HarnessError("MIMO_STREAM_MODE_INVALID")
+    stream_enabled = stream_mode == "1"
     model = BudgetedOpenAIChatModel(
         model_name=model_name,
         model_kwargs={
@@ -1401,7 +1444,7 @@ def run_task(
             "api_key": api_key,
             "temperature": temperature,
             "max_tokens": max_tokens,
-            "stream": False,
+            "stream": stream_enabled,
             "extra_headers": {"X-AI-Core-Client": "mimo-harness"},
         },
         timeout=timeout,
@@ -1515,7 +1558,7 @@ def run_task(
             message,
             task=task,
             preflight=preflights,
-            generation={"temperature": temperature, "max_tokens": max_tokens, "stream": False},
+            generation={"temperature": temperature, "max_tokens": max_tokens, "stream": stream_enabled},
             capability_profile=capability_profile,
             request_metrics=request_metrics,
             started_at=run_started_at,

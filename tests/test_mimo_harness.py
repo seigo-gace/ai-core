@@ -609,3 +609,84 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertEqual(identity["harness_image_digest"], "UNKNOWN")
 if __name__ == "__main__":
     unittest.main()
+
+class NativeStreamTerminalRegression(unittest.TestCase):
+    def test_stream_usage_and_wire_are_aligned(self):
+        from runtime.mimo_harness import _preflight_and_wire_kwargs
+        body, wire = _preflight_and_wire_kwargs({"stream":True,"max_tokens":2048},{})
+        self.assertEqual(body,wire)
+        self.assertEqual(body["stream_options"],{"include_usage":True})
+        body, wire = _preflight_and_wire_kwargs({"stream":False,"max_tokens":2048},{})
+        self.assertFalse(body["stream"])
+        self.assertNotIn("stream_options",wire)
+
+    def test_actual_sdk_stream_collector_and_fail_closed_terminal(self):
+        import json
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+        from runtime.mimo_harness import _validate_native_stream_result, _call_unwrapped_query, HarnessError
+        from mimoagent.models.openai_chat import OpenAIChatModel
+        scenarios = [
+            ("tool_calls", True, ['{"x":','1}'], None),
+            (None, True, ['{"x":'], "MIMO_STREAM_TERMINAL_MISSING"),
+            ("tool_calls", False, ['{"x":','1}'], "MIMO_STREAM_USAGE_MISSING"),
+            ("length", True, ['{"x":'], "MIMO_STREAM_LENGTH_EXHAUSTED"),
+            ("tool_calls", True, ['{"x":'], "MIMO_STREAM_TOOL_INCOMPLETE"),
+        ]
+        class Guarded(OpenAIChatModel):
+            def _query(self,messages,**kwargs):
+                return _call_unwrapped_query(OpenAIChatModel,self,messages,kwargs)
+            def _query_streaming(self,messages,call_kwargs):
+                return _validate_native_stream_result(*super()._query_streaming(messages,call_kwargs))
+        for finish, usage, fragments, error in scenarios:
+            calls=[]
+            class Handler(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    calls.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                    self.send_response(200)
+                    self.send_header("Content-Type","text/event-stream")
+                    self.end_headers()
+                    def emit(choices, usage_value=None):
+                        data={"id":"fixture","object":"chat.completion.chunk","created":1,"model":"fixture","choices":choices}
+                        if usage_value is not None: data["usage"]=usage_value
+                        self.wfile.write(("data: "+json.dumps(data)+chr(10)*2).encode())
+                    for i,frag in enumerate(fragments):
+                        fn={"arguments":frag}
+                        tc={"index":0,"function":fn}
+                        if i==0: tc.update(id="call_1",type="function");fn["name"]="read"
+                        emit([{"index":0,"delta":{"tool_calls":[tc]},"finish_reason":None}])
+                    if finish is not None: emit([{"index":0,"delta":{},"finish_reason":finish}])
+                    if usage: emit([],{"prompt_tokens":20,"completion_tokens":8,"total_tokens":28})
+                    self.wfile.write(("data: [DONE]"+chr(10)*2).encode())
+                def log_message(self,*args): pass
+            server=HTTPServer(("127.0.0.1",0),Handler); thread=Thread(target=server.serve_forever,daemon=True);thread.start()
+            try:
+                model=Guarded(model_name="fixture",model_kwargs={"base_url":f"http://127.0.0.1:{server.server_port}/v1","api_key":"fixture","stream":True,"max_tokens":8},max_retries=0)
+                if error:
+                    with self.assertRaisesRegex(HarnessError,error): model.query([{"role":"user","content":"fixture"}])
+                else:
+                    result=model.query([{"role":"user","content":"fixture"}])
+                    self.assertEqual(json.loads(result["tool_calls"][0]["function"]["arguments"]),{"x":1})
+                    self.assertEqual(model.token_stats.input_tokens,20)
+                self.assertEqual(len(calls),1)
+                self.assertTrue(calls[0]["stream"])
+                self.assertTrue(calls[0]["stream_options"]["include_usage"])
+            finally:
+                server.shutdown();server.server_close();thread.join(timeout=5)
+
+    def test_suffix_first_preserves_earliest_complete_round(self):
+        import tempfile
+        from pathlib import Path
+        from runtime.mimo_harness import _page_read_observations
+        messages=[{"role":"user","content":"original"}]
+        for i,n in enumerate([8000,4000,100]):
+            ident="call_"+str(i)
+            messages.extend([{"role":"assistant","tool_calls":[{"id":ident}]},
+                {"role":"tool","name":"read","tool_call_id":ident,
+                 "content":"<path>/workspace/f"+str(i)+"</path><type>file</type><content>"+("x"*n)+"</content>"}])
+        with tempfile.TemporaryDirectory() as d:
+            projected,archived=next(_page_read_observations(messages,Path(d)))
+            self.assertEqual(projected[:4],messages[:4])
+            self.assertEqual(archived[0]["tool_call_id"],"call_1")
+            self.assertEqual(Path(archived[0]["archive_path"]).read_text(),messages[4]["content"])
+            self.assertEqual(projected[-1],messages[-1])
