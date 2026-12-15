@@ -54,6 +54,44 @@ def _tool_outcome_succeeded(outcome: Any) -> bool:
     return success is not False
 
 
+def _new_tool_observation(call: dict[str, Any], outcome: Any, seen: set[str]) -> bool:
+    """Credit distinct real observations, including an executed failing test.
+
+    The pinned native agent adds cwd metadata only after real tool execution;
+    its blocked dummy and captured exceptions must not earn continuation.
+    Success alone is not progress. Ignore call IDs and timing metadata.
+    """
+    if not isinstance(outcome, dict):
+        return False
+    metadata = outcome.get("metadata")
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("cwd"), str) or not metadata["cwd"]:
+        return False
+    fn = call.get("function") or {}
+    name = fn.get("name")
+    if not isinstance(name, str) or not name:
+        return False
+    output = outcome.get("output")
+    if not isinstance(output, str) or not output.strip():
+        return False
+    args = fn.get("arguments", {})
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return False
+    stable = {
+        "tool": name, "args": args, "cwd": metadata["cwd"],
+        "output": output, "returncode": metadata.get("returncode"),
+        "success": outcome.get("success"),
+    }
+    import hashlib
+    key = hashlib.sha256(json.dumps(stable, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+    if key in seen:
+        return False
+    seen.add(key)
+    return True
+
+
 def _call_unwrapped_query(model_class: Any, instance: Any, messages: list[dict[str, Any]], kwargs: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
     implementation = getattr(model_class._query, "__wrapped__", model_class._query)
     return implementation(instance, messages, **kwargs)
@@ -820,6 +858,8 @@ def run_task(
     agent_ref = agent
     adaptive_step_events: list[dict[str, Any]] = []
     tool_turn_progress: list[dict[str, Any]] = []
+    seen_tool_observations: set[str] = set()
+    credited_turn_count = 0
     original_run_tool_calls = agent._run_tool_calls
 
     def tracked_run_tool_calls(tool_calls: list[dict[str, Any]]) -> list[Any]:
@@ -828,12 +868,15 @@ def run_task(
             "tool_count": len(outcomes),
             "successful_tools": sum(_tool_outcome_succeeded(outcome) for outcome in outcomes),
             "failed_tools": sum(not _tool_outcome_succeeded(outcome) for outcome in outcomes),
+            "new_observations": sum(_new_tool_observation(call, outcome, seen_tool_observations)
+                                    for call, outcome in zip(tool_calls, outcomes)),
         })
         return outcomes
 
     agent._run_tool_calls = tracked_run_tool_calls
     original_after_step = agent.after_step
     def adaptive_after_step() -> None:
+        nonlocal credited_turn_count
         original_after_step()
         if not adaptive_steps:
             return
@@ -842,8 +885,13 @@ def run_task(
             return
         if agent.tool_call_errors and agent.tool_call_errors[-1]:
             return
-        if not tool_turn_progress or tool_turn_progress[-1]["failed_tools"]:
+        # Spend observations only once. A genuinely new failed execution may
+        # supply the evidence needed for correction; a repeated success cannot.
+        pending = tool_turn_progress[credited_turn_count:]
+        new_observations = sum(turn["new_observations"] for turn in pending)
+        if not new_observations or not pending[-1]["new_observations"]:
             return
+        credited_turn_count = len(tool_turn_progress)
         previous = agent.config.step_limit
         updated = _next_adaptive_step_limit(previous, max_step_limit)
         agent.config.step_limit = updated
@@ -851,8 +899,10 @@ def run_task(
             "after_step": current,
             "previous_limit": previous,
             "new_limit": updated,
-            "reason": "successful_tool_turn",
+            "reason": "new_tool_observation",
+            "new_observations": new_observations,
             "successful_tools": tool_turn_progress[-1]["successful_tools"],
+            "failed_tools": tool_turn_progress[-1]["failed_tools"],
         })
     agent.after_step = adaptive_after_step
     started = time.monotonic()

@@ -68,6 +68,29 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertFalse(_tool_outcome_succeeded(RuntimeError("tool failed")))
         self.assertTrue(_tool_outcome_succeeded({"output": "ok"}))
         self.assertFalse(_tool_outcome_succeeded({"success": False, "output": "failed"}))
+    def test_new_failed_execution_evidence_enables_correction_once(self):
+        from runtime.mimo_harness import _new_tool_observation
+        seen = set()
+        call = {"id": "first", "function": {"name": "bash", "arguments": '{"command":"npm test"}'}}
+        failed = {"success": False, "output": "AssertionError: expected 1, got 0",
+                  "metadata": {"cwd": "/workspace", "returncode": 1, "duration": 1}}
+        self.assertTrue(_new_tool_observation(call, failed, seen))
+        call["id"] = "retry"
+        failed["metadata"]["duration"] = 2
+        self.assertFalse(_new_tool_observation(call, failed, seen))
+        passed = {"success": True, "output": "tests passed", "metadata": {"cwd": "/workspace", "returncode": 0}}
+        self.assertTrue(_new_tool_observation(call, passed, seen))
+        self.assertFalse(_new_tool_observation(call, passed, seen))
+
+    def test_new_observation_does_not_credit_blocked_or_format_failures(self):
+        from runtime.mimo_harness import _new_tool_observation
+        seen = set()
+        call = {"function": {"name": "bash", "arguments": "{}"}}
+        self.assertFalse(_new_tool_observation(call, RuntimeError("blocked"), seen))
+        self.assertFalse(_new_tool_observation(call, {"output": "blocked", "metadata": {}}, seen))
+        self.assertFalse(_new_tool_observation(call, {"output": "", "metadata": {"cwd": "/workspace"}}, seen))
+        self.assertFalse(seen)
+
     def test_context_window_is_explicit_and_bounded(self):
         self.assertEqual(_context_window(None), 16384)
         self.assertEqual(_context_window("16384"), 16384)
