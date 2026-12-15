@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from runtime.mimo_harness import (HarnessError, _collect_candidate, _context_window, _execution_identity, _failure_class, _is_compaction_retryable, _mimocode_tool_specs,
+from runtime.mimo_harness import (HarnessError, _agent_query_kwargs, _collect_candidate, _context_window, _execution_identity, _failure_class, _is_compaction_retryable, _mimocode_tool_specs,
                                  _prepare_workspace, _request_kwargs, build_receipt,
                                  preflight_budget, _safe_messages)
 from runtime.mimo_harness import _next_adaptive_step_limit
@@ -90,6 +90,16 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertFalse(_new_tool_observation(call, {"output": "blocked", "metadata": {}}, seen))
         self.assertFalse(_new_tool_observation(call, {"output": "", "metadata": {"cwd": "/workspace"}}, seen))
         self.assertFalse(seen)
+
+    def test_native_compaction_uses_non_stream_transport(self):
+        is_compaction, measured, wire = _agent_query_kwargs(
+            {"max_tokens": 2048, "stream": True, "temperature": 0.6}, {})
+        self.assertTrue(is_compaction)
+        self.assertFalse(measured["stream"])
+        self.assertFalse(wire["stream"])
+        _, _, normal_wire = _agent_query_kwargs(
+            {"max_tokens": 2048, "stream": True}, {"tools": []})
+        self.assertTrue(normal_wire["stream"])
 
     def test_native_compaction_admission_uses_actual_generation_budget(self):
         from runtime.mimo_harness import _preflight_and_wire_kwargs

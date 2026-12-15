@@ -194,6 +194,16 @@ def _preflight_and_wire_kwargs(model_kwargs: dict[str, Any], query_kwargs: dict[
         body.update(extra)
     return body, wire
 
+def _agent_query_kwargs(model_kwargs: dict[str, Any], query_kwargs: dict[str, Any]) -> tuple[bool, dict[str, Any], dict[str, Any]]:
+    is_compaction = not query_kwargs
+    normalized = dict(query_kwargs)
+    if is_compaction:
+        normalized["stream"] = False
+    measured, wire = _preflight_and_wire_kwargs(model_kwargs, normalized)
+    return is_compaction, measured, wire
+
+
+
 
 def _validate_native_stream_result(token_count, payload, finish_reason):
     """The pinned mimoagent collector assembles indexed chunks; authorize only
@@ -1204,8 +1214,7 @@ def run_task(
             return _validate_native_stream_result(*super()._query_streaming(messages, call_kwargs))
 
         def query(self, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
-            call_kwargs, wire_kwargs = _preflight_and_wire_kwargs(self.config.model_kwargs, kwargs)
-            is_compaction = not kwargs
+            is_compaction, call_kwargs, wire_kwargs = _agent_query_kwargs(self.config.model_kwargs, kwargs)
             correlation_id = uuid.uuid4().hex
             compaction_pages = []
             def admit(projected):
