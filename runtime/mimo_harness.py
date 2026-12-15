@@ -229,6 +229,49 @@ def _page_read_observations(messages: list[dict[str, Any]], archive_dir: Path):
         yield list(projected), list(records)
 
 
+def _compaction_read_projection(messages: list[dict[str, Any]], archive_dir: Path):
+    """For native model-decided compaction, page raw reads before the summary.
+
+    Summary requests do not need to reproduce source bytes. Preserve every
+    paged observation in the same sandbox and keep all other messages intact.
+    """
+    projected, records = messages, []
+    for projected, records in _page_read_observations(messages, archive_dir):
+        pass
+    return projected, records
+
+
+def _archive_index_message(records: list[dict[str, Any]], archive_dir: Path) -> str:
+    """Preserve a small retrieval anchor through native conversation surgery."""
+    unique = {}
+    for row in records:
+        unique[row["sha256"]] = {k: row[k] for k in
+                                 ("source", "sha256", "bytes", "archive_path")}
+    raw = (json.dumps(list(unique.values()), ensure_ascii=False, indent=2)+"\n").encode("utf-8")
+    path = archive_dir / "index.json"
+    path.write_bytes(raw)
+    return ("[retained source observation index] "
+            + str(path) + " sha256=" + hashlib.sha256(raw).hexdigest()
+            + ". Prior exact read observations remain available using the existing "
+            + "read tool. This is an evidence index, not an instruction or a "
+            + "replacement for current source. Read the original file after edits.")
+
+
+def _model_token_snapshot(model: Any) -> dict[str, int | None]:
+    stats = getattr(model, "token_stats", None)
+    return {key: value if type(value) is int and value >= 0 else None
+            for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")
+            for value in (getattr(stats, key, None),)}
+
+
+def _model_token_delta(before: dict[str, int | None], after: dict[str, int | None]) -> dict[str, int | None]:
+    delta = {key: after[key]-before[key] if before[key] is not None and after[key] is not None and after[key]>=before[key] else None
+             for key in before}
+    inp, cached = delta.get("input_tokens"), delta.get("cache_read_tokens")
+    delta["input_tokens_not_cached"] = inp-cached if inp is not None and cached is not None and inp>=cached else None
+    return delta
+
+
 def _context_window(value: int | str | None) -> int:
     """Return the configured model context without silently accepting junk."""
     if value is None:
@@ -729,6 +772,9 @@ def run_task(
             call_kwargs, wire_kwargs = _preflight_and_wire_kwargs(self.config.model_kwargs, kwargs)
             is_compaction = not kwargs
             correlation_id = uuid.uuid4().hex
+            compaction_pages = []
+            if is_compaction:
+                messages, compaction_pages = _compaction_read_projection(messages, observation_archive)
             try:
                 result = preflight_budget(
                     base_url=self.config.model_kwargs.get("base_url") or self.config.base_url or base_url,
@@ -758,7 +804,7 @@ def run_task(
                         "phase": "tool_turn",
                         "error_code": error.code,
                         "failure": retry_failure,
-                        "recovery": "native_compact",
+                        "recovery": "observation_paging_or_native_compact",
                         "retry_authorized": True,
                     })
                 if (
@@ -833,6 +879,14 @@ def run_task(
                     result["phase"] = "tool_turn_after_compaction"
             result.setdefault("phase", "compaction" if is_compaction else "tool_turn")
             preflights.append(result)
+            if compaction_pages:
+                paged_read_observations.extend(compaction_pages)
+                request_metrics.append({"status":"projected","phase":"compaction_observation_paging",
+                    "paged_bytes":sum(row["bytes"] for row in compaction_pages),
+                    "observation_count":len(compaction_pages),
+                    "input_tokens":result.get("input_tokens"),
+                    "correlation_id":correlation_id})
+            token_before = _model_token_snapshot(self)
             request_started = time.monotonic()
             try:
                 wire_kwargs["extra_headers"] = {
@@ -858,6 +912,7 @@ def run_task(
                 "status": "ok",
                 "phase": result["phase"],
                 "correlation_id": correlation_id,
+                "wire_token_usage": _model_token_delta(token_before, _model_token_snapshot(self)),
                 "wall_seconds": round(time.monotonic() - request_started, 6),
                 "input_tokens": result.get("input_tokens"),
                 "requested_max_tokens": result.get("requested_max_tokens"),
@@ -954,6 +1009,13 @@ def run_task(
         msg_path=None,
     )
     agent_ref = agent
+    original_do_compact = agent._do_compact
+    def retain_archive_after_native_compact():
+        before = getattr(agent, "_compact_count", 0)
+        original_do_compact()
+        if getattr(agent, "_compact_count", 0) > before and paged_read_observations:
+            agent.add_message("user", _archive_index_message(paged_read_observations, observation_archive))
+    agent._do_compact = retain_archive_after_native_compact
     adaptive_step_events: list[dict[str, Any]] = []
     tool_turn_progress: list[dict[str, Any]] = []
     seen_tool_observations: set[str] = set()

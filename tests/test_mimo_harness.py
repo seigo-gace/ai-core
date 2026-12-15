@@ -129,6 +129,37 @@ class MimoHarnessTests(unittest.TestCase):
             self.assertLess(len(projected[3]["content"]),len(text))
             self.assertEqual(list(_page_read_observations(projected,Path(directory))),[])
 
+    def test_model_decided_compaction_keeps_retrievable_read_index_and_failure(self):
+        from runtime.mimo_harness import _compaction_read_projection, _archive_index_message
+        from pathlib import Path
+        import tempfile, json, hashlib
+        messages=[{"role":"system","content":"system"},{"role":"user","content":"exact task"},
+                  {"role":"tool","name":"bash","tool_call_id":"t","content":"test failed"},
+                  {"role":"tool","name":"read","tool_call_id":"a","content":"<path>/workspace/a</path><type>file</type><content>"+"a"*6000+"</content>"},
+                  {"role":"tool","name":"read","tool_call_id":"b","content":"<path>/workspace/b</path><type>file</type><content>"+"b"*5000+"</content>"},
+                  {"role":"user","content":"native summary request"}]
+        with tempfile.TemporaryDirectory() as value:
+            root=Path(value)
+            projected,rows=_compaction_read_projection(messages,root)
+            self.assertEqual(len(rows),2)
+            self.assertEqual(projected[:3],messages[:3])
+            self.assertEqual(projected[-1],messages[-1])
+            self.assertEqual([m["tool_call_id"] for m in projected[3:5]],["a","b"])
+            anchor=_archive_index_message(rows+rows,root)
+            data=(root/"index.json").read_bytes()
+            self.assertIn(hashlib.sha256(data).hexdigest(),anchor)
+            self.assertEqual(len(json.loads(data)),2)
+            for row in json.loads(data):
+                self.assertEqual(hashlib.sha256(Path(row["archive_path"]).read_bytes()).hexdigest(),row["sha256"])
+
+    def test_per_call_token_delta_never_guesses_missing_cache_telemetry(self):
+        from runtime.mimo_harness import _model_token_delta
+        a={"input_tokens":1000,"output_tokens":20,"cache_read_tokens":800,"cache_creation_tokens":None}
+        b={"input_tokens":2200,"output_tokens":60,"cache_read_tokens":1800,"cache_creation_tokens":None}
+        self.assertEqual(_model_token_delta(a,b),{"input_tokens":1200,"output_tokens":40,"cache_read_tokens":1000,"cache_creation_tokens":None,"input_tokens_not_cached":200})
+        b["cache_read_tokens"]=None
+        self.assertIsNone(_model_token_delta(a,b)["input_tokens_not_cached"])
+
     def test_context_window_is_explicit_and_bounded(self):
         self.assertEqual(_context_window(None), 16384)
         self.assertEqual(_context_window("16384"), 16384)
