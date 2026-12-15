@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 from runtime.mimo_harness import (HarnessError, _collect_candidate, _context_window, _execution_identity, _failure_class, _is_compaction_retryable, _mimocode_tool_specs,
                                  _prepare_workspace, _request_kwargs, build_receipt,
                                  preflight_budget, _safe_messages)
+from runtime.mimo_harness import _next_adaptive_step_limit
 
 
 class FakeResponse:
@@ -32,6 +33,15 @@ def fake_json_load(response):
 
 
 class MimoHarnessTests(unittest.TestCase):
+    def test_adaptive_step_limit_grows_only_within_bound(self):
+        self.assertEqual(_next_adaptive_step_limit(6, 32), 9)
+        self.assertEqual(_next_adaptive_step_limit(9, 32), 13)
+        self.assertEqual(_next_adaptive_step_limit(30, 32), 32)
+        with self.assertRaises(ValueError):
+            _next_adaptive_step_limit(0, 32)
+        with self.assertRaises(ValueError):
+            _next_adaptive_step_limit(8, 7)
+
     def test_context_window_is_explicit_and_bounded(self):
         self.assertEqual(_context_window(None), 16384)
         self.assertEqual(_context_window("16384"), 16384)

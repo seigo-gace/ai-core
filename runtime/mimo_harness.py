@@ -28,11 +28,20 @@ DEFAULT_CONTEXT_WINDOW = 16_384
 DEFAULT_TOOL_OUTPUT_BYTES = 16_384
 DEFAULT_READ_MAX_VIEW_LINES = 1_200
 DEFAULT_BASH_MAX_OUTPUT_LINES = 800
+DEFAULT_ADAPTIVE_MAX_STEPS = 32
 
 COMPACTION_RETRY_CODES = frozenset({"MIMO_CONTEXT_BUDGET_EXCEEDED", "LOCAL_CHAT_CONTEXT_INSUFFICIENT"})
 
 def _is_compaction_retryable(code: str) -> bool:
     return code in COMPACTION_RETRY_CODES
+
+
+def _next_adaptive_step_limit(current: int, maximum: int) -> int:
+    """Return a bounded extension after a productive tool turn."""
+    if current < 1 or maximum < current:
+        raise ValueError("invalid adaptive step limits")
+    growth = max(2, min(8, current // 2))
+    return min(maximum, current + growth)
 
 
 def _failure_class(*, stage: str, code: str | None, http_status: int | None = None,
@@ -567,8 +576,18 @@ def run_task(
     context_window: int | None = None,
     timeout: float = 3600.0,
     receipt_path: str | None = None,
+    adaptive_steps: bool = True,
+    max_step_limit: int | None = None,
 ) -> dict[str, Any]:
     """Run one MiMo task in the pinned public native loop and Docker sandbox."""
+    if type(step_limit) is not int or step_limit < 1:
+        raise HarnessError("MIMO_STEP_LIMIT_INVALID", {"step_limit": step_limit})
+    if max_step_limit is None:
+        max_step_limit = max(DEFAULT_ADAPTIVE_MAX_STEPS, step_limit)
+    if type(max_step_limit) is not int or max_step_limit < step_limit:
+        raise HarnessError("MIMO_MAX_STEP_LIMIT_INVALID", {
+            "step_limit": step_limit, "max_step_limit": max_step_limit,
+        })
     try:
         from mimoagent.agents.mimocode import MimocodeAgent, MimocodeAgentConfig
         from mimoagent.tools.mimocode import MIMOCODE_CORE_TOOL_NAMES
@@ -777,6 +796,27 @@ def run_task(
         msg_path=None,
     )
     agent_ref = agent
+    adaptive_step_events: list[dict[str, Any]] = []
+    original_after_step = agent.after_step
+    def adaptive_after_step() -> None:
+        original_after_step()
+        if not adaptive_steps:
+            return
+        current = agent._steps_taken
+        if current < agent.config.step_limit or current >= max_step_limit:
+            return
+        if agent.tool_call_errors and agent.tool_call_errors[-1]:
+            return
+        previous = agent.config.step_limit
+        updated = _next_adaptive_step_limit(previous, max_step_limit)
+        agent.config.step_limit = updated
+        adaptive_step_events.append({
+            "after_step": current,
+            "previous_limit": previous,
+            "new_limit": updated,
+            "reason": "productive_tool_turn",
+        })
+    agent.after_step = adaptive_after_step
     started = time.monotonic()
     run_started_at = datetime.now(timezone.utc).isoformat()
     try:
@@ -808,6 +848,12 @@ def run_task(
         )
         receipt["source_revision"] = revision
         receipt["execution_identity"] = _execution_identity(source_revision=revision, model_name=model_name, base_url=base_url, context_window=context_window, capability_profile=capability_profile)
+        receipt["capability_profile"]["adaptive_step_budget"] = {
+            "enabled": adaptive_steps,
+            "initial_limit": step_limit,
+            "maximum_limit": max_step_limit,
+            "extensions": adaptive_step_events,
+        }
         receipt["candidate"] = _collect_candidate(work, candidate_dir, revision)
         receipt["wall_seconds"] = round(time.monotonic() - started, 3)
         if receipt_path:
@@ -831,6 +877,8 @@ def main() -> int:
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--context-window", type=int, default=None)
     parser.add_argument("--receipt", default=None)
+    parser.add_argument("--adaptive-steps", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--max-step-limit", type=int, default=None)
     args = parser.parse_args()
     try:
         receipt = run_task(
@@ -839,6 +887,7 @@ def main() -> int:
             step_limit=args.step_limit, max_tokens=args.max_tokens, temperature=args.temperature,
             context_window=args.context_window,
             receipt_path=args.receipt,
+            adaptive_steps=args.adaptive_steps, max_step_limit=args.max_step_limit,
         )
     except HarnessError as error:
         print(json.dumps({"schema": "ai-core.mimo-harness-error/v1", "code": error.code, "details": error.details}, ensure_ascii=False))

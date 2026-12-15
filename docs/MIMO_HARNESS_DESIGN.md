@@ -155,3 +155,13 @@ The saved correction run used the failing candidate at revision `e360563eae4e586
 New receipts add the fixed source revision, Harness and Gate image identifiers/digests, model weight digest, chat-template revision, execution profile, weight binding, context window, capability-profile schema, and private base URL. Values not supplied by the container orchestration remain `UNKNOWN`; no digest or template identity is inferred. This makes Source/image/model/template mismatches auditable without adding another state owner or changing the existing agent loop.
 
 The optional Compose component now supplies image names and the corresponding identity fields through explicit environment variables. A digest must be supplied by the fixed build/launch procedure; the Harness never derives it from a mutable tag. The active distilled-model Compose used by the existing Host is a separate runtime source and currently has a false-negative default healthcheck (`curl localhost:8080/health`) while the backends bind their private Unix sockets; no restart or runtime replacement was performed in this work.
+
+## Progress-gated adaptive step budget (2026-12-15)
+
+The fixed step value supplied to the public MiMo loop is now treated as an initial effort budget when adaptive mode is enabled, not as an unconditional completion ceiling. The existing pinned loop remains the sole owner of parsing, tool execution, compaction, trajectory state, and termination.
+
+After a non-idle step, the adapter extends the existing agent limit only when the boundary was reached and the preceding turn had no tool-call format error. Extensions are bounded by max_step_limit (default 32) and grow in small increments. Idle completion, format correction, preflight failure, and inference failure do not buy another model call. The exact extensions are recorded in the existing receipt capability profile.
+
+This adopts the useful part of adaptive-effort execution without adding a judge, second loop, hidden reasoning, or unconditional token/step increase. It addresses the preserved six-step R2 termination as a common execution concern; it does not claim that more steps alone solve context, transport, model-quality, or independent-acceptance failures.
+
+Docker-only focused regression passed after the change. A real MiMo rerun and formal Lord acceptance remain required before this is treated as individual-AI qualification.
