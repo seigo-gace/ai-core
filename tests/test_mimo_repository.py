@@ -90,6 +90,33 @@ class RepositoryMapTests(unittest.TestCase):
         self.assertTrue(any(r["source"]=="src/calls.cjs" and r["line"]==6 and r["reference_kind"]=="non_call_reference" for r in refs))
         self.assertTrue(any(r["source"]=="src/unrelated.cjs" and r["reference_kind"]=="member_call_unknown" and r["binding_resolution"]=="unresolved" for r in refs))
 
+    def test_inline_require_member_is_a_bound_candidate_not_arbitrary_receiver(self):
+        holder, root = self._repo()
+        self.addCleanup(holder.cleanup)
+        (root/"src"/"inline.cjs").write_text(
+            'require("./cache.cjs").keyFor("t","r");\n'
+            'const o={}; o.keyFor("t","r");\n'
+            '// require("./cache.cjs").keyFor("t","r");\n'
+            'require("./missing.cjs").keyFor("t","r");\n',encoding="utf-8")
+        r=build_repo_map(root,query="keyFor",max_chars=24000)
+        rows=[x for x in r["symbol_references"] if x["source"]=="src/inline.cjs"]
+        bound=[x for x in rows if x["binding_resolution"]=="direct_require_member_syntax"]
+        self.assertEqual([(x["line"],x["target"],x["reference_kind"]) for x in bound],[(1,"src/cache.cjs","call_syntax_candidate")])
+        self.assertFalse(any(x["line"]==3 for x in rows))
+        self.assertTrue(any(x["line"]==2 and x["binding_resolution"]=="unresolved" for x in rows))
+
+    def test_explicit_symbol_is_not_lost_to_display_limit(self):
+        from runtime.mimo_repository import _symbols
+        holder, root = self._repo()
+        self.addCleanup(holder.cleanup)
+        f=root/"src"/"late.cjs"
+        f.write_text("".join(f"const local{i} = {i};\n" for i in range(100))+"function lateTarget() { return 1; }\nmodule.exports={lateTarget};\n")
+        self.assertFalse(any(x["name"]=="lateTarget" for x in _symbols(f,"src/late.cjs")))
+        self.assertTrue(any(x["name"]=="lateTarget" and x["kind"]=="callable" for x in _symbols(f,"src/late.cjs",{"latetarget"})))
+        (root/"src"/"late-caller.cjs").write_text('require("./late.cjs").lateTarget();\n')
+        r=build_repo_map(root,query="lateTarget",max_chars=24000)
+        self.assertTrue(any(x["source"]=="src/late-caller.cjs" and x["target"]=="src/late.cjs" and x["binding_resolution"]=="direct_require_member_syntax" for x in r["symbol_references"]))
+
     def test_output_is_bounded(self):
         holder, root = self._repo()
         self.addCleanup(holder.cleanup)

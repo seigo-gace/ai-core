@@ -61,7 +61,7 @@ def _tokens(value: str) -> set[str]:
     return {token.casefold() for token in re.findall(r"[A-Za-z0-9_]+", value) if token}
 
 
-def _symbols(path: Path, relative: str) -> list[dict[str, Any]]:
+def _symbols(path: Path, relative: str, query_names: set[str] | None = None) -> list[dict[str, Any]]:
     if path.suffix.casefold() not in _SOURCE_EXTENSIONS:
         return []
     try:
@@ -72,10 +72,10 @@ def _symbols(path: Path, relative: str) -> list[dict[str, Any]]:
     for line_number, line in enumerate(text.splitlines()[:20_000], start=1):
         for pattern_index, pattern in enumerate(_SYMBOL_PATTERNS):
             match = pattern.match(line)
-            if match:
+            if match and (len(found) < 64 or (query_names and match.group(1).casefold() in query_names)):
                 found.append({"file": relative, "name": match.group(1), "line": line_number, "kind": "callable" if pattern_index in (0, 2, 4, 5) else "binding"})
                 break
-        if len(found) >= 64:
+        if len(found) >= 64 and not query_names:
             break
     return found
 
@@ -89,6 +89,9 @@ _NAMED_IMPORT = re.compile(
     re.MULTILINE,
 )
 _IDENTIFIER = r"[A-Za-z_$][\w$]*"
+_INLINE_REQUIRE_MEMBER = re.compile(
+    r"""(?<![\w$.])require\s*\(\s*["'](?P<module>[^"']+)["']\s*\)\s*\.\s*(?P<member>[A-Za-z_$][\w$]*)\s*(?=\()"""
+)
 
 
 def _mask_js_noncode(text: str) -> str:
@@ -135,7 +138,16 @@ def _symbol_call_candidates(root: Path, paths: list[str], symbols: list[dict[str
         code = _mask_js_noncode(raw) if js else raw
         bindings: dict[str, list[tuple[dict[str, Any], str]]] = {}
         import_spans: list[tuple[int, int]] = []
+        inline_bindings: dict[int, list[tuple[dict[str, Any], str]]] = {}
         if js:
+            for inline in _INLINE_REQUIRE_MEMBER.finditer(raw):
+                member = inline.group("member")
+                if code[inline.start():inline.start()+7] != "require" or code[inline.start("member"):inline.end("member")] != member:
+                    continue
+                target_file = _resolve_relative_module(relative, inline.group("module"), known)
+                for target in targets.get(member, []):
+                    if target["file"] == target_file:
+                        inline_bindings.setdefault(inline.start("member"), []).append((target, member))
             for m in _NAMED_IMPORT.finditer(raw):
                 if not code[m.start():m.start()+min(6,len(m.group(0)))].strip():
                     continue
@@ -161,7 +173,9 @@ def _symbol_call_candidates(root: Path, paths: list[str], symbols: list[dict[str
                 before = code[max(0,pos-100):pos]
                 after = code[pos+len(name):]
                 in_import = any(a <= pos < b for a,b in import_spans)
-                if in_import:
+                if pos in inline_bindings:
+                    kind = "call_syntax_candidate"
+                elif in_import:
                     kind = "import_binding"
                 elif re.search(r"\b(?:function|class|def|fn|struct|enum|trait|func)\s+$", before):
                     kind = "definition"
@@ -169,11 +183,13 @@ def _symbol_call_candidates(root: Path, paths: list[str], symbols: list[dict[str
                     kind = "member_call_unknown" if re.search(r"(?:\.|\?\.)\s*$",before) else "call_syntax_candidate"
                 else:
                     kind = "non_call_reference"
-                choices = bindings.get(name) or [(t,name) for t in targets.get(name, [])]
+                choices = inline_bindings.get(pos) or bindings.get(name) or [(t,name) for t in targets.get(name, [])]
                 for target, original in choices:
                     if relative == target["file"] and line_number == target["line"]:
                         continue
-                    resolution = "direct_import_syntax" if name in bindings else ("same_file_syntax" if relative == target["file"] else "unresolved")
+                    resolution = ("direct_require_member_syntax" if pos in inline_bindings else
+                                  "direct_import_syntax" if name in bindings else
+                                  "same_file_syntax" if relative == target["file"] else "unresolved")
                     if kind == "member_call_unknown":
                         resolution = "unresolved"
                     refs.append({"source": relative, "symbol": original, "local_name": name,
@@ -270,7 +286,7 @@ def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFA
         path = root / relative
         if not path.is_file() or root not in path.resolve().parents:
             continue
-        symbols = _symbols(path, relative)
+        symbols = _symbols(path, relative, query_tokens)
         symbol_by_file[relative] = [str(item["name"]) for item in symbols]
         try:
             size = path.stat().st_size
