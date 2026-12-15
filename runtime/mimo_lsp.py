@@ -135,7 +135,58 @@ def _annotate_reference_kinds(root: Path, rows: list[dict[str, Any]], definition
                             kind = "member_call_syntax" if re.search(r"(?:\.|\?\.)\s*$", before) else "call_syntax"
                         else:
                             kind = "non_call_reference"
-        out.append({**row, "reference_kind": kind, "binding_resolution": "lsp_reference"})
+        out.append({**row, "reference_kind": kind, "binding_resolution": row.get("binding_resolution", "lsp_reference")})
+    return out
+
+
+def _reverse_candidates(root: Path, target: Path, symbol: str | None) -> list[dict[str, Any]]:
+    """Use existing bounded import-bound candidates; never promote a lexical hit."""
+    if not symbol or not re.fullmatch(r"[A-Za-z_$][\w$]*", symbol):
+        return []
+    try:
+        from mimo_repository import build_repo_map
+    except ModuleNotFoundError:
+        from runtime.mimo_repository import build_repo_map
+    try:
+        repo = build_repo_map(root, query=symbol, max_chars=24000)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return []
+    relative = target.relative_to(root).as_posix()
+    out: list[dict[str, Any]] = []
+    cache: dict[Path, tuple[str, list[str]]] = {}
+    # The existing bounded map can rank test callers first. Do not let a
+    # long test file consume the whole semantic verification allowance before
+    # real production callers. Keep test candidates after production evidence.
+    def priority(row):
+        source = str(row.get("source") or "")
+        path = Path(source)
+        test = any(part in {"test", "tests", "__tests__"} for part in path.parts)
+        test = test or ".test." in path.name or ".spec." in path.name
+        return (test, source, row.get("line") or 0, row.get("column") or 0)
+    for row in sorted(repo.get("symbol_references", []), key=priority):
+        if (row.get("symbol") != symbol or row.get("target") != relative
+                or row.get("reference_kind") != "call_syntax_candidate"
+                or row.get("binding_resolution") != "direct_import_syntax"):
+            continue
+        source = (root / row["source"]).resolve()
+        if source == target or not _inside(root, source) or not source.is_file():
+            continue
+        if source not in cache:
+            raw = source.read_text(encoding="utf-8", errors="replace")
+            cache[source] = (raw, raw.splitlines(keepends=True))
+        raw, lines = cache[source]
+        line, col, name = row.get("line"), row.get("column"), row.get("local_name")
+        if type(line) is not int or type(col) is not int or not isinstance(name, str) or not (1 <= line <= len(lines)) or col < 1:
+            continue
+        if lines[line-1][col-1:col-1+len(name)] != name:
+            continue
+        start = len(lines[line-1][:col-1].encode("utf-16-le")) // 2
+        end = start + len(name.encode("utf-16-le")) // 2
+        offset = len(( "".join(lines[:line-1]) + lines[line-1][:col-1]).encode("utf-16-le")) // 2
+        out.append({"path":str(source),"symbol":name,"offset":offset,
+                    "range":{"start":{"line":line-1,"character":start},"end":{"line":line-1,"character":end}}})
+        if len(out) >= 24:
+            break
     return out
 
 
@@ -191,6 +242,34 @@ const client = new TypeScript7LspClient({
         definitionLookupAvailable = true;
       } catch (_) { /* keep reference evidence; definition remains unknown */ }
       result = await client.references(request.filePath, request.symbol, request.offsetChars);
+      result = Array.isArray(result) ? result : [];
+      // TS inferred CommonJS projects can omit external callers from references.
+      // Check only existing bounded candidates against the exact target definition.
+      const key = x => JSON.stringify([x.path,x.range?.start?.line,x.range?.start?.character]);
+      const targets = new Set(definitions.filter(x=>x.path===request.filePath).map(key));
+      const found = new Set(result.map(key));
+      const opened = new Set([request.filePath]);
+      const deadline = Date.now() + Math.max(0,request.timeoutMs - 3500);
+      let checked = 0, matched = 0, incomplete = (request.reverseCandidates || []).length >= 24;
+      for (const item of request.reverseCandidates || []) {
+        if (!targets.size || Date.now() >= deadline) { incomplete = true; break; }
+        try {
+          if (!opened.has(item.path)) {
+            const ext = require("node:path").extname(item.path).toLowerCase();
+            client.open(item.path, [".js",".cjs",".mjs",".jsx"].includes(ext) ? "javascript" : "typescript");
+            opened.add(item.path);
+          }
+          client.timeoutMs = Math.max(1,Math.min(2000,deadline-Date.now()));
+          const defs = await client.definition(item.path,item.symbol,item.offset);
+          checked++;
+          if (defs.some(x=>targets.has(key(x)))) {
+            const row={path:item.path,uri:require("node:url").pathToFileURL(item.path).href,range:item.range,binding_resolution:"lsp_reverse_definition"};
+            if(!found.has(key(row))){result.push(row);found.add(key(row));matched++;}
+          }
+        } catch (_) { incomplete=true; }
+      }
+      process.stdout.write(JSON.stringify({ok:true,result,definitions,definitionLookupAvailable,reverse:{checked,matched,incomplete,candidates:(request.reverseCandidates||[]).length}}));
+      return;
     }
     process.stdout.write(JSON.stringify({ ok: true, result, definitions, definitionLookupAvailable }));
   } catch (error) {
@@ -209,6 +288,8 @@ const client = new TypeScript7LspClient({
         "offsetChars": offset_chars,
         "timeoutMs": max(1_000, min(int(timeout_seconds) * 1_000, 30_000)),
     }
+    if operation == "references":
+        request["reverseCandidates"] = _reverse_candidates(root, target, symbol)
     env = os.environ.copy()
     env["MIMO_LSP_ADAPTER"] = str(adapter)
     try:
@@ -244,7 +325,8 @@ const client = new TypeScript7LspClient({
     }
     if operation == "references":
         payload["definition_lookup_available"] = response.get("definitionLookupAvailable") is True
-        payload["reference_semantics"] = "LSP-bound source reference and call syntax; dynamic execution not proven"
+        payload["reference_semantics"] = "LSP references plus exact reverse-definition matches of bounded static candidates; not exhaustive and dynamic execution not proven"
+        payload["reverse_coverage"] = response.get("reverse") or {"checked":0,"matched":0,"incomplete":True,"candidates":0}
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     while len(encoded) > MAX_OUTPUT_CHARS and len(payload["results"]) > 1:
         payload["results"] = payload["results"][: max(1, len(payload["results"]) // 2)]

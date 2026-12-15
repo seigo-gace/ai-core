@@ -42,6 +42,41 @@ class RepositoryLspTests(unittest.TestCase):
         self.assertEqual(_position_offset("x😀alpha\n",{"line":0,"character":3}),2)
         self.assertIsNone(_position_offset("x😀alpha\n",{"line":0,"character":2}))
 
+    def test_reverse_candidates_preserve_alias_and_utf16_offset(self):
+        from runtime.mimo_lsp import _reverse_candidates
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as value:
+            root=Path(value)
+            target=root/"a.cjs";target.write_text("function alpha() {}")
+            caller=root/"b.cjs";caller.write_text('const t="😀"; alias();\n',encoding="utf-8")
+            line=caller.read_text()
+            row={"symbol":"alpha","target":"a.cjs","reference_kind":"call_syntax_candidate","binding_resolution":"direct_import_syntax","source":"b.cjs","line":1,"column":line.index("alias")+1,"local_name":"alias"}
+            with patch("runtime.mimo_repository.build_repo_map",return_value={"symbol_references":[row,{**row,"binding_resolution":"unresolved"},{**row,"source":"../outside.js"}]}):
+                got=_reverse_candidates(root,target,"alpha")
+            self.assertEqual(len(got),1)
+            self.assertEqual(got[0]["symbol"],"alias")
+            self.assertEqual(got[0]["offset"],len(line[:line.index("alias")].encode("utf-16-le"))//2)
+            self.assertEqual(got[0]["range"]["start"]["character"],got[0]["offset"])
+
+    def test_reverse_candidates_prioritize_production_before_test_budget(self):
+        from runtime.mimo_lsp import _reverse_candidates
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as value:
+            root=Path(value)
+            target=root/"a.cjs";target.write_text("function alpha() {}")
+            (root/"tests").mkdir()
+            rows=[]
+            for i in range(30):
+                path=f"tests/{i:02}.test.cjs"
+                (root/path).write_text("alpha();")
+                rows.append({"symbol":"alpha","target":"a.cjs","reference_kind":"call_syntax_candidate","binding_resolution":"direct_import_syntax","source":path,"line":1,"column":1,"local_name":"alpha"})
+            (root/"workflow.cjs").write_text("alpha();")
+            rows.append({**rows[0],"source":"workflow.cjs"})
+            with patch("runtime.mimo_repository.build_repo_map",return_value={"symbol_references":rows}):
+                got=_reverse_candidates(root,target,"alpha")
+            self.assertEqual(len(got),24)
+            self.assertEqual(Path(got[0]["path"]).name,"workflow.cjs")
+
     def test_path_escape_is_rejected(self):
         with tempfile.TemporaryDirectory() as value:
             root = Path(value)
