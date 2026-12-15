@@ -181,6 +181,36 @@ class MimoHarnessTests(unittest.TestCase):
             self.assertEqual(len(list(root.glob("*.txt"))),1)
             self.assertEqual(result["effective_max_tokens"],2048)
 
+    def test_e01_historical_bash_and_medium_read_admit_without_compaction(self):
+        from runtime.mimo_harness import _compaction_read_projection, _admission_details
+        import hashlib, copy
+        def round_(name, ident, body):
+            return [{"role":"assistant","tool_calls":[{"id":ident,"function":{"name":name}}]},
+                    {"role":"tool","name":name,"tool_call_id":ident,"content":body}]
+        old_bash="[native bash observation; exit=0]\n"+"b"*4520
+        old_read="<path>/workspace/test.cjs</path><type>file</type><content>"+"r"*1830+"</content>"
+        messages=[{"role":"system","content":"system"},{"role":"user","content":"original task"},
+                  *round_("bash","old-bash",old_bash),*round_("read","old-read",old_read),
+                  *round_("bash","latest","AssertionError: current failure"),{"role":"user","content":"finish the original task"}]
+        original=copy.deepcopy(messages)
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)/"archive"; attempts=[]
+            def admit(projected):
+                attempts.append(projected)
+                count=sum(m.get("content", "").startswith("[paged native ") for m in projected)
+                if count<2:
+                    raise HarnessError("MIMO_CONTEXT_BUDGET_EXCEEDED",{"input_tokens":14800-count*300,"effective_max_tokens":1552+count*300,"requested_max_tokens":2048,"context_tokens":16384})
+                return {"input_tokens":14048,"effective_max_tokens":2048,"requested_max_tokens":2048}
+            projected,rows,result=_compaction_read_projection(messages,root,admit)
+            self.assertEqual(len(attempts),3);self.assertEqual(len(rows),2)
+            self.assertEqual(result["effective_max_tokens"],2048)
+            self.assertEqual(messages,original);self.assertEqual(projected[-3:],original[-3:])
+            self.assertEqual([m.get("tool_call_id") for m in projected],[m.get("tool_call_id") for m in original])
+            for row in rows:
+                raw=Path(row["archive_path"]).read_bytes()
+                self.assertEqual(raw,row["content"].encode());self.assertEqual(hashlib.sha256(raw).hexdigest(),row["sha256"])
+            self.assertEqual(_admission_details(HarnessError("x",{"input_tokens":14800,"api_key":"secret"})),{"input_tokens":14800})
+
     def test_registered_observation_read_checks_exact_bytes_and_range(self):
         from runtime.mimo_harness import _verified_observation_range
         import hashlib

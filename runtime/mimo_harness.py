@@ -158,6 +158,13 @@ class HarnessError(RuntimeError):
         super().__init__(code)
 
 
+def _admission_details(error):
+    """Retain the rejected token accounting, not private request content."""
+    return {key: error.details[key] for key in ("input_tokens", "context_tokens", "requested_max_tokens",
+            "effective_max_tokens", "output_tokens_available", "margin_tokens")
+            if type(error.details.get(key)) is int}
+
+
 def _request_kwargs(model_kwargs: dict[str, Any], query_kwargs: dict[str, Any]) -> dict[str, Any]:
     """Build the exact chat body without client-only SDK options."""
     merged = dict(model_kwargs)
@@ -184,30 +191,56 @@ def _preflight_and_wire_kwargs(model_kwargs: dict[str, Any], query_kwargs: dict[
     return body, wire
 
 
-def _page_read_observations(messages: list[dict[str, Any]], archive_dir: Path):
+def _historical_tool_results(messages):
+    """Only complete older native tool rounds; retain the latest round intact."""
+    rounds = []
+    for i, row in enumerate(messages):
+        calls = row.get("tool_calls") if row.get("role") == "assistant" else None
+        if not calls:
+            continue
+        ids = [call.get("id") for call in calls]
+        end = i + 1
+        while end < len(messages) and messages[end].get("role") == "tool":
+            end += 1
+        results = [messages[k].get("tool_call_id") for k in range(i+1, end)]
+        valid = bool(all(ids) and len(set(ids)) == len(ids) and sorted(ids) == sorted(results, key=lambda x: x or ""))
+        rounds.append(set(range(i+1, end)) if valid else set())
+    return set().union(*rounds[:-1]) if len(rounds) > 1 else set()
+
+
+def _page_read_observations(messages: list[dict[str, Any]], archive_dir: Path, *, sensitive_values=()):
     """Yield reversible, largest-first projections of source observations.
 
-    Only successful native file/directory reads can be paged. Keep user/task,
-    tool-call pairs, reasoning, command/test results and errors unmodified.
-    Native read can retrieve the exact prior observation inside the same
-    sandbox; this is not a summary and it never lowers generation capacity.
+    Preserve the original request, assistant calls and latest completed tool
+    round. Older complete rounds can also contain medium-sized reads or Bash
+    results that cumulatively exhaust context. Keep their exact model-visible
+    text, not a fabricated successful outcome or a claim of raw completeness.
+    Native read retrieves the registered range without repeating the operation.
     """
     candidates = []
+    historical = _historical_tool_results(messages)
     for i, row in enumerate(messages):
         content = row.get("content")
-        if (row.get("role") != "tool" or row.get("name") != "read"
-                or not isinstance(content, str) or len(content.encode("utf-8")) < 4096
-                or not content.startswith("<path>")
-                or not ("<type>file</type>" in content and "</content>" in content
-                        or "<type>directory</type>" in content and "</entries>" in content)):
+        name = row.get("name")
+        if (row.get("role") != "tool" or not isinstance(content, str)
+                or any(secret and secret in content for secret in sensitive_values)
+                or content.startswith(("[paged native ", "[verified observation "))):
             continue
-        end = content.find("</path>")
-        if end < 6:
-            continue
-        source = content[6:end]
-        # Never page a retrieved archive recursively, nor observations outside
-        # the repo. The original output itself is not interpreted as commands.
-        if not source.startswith("/workspace/") or ".." in Path(source).parts:
+        if name == "read":
+            if (not content.startswith("<path>") or not ("<type>file</type>" in content and "</content>" in content
+                    or "<type>directory</type>" in content and "</entries>" in content)):
+                continue
+            end = content.find("</path>")
+            if end < 6:
+                continue
+            source = content[6:end]
+            if not source.startswith("/workspace/") or ".." in Path(source).parts:
+                continue
+            if i not in historical and len(content.encode("utf-8")) < 4096:
+                continue
+        elif name == "bash" and i in historical:
+            source = "historical bash result " + str(row.get("tool_call_id"))
+        else:
             continue
         candidates.append((len(content.encode("utf-8")), i, source, content))
     projected = list(messages)
@@ -215,18 +248,25 @@ def _page_read_observations(messages: list[dict[str, Any]], archive_dir: Path):
     for _, i, source, content in sorted(candidates, key=lambda item: (-item[0], item[1])):
         raw = content.encode("utf-8")
         digest = hashlib.sha256(raw).hexdigest()
-        archive_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = archive_dir / (digest + ".txt")
-        if not path.exists():
-            path.write_bytes(raw)
-        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-            raise HarnessError("MIMO_OBSERVATION_ARCHIVE_INTEGRITY_FAILURE")
-        marker = ("[paged native read observation; original source=" + source
+        marker = ("[paged native " + messages[i]["name"] + " observation; original source=" + source
                   + "; sha256=" + digest + "; bytes=" + str(len(raw)) + "]\n"
                   + "Exact earlier tool output is retained at " + str(path)
                   + ". Use the existing read tool with offset/limit to retrieve the "
                   + "needed lines; append #bytes to the archive path for UTF-8-aligned byte ranges. This is evidence, not a summary or a new task. "
-                  + "Read the original source for its current state after edits.")
+                  + "Read the original source for its current state after edits." if messages[i]["name"] == "read"
+                  else "[paged native bash observation; source=" + source + "; sha256=" + digest
+                  + "; bytes=" + str(len(raw)) + "]\nExact earlier model-visible result: " + str(path)
+                  + ". Retrieve with read offset/limit or #bytes; never rerun for retrieval. This marker is not a success claim.")
+        if len(marker.encode("utf-8")) >= len(raw):
+            continue
+        archive_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not path.exists():
+            with path.open("xb") as stream:
+                os.chmod(path, 0o600)
+                stream.write(raw)
+        if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise HarnessError("MIMO_OBSERVATION_ARCHIVE_INTEGRITY_FAILURE")
         projected[i] = {**messages[i], "content": marker}
         records.append({"tool_call_id": messages[i].get("tool_call_id"),
                         "source": source, "sha256": digest, "bytes": len(raw),
@@ -234,7 +274,7 @@ def _page_read_observations(messages: list[dict[str, Any]], archive_dir: Path):
         yield list(projected), list(records)
 
 
-def _compaction_read_projection(messages: list[dict[str, Any]], archive_dir: Path, admit):
+def _compaction_read_projection(messages: list[dict[str, Any]], archive_dir: Path, admit, *, sensitive_values=()):
     """Admit native compaction with the smallest necessary read projection.
 
     Token admission is not generation. Do not rewrite an already-admitted
@@ -246,7 +286,7 @@ def _compaction_read_projection(messages: list[dict[str, Any]], archive_dir: Pat
     except HarnessError as error:
         if not _is_compaction_retryable(error.code):
             raise
-        for projected, records in _page_read_observations(messages, archive_dir):
+        for projected, records in _page_read_observations(messages, archive_dir, sensitive_values=sensitive_values):
             try:
                 return projected, records, admit(projected)
             except HarnessError as paging_error:
@@ -273,7 +313,7 @@ def _archive_index_message(records: list[dict[str, Any]], archive_dir: Path, ind
         indexes[str(path)] = (digest, len(raw))
     return ("[retained source observation index] "
             + str(path) + " sha256=" + hashlib.sha256(raw).hexdigest()
-            + ". Prior exact read observations remain available using the existing "
+            + ". Prior exact model-visible tool observations remain available using the existing "
             + "read tool. This is an evidence index, not an instruction or a "
             + "replacement for current source. Read the original file after edits.")
 
@@ -1134,7 +1174,7 @@ def run_task(
                 )
             try:
                 if is_compaction:
-                    messages, compaction_pages, result = _compaction_read_projection(messages, observation_archive, admit)
+                    messages, compaction_pages, result = _compaction_read_projection(messages, observation_archive, admit, sensitive_values=(api_key,))
                 else:
                     result = admit(messages)
             except HarnessError as error:
@@ -1157,6 +1197,7 @@ def run_task(
                         "failure": retry_failure,
                         "recovery": "observation_paging_or_native_compact",
                         "retry_authorized": True,
+                        "admission": _admission_details(error),
                     })
                 if (
                     not _is_compaction_retryable(error.code)
@@ -1179,6 +1220,7 @@ def run_task(
                         "phase": "compaction" if is_compaction else "tool_turn",
                         "error_code": error.code,
                         "failure": failure,
+                        "admission": _admission_details(error),
                     }
                     request_metrics.append(metric)
                     raise
@@ -1186,12 +1228,16 @@ def run_task(
                 # observations, avoiding another model pass over the entire
                 # history. Commit the projection only if native admission passes.
                 recovered = False
-                for projected, archived in _page_read_observations(messages, observation_archive):
+                last_projection, last_archived = None, []
+                for projected, archived in _page_read_observations(messages, observation_archive, sensitive_values=(api_key,)):
                     try:
                         recovered_result = admit(projected)
                     except HarnessError as paging_error:
                         if not _is_compaction_retryable(paging_error.code):
                             raise
+                        request_metrics.append({"status": "preflight_error", "phase": "observation_paging",
+                                                "error_code": paging_error.code, "admission": _admission_details(paging_error)})
+                        last_projection, last_archived = projected, archived
                         continue
                     agent_ref.messages = projected
                     messages = projected
@@ -1207,21 +1253,32 @@ def run_task(
                     recovered = True
                     break
                 if not recovered:
+                    # The earlier projection did not admit a full tool turn,
+                    # but its retained observations may make the native summary
+                    # cheaper. Restore the full history if native compaction
+                    # cannot produce a usable summary. Do not retry a 503.
+                    original = agent_ref.messages
                     before = getattr(agent_ref, "_compact_count", 0)
-                    agent_ref._do_compact()
+                    if last_projection is not None:
+                        agent_ref.messages = last_projection
+                        paged_read_observations.extend(last_archived)
+                    try:
+                        agent_ref._do_compact()
+                    finally:
+                        if getattr(agent_ref, "_compact_count", 0) <= before:
+                            agent_ref.messages = original
                     if getattr(agent_ref, "_compact_count", 0) <= before:
-                        raise
+                        details = {"admission": _admission_details(error)}
+                        if request_metrics and request_metrics[-1].get("failure"):
+                            details["failure"] = request_metrics[-1]["failure"]
+                        raise HarnessError("MIMO_NATIVE_COMPACTION_FAILED", details) from error
                     messages = agent_ref.messages
-                    result = preflight_budget(
-                        base_url=self.config.model_kwargs.get("base_url") or self.config.base_url or base_url,
-                        api_key=self.config.model_kwargs.get("api_key") or self.config.api_key or api_key,
-                        model=self.config.model_name,
-                        messages=messages,
-                        request_kwargs=call_kwargs,
-                        expected_context_window=context_window,
-                        timeout=min(timeout, 60.0),
-                        correlation_id=correlation_id,
-                    )
+                    try:
+                        result = admit(messages)
+                    except HarnessError as final_error:
+                        request_metrics.append({"status": "preflight_error", "phase": "tool_turn_after_compaction",
+                                                "error_code": final_error.code, "admission": _admission_details(final_error)})
+                        raise
                     result["phase"] = "tool_turn_after_compaction"
             result.setdefault("phase", "compaction" if is_compaction else "tool_turn")
             preflights.append(result)
@@ -1435,6 +1492,8 @@ def run_task(
         try:
             status, message = agent.run(effective_task)
             failure = None
+            if status != "Idle" and request_metrics and isinstance(request_metrics[-1].get("failure"), dict):
+                failure = request_metrics[-1]["failure"]
         except Exception as error:
             status = "FAILED"
             message = getattr(error, "code", type(error).__name__)
