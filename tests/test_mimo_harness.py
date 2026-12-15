@@ -207,6 +207,42 @@ class MimoHarnessTests(unittest.TestCase):
             self.assertIsNone(a.records[oid]["archive_path"])
             self.assertNotIn("secret-value",r["output"])
 
+    def test_native_read_preserves_selected_long_line_before_native_formatting(self):
+        from runtime.mimo_harness import _BashObservationArchive, _install_bash_observation_archive, _install_read_observation_archive
+        from mimoagent.tools.mimocode.bash import BashTool
+        from mimoagent.tools.mimocode.read import ReadTool
+        from types import SimpleNamespace
+        from pathlib import Path
+        import tempfile
+        raw="1\t"+"日本語"*2000+"\n2\tEND\n"
+        class NativeReadEnv:
+            def execute(self,command,cwd="",timeout=None):
+                if 'echo "FILE"' in command:return {"output":"FILE\n","returncode":0}
+                if 'echo "OK"' in command:return {"output":"OK\n","returncode":0}
+                if "awk" in command:return {"output":"2\n","returncode":0}
+                if "nl -ba" in command:return {"output":raw,"returncode":0}
+                raise AssertionError(command)
+        with tempfile.TemporaryDirectory() as value:
+            a=_BashObservationArchive(Path(value))
+            tools={"bash":BashTool({}),"read":ReadTool({"max_output_bytes":4096,"max_line_length":2000})}
+            agent=SimpleNamespace(tool_registry=SimpleNamespace(get=tools.get),_emit_outcome=lambda call,outcome:None)
+            _install_bash_observation_archive(agent,a);_install_read_observation_archive(agent,a)
+            outcome=tools["read"].execute({"file_path":"/workspace/a.js","offset":1,"limit":2},{"env":NativeReadEnv(),"state":{"cwd":"/workspace"}})
+            agent._emit_outcome({"id":"read-1"},outcome.to_dict())
+            row=a.receipt()[0]
+            self.assertTrue(outcome.success);self.assertEqual(row["tool"],"read")
+            self.assertEqual(row["tool_call_id"],"read-1")
+            self.assertEqual(Path(row["archive_path"]).read_bytes(),raw.encode())
+            self.assertIn(row["archive_path"],outcome.output)
+            self.assertIn("retained native observation index",a.index_message())
+            self.assertEqual(a.receipt()[0]["status"],"COMPLETE_NATIVE_TEXT")
+
+    def test_native_abnormal_terminal_states_do_not_return_success_exit(self):
+        from runtime.mimo_harness import _native_run_exit_code
+        self.assertEqual(_native_run_exit_code("Idle"),0)
+        for status in ("ModelQueryError","LimitsExceeded","InfraError","FAILED",None,"UNKNOWN"):
+            self.assertEqual(_native_run_exit_code(status),1)
+
     def test_context_window_is_explicit_and_bounded(self):
         self.assertEqual(_context_window(None), 16384)
         self.assertEqual(_context_window("16384"), 16384)
