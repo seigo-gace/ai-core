@@ -14,6 +14,7 @@ from runtime.mimo_harness import (HarnessError, _collect_candidate, _context_win
                                  preflight_budget, _safe_messages)
 from runtime.mimo_harness import _next_adaptive_step_limit
 from runtime.mimo_harness import _call_unwrapped_query
+from runtime.mimo_harness import _tool_outcome_succeeded
 
 
 class FakeResponse:
@@ -55,6 +56,18 @@ class MimoHarnessTests(unittest.TestCase):
             _query = wrapper
         instance = object()
         self.assertEqual(_call_unwrapped_query(FakeModel, instance, [], {"max_tokens": 1}), ("ok", {}))
+    def test_tool_outcome_progress_rejects_failures(self):
+        class Output:
+            success = True
+
+        class FailedOutput:
+            success = False
+
+        self.assertTrue(_tool_outcome_succeeded(Output()))
+        self.assertFalse(_tool_outcome_succeeded(FailedOutput()))
+        self.assertFalse(_tool_outcome_succeeded(RuntimeError("tool failed")))
+        self.assertTrue(_tool_outcome_succeeded({"output": "ok"}))
+        self.assertFalse(_tool_outcome_succeeded({"success": False, "output": "failed"}))
     def test_context_window_is_explicit_and_bounded(self):
         self.assertEqual(_context_window(None), 16384)
         self.assertEqual(_context_window("16384"), 16384)

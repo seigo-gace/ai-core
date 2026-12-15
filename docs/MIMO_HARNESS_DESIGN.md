@@ -173,3 +173,9 @@ The pinned mimoagent OpenAI-compatible model decorates its private query method 
 This is not a blanket ban on the existing authorized context compaction recovery: context preflight still uses the pinned native compact path once. Transport failures remain failures and are not converted into model-quality results.
 
 The behavior is covered by a Docker-only deterministic test of the unwrapped call boundary and the related 132-test AI Core regression. A live inference retry comparison remains UNKNOWN until a new fixed-identity model run is authorized and completed.
+
+## Successful-tool progress gate (2026-12-15)
+
+Adaptive step extension now observes the pinned public loop's actual tool outcomes through a thin adapter wrapper. A turn containing a tool exception or an explicit `success: false` result cannot purchase additional steps, even when the public loop reports no format error. Successful outcomes are counted in the existing adaptive-step receipt event. This preserves the public loop and native recovery path while preventing failed diagnostics or failed tests from being misclassified as productive progress.
+
+The change is a common execution policy, not an E01/L3-specific rule and not a completion claim. Deterministic Harness tests cover exception, failed-output, successful-output, and legacy dictionary outcomes. A fixed-identity real-model comparison remains required before measuring practical quality or wall-time impact.

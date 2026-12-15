@@ -44,6 +44,16 @@ def _next_adaptive_step_limit(current: int, maximum: int) -> int:
     return min(maximum, current + growth)
 
 
+def _tool_outcome_succeeded(outcome: Any) -> bool:
+    """Return whether a public-tool outcome is safe to count as progress."""
+    if isinstance(outcome, BaseException):
+        return False
+    success = getattr(outcome, "success", None)
+    if success is None and isinstance(outcome, dict):
+        success = outcome.get("success")
+    return success is not False
+
+
 def _call_unwrapped_query(model_class: Any, instance: Any, messages: list[dict[str, Any]], kwargs: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
     implementation = getattr(model_class._query, "__wrapped__", model_class._query)
     return implementation(instance, messages, **kwargs)
@@ -809,6 +819,19 @@ def run_task(
     )
     agent_ref = agent
     adaptive_step_events: list[dict[str, Any]] = []
+    tool_turn_progress: list[dict[str, Any]] = []
+    original_run_tool_calls = agent._run_tool_calls
+
+    def tracked_run_tool_calls(tool_calls: list[dict[str, Any]]) -> list[Any]:
+        outcomes = original_run_tool_calls(tool_calls)
+        tool_turn_progress.append({
+            "tool_count": len(outcomes),
+            "successful_tools": sum(_tool_outcome_succeeded(outcome) for outcome in outcomes),
+            "failed_tools": sum(not _tool_outcome_succeeded(outcome) for outcome in outcomes),
+        })
+        return outcomes
+
+    agent._run_tool_calls = tracked_run_tool_calls
     original_after_step = agent.after_step
     def adaptive_after_step() -> None:
         original_after_step()
@@ -819,6 +842,8 @@ def run_task(
             return
         if agent.tool_call_errors and agent.tool_call_errors[-1]:
             return
+        if not tool_turn_progress or tool_turn_progress[-1]["failed_tools"]:
+            return
         previous = agent.config.step_limit
         updated = _next_adaptive_step_limit(previous, max_step_limit)
         agent.config.step_limit = updated
@@ -826,7 +851,8 @@ def run_task(
             "after_step": current,
             "previous_limit": previous,
             "new_limit": updated,
-            "reason": "productive_tool_turn",
+            "reason": "successful_tool_turn",
+            "successful_tools": tool_turn_progress[-1]["successful_tools"],
         })
     agent.after_step = adaptive_after_step
     started = time.monotonic()
