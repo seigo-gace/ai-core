@@ -704,8 +704,10 @@ def _restore_native_candidate(work_repo: Path, revision: str, task: str,
         prior=json.loads(read_bound(parent/"receipt.json",binding["receipt_sha256"]))
         patch=read_bound(parent/"candidate.patch",binding["patch_sha256"])
         evidence=read_bound(parent/"failure.json",binding["failure_sha256"])
-        if (prior.get("source_revision")!=revision or prior.get("task")!=task
+        if (prior.get("schema")!="ai-core.mimo-harness-receipt/v1"
+                or prior.get("source_revision")!=revision or prior.get("task")!=task
                 or (prior.get("candidate") or {}).get("revision")!=revision
+                or (prior.get("candidate") or {}).get("patch_sha256")!=binding["patch_sha256"]
                 or (prior.get("candidate") or {}).get("bytes")!=len(patch) or not patch):
             raise HarnessError("MIMO_RESUME_CANDIDATE_BINDING_MISMATCH")
         failure=json.loads(evidence)
@@ -718,6 +720,10 @@ def _restore_native_candidate(work_repo: Path, revision: str, task: str,
         # prevents a giant pasted transcript from repeating the old failure.
         if len(evidence)>65536:
             raise HarnessError("MIMO_RESUME_FAILURE_REQUIRES_FOCUSED_EVIDENCE")
+        actual_revision=subprocess.check_output(["git","rev-parse","HEAD"],cwd=work_repo,text=True).strip()
+        dirty=subprocess.check_output(["git","status","--porcelain"],cwd=work_repo,text=True).strip()
+        if actual_revision!=revision or dirty:
+            raise HarnessError("MIMO_RESUME_WORKSPACE_NOT_PRISTINE")
         for flags in (["--check"],[]):
             subprocess.run(["git","apply",*flags,"--whitespace=nowarn","-"],
                            cwd=work_repo,input=patch,check=True,capture_output=True)

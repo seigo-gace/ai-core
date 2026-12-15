@@ -296,14 +296,27 @@ class MimoHarnessTests(unittest.TestCase):
             patch=git("diff","--binary",rev,cwd=work)
             (work/"a").write_text("original\n")
             prior=root/"prior";prior.mkdir()
-            receipt={"source_revision":rev,"task":"original task","candidate":{"revision":rev,"bytes":len(patch)}}
+            receipt={"schema":"ai-core.mimo-harness-receipt/v1","source_revision":rev,"task":"original task","candidate":{"revision":rev,"bytes":len(patch),"patch_sha256":sha(patch)}}
             failure={"schema":"ai-core.mimo-public-failure/v1","source_revision":rev,"candidate_patch_sha256":sha(patch),"status":"FAIL","observations":[{"exit":1,"actual":"bad"}]}
             contents={"receipt.json":json.dumps(receipt).encode(),"candidate.patch":patch,"failure.json":json.dumps(failure).encode()}
             for name,raw in contents.items():(prior/name).write_bytes(raw)
             binding={"schema":"ai-core.mimo-resume/v1","source_revision":rev,"receipt_sha256":sha(contents["receipt.json"]),"patch_sha256":sha(patch),"failure_sha256":sha(contents["failure.json"])}
             m=prior/"manifest.json";m.write_text(json.dumps(binding))
             digest=sha(m.read_bytes())
+            # A coherent manifest can still splice a different same-size patch
+            # into a receipt. Reject before applying either patch.
+            bad_receipt={**receipt,"candidate":{**receipt["candidate"],"patch_sha256":"0"*64}}
+            bad_raw=json.dumps(bad_receipt).encode()
+            (prior/"receipt.json").write_bytes(bad_raw)
+            m.write_text(json.dumps({**binding,"receipt_sha256":sha(bad_raw)}))
+            with self.assertRaisesRegex(HarnessError,"MIMO_RESUME_CANDIDATE_BINDING_MISMATCH"):
+                _restore_native_candidate(work,rev,"original task",str(m),sha(m.read_bytes()))
+            self.assertEqual((work/"a").read_text(),"original\n")
+            (prior/"receipt.json").write_bytes(contents["receipt.json"])
+            m.write_text(json.dumps(binding))
             context,evidence=_restore_native_candidate(work,rev,"original task",str(m),digest)
+            with self.assertRaisesRegex(HarnessError,"MIMO_RESUME_WORKSPACE_NOT_PRISTINE"):
+                _restore_native_candidate(work,rev,"original task",str(m),digest)
             self.assertEqual((work/"a").read_text(),"candidate\n")
             self.assertEqual((src/"a").read_text(),"original\n")
             self.assertEqual((prior/"candidate.patch").read_bytes(),patch)
