@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from runtime.mimo_harness import (HarnessError, _collect_candidate, _context_window, _failure_class, _is_compaction_retryable, _mimocode_tool_specs,
+from runtime.mimo_harness import (HarnessError, _collect_candidate, _context_window, _execution_identity, _failure_class, _is_compaction_retryable, _mimocode_tool_specs,
                                  _prepare_workspace, _request_kwargs, build_receipt,
                                  preflight_budget, _safe_messages)
 
@@ -189,5 +189,17 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertIsNone(receipt["performance"]["ttft_seconds"])
 
 
+    def test_execution_identity_preserves_unknowns_without_fabrication(self):
+        identity = _execution_identity(
+            source_revision="source-sha",
+            model_name="/models/mimo.gguf",
+            base_url="http://127.0.0.1:18189/v1",
+            context_window=16384,
+            capability_profile={"schema": "ai-core.mimo-capability-profile/v1"},
+        )
+        self.assertEqual(identity["source_revision"], "source-sha")
+        self.assertEqual(identity["context_window"], 16384)
+        self.assertEqual(identity["model_weight_digest"], "UNKNOWN")
+        self.assertEqual(identity["harness_image_digest"], "UNKNOWN")
 if __name__ == "__main__":
     unittest.main()

@@ -312,6 +312,27 @@ def build_receipt(
     return receipt
 
 
+def _execution_identity(*, source_revision: str, model_name: str, base_url: str,
+                        context_window: int, capability_profile: dict[str, Any]) -> dict[str, Any]:
+    """Record reproducibility inputs without inventing unavailable digests."""
+    return {
+        "source_revision": source_revision,
+        "harness_source_revision": os.environ.get("MIMO_HARNESS_SOURCE_REVISION", "UNKNOWN"),
+        "harness_image": os.environ.get("MIMO_HARNESS_IMAGE", "UNKNOWN"),
+        "harness_image_digest": os.environ.get("MIMO_HARNESS_IMAGE_DIGEST", "UNKNOWN"),
+        "gate_image": os.environ.get("AI_CORE_GATE_IMAGE", "UNKNOWN"),
+        "gate_image_digest": os.environ.get("AI_CORE_GATE_IMAGE_DIGEST", "UNKNOWN"),
+        "model": model_name,
+        "model_weight_digest": os.environ.get("MIMO_MODEL_WEIGHT_DIGEST", "UNKNOWN"),
+        "chat_template_revision": os.environ.get("MIMO_CHAT_TEMPLATE_REVISION", "UNKNOWN"),
+        "execution_profile": os.environ.get("MIMO_EXECUTION_PROFILE", "UNKNOWN"),
+        "weight_binding": os.environ.get("MIMO_WEIGHT_BINDING", "UNKNOWN"),
+        "context_window": context_window,
+        "capability_profile": capability_profile.get("schema", "UNKNOWN"),
+        "base_url": base_url,
+    }
+
+
 def _register_capability_tools() -> tuple[str, ...]:
     """Register on-demand MiMo capability tools in the public registry.
 
@@ -786,6 +807,7 @@ def run_task(
             failure=failure,
         )
         receipt["source_revision"] = revision
+        receipt["execution_identity"] = _execution_identity(source_revision=revision, model_name=model_name, base_url=base_url, context_window=context_window, capability_profile=capability_profile)
         receipt["candidate"] = _collect_candidate(work, candidate_dir, revision)
         receipt["wall_seconds"] = round(time.monotonic() - started, 3)
         if receipt_path:
