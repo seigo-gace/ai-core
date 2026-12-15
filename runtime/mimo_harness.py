@@ -238,14 +238,15 @@ def _page_read_observations(messages: list[dict[str, Any]], archive_dir: Path, *
                 continue
             if i not in historical and len(content.encode("utf-8")) < 4096:
                 continue
-        elif name == "bash" and i in historical:
+        elif (name == "bash" and i in historical
+              and content.startswith("[native bash observation; exit=0]")):
             source = "historical bash result " + str(row.get("tool_call_id"))
         else:
             continue
         candidates.append((len(content.encode("utf-8")), i, source, content))
     projected = list(messages)
     records = []
-    for _, i, source, content in sorted(candidates, key=lambda item: (-item[0], item[1])):
+    for _, i, source, content in sorted(candidates, key=lambda item: (item[1] in historical, item[0]), reverse=True):
         raw = content.encode("utf-8")
         digest = hashlib.sha256(raw).hexdigest()
         path = archive_dir / (digest + ".txt")
@@ -258,6 +259,10 @@ def _page_read_observations(messages: list[dict[str, Any]], archive_dir: Path, *
                   else "[paged native bash observation; source=" + source + "; sha256=" + digest
                   + "; bytes=" + str(len(raw)) + "]\nExact earlier model-visible result: " + str(path)
                   + ". Retrieve with read offset/limit or #bytes; never rerun for retrieval. This marker is not a success claim.")
+        # The latest large read is only a last-resort reversible projection.
+        # Preserve its visible prefix and suffix, and keep the exact archive.
+        if i not in historical or messages[i]["name"] == "bash":
+            marker += "\nOriginal observation prefix:\n" + content[:512] + "\nOriginal observation suffix:\n" + content[-256:]
         if len(marker.encode("utf-8")) >= len(raw):
             continue
         archive_dir.mkdir(mode=0o700, parents=True, exist_ok=True)

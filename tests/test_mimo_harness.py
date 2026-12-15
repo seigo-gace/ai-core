@@ -211,6 +211,28 @@ class MimoHarnessTests(unittest.TestCase):
                 self.assertEqual(raw,row["content"].encode());self.assertEqual(hashlib.sha256(raw).hexdigest(),row["sha256"])
             self.assertEqual(_admission_details(HarnessError("x",{"input_tokens":14800,"api_key":"secret"})),{"input_tokens":14800})
 
+    def test_latest_large_read_is_last_resort_and_failed_bash_is_not_paged(self):
+        from runtime.mimo_harness import _page_read_observations
+        def rnd(name, ident, body):
+            return [{"role":"assistant","tool_calls":[{"id":ident,"function":{"name":name}}]},
+                    {"role":"tool","name":name,"tool_call_id":ident,"content":body}]
+        old="<path>/workspace/a.js</path><type>file</type><content>"+"a"*2600+"</content>"
+        failure="[native bash observation; exit=1]\\n"+"failure"*900
+        latest="<path>/workspace/b.js</path><type>file</type><content>"+"b"*6000+"</content>"
+        messages=[*rnd("read","old",old),*rnd("bash","failure",failure),*rnd("read","latest",latest)]
+        with tempfile.TemporaryDirectory() as d:
+            candidates=list(_page_read_observations(messages,Path(d)/"archive"))
+            self.assertEqual(len(candidates),2)
+            first,rows=candidates[0]
+            self.assertEqual(first[3],messages[3]);self.assertEqual(first[5],messages[5])
+            self.assertNotEqual(first[1],messages[1])
+            last,rows=candidates[-1]
+            self.assertEqual(last[3],messages[3])
+            self.assertIn(latest[:512],last[5]["content"])
+            self.assertIn(latest[-256:],last[5]["content"])
+            self.assertTrue(any(Path(r["archive_path"]).read_text()==latest for r in rows))
+            self.assertEqual(messages[5]["content"],latest)
+
     def test_registered_observation_read_checks_exact_bytes_and_range(self):
         from runtime.mimo_harness import _verified_observation_range
         import hashlib
