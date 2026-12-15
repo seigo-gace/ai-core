@@ -82,35 +82,111 @@ def _symbols(path: Path, relative: str) -> list[dict[str, Any]]:
 
 
 
-def _symbol_call_candidates(root: Path, paths: list[str], symbols: list[dict[str, Any]], matched_paths: set[str], priority_paths: set[str] | frozenset[str] = frozenset()) -> list[dict[str, Any]]:
-    """Find bounded call-site candidates for symbols defined by matched files."""
+_JS_EXTENSIONS = {".js", ".cjs", ".mjs", ".jsx", ".ts", ".tsx"}
+_JS_NONCODE = re.compile(r"""//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60""")
+_NAMED_IMPORT = re.compile(
+    r"""(?:(?:\b(?:const|let|var)\s*\{(?P<cjs>[^{}]*)\}\s*=\s*require\s*\(\s*)|(?:\bimport\s*\{(?P<esm>[^{}]*)\}\s*from\s*))["'](?P<module>[^"']+)["']""",
+    re.MULTILINE,
+)
+_IDENTIFIER = r"[A-Za-z_$][\w$]*"
+
+
+def _mask_js_noncode(text: str) -> str:
+    """Keep source offsets; quoted/comment text is not a call expression."""
+    return _JS_NONCODE.sub(lambda m: re.sub(r"[^\r\n]", " ", m.group(0)), text)
+
+
+def _resolve_relative_module(relative: str, module: str, known: set[str]) -> str | None:
+    if not module.startswith("."):
+        return None
+    base = posixpath.normpath(posixpath.join(posixpath.dirname(relative), module))
+    suffixes = ("", ".js", ".cjs", ".mjs", ".ts", ".tsx", ".jsx")
+    return next((p for p in [*(base + x for x in suffixes), *(base + "/index" + x for x in suffixes)] if p in known), None)
+
+
+def _symbol_call_candidates(root: Path, paths: list[str], symbols: list[dict[str, Any]],
+                            matched_paths: set[str], priority_paths: set[str] | frozenset[str] = frozenset(),
+                            query: str = "") -> list[dict[str, Any]]:
+    """Return typed source observations, never claim semantic LSP resolution.
+
+    Named import aliases are bound to their resolved module candidate. Ordinary
+    references, definitions, exports and unknown receivers are not callers.
+    Full semantic binding (shadowing, dynamic dispatch, re-export chains) still
+    requires the existing LSP/targeted source investigation.
+    """
     targets: dict[str, list[dict[str, Any]]] = {}
     for symbol in symbols:
         if symbol.get("file") in matched_paths and symbol.get("kind") == "callable" and isinstance(symbol.get("name"), str):
             targets.setdefault(symbol["name"], []).append(symbol)
     if not targets:
         return []
-    pattern = re.compile(r"\b(?:" + "|".join(re.escape(name) for name in sorted(targets, key=len, reverse=True)) + r")\s*\(")
-    references: list[dict[str, Any]] = []
-    for relative in sorted(paths, key=lambda value: (0 if value in priority_paths and "/test" not in value else 1 if value in priority_paths else 2, value)):
+    known = set(paths)
+    refs: list[dict[str, Any]] = []
+    query_names = _tokens(query)
+    for relative in sorted(paths, key=lambda v: (0 if v in priority_paths and "/test" not in v else 1 if v in priority_paths else 2, v)):
         path = root / relative
-        if not path.is_file() or path.suffix.casefold() not in _SOURCE_EXTENSIONS:
+        if not path.is_file() or root not in path.resolve().parents or path.suffix.casefold() not in _SOURCE_EXTENSIONS:
             continue
         try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[:20_000]
+            raw = "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[:20_000])
         except OSError:
             continue
-        for line_number, line in enumerate(lines, start=1):
+        js = path.suffix.casefold() in _JS_EXTENSIONS
+        code = _mask_js_noncode(raw) if js else raw
+        bindings: dict[str, list[tuple[dict[str, Any], str]]] = {}
+        import_spans: list[tuple[int, int]] = []
+        if js:
+            for m in _NAMED_IMPORT.finditer(raw):
+                if not code[m.start():m.start()+min(6,len(m.group(0)))].strip():
+                    continue
+                target_file = _resolve_relative_module(relative, m.group("module"), known)
+                import_spans.append(m.span())
+                if target_file is None:
+                    continue
+                for part in (m.group("cjs") or m.group("esm") or "").split(","):
+                    pair = re.fullmatch(r"\s*("+_IDENTIFIER+r")(?:\s*(?::|\bas\b)\s*("+_IDENTIFIER+r"))?\s*", part)
+                    if not pair:
+                        continue
+                    original, alias = pair.group(1), pair.group(2) or pair.group(1)
+                    for target in targets.get(original, []):
+                        if target["file"] == target_file:
+                            bindings.setdefault(alias, []).append((target, original))
+        names = set(targets) | set(bindings)
+        pattern = re.compile(r"(?<![\w$])(?:" + "|".join(re.escape(n) for n in sorted(names, key=lambda n: (-len(n), n))) + r")(?![\w$])")
+        offset = 0
+        for line_number, line in enumerate(code.splitlines(keepends=True), start=1):
             for match in pattern.finditer(line):
-                name = match.group(0).split("(", 1)[0].strip()
-                for target in targets.get(name, []):
+                name = match.group(0)
+                pos = offset + match.start()
+                before = code[max(0,pos-100):pos]
+                after = code[pos+len(name):]
+                in_import = any(a <= pos < b for a,b in import_spans)
+                if in_import:
+                    kind = "import_binding"
+                elif re.search(r"\b(?:function|class|def|fn|struct|enum|trait|func)\s+$", before):
+                    kind = "definition"
+                elif re.match(r"\s*(?:\?\.)?\s*\(", after):
+                    kind = "member_call_unknown" if re.search(r"(?:\.|\?\.)\s*$",before) else "call_syntax_candidate"
+                else:
+                    kind = "non_call_reference"
+                choices = bindings.get(name) or [(t,name) for t in targets.get(name, [])]
+                for target, original in choices:
                     if relative == target["file"] and line_number == target["line"]:
                         continue
+                    resolution = "direct_import_syntax" if name in bindings else ("same_file_syntax" if relative == target["file"] else "unresolved")
+                    if kind == "member_call_unknown":
+                        resolution = "unresolved"
+                    refs.append({"source": relative, "symbol": original, "local_name": name,
+                                 "line": line_number, "column": match.start()+1,
+                                 "target": target["file"], "target_line": target["line"],
+                                 "reference_kind": kind, "binding_resolution": resolution})
+            offset += len(line)
+    refs.sort(key=lambda x: (0 if x["symbol"].casefold() in query_names else 1,
+                             0 if x["reference_kind"]=="call_syntax_candidate" and x["binding_resolution"]!="unresolved" else 1,
+                             0 if x["source"] in priority_paths else 1,
+                             x["source"], x["line"], x["column"]))
+    return refs[:MAX_SYMBOL_REFERENCES]
 
-                    references.append({"source": relative, "symbol": name, "line": line_number, "target": target["file"], "target_line": target["line"]})
-                    if len(references) >= MAX_SYMBOL_REFERENCES:
-                        return references
-    return references
 
 def _manifest(path: Path, relative: str) -> dict[str, Any]:
     item: dict[str, Any] = {"file": relative, "kind": path.name}
@@ -230,7 +306,7 @@ def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFA
         edge_items = [edge for edge in edge_items if edge["source"] in selected or edge.get("target") in selected]
     file_items.sort(key=lambda item: (0 if item["path"] in matched_paths else 1, item["path"]))
     edge_items.sort(key=lambda item: (item["source"], item.get("target") or item["import"]))
-    symbol_references = _symbol_call_candidates(root, paths, symbol_items, matched_paths, set(dependents))
+    symbol_references = _symbol_call_candidates(root, paths, symbol_items, matched_paths, set(dependents), query)
     impact = {"matched": sorted(matched_paths), "dependencies": sorted(dependencies), "dependents": sorted(dependents)}
 
     result: dict[str, Any] = {
@@ -246,6 +322,7 @@ def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFA
         "impact": impact,
         "analysis": {
             "mode": "bounded-static",
+            "symbol_reference_semantics": "typed syntax candidates; unresolved binding and non-call references are not callers; verify with existing LSP or source",
             "semantic_lsp": "unavailable-in-harness",
             "unresolved_imports": sum(1 for edge in edge_items if not edge.get("resolved")),
             "aider_basis": "definition/reference selection and token-budgeted ranking; no Aider runtime imported",
@@ -266,13 +343,18 @@ def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFA
         "manifest_count": len(manifests),
         "symbol_count": len(symbol_items),
         "edge_count": len(edge_items),
-        "symbol_references": symbol_references[:MAX_SYMBOL_REFERENCES],
+        "symbol_references": [],
         "impact": impact,
         "analysis": result["analysis"],
         "files": [item["path"] for item in file_items[:12]],
         "manifests": manifests[:8],
         "truncated": True,
     }
+    for item in symbol_references:
+        compact["symbol_references"].append(item)
+        if len(json.dumps(compact, ensure_ascii=False, separators=(",", ":"))) > max_chars:
+            compact["symbol_references"].pop()
+            break
     return compact
 
 _IMPORT_PATTERNS = (
