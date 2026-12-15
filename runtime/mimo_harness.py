@@ -234,16 +234,25 @@ def _page_read_observations(messages: list[dict[str, Any]], archive_dir: Path):
         yield list(projected), list(records)
 
 
-def _compaction_read_projection(messages: list[dict[str, Any]], archive_dir: Path):
-    """For native model-decided compaction, page raw reads before the summary.
+def _compaction_read_projection(messages: list[dict[str, Any]], archive_dir: Path, admit):
+    """Admit native compaction with the smallest necessary read projection.
 
-    Summary requests do not need to reproduce source bytes. Preserve every
-    paged observation in the same sandbox and keep all other messages intact.
+    Token admission is not generation. Do not rewrite an already-admitted
+    history or page every read just because the native summary was requested.
+    Keep original messages and tool pairs intact until the first admitted copy.
     """
-    projected, records = messages, []
-    for projected, records in _page_read_observations(messages, archive_dir):
-        pass
-    return projected, records
+    try:
+        return messages, [], admit(messages)
+    except HarnessError as error:
+        if not _is_compaction_retryable(error.code):
+            raise
+        for projected, records in _page_read_observations(messages, archive_dir):
+            try:
+                return projected, records, admit(projected)
+            except HarnessError as paging_error:
+                if not _is_compaction_retryable(paging_error.code):
+                    raise
+        raise
 
 
 def _archive_index_message(records: list[dict[str, Any]], archive_dir: Path, indexes=None) -> str:
@@ -1112,19 +1121,22 @@ def run_task(
             is_compaction = not kwargs
             correlation_id = uuid.uuid4().hex
             compaction_pages = []
-            if is_compaction:
-                messages, compaction_pages = _compaction_read_projection(messages, observation_archive)
-            try:
-                result = preflight_budget(
+            def admit(projected):
+                return preflight_budget(
                     base_url=self.config.model_kwargs.get("base_url") or self.config.base_url or base_url,
                     api_key=self.config.model_kwargs.get("api_key") or self.config.api_key or api_key,
                     model=self.config.model_name,
-                    messages=messages,
+                    messages=projected,
                     request_kwargs=call_kwargs,
                     expected_context_window=context_window,
                     timeout=min(timeout, 60.0),
                     correlation_id=correlation_id,
                 )
+            try:
+                if is_compaction:
+                    messages, compaction_pages, result = _compaction_read_projection(messages, observation_archive, admit)
+                else:
+                    result = admit(messages)
             except HarnessError as error:
                 if _is_compaction_retryable(error.code) and not is_compaction and agent_ref is not None:
                     retry_failure = error.details.get("failure") if isinstance(error.details, dict) else None
@@ -1176,12 +1188,7 @@ def run_task(
                 recovered = False
                 for projected, archived in _page_read_observations(messages, observation_archive):
                     try:
-                        recovered_result = preflight_budget(
-                            base_url=self.config.model_kwargs.get("base_url") or self.config.base_url or base_url,
-                            api_key=self.config.model_kwargs.get("api_key") or self.config.api_key or api_key,
-                            model=self.config.model_name, messages=projected,
-                            request_kwargs=call_kwargs, expected_context_window=context_window,
-                            timeout=min(timeout, 60.0), correlation_id=correlation_id)
+                        recovered_result = admit(projected)
                     except HarnessError as paging_error:
                         if not _is_compaction_retryable(paging_error.code):
                             raise

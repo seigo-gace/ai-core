@@ -140,7 +140,15 @@ class MimoHarnessTests(unittest.TestCase):
                   {"role":"user","content":"native summary request"}]
         with tempfile.TemporaryDirectory() as value:
             root=Path(value)
-            projected,rows=_compaction_read_projection(messages,root)
+            attempts=[]
+            def admit(projected):
+                attempts.append(projected)
+                if sum(m.get("content","").startswith("[paged native read") for m in projected if isinstance(m.get("content"),str)) < 2:
+                    raise HarnessError("MIMO_CONTEXT_BUDGET_EXCEEDED")
+                return {"input_tokens":1000,"effective_max_tokens":2048}
+            projected,rows,result=_compaction_read_projection(messages,root,admit)
+            self.assertEqual(len(attempts),3)
+            self.assertEqual(result["effective_max_tokens"],2048)
             self.assertEqual(len(rows),2)
             self.assertEqual(projected[:3],messages[:3])
             self.assertEqual(projected[-1],messages[-1])
@@ -151,6 +159,27 @@ class MimoHarnessTests(unittest.TestCase):
             self.assertEqual(len(json.loads(data)),2)
             for row in json.loads(data):
                 self.assertEqual(hashlib.sha256(Path(row["archive_path"]).read_bytes()).hexdigest(),row["sha256"])
+
+    def test_compaction_projects_only_until_actual_admission(self):
+        from runtime.mimo_harness import _compaction_read_projection
+        messages=[{"role":"user","content":"original"},
+                  {"role":"tool","name":"read","tool_call_id":"a","content":"<path>/workspace/a</path><type>file</type><content>"+"a"*6000+"</content>"},
+                  {"role":"tool","name":"read","tool_call_id":"b","content":"<path>/workspace/b</path><type>file</type><content>"+"b"*5000+"</content>"}]
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)/"archive"
+            same,rows,_=_compaction_read_projection(messages,root,lambda _: {"input_tokens":123})
+            self.assertIs(same,messages); self.assertEqual(rows,[]); self.assertFalse(root.exists())
+            calls=[]
+            def admit(projected):
+                calls.append(projected)
+                if len(calls)==1:raise HarnessError("MIMO_CONTEXT_BUDGET_EXCEEDED")
+                return {"input_tokens":456,"effective_max_tokens":2048}
+            projected,rows,result=_compaction_read_projection(messages,root,admit)
+            self.assertEqual(len(calls),2);self.assertEqual(len(rows),1)
+            self.assertEqual(projected[2],messages[2]);self.assertEqual(projected[0],messages[0])
+            self.assertEqual(projected[1]["tool_call_id"],"a")
+            self.assertEqual(len(list(root.glob("*.txt"))),1)
+            self.assertEqual(result["effective_max_tokens"],2048)
 
     def test_registered_observation_read_checks_exact_bytes_and_range(self):
         from runtime.mimo_harness import _verified_observation_range
