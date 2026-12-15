@@ -139,9 +139,11 @@ def _annotate_reference_kinds(root: Path, rows: list[dict[str, Any]], definition
     return out
 
 
-def _reverse_candidates(root: Path, target: Path, symbol: str | None) -> list[dict[str, Any]]:
+def _reverse_candidates(root: Path, target: Path, symbol: str | None, coverage: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Use existing bounded import-bound candidates; never promote a lexical hit."""
     if not symbol or not re.fullmatch(r"[A-Za-z_$][\w$]*", symbol):
+        if coverage is not None:
+            coverage.update(incomplete=True, unknown=True, reason="REVERSE_SYMBOL_UNAVAILABLE")
         return []
     try:
         from mimo_repository import build_repo_map
@@ -150,6 +152,8 @@ def _reverse_candidates(root: Path, target: Path, symbol: str | None) -> list[di
     try:
         repo = build_repo_map(root, query=symbol, max_chars=24000)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        if coverage is not None:
+            coverage.update(incomplete=True, unknown=True, reason="REVERSE_REPO_MAP_UNAVAILABLE")
         return []
     relative = target.relative_to(root).as_posix()
     out: list[dict[str, Any]] = []
@@ -294,8 +298,9 @@ const client = new TypeScript7LspClient({
         "offsetChars": offset_chars,
         "timeoutMs": max(1_000, min(int(timeout_seconds) * 1_000, 30_000)),
     }
+    reverse_supply: dict[str, Any] = {}
     if operation == "references":
-        request["reverseCandidates"] = _reverse_candidates(root, target, symbol)
+        request["reverseCandidates"] = _reverse_candidates(root, target, symbol, reverse_supply)
     env = os.environ.copy()
     env["MIMO_LSP_ADAPTER"] = str(adapter)
     try:
@@ -333,6 +338,8 @@ const client = new TypeScript7LspClient({
         payload["definition_lookup_available"] = response.get("definitionLookupAvailable") is True
         payload["reference_semantics"] = "LSP references plus exact reverse-definition matches of bounded static candidates; not exhaustive and dynamic execution not proven"
         payload["reverse_coverage"] = response.get("reverse") or {"checked":0,"matched":0,"incomplete":True,"candidates":0}
+        if reverse_supply:
+            payload["reverse_coverage"].update(reverse_supply)
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     while len(encoded) > MAX_OUTPUT_CHARS and len(payload["results"]) > 1:
         payload["results"] = payload["results"][: max(1, len(payload["results"]) // 2)]
