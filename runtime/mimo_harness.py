@@ -13,6 +13,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 import os
+import stat
 import subprocess
 import shutil
 import time
@@ -174,9 +175,13 @@ def _preflight_and_wire_kwargs(model_kwargs: dict[str, Any], query_kwargs: dict[
     """
     request = _request_kwargs(model_kwargs, query_kwargs)
     wire = dict(query_kwargs)
-    if "max_tokens" in request:
-        wire["max_tokens"] = request["max_tokens"]
-    return request, wire
+    wire.update(request)
+    # The native SDK merges extra_body into the JSON body (explicit keys win).
+    body = dict(request)
+    extra = body.pop("extra_body", None)
+    if extra:
+        body.update(extra)
+    return body, wire
 
 
 def _page_read_observations(messages: list[dict[str, Any]], archive_dir: Path):
@@ -220,7 +225,7 @@ def _page_read_observations(messages: list[dict[str, Any]], archive_dir: Path):
                   + "; sha256=" + digest + "; bytes=" + str(len(raw)) + "]\n"
                   + "Exact earlier tool output is retained at " + str(path)
                   + ". Use the existing read tool with offset/limit to retrieve the "
-                  + "needed lines. This is evidence, not a summary or a new task. "
+                  + "needed lines; append #bytes to the archive path for UTF-8-aligned byte ranges. This is evidence, not a summary or a new task. "
                   + "Read the original source for its current state after edits.")
         projected[i] = {**messages[i], "content": marker}
         records.append({"tool_call_id": messages[i].get("tool_call_id"),
@@ -241,15 +246,22 @@ def _compaction_read_projection(messages: list[dict[str, Any]], archive_dir: Pat
     return projected, records
 
 
-def _archive_index_message(records: list[dict[str, Any]], archive_dir: Path) -> str:
+def _archive_index_message(records: list[dict[str, Any]], archive_dir: Path, indexes=None) -> str:
     """Preserve a small retrieval anchor through native conversation surgery."""
     unique = {}
     for row in records:
         unique[row["sha256"]] = {k: row[k] for k in
                                  ("source", "sha256", "bytes", "archive_path")}
     raw = (json.dumps(list(unique.values()), ensure_ascii=False, indent=2)+"\n").encode("utf-8")
-    path = archive_dir / "index.json"
-    path.write_bytes(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    path = archive_dir / ("index-" + digest + ".json")
+    if not path.exists():
+        with path.open("xb") as stream:
+            stream.write(raw)
+    if path.is_symlink() or path.read_bytes() != raw:
+        raise HarnessError("MIMO_OBSERVATION_ARCHIVE_INTEGRITY_FAILURE")
+    if indexes is not None:
+        indexes[str(path)] = (digest, len(raw))
     return ("[retained source observation index] "
             + str(path) + " sha256=" + hashlib.sha256(raw).hexdigest()
             + ". Prior exact read observations remain available using the existing "
@@ -284,6 +296,7 @@ class _BashObservationArchive:
         self.sensitive_values = tuple(x for x in sensitive_values if isinstance(x,str) and x)
         self.preview_bytes = preview_bytes
         self.records = {}
+        self.indexes = {}
 
     def capture(self, result, *, command, cwd, tool_name="bash", source=None, project=True):
         from mimoagent.tools.mimocode.bash import bound_output
@@ -332,7 +345,7 @@ class _BashObservationArchive:
             output=(f"[native bash observation {oid}; {row['status']}; "
                     f"exit={rc}; reason={reason}; UTF-8 bytes={len(raw)}; sha256={digest}]\n"
                     f"Exact captured native text: {row['archive_path']}. "
-                    "Retrieve needed ranges with the existing read tool or bounded file reads; "
+                    "Retrieve needed lines with read; append #bytes for UTF-8-aligned byte ranges; "
                     "do not rerun a command merely to recover its output.\n"+preview)
         else:
             output=f"[native bash observation {oid}: {row['status']}; full archive unavailable]\n"+output
@@ -374,6 +387,7 @@ class _BashObservationArchive:
                 f.write(raw)
         if hashlib.sha256(path.read_bytes()).hexdigest()!=digest:
             raise HarnessError("MIMO_NATIVE_OBSERVATION_INDEX_INTEGRITY_FAILURE")
+        self.indexes[str(path)] = (digest, len(raw))
         return ("[retained native observation index] "+str(path)+" sha256="+digest+
                 ". Contains command/read outcome identity, exit status and retained exact native text paths. "
                 "Retrieve needed ranges without re-executing the original operation. UNKNOWN is not completion.")
@@ -421,9 +435,41 @@ def _install_bash_observation_archive(agent, archive):
     agent._emit_outcome=emit
 
 
-def _install_read_observation_archive(agent, archive):
+def _verified_observation_range(path, root, digest, size, offset, limit, *, byte_range=False, max_bytes=16384):
+    """Read only a registered current-run object, verify the bytes returned."""
+    if type(offset) is not int or type(limit) is not int or offset < 1 or limit < 1:
+        raise ValueError("invalid observation range")
+    path, root = Path(path), Path(root)
+    if path.parent != root or root.resolve() != root or path.is_symlink():
+        raise ValueError("observation path outside registered root")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            raise ValueError("observation size or type mismatch")
+        raw = stream.read(size + 1)
+    if len(raw) != size or hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("observation integrity mismatch")
+    if byte_range:
+        units = raw
+        if offset > len(units) and not (offset == 1 and not units):
+            raise ValueError("observation offset outside range")
+        selected = units[offset-1:offset-1+limit]
+        value = selected.decode("utf-8")
+    else:
+        units = raw.decode("utf-8").splitlines(keepends=True)
+        if offset > len(units) and not (offset == 1 and not units):
+            raise ValueError("observation offset outside range")
+        selected = units[offset-1:offset-1+limit]
+        value = "".join(selected)
+    if len(value.encode("utf-8")) > max_bytes:
+        raise ValueError("range exceeds read budget; reduce limit or use #bytes with UTF-8-aligned offset/limit")
+    return value, len(units), len(selected)
+
+
+def _install_read_observation_archive(agent, archive, paged_records=None, paged_root=None, paged_indexes=None):
     """Capture the selected native read result before per-line/byte truncation."""
     from mimoagent.tools.mimocode.paths import resolve_path
+    from mimoagent.tools.base import ToolOutput
     tool=agent.tool_registry.get("read")
     original_execute=tool.execute
 
@@ -431,6 +477,38 @@ def _install_read_observation_archive(agent, archive):
         if not isinstance(params,dict) or not context or not context.get("env") or not params.get("file_path"):
             return original_execute(params,context)
         source=resolve_path(str(params["file_path"]),context)
+        byte_range = source.endswith("#bytes")
+        locator = source[:-6] if byte_range else source
+        known = {row["archive_path"]: (row["sha256"], row["text_bytes"], archive.directory)
+                 for row in archive.records.values() if row["archive_path"]}
+        known.update({p: (*meta, archive.directory) for p, meta in archive.indexes.items()})
+        if paged_root is not None:
+            known.update({row["archive_path"]: (row["sha256"], row["bytes"], paged_root)
+                          for row in (paged_records or [])})
+            known.update({p: (*meta, paged_root) for p, meta in (paged_indexes or {}).items()})
+        if locator in known:
+            digest, size, root = known[locator]
+            try:
+                maximum = tool.config.max_output_bytes
+                value, total, count = _verified_observation_range(
+                    locator, root, digest, size, params.get("offset", 1),
+                    params.get("limit", maximum if byte_range else tool.config.max_view_lines),
+                    byte_range=byte_range, max_bytes=maximum)
+            except (OSError, ValueError) as error:
+                return ToolOutput(output="Error: observation retrieval rejected: " + str(error), success=False)
+            return ToolOutput(output=f"[verified observation sha256={digest}; total={'bytes' if byte_range else 'lines'}:{total}; returned:{count}]\n"+value,
+                              success=True, metadata={"observation_sha256": digest})
+        def protected(p):
+            return ("native-observations" in p.parts or
+                    any(part.startswith("mimo-read-observations-") for part in p.parts) or
+                    p.is_relative_to(archive.directory))
+        path = Path(locator)
+        try:
+            denied = protected(path) or protected(path.resolve())
+        except (OSError, RuntimeError):
+            denied = True
+        if denied:
+            return ToolOutput(output="Error: observation locator not registered in current run", success=False)
         # Do not spool archive retrieval recursively or expand read scope.
         if not source.startswith("/workspace/"):
             return original_execute(params,context)
@@ -1014,6 +1092,7 @@ def run_task(
     request_metrics: list[dict[str, Any]] = []
     paged_read_observations: list[dict[str, Any]] = []
     observation_archive = Path(tempfile.mkdtemp(prefix="mimo-read-observations-"))
+    paged_indexes = {}
     context_window = _context_window(
         context_window if context_window is not None else os.environ.get("MIMO_CONTEXT_WINDOW")
     )
@@ -1276,14 +1355,14 @@ def run_task(
         candidate_dir / "native-observations" / uuid.uuid4().hex,
         sensitive_values=(api_key,), preview_bytes=4096)
     _install_bash_observation_archive(agent, bash_archive)
-    _install_read_observation_archive(agent, bash_archive)
+    _install_read_observation_archive(agent, bash_archive, paged_read_observations, observation_archive, paged_indexes)
     original_do_compact = agent._do_compact
     def retain_archive_after_native_compact():
         before = getattr(agent, "_compact_count", 0)
         original_do_compact()
         if getattr(agent, "_compact_count", 0) > before:
             if paged_read_observations:
-                agent.add_message("user", _archive_index_message(paged_read_observations, observation_archive))
+                agent.add_message("user", _archive_index_message(paged_read_observations, observation_archive, paged_indexes))
             native_index=bash_archive.index_message()
             if native_index:
                 agent.add_message("user",native_index)

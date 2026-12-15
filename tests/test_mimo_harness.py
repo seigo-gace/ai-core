@@ -146,11 +146,37 @@ class MimoHarnessTests(unittest.TestCase):
             self.assertEqual(projected[-1],messages[-1])
             self.assertEqual([m["tool_call_id"] for m in projected[3:5]],["a","b"])
             anchor=_archive_index_message(rows+rows,root)
-            data=(root/"index.json").read_bytes()
+            data=next(root.glob("index-*.json")).read_bytes()
             self.assertIn(hashlib.sha256(data).hexdigest(),anchor)
             self.assertEqual(len(json.loads(data)),2)
             for row in json.loads(data):
                 self.assertEqual(hashlib.sha256(Path(row["archive_path"]).read_bytes()).hexdigest(),row["sha256"])
+
+    def test_registered_observation_read_checks_exact_bytes_and_range(self):
+        from runtime.mimo_harness import _verified_observation_range
+        import hashlib
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory).resolve(); path=root/"a.txt"
+            raw="日本語\nlast\n".encode(); path.write_bytes(raw)
+            digest=hashlib.sha256(raw).hexdigest()
+            read=lambda offset,limit,**kw:_verified_observation_range(path,root,digest,len(raw),offset,limit,**kw)
+            self.assertEqual(read(2,1),("last\n",2,1))
+            self.assertEqual(read(1,3,byte_range=True)[0],"日")
+            for offset,limit in [(0,1),(3,1),(1,0),(True,1)]:
+                with self.assertRaises(ValueError):read(offset,limit)
+            with self.assertRaises(ValueError):read(1,1,byte_range=True)
+            with self.assertRaises(ValueError):read(1,1,max_bytes=3)
+            path.write_bytes(b"x"*len(raw))
+            with self.assertRaises(ValueError):read(1,1)
+            path.unlink(); outside=root/"other"; outside.write_bytes(raw); path.symlink_to(outside)
+            with self.assertRaises(ValueError):read(1,1)
+
+    def test_wire_body_merges_sdk_overrides(self):
+        from runtime.mimo_harness import _preflight_and_wire_kwargs
+        body,wire=_preflight_and_wire_kwargs({"temperature":0.6,"max_tokens":2048,"stream":False},
+                                             {"extra_body":{"max_tokens":3072},"tools":[]})
+        self.assertEqual(body,{"temperature":0.6,"max_tokens":3072,"stream":False,"tools":[]})
+        self.assertEqual(wire["extra_body"]["max_tokens"],body["max_tokens"])
 
     def test_per_call_token_delta_never_guesses_missing_cache_telemetry(self):
         from runtime.mimo_harness import _model_token_delta
@@ -236,6 +262,16 @@ class MimoHarnessTests(unittest.TestCase):
             self.assertIn(row["archive_path"],outcome.output)
             self.assertIn("retained native observation index",a.index_message())
             self.assertEqual(a.receipt()[0]["status"],"COMPLETE_NATIVE_TEXT")
+            context={"env":NativeReadEnv(),"state":{"cwd":"/workspace"}}
+            locator=row["archive_path"]
+            got=tools["read"].execute({"file_path":locator,"offset":2,"limit":1},context)
+            self.assertTrue(got.success); self.assertTrue(got.output.endswith("2\tEND\n"))
+            other=Path(value)/"native-observations"/"different-run"/"other.txt"
+            other.parent.mkdir(parents=True); other.write_text("other run")
+            self.assertFalse(tools["read"].execute({"file_path":str(other)},context).success)
+            Path(locator).write_text("tampered")
+            self.assertFalse(tools["read"].execute({"file_path":locator},context).success)
+
 
     def test_native_abnormal_terminal_states_do_not_return_success_exit(self):
         from runtime.mimo_harness import _native_run_exit_code
