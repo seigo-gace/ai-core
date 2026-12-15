@@ -178,6 +178,37 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertEqual(body,{"temperature":0.6,"max_tokens":3072,"stream":False,"tools":[]})
         self.assertEqual(wire["extra_body"]["max_tokens"],body["max_tokens"])
 
+    def test_native_sdk_actual_wire_matches_admitted_generation_and_tools(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
+        from mimoagent.models.openai_chat import OpenAIChatModel
+        from runtime.mimo_harness import _preflight_and_wire_kwargs, _call_unwrapped_query
+        messages=[{"role":"user","content":"original task"}]
+        seen=[]
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self,*args):pass
+            def do_POST(self):
+                seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                raw=json.dumps({"id":"test","object":"chat.completion","created":0,"model":"local","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}).encode()
+                self.send_response(200);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(raw)));self.end_headers();self.wfile.write(raw)
+        with ThreadingHTTPServer(("127.0.0.1",0),Handler) as server:
+            thread=Thread(target=server.serve_forever,daemon=True);thread.start()
+            defaults={"base_url":f"http://127.0.0.1:{server.server_port}/v1","api_key":"test-only","temperature":0.6,"max_tokens":2048,"stream":False}
+            try:
+                model=OpenAIChatModel(model_name="local",model_kwargs=defaults,max_retries=0,timeout=3.0)
+                try:
+                    for kwargs in ({},{"tools":[],"max_tokens":512},{"extra_body":{"max_tokens":3072}}):
+                        measured,wire=_preflight_and_wire_kwargs(defaults,kwargs)
+                        _call_unwrapped_query(OpenAIChatModel,model,messages,wire)
+                        sent=seen[-1]
+                        # Native SDK omits false stream on the non-streaming path.
+                        sent.setdefault("stream",False)
+                        self.assertEqual(sent,{"model":"local","messages":messages,**measured})
+                finally:
+                    model.client.close()
+            finally:
+                server.shutdown();thread.join(timeout=3)
+
     def test_per_call_token_delta_never_guesses_missing_cache_telemetry(self):
         from runtime.mimo_harness import _model_token_delta
         a={"input_tokens":1000,"output_tokens":20,"cache_read_tokens":800,"cache_creation_tokens":None}
