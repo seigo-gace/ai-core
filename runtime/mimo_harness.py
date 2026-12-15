@@ -16,6 +16,8 @@ import os
 import subprocess
 import shutil
 import time
+import tempfile
+import hashlib
 import urllib.error
 import urllib.request
 import uuid
@@ -175,6 +177,56 @@ def _preflight_and_wire_kwargs(model_kwargs: dict[str, Any], query_kwargs: dict[
     if "max_tokens" in request:
         wire["max_tokens"] = request["max_tokens"]
     return request, wire
+
+
+def _page_read_observations(messages: list[dict[str, Any]], archive_dir: Path):
+    """Yield reversible, largest-first projections of source observations.
+
+    Only successful native file/directory reads can be paged. Keep user/task,
+    tool-call pairs, reasoning, command/test results and errors unmodified.
+    Native read can retrieve the exact prior observation inside the same
+    sandbox; this is not a summary and it never lowers generation capacity.
+    """
+    candidates = []
+    for i, row in enumerate(messages):
+        content = row.get("content")
+        if (row.get("role") != "tool" or row.get("name") != "read"
+                or not isinstance(content, str) or len(content.encode("utf-8")) < 4096
+                or not content.startswith("<path>")
+                or not ("<type>file</type>" in content and "</content>" in content
+                        or "<type>directory</type>" in content and "</entries>" in content)):
+            continue
+        end = content.find("</path>")
+        if end < 6:
+            continue
+        source = content[6:end]
+        # Never page a retrieved archive recursively, nor observations outside
+        # the repo. The original output itself is not interpreted as commands.
+        if not source.startswith("/workspace/") or ".." in Path(source).parts:
+            continue
+        candidates.append((len(content.encode("utf-8")), i, source, content))
+    projected = list(messages)
+    records = []
+    for _, i, source, content in sorted(candidates, key=lambda item: (-item[0], item[1])):
+        raw = content.encode("utf-8")
+        digest = hashlib.sha256(raw).hexdigest()
+        archive_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = archive_dir / (digest + ".txt")
+        if not path.exists():
+            path.write_bytes(raw)
+        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise HarnessError("MIMO_OBSERVATION_ARCHIVE_INTEGRITY_FAILURE")
+        marker = ("[paged native read observation; original source=" + source
+                  + "; sha256=" + digest + "; bytes=" + str(len(raw)) + "]\n"
+                  + "Exact earlier tool output is retained at " + str(path)
+                  + ". Use the existing read tool with offset/limit to retrieve the "
+                  + "needed lines. This is evidence, not a summary or a new task. "
+                  + "Read the original source for its current state after edits.")
+        projected[i] = {**messages[i], "content": marker}
+        records.append({"tool_call_id": messages[i].get("tool_call_id"),
+                        "source": source, "sha256": digest, "bytes": len(raw),
+                        "archive_path": str(path), "content": content})
+        yield list(projected), list(records)
 
 
 def _context_window(value: int | str | None) -> int:
@@ -663,6 +715,8 @@ def run_task(
 
     agent_ref: Any = None
     request_metrics: list[dict[str, Any]] = []
+    paged_read_observations: list[dict[str, Any]] = []
+    observation_archive = Path(tempfile.mkdtemp(prefix="mimo-read-observations-"))
     context_window = _context_window(
         context_window if context_window is not None else os.environ.get("MIMO_CONTEXT_WINDOW")
     )
@@ -731,26 +785,61 @@ def run_task(
                     }
                     request_metrics.append(metric)
                     raise
-                before = getattr(agent_ref, "_compact_count", 0)
-                agent_ref._do_compact()
-                if getattr(agent_ref, "_compact_count", 0) <= before:
-                    raise
-                messages = agent_ref.messages
-                result = preflight_budget(
-                    base_url=self.config.model_kwargs.get("base_url") or self.config.base_url or base_url,
-                    api_key=self.config.model_kwargs.get("api_key") or self.config.api_key or api_key,
-                    model=self.config.model_name,
-                    messages=messages,
-                    request_kwargs=call_kwargs,
-                    expected_context_window=context_window,
-                    timeout=min(timeout, 60.0),
-                    correlation_id=correlation_id,
-                )
-                result["phase"] = "tool_turn_after_compaction"
+                # First try exact, reversible paging of large native source
+                # observations, avoiding another model pass over the entire
+                # history. Commit the projection only if native admission passes.
+                recovered = False
+                for projected, archived in _page_read_observations(messages, observation_archive):
+                    try:
+                        recovered_result = preflight_budget(
+                            base_url=self.config.model_kwargs.get("base_url") or self.config.base_url or base_url,
+                            api_key=self.config.model_kwargs.get("api_key") or self.config.api_key or api_key,
+                            model=self.config.model_name, messages=projected,
+                            request_kwargs=call_kwargs, expected_context_window=context_window,
+                            timeout=min(timeout, 60.0), correlation_id=correlation_id)
+                    except HarnessError as paging_error:
+                        if not _is_compaction_retryable(paging_error.code):
+                            raise
+                        continue
+                    agent_ref.messages = projected
+                    messages = projected
+                    paged_read_observations.extend(archived)
+                    result = recovered_result
+                    result["phase"] = "tool_turn_after_observation_paging"
+                    request_metrics.append({"status": "recovered",
+                        "phase": "observation_paging",
+                        "paged_bytes": sum(row["bytes"] for row in archived),
+                        "observation_count": len(archived),
+                        "input_tokens": result.get("input_tokens"),
+                        "effective_max_tokens": result.get("effective_max_tokens")})
+                    recovered = True
+                    break
+                if not recovered:
+                    before = getattr(agent_ref, "_compact_count", 0)
+                    agent_ref._do_compact()
+                    if getattr(agent_ref, "_compact_count", 0) <= before:
+                        raise
+                    messages = agent_ref.messages
+                    result = preflight_budget(
+                        base_url=self.config.model_kwargs.get("base_url") or self.config.base_url or base_url,
+                        api_key=self.config.model_kwargs.get("api_key") or self.config.api_key or api_key,
+                        model=self.config.model_name,
+                        messages=messages,
+                        request_kwargs=call_kwargs,
+                        expected_context_window=context_window,
+                        timeout=min(timeout, 60.0),
+                        correlation_id=correlation_id,
+                    )
+                    result["phase"] = "tool_turn_after_compaction"
             result.setdefault("phase", "compaction" if is_compaction else "tool_turn")
             preflights.append(result)
             request_started = time.monotonic()
             try:
+                wire_kwargs["extra_headers"] = {
+                    **(self.config.model_kwargs.get("extra_headers") or {}),
+                    **(wire_kwargs.get("extra_headers") or {}),
+                    "X-AI-Core-Correlation-ID": correlation_id,
+                }
                 response = super().query(messages, **wire_kwargs)
             except Exception as error:
                 failure = _error_observation(
@@ -768,6 +857,7 @@ def run_task(
             request_metrics.append({
                 "status": "ok",
                 "phase": result["phase"],
+                "correlation_id": correlation_id,
                 "wall_seconds": round(time.monotonic() - request_started, 6),
                 "input_tokens": result.get("input_tokens"),
                 "requested_max_tokens": result.get("requested_max_tokens"),
@@ -952,6 +1042,7 @@ def run_task(
         }
         receipt["candidate"] = _collect_candidate(work, candidate_dir, revision)
         receipt["wall_seconds"] = round(time.monotonic() - started, 3)
+        receipt["paged_read_observations"] = paged_read_observations
         if receipt_path:
             Path(receipt_path).write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
         return receipt
