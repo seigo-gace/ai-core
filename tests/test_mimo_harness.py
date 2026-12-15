@@ -103,6 +103,32 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertEqual(wire["max_tokens"], 3072)
         self.assertEqual(wire["tools"], [])
 
+    def test_context_pressure_pages_exact_read_observation_without_losing_task_or_failures(self):
+        from runtime.mimo_harness import _page_read_observations
+        from pathlib import Path
+        import tempfile, hashlib, copy
+        text = "<path>/workspace/src/a.js</path>\n<type>file</type>\n<content>\n" + "1: 日本語\n"*1600 + "</content>"
+        messages = [{"role":"system","content":"system"},
+                    {"role":"user","content":"original task"},
+                    {"role":"assistant","content":None,"tool_calls":[{"id":"r","function":{"name":"read"}}]},
+                    {"role":"tool","name":"read","tool_call_id":"r","content":text},
+                    {"role":"tool","name":"bash","tool_call_id":"b","content":"AssertionError: failed"},
+                    {"role":"tool","name":"read","tool_call_id":"f","content":"Error: file not readable" + "x"*5000}]
+        original=copy.deepcopy(messages)
+        with tempfile.TemporaryDirectory() as directory:
+            options=list(_page_read_observations(messages,Path(directory)))
+            self.assertEqual(len(options),1)
+            projected, rows=options[0]
+            self.assertEqual(messages,original)
+            self.assertEqual(projected[:3],original[:3])
+            self.assertEqual(projected[4:],original[4:])
+            self.assertEqual(projected[3]["tool_call_id"],"r")
+            self.assertEqual(Path(rows[0]["archive_path"]).read_bytes(),text.encode("utf-8"))
+            self.assertEqual(rows[0]["sha256"],hashlib.sha256(text.encode("utf-8")).hexdigest())
+            self.assertEqual(rows[0]["content"],text)
+            self.assertLess(len(projected[3]["content"]),len(text))
+            self.assertEqual(list(_page_read_observations(projected,Path(directory))),[])
+
     def test_context_window_is_explicit_and_bounded(self):
         self.assertEqual(_context_window(None), 16384)
         self.assertEqual(_context_window("16384"), 16384)
