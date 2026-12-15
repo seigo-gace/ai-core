@@ -87,3 +87,19 @@ class RepositoryLspTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class BridgeLanguageIdRegression(unittest.TestCase):
+    def test_actual_bridge_language_ids_and_both_open_sites(self):
+        import pathlib, subprocess, json, re, shutil
+        source = (pathlib.Path(__file__).resolve().parents[1] / "runtime" / "mimo_lsp.py").read_text()
+        start = source.index("const languageId = file => {")
+        end = source.index("\n    };", start) + len("\n    };")
+        helper = source[start:end]
+        self.assertEqual(source.count("client.open(request.filePath, languageId(request.filePath));"), 1)
+        self.assertEqual(source.count("client.open(item.path, languageId(item.path));"), 1)
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "Node required for actual bridge language mapping")
+        extensions = [".js", ".cjs", ".mjs", ".jsx", ".ts", ".cts", ".mts", ".tsx", ".JSX", ".TSX"]
+        script = helper + chr(10) + "console.log(JSON.stringify(" + json.dumps(extensions) + ".map(ext=>languageId('sample'+ext))));"
+        observed = json.loads(subprocess.check_output([node, "-e", script], text=True))
+        self.assertEqual(observed, ["javascript", "javascript", "javascript", "javascriptreact", "typescript", "typescript", "typescript", "typescriptreact", "javascriptreact", "typescriptreact"])

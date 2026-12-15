@@ -229,8 +229,15 @@ const client = new TypeScript7LspClient({
 (async () => {
   try {
     await client.start();
-    const ext = require("node:path").extname(request.filePath).toLowerCase();
-    client.open(request.filePath, [".js",".cjs",".mjs",".jsx"].includes(ext) ? "javascript" : "typescript");
+    // MiMo-Code language.ts (044040f9): use the same didOpen language for
+    // the requested source and each reverse-definition candidate.
+    const languageId = file => {
+      const ext = require("node:path").extname(file).toLowerCase();
+      if (ext === ".jsx") return "javascriptreact";
+      if (ext === ".tsx") return "typescriptreact";
+      return [".js",".cjs",".mjs"].includes(ext) ? "javascript" : "typescript";
+    };
+    client.open(request.filePath, languageId(request.filePath));
     let result, definitions = [], definitionLookupAvailable = false;
     if (request.operation === "documentSymbols") {
       result = await client.documentSymbols(request.filePath);
@@ -255,8 +262,7 @@ const client = new TypeScript7LspClient({
         if (!targets.size || Date.now() >= deadline) { incomplete = true; break; }
         try {
           if (!opened.has(item.path)) {
-            const ext = require("node:path").extname(item.path).toLowerCase();
-            client.open(item.path, [".js",".cjs",".mjs",".jsx"].includes(ext) ? "javascript" : "typescript");
+            client.open(item.path, languageId(item.path));
             opened.add(item.path);
           }
           client.timeoutMs = Math.max(1,Math.min(2000,deadline-Date.now()));
