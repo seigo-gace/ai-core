@@ -165,3 +165,11 @@ After a non-idle step, the adapter extends the existing agent limit only when th
 This adopts the useful part of adaptive-effort execution without adding a judge, second loop, hidden reasoning, or unconditional token/step increase. It addresses the preserved six-step R2 termination as a common execution concern; it does not claim that more steps alone solve context, transport, model-quality, or independent-acceptance failures.
 
 Docker-only focused regression passed after the change. A real MiMo rerun and formal Lord acceptance remain required before this is treated as individual-AI qualification.
+
+## Public retry boundary (2026-12-15)
+
+The pinned mimoagent OpenAI-compatible model decorates its private query method with a five-attempt retry policy. The Harness now calls the decorator's underlying implementation once after its existing native preflight, while retaining the client's max_retries=0 setting. A 503 or timeout therefore becomes one inference-stage receipt observation instead of an unbounded or hidden public-loop retry.
+
+This is not a blanket ban on the existing authorized context compaction recovery: context preflight still uses the pinned native compact path once. Transport failures remain failures and are not converted into model-quality results.
+
+The behavior is covered by a Docker-only deterministic test of the unwrapped call boundary and the related 132-test AI Core regression. A live inference retry comparison remains UNKNOWN until a new fixed-identity model run is authorized and completed.

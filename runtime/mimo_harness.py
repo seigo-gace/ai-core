@@ -44,6 +44,10 @@ def _next_adaptive_step_limit(current: int, maximum: int) -> int:
     return min(maximum, current + growth)
 
 
+def _call_unwrapped_query(model_class: Any, instance: Any, messages: list[dict[str, Any]], kwargs: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+    implementation = getattr(model_class._query, "__wrapped__", model_class._query)
+    return implementation(instance, messages, **kwargs)
+
 def _failure_class(*, stage: str, code: str | None, http_status: int | None = None,
                    exception_type: str | None = None) -> str:
     """Classify an observed failure without deciding that it is retryable."""
@@ -603,6 +607,9 @@ def run_task(
     )
 
     class BudgetedOpenAIChatModel(OpenAIChatModel):
+        def _query(self, messages: list[dict[str, Any]], **kwargs: Any) -> tuple[Any, dict[str, Any]]:
+            return _call_unwrapped_query(OpenAIChatModel, self, messages, kwargs)
+
         def query(self, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
             call_kwargs = _request_kwargs(self.config.model_kwargs, kwargs)
             is_compaction = not kwargs
@@ -752,6 +759,11 @@ def run_task(
             "follow_up": "targeted native read/grep after map selection",
         },
         "native_tool_loop": True,
+        "retry_policy": {
+            "public_model_retry": False,
+            "client_max_retries": 0,
+            "reason": "preserve one failure receipt per model request; no implicit public-loop retry",
+        },
         "model_decided_compaction": {
             "enabled": True,
             "context_window": context_window,

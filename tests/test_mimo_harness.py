@@ -13,6 +13,7 @@ from runtime.mimo_harness import (HarnessError, _collect_candidate, _context_win
                                  _prepare_workspace, _request_kwargs, build_receipt,
                                  preflight_budget, _safe_messages)
 from runtime.mimo_harness import _next_adaptive_step_limit
+from runtime.mimo_harness import _call_unwrapped_query
 
 
 class FakeResponse:
@@ -42,6 +43,18 @@ class MimoHarnessTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _next_adaptive_step_limit(8, 7)
 
+    def test_public_query_uses_unwrapped_once(self):
+        calls = []
+        def implementation(instance, messages, **kwargs):
+            calls.append((instance, messages, kwargs))
+            return ("ok", {})
+        def wrapper(*args, **kwargs):
+            raise AssertionError("retry wrapper was called")
+        wrapper.__wrapped__ = implementation
+        class FakeModel:
+            _query = wrapper
+        instance = object()
+        self.assertEqual(_call_unwrapped_query(FakeModel, instance, [], {"max_tokens": 1}), ("ok", {}))
     def test_context_window_is_explicit_and_bounded(self):
         self.assertEqual(_context_window(None), 16384)
         self.assertEqual(_context_window("16384"), 16384)
