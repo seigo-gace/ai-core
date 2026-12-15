@@ -285,7 +285,7 @@ class _BashObservationArchive:
         self.preview_bytes = preview_bytes
         self.records = {}
 
-    def capture(self, result, *, command, cwd):
+    def capture(self, result, *, command, cwd, tool_name="bash", source=None, project=True):
         from mimoagent.tools.mimocode.bash import bound_output
         output = result.get("output", "")
         if not isinstance(output,str):
@@ -303,7 +303,7 @@ class _BashObservationArchive:
         oid = uuid.uuid4().hex
         digest = hashlib.sha256(raw).hexdigest()
         row = {"operation_id":oid,"command_sha256":hashlib.sha256(command.encode("utf-8")).hexdigest(),
-               "cwd":cwd,"returncode":rc,"reason":reason,"text_bytes":len(raw),
+               "cwd":cwd,"tool":tool_name,"source":source,"returncode":rc,"reason":reason,"text_bytes":len(raw),
                "representation":"native_decoded_utf8_text","sha256":digest,
                "tool_call_id":None,"status":"UNKNOWN","archive_path":None}
         self.records[oid] = row
@@ -322,6 +322,11 @@ class _BashObservationArchive:
                 row["status"]="UNKNOWN"
         else:
             row["status"]="REDACTED_UNKNOWN"
+        if not project:
+            # ReadTool still needs the native selected command output to
+            # number and parse its lines. The caller adds a retrieval anchor
+            # after native formatting instead of altering this input.
+            return {**result,"output":output}, oid
         if row["archive_path"]:
             preview,_=bound_output(output,200,self.preview_bytes)
             output=(f"[native bash observation {oid}; {row['status']}; "
@@ -348,8 +353,30 @@ class _BashObservationArchive:
                     out["status"]="UNKNOWN"
             else:
                 out["integrity_verified"]=False
+            if not out["tool_call_id"] and out["status"]=="COMPLETE_NATIVE_TEXT":
+                out["status"]="UNBOUND_UNKNOWN"
             rows.append(out)
         return rows
+
+    def index_message(self):
+        rows=self.receipt()
+        if not rows:
+            return None
+        self.directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+        raw=(json.dumps(rows,ensure_ascii=False,indent=2)+"\n").encode("utf-8")
+        path=self.directory/"index.json"
+        # Retain earlier index snapshots as ordinary immutable-by-hash files.
+        digest=hashlib.sha256(raw).hexdigest()
+        path=self.directory/("index-"+digest+".json")
+        if not path.exists():
+            with path.open("xb") as f:
+                os.chmod(path,0o600)
+                f.write(raw)
+        if hashlib.sha256(path.read_bytes()).hexdigest()!=digest:
+            raise HarnessError("MIMO_NATIVE_OBSERVATION_INDEX_INTEGRITY_FAILURE")
+        return ("[retained native observation index] "+str(path)+" sha256="+digest+
+                ". Contains command/read outcome identity, exit status and retained exact native text paths. "
+                "Retrieve needed ranges without re-executing the original operation. UNKNOWN is not completion.")
 
 
 def _install_bash_observation_archive(agent, archive):
@@ -384,13 +411,63 @@ def _install_bash_observation_archive(agent, archive):
 
     def emit(call,outcome):
         if isinstance(outcome,dict):
-            oid=(outcome.get("metadata") or {}).get("native_observation_id")
-            if oid in archive.records:
-                archive.records[oid]["tool_call_id"]=call.get("id")
+            metadata=outcome.get("metadata") or {}
+            for oid in [metadata.get("native_observation_id"),*metadata.get("native_read_observation_ids",[])]:
+                if oid in archive.records:
+                    archive.records[oid]["tool_call_id"]=call.get("id")
         return original_emit(call,outcome)
 
     tool.execute=execute
     agent._emit_outcome=emit
+
+
+def _install_read_observation_archive(agent, archive):
+    """Capture the selected native read result before per-line/byte truncation."""
+    from mimoagent.tools.mimocode.paths import resolve_path
+    tool=agent.tool_registry.get("read")
+    original_execute=tool.execute
+
+    def execute(params,context=None):
+        if not isinstance(params,dict) or not context or not context.get("env") or not params.get("file_path"):
+            return original_execute(params,context)
+        source=resolve_path(str(params["file_path"]),context)
+        # Do not spool archive retrieval recursively or expand read scope.
+        if not source.startswith("/workspace/"):
+            return original_execute(params,context)
+        env=context["env"]
+        ids=[]
+        class CaptureReadEnvironment:
+            def __getattr__(self,key):
+                return getattr(env,key)
+            def execute(self,command,cwd="",timeout=None):
+                result=env.execute(command,cwd=cwd,timeout=timeout)
+                output=result.get("output","")
+                # Native stat/count/readability probes are small. Preserve
+                # only large selected output (or redacted sensitive output).
+                if isinstance(output,str) and (len(output.encode("utf-8"))>archive.preview_bytes
+                        or any(secret in output for secret in archive.sensitive_values)):
+                    result,oid=archive.capture(result,command=command,cwd=cwd,
+                                              tool_name="read",source=source,project=False)
+                    if oid:ids.append(oid)
+                return result
+        outcome=original_execute(params,{**context,"env":CaptureReadEnvironment()})
+        if ids:
+            from mimoagent.tools.mimocode.bash import bound_output
+            anchors=[]
+            for oid in ids:
+                row=archive.records[oid]
+                anchors.append(f"{oid} {row['status']} sha256={row['sha256']} path={row['archive_path'] or 'UNAVAILABLE'}")
+            preview,_=bound_output(outcome.output,200,archive.preview_bytes)
+            outcome.output=preview+"\n[retained native read output before formatting; selected range, not entire file]\n"+"\n".join(anchors)
+            outcome.metadata["native_read_observation_ids"]=ids
+        return outcome
+    tool.execute=execute
+
+
+def _native_run_exit_code(status):
+    # Pinned mimoagent BaseAgent: only Idle is a normal handoff.
+    # A normal handoff is still not independent acceptance.
+    return 0 if status=="Idle" else 1
 
 
 def _context_window(value: int | str | None) -> int:
@@ -1134,12 +1211,17 @@ def run_task(
         candidate_dir / "native-observations" / uuid.uuid4().hex,
         sensitive_values=(api_key,), preview_bytes=4096)
     _install_bash_observation_archive(agent, bash_archive)
+    _install_read_observation_archive(agent, bash_archive)
     original_do_compact = agent._do_compact
     def retain_archive_after_native_compact():
         before = getattr(agent, "_compact_count", 0)
         original_do_compact()
-        if getattr(agent, "_compact_count", 0) > before and paged_read_observations:
-            agent.add_message("user", _archive_index_message(paged_read_observations, observation_archive))
+        if getattr(agent, "_compact_count", 0) > before:
+            if paged_read_observations:
+                agent.add_message("user", _archive_index_message(paged_read_observations, observation_archive))
+            native_index=bash_archive.index_message()
+            if native_index:
+                agent.add_message("user",native_index)
     agent._do_compact = retain_archive_after_native_compact
     adaptive_step_events: list[dict[str, Any]] = []
     tool_turn_progress: list[dict[str, Any]] = []
@@ -1268,7 +1350,7 @@ def main() -> int:
         print(json.dumps({"schema": "ai-core.mimo-harness-error/v1", "code": error.code, "details": error.details}, ensure_ascii=False))
         return 2
     print(json.dumps({key: value for key, value in receipt.items() if key != "messages"}, ensure_ascii=False))
-    return 1 if receipt.get("status") == "FAILED" else 0
+    return _native_run_exit_code(receipt.get("status"))
 
 
 if __name__ == "__main__":
