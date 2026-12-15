@@ -272,6 +272,127 @@ def _model_token_delta(before: dict[str, int | None], after: dict[str, int | Non
     return delta
 
 
+class _BashObservationArchive:
+    """Capture native decoded output before BashTool's first irreversible cut.
+
+    The native executor runs exactly once. Files remain in the existing
+    private candidate mount, with integrity and incomplete-output receipts.
+    No binary-lossless or independent command-success claim is made.
+    """
+    def __init__(self, directory: Path, *, sensitive_values=(), preview_bytes=4096):
+        self.directory = directory
+        self.sensitive_values = tuple(x for x in sensitive_values if isinstance(x,str) and x)
+        self.preview_bytes = preview_bytes
+        self.records = {}
+
+    def capture(self, result, *, command, cwd):
+        from mimoagent.tools.mimocode.bash import bound_output
+        output = result.get("output", "")
+        if not isinstance(output,str):
+            return result, None
+        rc = result.get("returncode")
+        reason = result.get("reason","ok")
+        redacted = False
+        for secret in self.sensitive_values:
+            if secret in output:
+                output = output.replace(secret,"[REDACTED]")
+                redacted = True
+        raw = output.encode("utf-8")
+        if len(raw) <= self.preview_bytes and rc == 0 and reason == "ok" and not redacted:
+            return result, None
+        oid = uuid.uuid4().hex
+        digest = hashlib.sha256(raw).hexdigest()
+        row = {"operation_id":oid,"command_sha256":hashlib.sha256(command.encode("utf-8")).hexdigest(),
+               "cwd":cwd,"returncode":rc,"reason":reason,"text_bytes":len(raw),
+               "representation":"native_decoded_utf8_text","sha256":digest,
+               "tool_call_id":None,"status":"UNKNOWN","archive_path":None}
+        self.records[oid] = row
+        if not redacted:
+            try:
+                self.directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+                path = self.directory / (oid+".txt")
+                with path.open("xb") as f:
+                    os.chmod(path,0o600)
+                    f.write(raw)
+                if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                    raise OSError("archive readback mismatch")
+                row["archive_path"]=str(path)
+                row["status"]="COMPLETE_NATIVE_TEXT" if reason=="ok" and type(rc) is int else "PARTIAL_UNKNOWN"
+            except OSError:
+                row["status"]="UNKNOWN"
+        else:
+            row["status"]="REDACTED_UNKNOWN"
+        if row["archive_path"]:
+            preview,_=bound_output(output,200,self.preview_bytes)
+            output=(f"[native bash observation {oid}; {row['status']}; "
+                    f"exit={rc}; reason={reason}; UTF-8 bytes={len(raw)}; sha256={digest}]\n"
+                    f"Exact captured native text: {row['archive_path']}. "
+                    "Retrieve needed ranges with the existing read tool or bounded file reads; "
+                    "do not rerun a command merely to recover its output.\n"+preview)
+        else:
+            output=f"[native bash observation {oid}: {row['status']}; full archive unavailable]\n"+output
+        return {**result,"output":output}, oid
+
+    def receipt(self):
+        rows=[]
+        for row in self.records.values():
+            out=dict(row)
+            if row["archive_path"]:
+                try:
+                    path=Path(row["archive_path"])
+                    out["integrity_verified"]=(not path.is_symlink() and
+                        hashlib.sha256(path.read_bytes()).hexdigest()==row["sha256"])
+                except OSError:
+                    out["integrity_verified"]=False
+                if not out["integrity_verified"]:
+                    out["status"]="UNKNOWN"
+            else:
+                out["integrity_verified"]=False
+            rows.append(out)
+        return rows
+
+
+def _install_bash_observation_archive(agent, archive):
+    """Extend the existing native BashTool and emit boundary, not its loop."""
+    tool=agent.tool_registry.get("bash")
+    original_execute=tool.execute
+    original_emit=agent._emit_outcome
+
+    def execute(params, context=None):
+        if not context or not context.get("env"):
+            return original_execute(params, context)
+        env=context["env"]
+        class CaptureEnvironment:
+            operation_id=None
+            def __getattr__(self,key):
+                return getattr(env,key)
+            def execute(self, command, cwd="", timeout=None):
+                try:
+                    result=env.execute(command,cwd=cwd,timeout=timeout)
+                except subprocess.TimeoutExpired as error:
+                    partial=error.stdout or b""
+                    if isinstance(partial,bytes):
+                        partial=partial.decode("utf-8",errors="replace")
+                    result={"output":partial,"returncode":None,"reason":"client_timeout"}
+                result,self.operation_id=archive.capture(result,command=command,cwd=cwd)
+                return result
+        proxy=CaptureEnvironment()
+        outcome=original_execute(params,{**context,"env":proxy})
+        if proxy.operation_id:
+            outcome.metadata["native_observation_id"]=proxy.operation_id
+        return outcome
+
+    def emit(call,outcome):
+        if isinstance(outcome,dict):
+            oid=(outcome.get("metadata") or {}).get("native_observation_id")
+            if oid in archive.records:
+                archive.records[oid]["tool_call_id"]=call.get("id")
+        return original_emit(call,outcome)
+
+    tool.execute=execute
+    agent._emit_outcome=emit
+
+
 def _context_window(value: int | str | None) -> int:
     """Return the configured model context without silently accepting junk."""
     if value is None:
@@ -1009,6 +1130,10 @@ def run_task(
         msg_path=None,
     )
     agent_ref = agent
+    bash_archive = _BashObservationArchive(
+        candidate_dir / "native-observations" / uuid.uuid4().hex,
+        sensitive_values=(api_key,), preview_bytes=4096)
+    _install_bash_observation_archive(agent, bash_archive)
     original_do_compact = agent._do_compact
     def retain_archive_after_native_compact():
         before = getattr(agent, "_compact_count", 0)
@@ -1105,6 +1230,7 @@ def run_task(
         receipt["candidate"] = _collect_candidate(work, candidate_dir, revision)
         receipt["wall_seconds"] = round(time.monotonic() - started, 3)
         receipt["paged_read_observations"] = paged_read_observations
+        receipt["native_bash_observations"] = bash_archive.receipt()
         if receipt_path:
             Path(receipt_path).write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
         return receipt
