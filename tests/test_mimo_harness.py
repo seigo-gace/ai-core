@@ -160,6 +160,53 @@ class MimoHarnessTests(unittest.TestCase):
         b["cache_read_tokens"]=None
         self.assertIsNone(_model_token_delta(a,b)["input_tokens_not_cached"])
 
+    def test_native_bash_archive_before_truncation_no_duplicate_effect(self):
+        from runtime.mimo_harness import _BashObservationArchive, _install_bash_observation_archive
+        from mimoagent.tools.mimocode.bash import BashTool
+        from mimoagent.environments.local import LocalEnvironment
+        from types import SimpleNamespace
+        from pathlib import Path
+        import tempfile, hashlib
+        with tempfile.TemporaryDirectory() as value:
+            root=Path(value)
+            archive=_BashObservationArchive(root/"archive",sensitive_values=("example-private-key",))
+            tool=BashTool({"max_output_bytes":16384,"max_output_lines":800})
+            agent=SimpleNamespace(tool_registry=SimpleNamespace(get=lambda name:tool),_emit_outcome=lambda call,outcome:None)
+            _install_bash_observation_archive(agent,archive)
+            env=LocalEnvironment(cwd=value)
+            command="printf x >> count; python3 -c 'print(\"日本語\"*12000); print(\"TAIL\")'; exit 7"
+            out=tool.execute({"command":command,"description":"test exact original output"}, {"env":env,"state":{"cwd":value}})
+            agent._emit_outcome({"id":"real-tool-1"},out.to_dict())
+            row=archive.receipt()[0]
+            self.assertEqual((root/"count").read_text(),"x")
+            self.assertEqual(row["returncode"],7)
+            self.assertEqual(row["tool_call_id"],"real-tool-1")
+            self.assertFalse(out.success)
+            self.assertIn("exit code 7",out.output)
+            self.assertTrue(row["integrity_verified"])
+            expected=("日本語"*12000+"\nTAIL\n").encode()
+            self.assertEqual(Path(row["archive_path"]).read_bytes(),expected)
+            self.assertEqual(row["sha256"],hashlib.sha256(expected).hexdigest())
+            self.assertLess(len(out.output.encode()),6000)
+            self.assertIn("TAIL",out.output)
+            self.assertIn(row["archive_path"],out.output)
+            Path(row["archive_path"]).write_text("changed")
+            self.assertEqual(archive.receipt()[0]["status"],"UNKNOWN")
+
+    def test_native_bash_archive_partial_and_secret_are_not_complete(self):
+        from runtime.mimo_harness import _BashObservationArchive
+        from pathlib import Path
+        import tempfile
+        with tempfile.TemporaryDirectory() as value:
+            a=_BashObservationArchive(Path(value),sensitive_values=("secret-value",))
+            r,oid=a.capture({"output":"partial","returncode":None,"reason":"client_timeout"},command="test",cwd="/workspace")
+            self.assertEqual(a.records[oid]["status"],"PARTIAL_UNKNOWN")
+            self.assertIn("partial",r["output"])
+            r,oid=a.capture({"output":"secret-value","returncode":0},command="test",cwd="/workspace")
+            self.assertEqual(a.records[oid]["status"],"REDACTED_UNKNOWN")
+            self.assertIsNone(a.records[oid]["archive_path"])
+            self.assertNotIn("secret-value",r["output"])
+
     def test_context_window_is_explicit_and_bounded(self):
         self.assertEqual(_context_window(None), 16384)
         self.assertEqual(_context_window("16384"), 16384)
