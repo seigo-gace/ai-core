@@ -40,10 +40,10 @@ _BUILTIN = (
         content=(
             "Start with the repository tree and package manifests. Locate the failing symbol, "
             "trace direct callers and reverse dependencies, then read only relevant source and tests. "
-            "Reproduce the public failure before editing. State the smallest hypothesis, change the "
+            "Read the complete error and stack with paths and codes. Reproduce the public failure with exact steps; inspect recent diffs, dependencies and configuration. Trace inputs and outputs across the failing component boundary. State the smallest hypothesis, change the "
             "narrowest file, and rerun the public test plus a separate boundary check."
         ),
-        source="MiMoCode skill discovery plus native read/grep/glob/bash/edit tools",
+        source="MiMoCode skill discovery plus native read/grep/glob/bash/edit tools; adapted guidance: Superpowers systematic-debugging@522986dabe61efd8bee711a6ffe30df679cf6195 (MIT)",
         revision=MIMOCODE_REVISION,
     ),
     Capability(
@@ -52,10 +52,10 @@ _BUILTIN = (
         description="Separate symptom, trigger, mechanism, and contributing configuration from a real failure.",
         content=(
             "Preserve the original failure and its inputs. Compare the observed output with the contract, "
-            "identify the first divergent state, and test one causal hypothesis at a time. Do not repair "
+            "identify the first divergent state and its upstream source. Record exact errors, reproducible steps, recent changes and evidence at component boundaries; test one causal hypothesis at a time. Do not repair "
             "a symptom by weakening validation. Keep successful work and use failure evidence for local correction."
         ),
-        source="MiMoCode super-research root-cause reference pattern",
+        source="MiMoCode super-research root-cause reference pattern; adapted guidance: Superpowers systematic-debugging@522986dabe61efd8bee711a6ffe30df679cf6195 (MIT)",
         revision=MIMOCODE_REVISION,
     ),
     Capability(
@@ -65,9 +65,9 @@ _BUILTIN = (
         content=(
             "Run the smallest relevant public test first. Inspect the changed-file boundary, then run an "
             "independent case that was not used to write the patch. Preserve the exact command and result. "
-            "A model-generated test passing is insufficient when an independent oracle is available."
+            "Match each completion claim to a relevant fresh test command, exit code and failure count; distinguish a changed file from a verified fix. A model-generated test passing is insufficient when an independent oracle is available."
         ),
-        source="MiMoCode skill/eval workflow pattern and native bash tool",
+        source="MiMoCode skill/eval workflow pattern and native bash tool; adapted guidance: Superpowers verification-before-completion@522986dabe61efd8bee711a6ffe30df679cf6195 (MIT)",
         revision=MIMOCODE_REVISION,
     ),
     Capability(

@@ -40,6 +40,19 @@ class CapabilityCatalogTests(unittest.TestCase):
             self.assertLessEqual(len(item.content), MAX_CONTENT_CHARS)
             self.assertTrue(item.path.startswith(str(Path(root))))
 
+    def test_adopted_debug_guidance_and_provenance(self):
+        with tempfile.TemporaryDirectory() as root:
+            catalog = CapabilityCatalog(root)
+            for name in ("repository-debug", "root-cause-analysis"):
+                item = catalog.load(name)
+                self.assertIn("recent", item.content)
+                self.assertIn("boundary", item.content) if name == "repository-debug" else self.assertIn("boundaries", item.content)
+                self.assertIn("systematic-debugging@522986dabe61efd8bee711a6ffe30df679cf6195", item.source)
+            item = catalog.load("test-and-verify")
+            self.assertIn("exit code", item.content)
+            self.assertIn("failure count", item.content)
+            self.assertIn("verification-before-completion@522986dabe61efd8bee711a6ffe30df679cf6195", item.source)
+
 
 if __name__ == "__main__":
     unittest.main()
