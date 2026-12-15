@@ -70,6 +70,26 @@ class RepositoryMapTests(unittest.TestCase):
         self.assertEqual(result["impact"]["dependencies"], ["src/roles.cjs"])
         self.assertEqual(result["impact"]["dependents"], [])
 
+    def test_typed_references_distinguish_alias_call_from_text_and_export(self):
+        holder, root = self._repo()
+        self.addCleanup(holder.cleanup)
+        (root / "src" / "calls.cjs").write_text(
+            'const { keyFor: alias } = require("./cache.cjs");\n'
+            '// keyFor("comment");\n'
+            'const text = "keyFor(fake)";\n'
+            'const saved = alias;\n'
+            'alias("t", "r");\n'
+            'module.exports = { alias };\n', encoding="utf-8")
+        (root / "src" / "unrelated.cjs").write_text(
+            'const obj = {}; obj.keyFor("t", "r");\n', encoding="utf-8")
+        result = build_repo_map(root, query="keyFor", max_chars=24000)
+        refs = result["symbol_references"]
+        calls = [r for r in refs if r["reference_kind"] == "call_syntax_candidate" and r["binding_resolution"] == "direct_import_syntax"]
+        self.assertEqual([(r["source"], r["line"], r["local_name"]) for r in calls], [("src/calls.cjs", 5, "alias"), ("src/consumer.cjs", 2, "keyFor")])
+        self.assertFalse(any(r["source"]=="src/calls.cjs" and r["line"] in (2,3) for r in refs))
+        self.assertTrue(any(r["source"]=="src/calls.cjs" and r["line"]==6 and r["reference_kind"]=="non_call_reference" for r in refs))
+        self.assertTrue(any(r["source"]=="src/unrelated.cjs" and r["reference_kind"]=="member_call_unknown" and r["binding_resolution"]=="unresolved" for r in refs))
+
     def test_output_is_bounded(self):
         holder, root = self._repo()
         self.addCleanup(holder.cleanup)
