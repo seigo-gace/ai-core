@@ -837,6 +837,16 @@ def _native_run_exit_code(status):
     return 0 if status=="Idle" else 1
 
 
+def _completion_fence_needed(agent: Any, latest: dict[str, Any] | None, used: bool) -> bool:
+    """Allow one final native model turn after a successful tool round at the hard boundary."""
+    if used or type(latest) is not dict or latest.get("failed_tools", 0) != 0 or latest.get("successful_tools", 0) <= 0:
+        return False
+    messages = getattr(agent, "messages", [])
+    if not messages or messages[-1].get("role") != "tool":
+        return False
+    return any(isinstance(row, dict) and row.get("role") == "assistant" and row.get("tool_calls")
+               for row in reversed(messages[:-1]))
+
 def _context_window(value: int | str | None) -> int:
     """Return the configured model context without silently accepting junk."""
     if value is None:
@@ -1939,6 +1949,7 @@ def run_task(
     seen_tool_observations: set[str] = set()
     credited_turn_count = 0
     budget_observation_step: int | None = None
+    completion_fence_used = False
     original_run_tool_calls = agent._run_tool_calls
 
     def tracked_run_tool_calls(tool_calls: list[dict[str, Any]]) -> list[Any]:
@@ -1955,7 +1966,7 @@ def run_task(
     agent._run_tool_calls = tracked_run_tool_calls
     original_after_step = agent.after_step
     def adaptive_after_step() -> None:
-        nonlocal credited_turn_count, budget_observation_step
+        nonlocal credited_turn_count, budget_observation_step, completion_fence_used
         original_after_step()
         current = agent._steps_taken
         checkpoint = _snapshot_candidate_checkpoint(work, candidate_dir, revision, current)
@@ -1980,7 +1991,16 @@ def run_task(
                     "new_observations": latest["new_observations"],
                     "failed_tools": latest["failed_tools"],
                 })
-        if current < agent.config.step_limit or current >= max_step_limit:
+        if current < agent.config.step_limit:
+            return
+        if current >= max_step_limit:
+            if _completion_fence_needed(agent, latest, completion_fence_used):
+                completion_fence_used = True
+                agent.config.step_limit = current + 1
+                adaptive_step_events.append(dict(
+                    after_step=current, previous_limit=current, new_limit=current + 1,
+                    reason="completion_fence_pending_tool_turn",
+                    successful_tools=latest["successful_tools"]))
             return
         if (agent.tool_call_errors and agent.tool_call_errors[-1]
                 and not (latest and latest["new_observations"] > 0)):
@@ -2045,6 +2065,7 @@ def run_task(
             "initial_limit": step_limit,
             "maximum_limit": max_step_limit,
             "extensions": adaptive_step_events,
+            "completion_fence_granted": completion_fence_used,
         }
         receipt["candidate"] = _collect_candidate(work, candidate_dir, revision)
         if receipt["candidate"]["bytes"] == 0 and candidate_checkpoints:

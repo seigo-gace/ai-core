@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from runtime.mimo_harness import (_mimoagent_compaction_slice, HarnessError, _agent_query_kwargs, _collect_candidate, _context_window, _execution_identity, _failure_class, _is_compaction_retryable, _mimocode_tool_specs, _mimocode_capability_system_template, _mimocode_local_compaction_projection,
+from runtime.mimo_harness import (_mimoagent_compaction_slice, HarnessError, _agent_query_kwargs, _collect_candidate, _context_window, _execution_identity, _failure_class, _is_compaction_retryable, _mimocode_tool_specs, _mimocode_capability_system_template, _completion_fence_needed, _mimocode_local_compaction_projection,
                                  _prepare_workspace, _request_kwargs, build_receipt,
                                  preflight_budget, _safe_messages, _snapshot_candidate_checkpoint)
 from runtime.mimo_harness import _next_adaptive_step_limit
@@ -97,6 +97,17 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertIn("systematic-debugging", template)
         self.assertIn("bodies remain on demand", template)
         self.assertNotIn("NO FIXES WITHOUT ROOT CAUSE", template)
+
+    def test_completion_fence_only_covers_successful_pending_tool_turn(self):
+        agent = type("Agent", (), {"messages": [
+            {"role": "assistant", "tool_calls": [{"id": "call-1"}]},
+            {"role": "tool", "tool_call_id": "call-1"},
+        ]})()
+        latest = {"successful_tools": 1, "failed_tools": 0}
+        self.assertTrue(_completion_fence_needed(agent, latest, False))
+        self.assertFalse(_completion_fence_needed(agent, latest, True))
+        agent.messages.append({"role": "assistant", "content": "done"})
+        self.assertFalse(_completion_fence_needed(agent, latest, False))
 
     def test_public_query_uses_unwrapped_once(self):
         with self.assertRaises(ValueError):
