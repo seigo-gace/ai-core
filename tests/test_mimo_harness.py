@@ -289,6 +289,29 @@ class MimoHarnessTests(unittest.TestCase):
             self.assertTrue(any(Path(r["archive_path"]).read_text()==latest for r in rows))
             self.assertEqual(messages[5]["content"],latest)
 
+    def test_historical_non_read_tool_result_is_reversibly_projected(self):
+        from runtime.mimo_harness import _page_read_observations, COMPACTION_TOOL_RESULT_LIMIT
+        from pathlib import Path
+        import hashlib, tempfile
+        def rnd(name, ident, body):
+            return [{"role":"assistant","tool_calls":[{"id":ident,"function":{"name":name}}]},
+                    {"role":"tool","name":name,"tool_call_id":ident,"content":body}]
+        body = "repo map\n" + ("x" * (COMPACTION_TOOL_RESULT_LIMIT + 128))
+        messages = [*rnd("repo_map", "old-map", body),
+                    *rnd("repo_map", "latest-map", "current failure and next action")]
+        original = [dict(row) for row in messages]
+        with tempfile.TemporaryDirectory() as directory:
+            options = list(_page_read_observations(messages, Path(directory) / "archive"))
+            self.assertEqual(len(options), 1)
+            projected, rows = options[0]
+            self.assertEqual(messages, original)
+            self.assertTrue(projected[1]["content"].startswith("[paged native repo_map observation"))
+            self.assertEqual(projected[3], messages[3])
+            self.assertEqual(Path(rows[0]["archive_path"]).read_bytes(), body.encode())
+            self.assertEqual(rows[0]["sha256"], hashlib.sha256(body.encode()).hexdigest())
+            self.assertLess(len(projected[1]["content"]), len(body))
+            self.assertEqual(list(_page_read_observations(projected, Path(directory) / "archive")), [])
+
     def test_registered_observation_read_checks_exact_bytes_and_range(self):
         from runtime.mimo_harness import _verified_observation_range
         import hashlib

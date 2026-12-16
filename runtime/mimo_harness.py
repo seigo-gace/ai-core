@@ -33,6 +33,10 @@ DEFAULT_READ_MAX_VIEW_LINES = 1_200
 DEFAULT_BASH_MAX_OUTPUT_LINES = 800
 DEFAULT_ADAPTIVE_MAX_STEPS = 32
 DEFAULT_ADAPTIVE_COMPACTION_FRACTION = 0.90
+# MiMo Code applies a bounded, reversible projection to completed tool
+# results before a compaction request. Keep the exact output in the existing
+# observation archive; this is a context projection, not evidence deletion.
+COMPACTION_TOOL_RESULT_LIMIT = 8_192
 
 COMPACTION_RETRY_CODES = frozenset({"MIMO_CONTEXT_BUDGET_EXCEEDED", "LOCAL_CHAT_CONTEXT_INSUFFICIENT"})
 
@@ -398,6 +402,14 @@ def _page_read_observations(messages: list[dict[str, Any]], archive_dir: Path, *
               and len(content.encode("utf-8")) >= 4096
               and not (content.startswith("[native bash observation") and "exit=1" in content[:256])):
             source = "historical bash result " + str(row.get("tool_call_id"))
+        elif (i in historical and isinstance(name, str) and name
+              and name not in ("read", "bash")
+              and len(content.encode("utf-8")) >= COMPACTION_TOOL_RESULT_LIMIT):
+            # Match MiMo Code's shrinkLargeToolResults for completed tools
+            # that are not source reads or shell output. Restrict this to
+            # older complete rounds so the current failure/result remains
+            # intact and can still drive the next model decision.
+            source = "historical " + name + " result " + str(row.get("tool_call_id"))
         else:
             continue
         candidates.append((len(content.encode("utf-8")), i, source, content))
@@ -413,7 +425,7 @@ def _page_read_observations(messages: list[dict[str, Any]], archive_dir: Path, *
                   + ". Use the existing read tool with offset/limit to retrieve the "
                   + "needed lines; append #bytes to the archive path for UTF-8-aligned byte ranges. This is evidence, not a summary or a new task. "
                   + "Read the original source for its current state after edits." if messages[i]["name"] == "read"
-                  else "[paged native bash observation; source=" + source + "; sha256=" + digest
+                  else "[paged native " + messages[i]["name"] + " observation; source=" + source + "; sha256=" + digest
                   + "; bytes=" + str(len(raw)) + "]\nExact earlier model-visible result: " + str(path)
                   + ". Retrieve with read offset/limit or #bytes; never rerun for retrieval. This marker is not a success claim.")
         # The latest large read is only a last-resort reversible projection.
