@@ -28,7 +28,12 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 compose_file="$script_dir/../compose.mimo-harness.yml"
 export MIMO_SOURCE_HOST="$repo_path"
 export MIMO_CANDIDATE_HOST="$candidate_path"
-exec docker compose -f "$compose_file" --profile mimo-harness run --rm \
+compose_env_args=()
+if [[ -n "${MIMO_ENV_FILE:-}" ]]; then
+  [[ -f "$MIMO_ENV_FILE" ]] || { echo "MIMO_ENV_FILE must be an existing file" >&2; exit 64; }
+  compose_env_args+=(--env-file "$MIMO_ENV_FILE")
+fi
+exec docker compose "${compose_env_args[@]}" -f "$compose_file" --profile mimo-harness run --rm \
   -e MIMO_SOURCE_HOST="$repo_path" \
   -e MIMO_CANDIDATE_HOST="$candidate_path" \
   mimo-harness \

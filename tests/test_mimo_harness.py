@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from runtime.mimo_harness import (_mimoagent_compaction_slice, HarnessError, _agent_query_kwargs, _collect_candidate, _context_window, _execution_identity, _failure_class, _is_compaction_retryable, _mimocode_tool_specs,
+from runtime.mimo_harness import (_mimoagent_compaction_slice, HarnessError, _agent_query_kwargs, _collect_candidate, _context_window, _execution_identity, _failure_class, _is_compaction_retryable, _mimocode_tool_specs, _mimocode_local_compaction_projection,
                                  _prepare_workspace, _request_kwargs, build_receipt,
                                  preflight_budget, _safe_messages, _snapshot_candidate_checkpoint)
 from runtime.mimo_harness import _next_adaptive_step_limit
@@ -537,6 +537,22 @@ class MimoHarnessTests(unittest.TestCase):
             _context_window("not-a-number")
         with self.assertRaisesRegex(HarnessError, "MIMO_CONTEXT_WINDOW_INVALID"):
             _context_window(512)
+
+    def test_public_mimocode_local_compaction_rebuild_is_non_generative(self):
+        messages=[
+            {"role":"system","content":"system"},
+            {"role":"user","content":"original task"},
+            {"role":"assistant","tool_calls":[{"id":"call-1","function":{"name":"read"}}]},
+            {"role":"tool","name":"read","tool_call_id":"call-1","content":"large observation"},
+            {"role":"user","content":"continue after the failed check"},
+        ]
+        projected, receipt = _mimocode_local_compaction_projection(messages, max_user_tokens=512)
+        self.assertTrue(projected)
+        self.assertEqual(receipt["asset"], "MiMoCode.build_local_compacted_history")
+        self.assertFalse(receipt["generative"])
+        self.assertTrue(any(row.get("role")=="user" and "original task" in row.get("content", "") for row in projected))
+        self.assertTrue(any(row.get("role")=="user" and "No model-generated compaction summary" in row.get("content", "") for row in projected))
+        self.assertFalse(any(row.get("role") in ("assistant", "tool") for row in projected))
 
     def test_context_insufficient_is_recovered_by_existing_compaction(self):
         self.assertTrue(_is_compaction_retryable("LOCAL_CHAT_CONTEXT_INSUFFICIENT"))

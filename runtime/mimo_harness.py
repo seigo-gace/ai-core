@@ -477,6 +477,40 @@ def _mimoagent_compaction_slice(messages: list[dict[str, Any]]) -> tuple[list[di
                        "revision": MIMOAGENT_COMMIT}
 
 
+def _mimocode_local_compaction_projection(messages: list[dict[str, Any]], *, max_user_tokens: int = 4_096) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Use MiMoCode local history rebuild when summary inference is unavailable.
+
+    This reuses the pinned public MiMoCode primitive, preserves the original
+    user issue and recent user decisions, and forces the resumed agent to
+    inspect the current workspace/checkpoints. It is a bounded recovery
+    projection; archived native observations remain retrievable and no model
+    call is made here.
+    """
+    if type(max_user_tokens) is not int or max_user_tokens < 256:
+        raise ValueError("invalid local compaction token budget")
+    try:
+        from mimoagent.compaction.surgery import build_local_compacted_history
+    except ImportError as error:
+        raise HarnessError("MIMO_PUBLIC_LOCAL_COMPACTION_UNAVAILABLE") from error
+    summary = (
+        "No model-generated compaction summary is available because the summary "
+        "request was not admitted or the upstream inference transport failed. "
+        "Continue from the current workspace and candidate checkpoints. Re-read "
+        "only exact archived observation ranges needed for the next action; "
+        "do not assume an omitted tool result succeeded."
+    )
+    projected = build_local_compacted_history(messages, summary, max_user_tokens=max_user_tokens)
+    if not isinstance(projected, list) or not projected:
+        raise HarnessError("MIMO_PUBLIC_LOCAL_COMPACTION_INVALID")
+    return projected, {
+        "status": "USED",
+        "asset": "MiMoCode.build_local_compacted_history",
+        "revision": "044040f973cdcfbc0dc56ca89e68e1930e305ddc",
+        "generative": False,
+        "max_user_tokens": max_user_tokens,
+    }
+
+
 def _compaction_read_projection(messages: list[dict[str, Any]], archive_dir: Path, admit, *, sensitive_values=()):
     """Admit native compaction with the smallest necessary read projection.
 
@@ -1549,33 +1583,65 @@ def run_task(
                     recovered = True
                     break
                 if not recovered:
-                    # The earlier projection did not admit a full tool turn,
-                    # but its retained observations may make the native summary
-                    # cheaper. Restore the full history if native compaction
-                    # cannot produce a usable summary. Do not retry a 503.
-                    original = agent_ref.messages
-                    before = getattr(agent_ref, "_compact_count", 0)
-                    if last_projection is not None:
-                        agent_ref.messages = last_projection
+                    # Prefer the pinned public MiMoCode non-generative history
+                    # rebuild before invoking its model summarizer. This avoids
+                    # spending another 600s on a transport failure while keeping
+                    # the current workspace and exact observations recoverable.
+                    original = list(agent_ref.messages)
+                    try:
+                        local_projection, local_receipt = _mimocode_local_compaction_projection(
+                            original, max_user_tokens=min(4096, max(256, context_window // 4)))
+                        local_result = admit(local_projection)
+                    except HarnessError as local_error:
+                        request_metrics.append({"status": "preflight_error",
+                                                "phase": "local_compaction",
+                                                "error_code": local_error.code,
+                                                "admission": _admission_details(local_error)})
+                    else:
+                        agent_ref.messages = local_projection
+                        agent_ref._compact_count = getattr(agent_ref, "_compact_count", 0) + 1
                         paged_read_observations.extend(last_archived)
-                    try:
-                        agent_ref._do_compact()
-                    finally:
+                        if paged_read_observations:
+                            agent_ref.add_message("user", _archive_index_message(
+                                paged_read_observations, observation_archive, paged_indexes))
+                        messages = agent_ref.messages
+                        result = local_result
+                        result["phase"] = "tool_turn_after_local_compact"
+                        result["public_compaction"] = local_receipt
+                        request_metrics.append({"status": "recovered",
+                            "phase": "local_compaction",
+                            "input_tokens": result.get("input_tokens"),
+                            "effective_max_tokens": result.get("effective_max_tokens"),
+                            "generative": False})
+                        recovered = True
+                    if recovered:
+                        pass
+                    else:
+                        # The earlier projection did not admit a full tool turn;
+                        # retain the existing public model-summary fallback for
+                        # cases where even deterministic history rebuild is too large.
+                        before = getattr(agent_ref, "_compact_count", 0)
+                        if last_projection is not None:
+                            agent_ref.messages = last_projection
+                            paged_read_observations.extend(last_archived)
+                        try:
+                            agent_ref._do_compact()
+                        finally:
+                            if getattr(agent_ref, "_compact_count", 0) <= before:
+                                agent_ref.messages = original
                         if getattr(agent_ref, "_compact_count", 0) <= before:
-                            agent_ref.messages = original
-                    if getattr(agent_ref, "_compact_count", 0) <= before:
-                        details = {"admission": _admission_details(error)}
-                        if request_metrics and request_metrics[-1].get("failure"):
-                            details["failure"] = request_metrics[-1]["failure"]
-                        raise HarnessError("MIMO_NATIVE_COMPACTION_FAILED", details) from error
-                    messages = agent_ref.messages
-                    try:
-                        result = admit(messages)
-                    except HarnessError as final_error:
-                        request_metrics.append({"status": "preflight_error", "phase": "tool_turn_after_compaction",
-                                                "error_code": final_error.code, "admission": _admission_details(final_error)})
-                        raise
-                    result["phase"] = "tool_turn_after_compaction"
+                            details = {"admission": _admission_details(error)}
+                            if request_metrics and request_metrics[-1].get("failure"):
+                                details["failure"] = request_metrics[-1]["failure"]
+                            raise HarnessError("MIMO_NATIVE_COMPACTION_FAILED", details) from error
+                        messages = agent_ref.messages
+                        try:
+                            result = admit(messages)
+                        except HarnessError as final_error:
+                            request_metrics.append({"status": "preflight_error", "phase": "tool_turn_after_compaction",
+                                                    "error_code": final_error.code, "admission": _admission_details(final_error)})
+                            raise
+                        result["phase"] = "tool_turn_after_compaction"
             if adaptive_context and not is_compaction and agent_ref is not None:
                 input_tokens = result.get("input_tokens")
                 history_marker = (len(messages), input_tokens) if type(input_tokens) is int else None
@@ -1589,7 +1655,18 @@ def run_task(
                     auto_compaction_history = history_marker
                     before = getattr(agent_ref, "_compact_count", 0)
                     try:
-                        agent_ref._do_compact()
+                        try:
+                            local_projection, local_receipt = _mimocode_local_compaction_projection(
+                                original_messages, max_user_tokens=min(4096, max(256, context_window // 4)))
+                            local_result = admit(local_projection)
+                        except HarnessError:
+                            agent_ref._do_compact()
+                        else:
+                            agent_ref.messages = local_projection
+                            agent_ref._compact_count = getattr(agent_ref, "_compact_count", 0) + 1
+                            if paged_read_observations:
+                                agent_ref.add_message("user", _archive_index_message(
+                                    paged_read_observations, observation_archive, paged_indexes))
                     except Exception as error:
                         agent_ref.messages = original_messages
                         adaptive_context_events.append({"status": "failed", "input_tokens": input_tokens,

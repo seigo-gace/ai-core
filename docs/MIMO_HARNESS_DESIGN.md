@@ -347,3 +347,12 @@ including `--step-limit`, `--max-tokens`, `--context-window`, and
 wrapper adds no agent loop, approval authority, or host Node/Python execution;
 the existing candidate, receipt, and independent verification boundaries remain
 unchanged.
+
+
+## Public MiMoCode recovery after Compact transport failure (2026-12-16)
+
+The fixed-identity validation Run against source `12fc1bb6e76f359a0ac750f0569174caa85fe662` reached the existing Context admission boundary and then exposed a 503 from the model-generated Compact request after 600 seconds. The receipt recorded 6 successful tool-turn calls, 59,206 input tokens, 818 output tokens, and no candidate patch; the failure is `UPSTREAM_UNAVAILABLE` during Compact, not a source or candidate-quality result.
+
+To reuse a completed public function instead of extending the custom loop, the Harness now calls MiMoCode `build_local_compacted_history` at the existing recovery boundary. The projection preserves leading system instructions and bounded recent user decisions, installs an explicit no-summary marker, retains exact native observations in the existing archive, and re-admits the projected history before any model summarizer is attempted. The same projection is used by the adaptive preemptive-compaction path, so it cannot bypass the recovery change. If the projection itself cannot be admitted, the prior public model-summary fallback remains available and failure remains fail-closed.
+
+The updated Docker regression is 74/74 PASS, including the non-generative recovery test. This is a context-recovery and time-saving improvement, not a claim that MiMo is individually complete; a fixed-image real Run must still verify autonomous continuation, candidate quality, total time, and the remaining 14-capability conditions.
