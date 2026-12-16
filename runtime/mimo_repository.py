@@ -20,6 +20,7 @@ MAX_FILES = 96
 MAX_EDGES = 320
 MAX_SYMBOLS = 160
 MAX_SYMBOL_REFERENCES = 320
+_AIDER_REPOMAP_REVISION = "5dc9490b"
 _MANIFESTS = {
     "package.json",
     "pyproject.toml",
@@ -261,6 +262,91 @@ def _render(result: dict[str, Any], max_files: int, max_symbols: int, max_edges:
         or len(value["edges"]) < len(result["edges"])
     )
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+def _aider_symbols(root: Path, paths: list[str], query: str) -> tuple[dict[str, list[dict[str, Any]]], list[str]] | None:
+    """Use Aider's pinned Tree-sitter RepoMap primitives when available."""
+    try:
+        from aider.repomap import RepoMap
+    except (ImportError, OSError):
+        return None
+
+    class ReadOnlyRepoMapIO:
+        def read_text(self, filename: str) -> str:
+            try:
+                return Path(filename).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return ""
+
+        def tool_output(self, _message: str) -> None:
+            return None
+
+        def tool_warning(self, _message: str) -> None:
+            return None
+
+        def tool_error(self, _message: str) -> None:
+            return None
+
+    # Do not call RepoMap.__init__: it creates .aider.tags.cache in the
+    # mounted workspace. The adapter supplies the public implementation with
+    # an in-memory cache and the existing read-only map boundary.
+    repo = RepoMap.__new__(RepoMap)
+    repo.io = ReadOnlyRepoMapIO()
+    repo.verbose = False
+    repo.refresh = "manual"
+    repo.root = str(root)
+    repo.max_map_tokens = 1
+    repo.map_mul_no_files = 1
+    repo.max_context_window = None
+    repo.repo_content_prefix = None
+    repo.main_model = None
+    repo.tree_cache = {}
+    repo.tree_context_cache = {}
+    repo.map_cache = {}
+    repo.map_processing_time = 0
+    repo.last_map = None
+    repo.warned_files = set()
+    repo.TAGS_CACHE = {}
+
+    tag_by_file: dict[str, list[Any]] = {}
+    for relative in paths:
+        path = root / relative
+        if not path.is_file() or root not in path.resolve().parents:
+            continue
+        try:
+            tag_by_file[relative] = list(repo.get_tags(str(path), relative))
+        except (OSError, RuntimeError, ValueError):
+            tag_by_file[relative] = []
+
+    try:
+        ranked = repo.get_ranked_tags(
+            [],
+            [str(root / relative) for relative in paths],
+            set(),
+            _tokens(query),
+        )
+    except (OSError, RuntimeError, ValueError, ZeroDivisionError):
+        ranked = []
+
+    ranked_paths = [
+        item[0] for item in ranked
+        if isinstance(item, tuple) and item and isinstance(item[0], str)
+    ]
+    by_file: dict[str, list[dict[str, Any]]] = {}
+    for relative, tags in tag_by_file.items():
+        definitions = []
+        for tag in tags:
+            if getattr(tag, "kind", None) != "def":
+                continue
+            definitions.append({
+                "file": relative,
+                "name": str(tag.name),
+                "line": int(tag.line) + 1,
+                "kind": "callable",
+                "source": "aider-tree-sitter",
+            })
+        by_file[relative] = definitions
+    return by_file, ranked_paths
+
+
 def _serialized_size(value: dict[str, Any]) -> int:
 
 
@@ -347,6 +433,10 @@ def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFA
         raise ValueError("repository git metadata unavailable") from error
 
     query_tokens = _tokens(query)
+    aider_result = _aider_symbols(root, paths, query)
+    aider_by_file = aider_result[0] if aider_result else None
+    aider_ranked_paths = aider_result[1] if aider_result else []
+    aider_rank = {path: index for index, path in enumerate(aider_ranked_paths)}
     known_paths = set(paths)
     file_items: list[dict[str, Any]] = []
     symbol_items: list[dict[str, Any]] = []
@@ -357,7 +447,13 @@ def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFA
         path = root / relative
         if not path.is_file() or root not in path.resolve().parents:
             continue
-        symbols = _symbols(path, relative, query_tokens)
+        symbols = (
+            aider_by_file.get(relative, [])
+            if aider_by_file is not None
+            else _symbols(path, relative, query_tokens)
+        )
+        if aider_by_file is not None and not symbols:
+            symbols = _symbols(path, relative, query_tokens)
         symbol_by_file[relative] = [str(item["name"]) for item in symbols]
         try:
             size = path.stat().st_size
@@ -391,7 +487,11 @@ def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFA
         file_items = [item for item in file_items if item["path"] in selected]
         symbol_items = [item for item in symbol_items if item["file"] in selected]
         edge_items = [edge for edge in edge_items if edge["source"] in selected or edge.get("target") in selected]
-    file_items.sort(key=lambda item: (0 if item["path"] in matched_paths else 1, item["path"]))
+    file_items.sort(key=lambda item: (
+        0 if item["path"] in matched_paths else 1,
+        aider_rank.get(item["path"], len(aider_rank) + 1),
+        item["path"],
+    ))
     edge_items.sort(key=lambda item: (item["source"], item.get("target") or item["import"]))
     symbol_references = _symbol_call_candidates(root, paths, symbol_items, matched_paths, set(dependents), query)
     impact = {"matched": sorted(matched_paths), "dependencies": sorted(dependencies), "dependents": sorted(dependents)}
@@ -412,7 +512,11 @@ def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFA
             "symbol_reference_semantics": "typed syntax candidates; unresolved binding and non-call references are not callers; verify with existing LSP or source",
             "semantic_lsp": "unavailable-in-harness",
             "unresolved_imports": sum(1 for edge in edge_items if not edge.get("resolved")),
-            "aider_basis": "definition/reference selection and token-budgeted ranking; no Aider runtime imported",
+            "aider_basis": (
+                f"Aider RepoMap { _AIDER_REPOMAP_REVISION } get_tags/get_tags_raw/get_ranked_tags"
+                if aider_result is not None
+                else "Aider RepoMap unavailable; bounded legacy fallback"
+            ),
         },
         "limits": {"max_chars": max_chars, "max_files": MAX_FILES, "max_symbols": MAX_SYMBOLS, "max_edges": MAX_EDGES},
         "truncated": False,

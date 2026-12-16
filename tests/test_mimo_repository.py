@@ -47,6 +47,7 @@ class RepositoryMapTests(unittest.TestCase):
         self.assertRegex(result["revision"], r"^[0-9a-f]{40}$")
         self.assertEqual(result["manifests"][0]["dependencies"], ["express"])
         self.assertEqual(result["symbols"][0]["name"], "keyFor")
+        self.assertIn("Aider RepoMap", result["analysis"]["aider_basis"])
         self.assertFalse(result["truncated"])
 
     def test_query_limits_map_to_relevant_path(self):

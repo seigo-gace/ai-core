@@ -6,6 +6,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY runtime/requirements-mimo.txt /tmp/requirements-mimo.txt
 RUN pip install --no-cache-dir -r /tmp/requirements-mimo.txt
+ARG AIDER_REPO_REF=5dc9490b
+RUN pip install --no-cache-dir --no-deps "git+https://github.com/Aider-AI/aider.git@${AIDER_REPO_REF}"
 COPY runtime/mimo_harness.py /app/runtime/mimo_harness.py
 COPY runtime/mimo_lsp.py /app/runtime/mimo_lsp.py
 COPY runtime/mimo_capabilities.py /app/runtime/mimo_capabilities.py

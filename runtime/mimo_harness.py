@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import re
 import os
 import stat
 import subprocess
@@ -762,6 +763,30 @@ def _install_read_observation_archive(agent, archive, paged_records=None, paged_
     tool=agent.tool_registry.get("read")
     original_execute=tool.execute
 
+    def continuation_hint(params, output):
+        """Make the existing bounded read contract actionable for small models.
+
+        MiMoCode owns the read tool and its truncation policy. The adapter only
+        exposes the next deterministic range when the public tool reports that
+        the selected range was truncated. It must not silently fetch a second
+        range or change the requested source.
+        """
+        text = str(output or "")
+        markers = ("...lines omitted", "... lines omitted", "truncated", "output truncated")
+        continuation = re.search(r"Use offset=(\d+)", text)
+        if not continuation and not any(marker in text.lower() for marker in markers):
+            return ""
+        offset = params.get("offset", 1)
+        limit = params.get("limit", getattr(tool.config, "max_view_lines", 1200))
+        if type(offset) is not int or type(limit) is not int or offset < 1 or limit < 1:
+            return ""
+        path = str(params.get("file_path", ""))
+        next_offset = int(continuation.group(1)) if continuation else offset + limit
+        return ("\n[READ_CONTINUATION] This read range was truncated. Do not repeat "
+                "the same path and range. Call read now with the same file_path and "
+                f"offset={next_offset}, limit={limit}; offset is 1-based. "
+                f"file_path={path}\n")
+
     def execute(params,context=None):
         if not isinstance(params,dict) or not context or not context.get("env") or not params.get("file_path"):
             return original_execute(params,context)
@@ -818,6 +843,9 @@ def _install_read_observation_archive(agent, archive, paged_records=None, paged_
                     if oid:ids.append(oid)
                 return result
         outcome=original_execute(params,{**context,"env":CaptureReadEnvironment()})
+        hint=continuation_hint(params, outcome.output)
+        if hint:
+            outcome.output += hint
         if ids:
             from mimoagent.tools.mimocode.bash import bound_output
             anchors=[]
@@ -1451,6 +1479,10 @@ def _mimocode_capability_system_template(base_template: str, tool_names: tuple[s
         "locations when it reports available; preserve UNKNOWN when it is unavailable. Tool results "
         "are observations, not completion: for implementation work inspect the relevant source, "
         "make the narrow change, run the relevant test, and inspect the resulting diff.\n"
+        "If read reports truncation, omitted lines, or a paged native observation, never repeat the "
+        "same path and range. Use its explicit READ_CONTINUATION instruction or call read with the "
+        "same file_path and the next 1-based offset/limit range. Retrieve archived observations "
+        "with the supplied locator rather than rerunning the original command.\n"
         "Mounted capability catalogue (metadata only; bodies remain on demand):\n"
         f"{catalogue}\n"
     )

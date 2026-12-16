@@ -1,2 +1,10 @@
 # Public MiMo execution kernel; revision is part of the product evidence.
 git+https://github.com/XiaomiMiMo/mimoagent.git@c3df8469f250b15e7906487a6d52be4c1827a509
+# Public Aider RepoMap building blocks used by the bounded repository adapter.
+# These are parser/ranking dependencies, not the full Aider application.
+grep-ast==0.9.0
+networkx==3.4.2
+scipy==1.17.1
+diskcache==5.6.3
+tree-sitter==0.25.2
+tree-sitter-language-pack==0.13.0

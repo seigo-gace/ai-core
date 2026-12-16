@@ -97,6 +97,7 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertIn("systematic-debugging", template)
         self.assertIn("bodies remain on demand", template)
         self.assertNotIn("NO FIXES WITHOUT ROOT CAUSE", template)
+        self.assertIn("READ_CONTINUATION", template)
 
     def test_completion_fence_only_covers_successful_pending_tool_turn(self):
         agent = type("Agent", (), {"messages": [
