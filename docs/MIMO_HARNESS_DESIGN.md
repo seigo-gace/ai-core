@@ -341,7 +341,7 @@ Compose harness. From this repository, invoke
 existing `AI_CORE_API_KEY` and Gate/model environment already configured. The
 repository is mounted read-only at `/source`, cloned into the container-only
 `/workspace`, and the candidate patch plus receipt are written to
-`MIMO_CANDIDATE_HOST` (default `/tmp/mimo-candidates`). Extra harness options,
+`MIMO_CANDIDATE_HOST` (default `/tmp/mimo-candidates/<run-id>`). Before Compose expansion the wrapper exports both resolved host paths, so the requested repository is the actual read-only `/source` mount and each default run receives an isolated candidate directory. Extra harness options,
 including `--step-limit`, `--max-tokens`, `--context-window`, and
 `--no-adaptive-effort`, are passed to the existing `mimo_harness.py` CLI. The
 wrapper adds no agent loop, approval authority, or host Node/Python execution;
