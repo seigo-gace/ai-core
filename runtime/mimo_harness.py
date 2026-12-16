@@ -1871,6 +1871,7 @@ def run_task(
             "warning_fraction": compaction_warning_fraction,
             "adapter_retry_limit": 1,
         },
+        "public_wrap_up": {"enabled": True, "fraction": 0.9},
         "adaptive_inference": {
             "enabled": adaptive_effort or adaptive_steps or adaptive_context,
             "effort_plan": effort_plan,
@@ -1922,6 +1923,9 @@ def run_task(
         compaction_buffer_tokens=compaction_buffer,
         compaction_threshold_tokens=context_window - compaction_buffer,
         context_usage_warn_fraction=compaction_warning_fraction,
+        wrap_up_hint=True,
+        wrap_up_hint_fraction=0.9,
+        wrap_up_hint_context_window=context_window,
         show_context_usage=True,
         tools=tool_specs,
         msg_path=None,

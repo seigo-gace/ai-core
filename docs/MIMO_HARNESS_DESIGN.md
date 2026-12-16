@@ -390,3 +390,10 @@ The harness now uses a bounded completion fence inside the existing native loop.
 Rejected alternatives: unconditional step-limit expansion, candidate auto-promotion, regenerating the candidate, adding a separate judge/agent loop, or treating `LimitsExceeded` as acceptance. The existing candidate-only receipt, independent Docker verification, approval boundary, and RunAuthority ownership remain unchanged.
 
 Verification: Docker build `ai-core-mimo-harness:completion-fence`; `tests.test_mimo_harness` 52/52 PASS and all `test_mimo*.py` 77/77 PASS. A changed-image real model measurement is required to establish whether the fence converts the observed completed candidate into normal Idle termination; all practical and formal acceptance remains UNKNOWN until that evidence exists. Rollback is the prior AI Core commit/image; no DebugAI product source or live runtime was changed.
+
+
+## Public MiMoCode wrap-up guidance (2026-12-16)
+
+The Harness now enables the pinned public `MimocodeAgent` wrap-up hint at 90 percent of the configured request budget and passes the fixed 16K context window through its existing `wrap_up_hint_context_window` setting. This is the public agent's own context-pressure guidance; it adds a short user turn only when the last request consumed the configured fraction and does not create a second completion loop, inspect candidate content, or auto-promote a patch.
+
+The setting is recorded as `capability_profile.public_wrap_up`. It is intended to reduce low-value post-verification turns while preserving needed reasoning and native compaction. The existing completion fence, checkpoint, candidate, independent Docker verification, and approval boundaries remain unchanged. Deterministic Docker regression is required; practical quality and wall-time effect remain UNKNOWN until a changed-image run measures them. Rollback is the prior AI Core image/commit.
