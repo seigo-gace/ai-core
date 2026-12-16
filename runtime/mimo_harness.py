@@ -72,6 +72,62 @@ def _next_adaptive_output_budget(current: int, baseline: int, context_window: in
 
 
 
+def _adaptive_effort_plan(task: str, step_limit: int, max_step_limit: int,
+                          max_tokens: int, context_window: int) -> dict[str, Any]:
+    """Choose a conservative initial effort from observable task signals.
+
+    This is the small adapter between public planning/budgeting ideas and the
+    pinned mimoagent loop. It never calls a second model or changes the task;
+    the native loop remains responsible for later effort changes after real
+    tool progress, length-ended calls, and context events.
+    """
+    if not isinstance(task, str) or not task.strip():
+        raise ValueError("task must be a non-empty string")
+    if type(step_limit) is not int or step_limit < 1:
+        raise ValueError("invalid initial step limit")
+    if type(max_step_limit) is not int or max_step_limit < step_limit:
+        raise ValueError("invalid maximum step limit")
+    if type(max_tokens) is not int or max_tokens < 1:
+        raise ValueError("invalid output budget")
+    if type(context_window) is not int or context_window < max_tokens:
+        raise ValueError("invalid context window")
+    normalized = task.casefold()
+    signals = {
+        "long_request": len(task) >= 2400,
+        "repository_scope": any(word in normalized for word in
+                                 ("repository", "repo", "codebase", "source tree")),
+        "implementation_scope": any(word in normalized for word in
+                                     ("implement", "create", "add", "modify", "fix", "change")),
+        "debug_scope": any(word in normalized for word in
+                           ("debug", "failure", "bug", "root cause", "regression")),
+        "verification_scope": any(word in normalized for word in
+                                  ("test", "verify", "holdout", "regression", "reproduce")),
+        "dependency_scope": any(word in normalized for word in
+                                 ("dependency", "impact", "multi-file", "multiple files")),
+    }
+    score = sum(signals.values())
+    tier = 0 if score <= 1 else 1 if score <= 3 else 2
+    step_increment = min(4, tier * 2)
+    token_multiplier = (1.0, 1.25, 1.5)[tier]
+    initial_steps = min(max_step_limit, step_limit + step_increment)
+    initial_tokens = max_tokens
+    if tier:
+        initial_tokens = min(context_window // 4, max(max_tokens, int(max_tokens * token_multiplier)))
+    return {
+        "policy": "public-plan-and-budget-adapter",
+        "tier": tier,
+        "score": score,
+        "signals": signals,
+        "requested_step_limit": step_limit,
+        "initial_step_limit": initial_steps,
+        "maximum_step_limit": max_step_limit,
+        "requested_max_tokens": max_tokens,
+        "initial_max_tokens": initial_tokens,
+        "context_window": context_window,
+        "basis": "task-shape-only; later changes require native tool progress or a complete length-ended tool call",
+    }
+
+
 def _tool_outcome_succeeded(outcome: Any) -> bool:
     """Return whether a public-tool outcome is safe to count as progress."""
     if isinstance(outcome, BaseException):
@@ -1213,6 +1269,7 @@ def run_task(
     receipt_path: str | None = None,
     adaptive_steps: bool = True,
     adaptive_context: bool = True,
+    adaptive_effort: bool = True,
     max_step_limit: int | None = None,
 ) -> dict[str, Any]:
     """Run one MiMo task in the pinned public native loop and Docker sandbox."""
@@ -1224,6 +1281,28 @@ def run_task(
         raise HarnessError("MIMO_MAX_STEP_LIMIT_INVALID", {
             "step_limit": step_limit, "max_step_limit": max_step_limit,
         })
+    if type(max_tokens) is not int or max_tokens < 1:
+        raise HarnessError("MIMO_MAX_TOKENS_INVALID", {"max_tokens": max_tokens})
+    context_window = _context_window(
+        context_window if context_window is not None else os.environ.get("MIMO_CONTEXT_WINDOW")
+    )
+    requested_step_limit = step_limit
+    requested_max_tokens = max_tokens
+    if adaptive_effort:
+        effort_plan = _adaptive_effort_plan(task, step_limit, max_step_limit, max_tokens, context_window)
+        step_limit = effort_plan["initial_step_limit"]
+        max_tokens = effort_plan["initial_max_tokens"]
+    else:
+        effort_plan = {
+            "policy": "disabled",
+            "tier": None,
+            "requested_step_limit": requested_step_limit,
+            "initial_step_limit": step_limit,
+            "maximum_step_limit": max_step_limit,
+            "requested_max_tokens": requested_max_tokens,
+            "initial_max_tokens": max_tokens,
+            "context_window": context_window,
+        }
     adaptive_context_limit = max(1, min(4, max_step_limit // 8))
     try:
         from mimoagent.agents.mimocode import MimocodeAgent, MimocodeAgentConfig
@@ -1242,9 +1321,6 @@ def run_task(
     paged_read_observations: list[dict[str, Any]] = []
     observation_archive = Path(tempfile.mkdtemp(prefix="mimo-read-observations-"))
     paged_indexes = {}
-    context_window = _context_window(
-        context_window if context_window is not None else os.environ.get("MIMO_CONTEXT_WINDOW")
-    )
 
     class BudgetedOpenAIChatModel(OpenAIChatModel):
         def _query(self, messages: list[dict[str, Any]], **kwargs: Any) -> tuple[Any, dict[str, Any]]:
@@ -1549,7 +1625,8 @@ def run_task(
             "adapter_retry_limit": 1,
         },
         "adaptive_inference": {
-            "enabled": adaptive_context,
+            "enabled": adaptive_effort or adaptive_steps or adaptive_context,
+            "effort_plan": effort_plan,
             "max_auto_compactions": adaptive_context_limit,
             "trigger": "public-mimocode-overflow-check+native-compaction",
             "trigger_fraction": adaptive_compaction_fraction,
@@ -1691,7 +1768,8 @@ def run_task(
             message,
             task=task,
             preflight=preflights,
-            generation={"temperature": temperature, "max_tokens": max_tokens, "stream": stream_enabled},
+            generation={"temperature": temperature, "max_tokens": max_tokens,
+                        "requested_max_tokens": requested_max_tokens, "stream": stream_enabled},
             capability_profile=capability_profile,
             request_metrics=request_metrics,
             started_at=run_started_at,
@@ -1702,6 +1780,7 @@ def run_task(
         receipt["execution_identity"] = _execution_identity(source_revision=revision, model_name=model_name, base_url=base_url, context_window=context_window, capability_profile=capability_profile)
         receipt["capability_profile"]["adaptive_step_budget"] = {
             "enabled": adaptive_steps,
+            "requested_initial_limit": requested_step_limit,
             "initial_limit": step_limit,
             "maximum_limit": max_step_limit,
             "extensions": adaptive_step_events,
@@ -1728,6 +1807,7 @@ def main() -> int:
     parser.add_argument("--base-url", default=os.environ.get("AI_CORE_BASE_URL", "http://127.0.0.1:18189/v1"))
     parser.add_argument("--api-key", default=os.environ.get("AI_CORE_API_KEY", ""))
     parser.add_argument("--adaptive-context", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--adaptive-effort", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--model", default=os.environ.get("MIMO_MODEL", DEFAULT_MODEL))
     parser.add_argument("--step-limit", type=int, default=32)
     parser.add_argument("--max-tokens", type=int, default=512)
@@ -1744,6 +1824,7 @@ def main() -> int:
             step_limit=args.step_limit, max_tokens=args.max_tokens, temperature=args.temperature,
             context_window=args.context_window,
             adaptive_context=args.adaptive_context,
+            adaptive_effort=args.adaptive_effort,
             receipt_path=args.receipt,
             adaptive_steps=args.adaptive_steps, max_step_limit=args.max_step_limit,
         )

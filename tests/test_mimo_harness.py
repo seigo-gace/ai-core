@@ -14,6 +14,7 @@ from runtime.mimo_harness import (HarnessError, _agent_query_kwargs, _collect_ca
                                  preflight_budget, _safe_messages)
 from runtime.mimo_harness import _next_adaptive_step_limit
 from runtime.mimo_harness import _adaptive_compaction_threshold
+from runtime.mimo_harness import _adaptive_effort_plan
 from runtime.mimo_harness import _next_adaptive_output_budget
 from runtime.mimo_harness import _call_unwrapped_query
 from runtime.mimo_harness import _tool_outcome_succeeded
@@ -46,6 +47,15 @@ class MimoHarnessTests(unittest.TestCase):
             _next_adaptive_step_limit(0, 32)
         with self.assertRaises(ValueError):
             _next_adaptive_step_limit(8, 7)
+
+    def test_adaptive_effort_plan_scales_initial_budget_from_task_shape(self):
+        plan = _adaptive_effort_plan(
+            "Implement and debug a multi-file repository change, then run tests and verify the regression.",
+            8, 20, 768, 16384)
+        self.assertEqual(plan["tier"], 2)
+        self.assertEqual(plan["initial_step_limit"], 12)
+        self.assertEqual(plan["initial_max_tokens"], 1152)
+        self.assertEqual(_adaptive_effort_plan("Explain this function", 8, 20, 768, 16384)["tier"], 0)
 
     def test_adaptive_compaction_threshold_uses_window_and_buffer(self):
         self.assertEqual(_adaptive_compaction_threshold(16384, 0.90, 1024), 14745)
