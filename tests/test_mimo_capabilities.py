@@ -92,6 +92,17 @@ class CapabilityCatalogTests(unittest.TestCase):
             self.assertIn("NO FIXES WITHOUT ROOT CAUSE INVESTIGATION FIRST", item.content)
             self.assertTrue(item.path.startswith(str(public_root)))
             self.assertTrue(item.revision.startswith("sha256:"))
+            self.assertEqual(item.skill_files, ())
+
+    def test_workspace_skill_load_exposes_bounded_related_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            skill = Path(root) / ".agents" / "skills" / "local-check"
+            (skill / "reference").mkdir(parents=True)
+            (skill / "SKILL.md").write_text("name: local-check\ndescription: Check files\n\nbody", encoding="utf-8")
+            (skill / "reference" / "guide.md").write_text("guide", encoding="utf-8")
+            item = CapabilityCatalog(root).load("local-check")
+            self.assertIsNotNone(item)
+            self.assertEqual(item.skill_files, (str((skill / "reference" / "guide.md").resolve()),))
 
 if __name__ == "__main__":
     unittest.main()

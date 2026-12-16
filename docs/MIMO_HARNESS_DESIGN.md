@@ -405,6 +405,14 @@ The Harness now reuses the existing non-mutating candidate checkpoints to detect
 
 The condition is intentionally narrower than a generic no-progress detector. It avoids nudging after failed or empty tool turns and is emitted at most once per run. A second loop, unconditional step increase, automatic acceptance, and candidate-content heuristics were rejected because they would duplicate control or risk converting a stable intermediate result into a final result without review. Rollback is the prior image/commit, and the change is protected by the Docker Harness and related regression suites. The changed-image practical effect on Idle completion, quality, wall time, and token use remains UNKNOWN until a distinct fixed-identity run measures it; existing capability and multi-file evidence is not reclassified.
 
+## Direct MiMoCode Skill search and content adoption (2026-12-16)
+
+The capability catalog now reuses the fixed MiMo Code `044040f973cdcfbc0dc56ca89e68e1930e305ddc` search behavior: exact ID/name/alias precedence, the public BM25 constants (`k1=1.5`, length normalization `0.75`, IDF smoothing `0.5`), coverage fusion (`0.55`/`0.35`), four-decimal scores, and a maximum of three results. An alias collision in the local metadata was resolved by assigning `root cause` to `root-cause-analysis`, preserving the public exact-match rule without changing the search algorithm.
+
+`skill_load` remains on-demand, revision-bound, and paged. In addition to the existing raw content and integrity metadata, file-backed skills now expose at most ten resolved related files, matching MiMo Code `skill-content.ts`'s sampled file-list behavior without injecting those files or wrapping/replacing the existing body. The list is workspace/public-root confined and empty for built-in bodies. This is a direct public capability adoption, not a second loop or state owner.
+
+Verification: the fixed Aider image with this change was rebuilt as `ai-core-mimo-harness:public-skill-search-v1`; capability tests passed `7/7` and the complete `test_mimo*.py` Docker suite passed `79/79`. The effect on real-model skill selection, completion, quality, and wall time remains UNKNOWN until a distinct fixed-identity practical run; no practical run was repeated for this deterministic integration. Rollback is the prior AI Core commit/image.
+
 ## Direct Aider RepoMap component adoption (2026-12-16)
 
 The repository-analysis path now directly installs and invokes the pinned Aider source at `5dc9490b`. `runtime/mimo_repository.py` uses Aider `RepoMap.get_tags` (which calls the public `get_tags_raw` Tree-sitter query path) and `get_ranked_tags` for definition extraction and repository prioritization, then adapts those tags into the existing bounded JSON contract and retains the existing local-import/LSP impact evidence. The full Aider application is not started and no second agent loop is introduced.

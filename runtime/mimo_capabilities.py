@@ -10,17 +10,26 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 import hashlib
+import math
 from pathlib import Path
 from typing import Any
 
 
 SUPERPOWERS_REVISION = "522986dabe61efd8bee711a6ffe30df679cf6195"
 MIMOCODE_REVISION = "044040f973cdcfbc0dc56ca89e68e1930e305ddc"
-MAX_RESULTS = 4
+MAX_RESULTS = 3
 MAX_CONTENT_CHARS = 8_000
 STOP_WORDS = {
-    "a", "an", "and", "for", "from", "in", "of", "on", "the", "to", "with",
+    "a", "action", "an", "and", "audience", "for", "from", "in", "input", "of", "on",
+    "output", "the", "to", "with",
 }
+BM25_K1 = 1.5
+BM25_LENGTH_NORMALIZATION = 0.75
+BM25_IDF_SMOOTHING = 0.5
+BM25_SCORE_WEIGHT = 0.55
+QUERY_COVERAGE_WEIGHT = 0.35
+SCORE_PRECISION = 4
+STEM_MIN_LENGTH = 3
 
 
 @dataclass(frozen=True)
@@ -34,12 +43,13 @@ class Capability:
     path: str | None = None
     total_chars: int | None = None
     next_offset: int | None = None
+    skill_files: tuple[str, ...] = ()
 
 
 _BUILTIN = (
     Capability(
         name="repository-debug",
-        aliases=("code investigation", "debug", "root cause", "repo analysis"),
+        aliases=("code investigation", "debug", "repo analysis"),
         description="Trace a defect through a repository, dependencies, callers, tests, and runtime evidence.",
         content=(
             "Start with the repository tree and package manifests. Locate the failing symbol, "
@@ -52,7 +62,7 @@ _BUILTIN = (
     ),
     Capability(
         name="root-cause-analysis",
-        aliases=("causal debugging", "failure diagnosis", "regression analysis"),
+        aliases=("causal debugging", "failure diagnosis", "regression analysis", "root cause"),
         description="Separate symptom, trigger, mechanism, and contributing configuration from a real failure.",
         content=(
             "Preserve the original failure and its inputs. Compare the observed output with the contract, "
@@ -90,8 +100,33 @@ _BUILTIN = (
 
 
 def _tokens(value: str) -> list[str]:
-    words = re.findall(r"[\w]+|[\u3040-\u30ff\u3400-\u9fff]", value.casefold(), flags=re.UNICODE)
-    return [word for word in words if word and word not in STOP_WORDS]
+    normalized = value.casefold()
+    words = re.findall(r"[^\W_]+", normalized, flags=re.UNICODE)
+    tokens: list[str] = []
+    for word in words:
+        if not word or word in STOP_WORDS:
+            continue
+        if re.fullmatch(r"[\u3400-\u9fff]+", word):
+            tokens.extend(word if len(word) == 1 else word[index:index + 2] for index in range(len(word) - 1))
+            continue
+        if len(word) > STEM_MIN_LENGTH and word.endswith("s") and not word.endswith("ss"):
+            word = word[:-1]
+        tokens.append(word)
+    return tokens
+
+
+def _explicitly_mentions(query: str, value: str) -> bool:
+    normalized_query = query.casefold().strip()
+    normalized = value.casefold().strip()
+    if normalized_query == normalized:
+        return True
+    if re.search(r"[\u3400-\u9fff]", normalized):
+        return normalized in normalized_query
+    return bool(re.search(
+        rf"(?:^|[^\w]){re.escape(normalized)}(?:$|[^\w])",
+        normalized_query,
+        flags=re.UNICODE,
+    ))
 
 
 def _frontmatter_value(text: str, key: str) -> str | None:
@@ -170,33 +205,59 @@ class CapabilityCatalog:
 
     def search(self, query: str, limit: int = MAX_RESULTS) -> list[dict[str, Any]]:
         self._discover_local()
-        query_tokens = set(_tokens(query))
-        normalized = query.casefold().strip()
-        scored: list[tuple[float, Capability, str]] = []
-        for item in self._entries.values():
-            labels = " ".join((item.name, *item.aliases, item.description))
-            label_tokens = set(_tokens(labels))
-            if normalized and normalized in {item.name.casefold(), *(alias.casefold() for alias in item.aliases)}:
-                score, reason = 1.0, "exact capability name or alias"
-            else:
-                overlap = query_tokens & label_tokens
-                if not overlap:
+        entries = list(self._entries.values())
+        exact: list[tuple[float, Capability, str]] = []
+        for item in entries:
+            labels = (item.name, *item.aliases)
+            if any(_explicitly_mentions(query, value) for value in labels):
+                exact.append((1.0, item, f"The query explicitly mentions the skill ID, name, or alias for {item.name}."))
+
+        query_tokens = list(dict.fromkeys(_tokens(query)))
+        documents = [_tokens(" ".join((item.name, *item.aliases, item.description))) for item in entries]
+        average_length = sum(len(document) for document in documents) / len(documents) if documents else 1.0
+        scores: list[float] = []
+        for document in documents:
+            score = 0.0
+            for token in query_tokens:
+                frequency = document.count(token)
+                if frequency == 0:
                     continue
-                score = min(0.94, 0.35 + (len(overlap) / max(len(query_tokens), 1)) * 0.55)
-                reason = "matching terms: " + ", ".join(sorted(overlap))
-            scored.append((score, item, reason))
-        scored.sort(key=lambda row: (-row[0], row[1].name))
+                document_frequency = sum(token in candidate for candidate in documents)
+                inverse_document_frequency = math.log(
+                    1 + (len(documents) - document_frequency + BM25_IDF_SMOOTHING) /
+                    (document_frequency + BM25_IDF_SMOOTHING)
+                )
+                score += inverse_document_frequency * (
+                    (frequency * (BM25_K1 + 1)) /
+                    (frequency + BM25_K1 * (1 - BM25_LENGTH_NORMALIZATION +
+                                             BM25_LENGTH_NORMALIZATION * (len(document) / average_length)))
+                )
+            scores.append(score)
+
+        maximum = max(scores, default=0.0)
+        exact_ids = {item.name for _, item, _ in exact}
+        ranked: list[tuple[float, Capability, str]] = []
+        for index, item in enumerate(entries):
+            if scores[index] <= 0:
+                continue
+            coverage = sum(token in documents[index] for token in query_tokens) / (len(query_tokens) or 1)
+            score = (scores[index] / maximum) * BM25_SCORE_WEIGHT + coverage * QUERY_COVERAGE_WEIGHT if maximum else 0.0
+            matched = [token for token in query_tokens if token in _tokens(item.description)]
+            ranked.append((round(score, SCORE_PRECISION), item,
+                           "The skill description matches these query terms: " + ", ".join(matched) + "."))
+        ranked.sort(key=lambda row: (-row[0], row[1].name))
+        rows = [*exact, *(row for row in ranked if row[1].name not in exact_ids)]
         return [
             {
                 "capability_id": item.name,
                 "name": item.name,
-                "score": round(score, 3),
+                "score": score,
                 "reason": reason,
                 "source": item.source,
                 "revision": item.revision,
                 "loadable": True,
             }
-            for score, item, reason in scored[: max(1, min(limit, MAX_RESULTS))]
+            for score, item, reason in rows[: max(1, min(limit, MAX_RESULTS))]
         ]
 
     def load(self, name: str, offset: int = 0, revision: str | None = None) -> Capability | None:
@@ -224,5 +285,17 @@ class CapabilityCatalog:
         except (OSError, ValueError):
             return None
         end = min(len(content), offset + MAX_CONTENT_CHARS)
+        skill_files: list[str] = []
+        try:
+            base = resolved.parent
+            for candidate in sorted(base.rglob("*")):
+                if len(skill_files) >= 10 or not candidate.is_file() or candidate.name == "SKILL.md":
+                    continue
+                target = candidate.resolve(strict=True)
+                if target.parent == base or base in target.parents:
+                    skill_files.append(str(target))
+        except OSError:
+            skill_files = []
         return Capability(item.name, item.aliases, item.description, content[offset:end], item.source,
-                          version, str(resolved), len(content), end if end < len(content) else None)
+                          version, str(resolved), len(content), end if end < len(content) else None,
+                          tuple(skill_files))

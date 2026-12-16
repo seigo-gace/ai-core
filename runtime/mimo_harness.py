@@ -1328,6 +1328,7 @@ def _register_capability_tools() -> tuple[str, ...]:
                 "content": item.content,
                 "total_chars": item.total_chars,
                 "next_offset": item.next_offset,
+                "skill_files": list(item.skill_files),
             }
             return ToolOutput(
                 output=json.dumps(payload, ensure_ascii=False),
