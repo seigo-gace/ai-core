@@ -14,4 +14,5 @@ COPY runtime/mimo_capabilities.py /app/runtime/mimo_capabilities.py
 COPY runtime/mimo_repository.py /app/runtime/mimo_repository.py
 COPY runtime/vendor/skills /app/public-skills
 COPY runtime/vendor/LICENSE /app/public-skills/LICENSE
+COPY runtime/vendor/spec-kit-LICENSE /app/public-skills/SPEC_KIT_LICENSE
 ENTRYPOINT ["python3", "/app/runtime/mimo_harness.py"]

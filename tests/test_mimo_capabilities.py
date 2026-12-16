@@ -104,5 +104,23 @@ class CapabilityCatalogTests(unittest.TestCase):
             self.assertIsNotNone(item)
             self.assertEqual(item.skill_files, (str((skill / "reference" / "guide.md").resolve()),))
 
+    def test_fixed_superpowers_reference_is_reachable_from_skill_load(self):
+        with tempfile.TemporaryDirectory() as root:
+            public_root = Path(__file__).parents[1] / "runtime" / "vendor" / "skills"
+            item = CapabilityCatalog(root, public_roots=(public_root,)).load("test-driven-development")
+            self.assertIsNotNone(item)
+            self.assertTrue(any(path.endswith("writing-good-tests.md") for path in item.skill_files))
+
+    def test_fixed_spec_kit_template_is_selected_and_reachable(self):
+        with tempfile.TemporaryDirectory() as root:
+            public_root = Path(__file__).parents[1] / "runtime" / "vendor" / "skills"
+            catalog = CapabilityCatalog(root, public_roots=(public_root,))
+            result = catalog.search("write a feature specification with user scenarios and measurable outcomes")
+            self.assertEqual(result[0]["name"], "specification-first")
+            item = catalog.load("specification-first")
+            self.assertIsNotNone(item)
+            self.assertIn("Spec Kit", item.description)
+            self.assertTrue(any(path.endswith("templates/spec-template.md") for path in item.skill_files))
+
 if __name__ == "__main__":
     unittest.main()

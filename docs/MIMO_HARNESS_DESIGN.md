@@ -413,6 +413,14 @@ The capability catalog now reuses the fixed MiMo Code `044040f973cdcfbc0dc56ca89
 
 Verification: the fixed Aider image with this change was rebuilt as `ai-core-mimo-harness:public-skill-search-v1`; capability tests passed `7/7` and the complete `test_mimo*.py` Docker suite passed `79/79`. The effect on real-model skill selection, completion, quality, and wall time remains UNKNOWN until a distinct fixed-identity practical run; no practical run was repeated for this deterministic integration. Rollback is the prior AI Core commit/image.
 
+## Direct public development-knowledge adoption (2026-12-17)
+
+The existing on-demand capability catalog now exposes the fixed Superpowers reference `writing-good-tests.md` from revision `522986dabe61efd8bee711a6ffe30df679cf6195`. It is not injected with the parent TDD Skill; after selecting `test-driven-development`, the existing revision-bound `skill_load` result exposes the related absolute file and the authorized native read path can retrieve it.
+
+The catalog also adds a thin connector Skill, `specification-first`, whose related file is the unmodified GitHub Spec Kit template `templates/spec-template.md` at fixed revision `425e9b14`. The connector keeps the template out of the default prompt and makes the full public source available only after selection and read. This reuses public knowledge without adding a second state owner, approval ledger, or agent loop.
+
+Verification: the fixed image `ai-core-mimo-harness:public-knowledge-v2` passed `9/9` capability tests and `81/81` complete `test_mimo*.py` Docker tests. The public Spec Kit template was fetched with blob SHA `ceb28776215a098e977650ac090c785dcbf53651`; its MIT license is preserved as `runtime/vendor/spec-kit-LICENSE` and copied into the image. Real-model selection frequency, completion quality, and wall-time effect remain UNKNOWN; no repeated practical Run was used for this deterministic knowledge integration. Rollback is the prior image/commit.
+
 ## Direct Aider RepoMap component adoption (2026-12-16)
 
 The repository-analysis path now directly installs and invokes the pinned Aider source at `5dc9490b`. `runtime/mimo_repository.py` uses Aider `RepoMap.get_tags` (which calls the public `get_tags_raw` Tree-sitter query path) and `get_ranked_tags` for definition extraction and repository prioritization, then adapts those tags into the existing bounded JSON contract and retains the existing local-import/LSP impact evidence. The full Aider application is not started and no second agent loop is introduced.
