@@ -72,6 +72,17 @@ def _next_adaptive_output_budget(current: int, baseline: int, context_window: in
 
 
 
+def _adaptive_failure_output_budget(current: int, baseline: int, context_window: int,
+                                     failed_tools: int, new_observations: int) -> int:
+    """Reallocate output only after a distinct executed failure observation."""
+    if type(failed_tools) is not int or type(new_observations) is not int:
+        raise ValueError("invalid failure observation counts")
+    if failed_tools < 0 or new_observations < 0:
+        raise ValueError("invalid failure observation counts")
+    if failed_tools == 0 or new_observations == 0:
+        return current
+    return _next_adaptive_output_budget(current, baseline, context_window)
+
 def _adaptive_effort_plan(task: str, step_limit: int, max_step_limit: int,
                           max_tokens: int, context_window: int) -> dict[str, Any]:
     """Choose a conservative initial effort from observable task signals.
@@ -1699,6 +1710,7 @@ def run_task(
     tool_turn_progress: list[dict[str, Any]] = []
     seen_tool_observations: set[str] = set()
     credited_turn_count = 0
+    budget_observation_step: int | None = None
     original_run_tool_calls = agent._run_tool_calls
 
     def tracked_run_tool_calls(tool_calls: list[dict[str, Any]]) -> list[Any]:
@@ -1715,14 +1727,32 @@ def run_task(
     agent._run_tool_calls = tracked_run_tool_calls
     original_after_step = agent.after_step
     def adaptive_after_step() -> None:
-        nonlocal credited_turn_count
+        nonlocal credited_turn_count, budget_observation_step
         original_after_step()
         if not adaptive_steps:
             return
         current = agent._steps_taken
+        latest = tool_turn_progress[-1] if tool_turn_progress else None
+        if (latest and latest["failed_tools"] > 0 and latest["new_observations"] > 0
+                and budget_observation_step != current):
+            current_budget = int(agent.model.config.model_kwargs.get("max_tokens", max_tokens))
+            next_budget = _adaptive_failure_output_budget(current_budget, max_tokens, context_window,
+                                                        latest["failed_tools"], latest["new_observations"])
+            if next_budget > current_budget:
+                agent.model.config.model_kwargs["max_tokens"] = next_budget
+                budget_observation_step = current
+                adaptive_output_budget_events.append({
+                    "reason": "new_failed_tool_observation",
+                    "previous_max_tokens": current_budget,
+                    "next_max_tokens": next_budget,
+                    "step": current,
+                    "new_observations": latest["new_observations"],
+                    "failed_tools": latest["failed_tools"],
+                })
         if current < agent.config.step_limit or current >= max_step_limit:
             return
-        if agent.tool_call_errors and agent.tool_call_errors[-1]:
+        if (agent.tool_call_errors and agent.tool_call_errors[-1]
+                and not (latest and latest["new_observations"] > 0)):
             return
         # Spend observations only once. A genuinely new failed execution may
         # supply the evidence needed for correction; a repeated success cannot.

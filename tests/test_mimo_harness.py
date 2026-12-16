@@ -16,6 +16,7 @@ from runtime.mimo_harness import _next_adaptive_step_limit
 from runtime.mimo_harness import _adaptive_compaction_threshold
 from runtime.mimo_harness import _adaptive_effort_plan
 from runtime.mimo_harness import _next_adaptive_output_budget
+from runtime.mimo_harness import _adaptive_failure_output_budget
 from runtime.mimo_harness import _call_unwrapped_query
 from runtime.mimo_harness import _tool_outcome_succeeded
 
@@ -68,6 +69,12 @@ class MimoHarnessTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _adaptive_compaction_threshold(16384, 0.90, -1)
 
+    def test_failed_observation_budget_only_grows_for_new_executed_failure(self):
+        self.assertEqual(_adaptive_failure_output_budget(768, 768, 16384, 1, 1), 1536)
+        self.assertEqual(_adaptive_failure_output_budget(768, 768, 16384, 0, 1), 768)
+        self.assertEqual(_adaptive_failure_output_budget(768, 768, 16384, 1, 0), 768)
+        with self.assertRaises(ValueError):
+            _adaptive_failure_output_budget(768, 768, 16384, -1, 1)
     def test_adaptive_output_budget_only_grows_with_valid_values(self):
         self.assertEqual(_next_adaptive_output_budget(768, 768, 16384), 1536)
         self.assertEqual(_next_adaptive_output_budget(1536, 768, 16384), 3072)
