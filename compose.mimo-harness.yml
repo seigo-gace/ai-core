@@ -5,7 +5,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.mimo-harness
-    image: ai-core-mimo-harness:local
+    image: ${MIMO_HARNESS_IMAGE:-ai-core-mimo-harness:local}
     network_mode: host
     volumes:
       - ${MIMO_SOURCE_HOST:-/home/admin1/projects/debug-ai}:/source:ro
