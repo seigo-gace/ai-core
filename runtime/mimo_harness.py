@@ -210,27 +210,35 @@ def _validate_native_stream_result(token_count, payload, finish_reason):
     a terminal, fully accounted result. Gate owns SSE [DONE] and physical lease.
     Never dispatch a partial tool request or implicitly resend an uncertain call.
     """
-    if finish_reason == "length":
-        raise HarnessError("MIMO_STREAM_LENGTH_EXHAUSTED")
-    if finish_reason not in ("stop", "tool_calls"):
+    if finish_reason not in ("stop", "tool_calls", "length"):
         raise HarnessError("MIMO_STREAM_TERMINAL_MISSING")
     if type(getattr(token_count, "input_tokens", None)) is not int or token_count.input_tokens <= 0:
         raise HarnessError("MIMO_STREAM_USAGE_MISSING")
     calls = payload.get("tool_calls") or []
-    if bool(calls) != (finish_reason == "tool_calls"):
+    if finish_reason == "length" and not calls:
+        # The pinned public client already preserves a non-empty length-ended
+        # payload. A complete tool call can be dispatched safely because the
+        # model turn is structurally complete and no tool has run yet; plain
+        # text or an empty payload cannot be resumed without replaying an
+        # uncertain generation, so retain the fail-closed boundary there.
+        raise HarnessError("MIMO_STREAM_LENGTH_EXHAUSTED")
+    if bool(calls) != (finish_reason in ("tool_calls", "length")):
         raise HarnessError("MIMO_STREAM_TOOL_TERMINAL_MISMATCH")
+    def incomplete_tool_call():
+        code = "MIMO_STREAM_LENGTH_EXHAUSTED" if finish_reason == "length" else "MIMO_STREAM_TOOL_INCOMPLETE"
+        raise HarnessError(code)
     ids = set()
     for call in calls:
         ident, fn = call.get("id"), call.get("function") or {}
         if not isinstance(ident, str) or not ident or ident in ids or not fn.get("name"):
-            raise HarnessError("MIMO_STREAM_TOOL_INCOMPLETE")
+            incomplete_tool_call()
         ids.add(ident)
         try:
             arguments = json.loads(fn.get("arguments", ""))
         except (TypeError, ValueError) as error:
-            raise HarnessError("MIMO_STREAM_TOOL_INCOMPLETE") from error
+            raise HarnessError("MIMO_STREAM_LENGTH_EXHAUSTED" if finish_reason == "length" else "MIMO_STREAM_TOOL_INCOMPLETE") from error
         if not isinstance(arguments, dict):
-            raise HarnessError("MIMO_STREAM_TOOL_INCOMPLETE")
+            incomplete_tool_call()
     return token_count, payload, finish_reason
 
 

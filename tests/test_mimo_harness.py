@@ -700,6 +700,14 @@ class NativeStreamTerminalRegression(unittest.TestCase):
             self.assertEqual(archived[0]["tool_call_id"],"call_1")
             self.assertEqual(Path(archived[0]["archive_path"]).read_text(),messages[4]["content"])
             self.assertEqual(projected[-1],messages[-1])
+    def test_length_ended_complete_tool_call_is_dispatchable(self):
+        from runtime.mimo_harness import _validate_native_stream_result
+        from mimoagent.models import TokenStats
+        payload={"content":None,"tool_calls":[{"id":"call_1","type":"function",
+            "function":{"name":"read","arguments":'{"file_path":"/workspace/src/core.cjs"}'}}]}
+        token_count=TokenStats(input_tokens=20,output_tokens=8)
+        result=_validate_native_stream_result(token_count,payload,"length")
+        self.assertEqual(result[2],"length")
     def test_truncated_read_prefix_is_reversibly_paged(self):
         import tempfile
         from pathlib import Path
