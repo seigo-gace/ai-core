@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from runtime.mimo_harness import (_mimoagent_compaction_slice, HarnessError, _agent_query_kwargs, _collect_candidate, _context_window, _execution_identity, _failure_class, _is_compaction_retryable, _mimocode_tool_specs, _mimocode_capability_system_template, _completion_fence_needed, _mimocode_local_compaction_projection,
+from runtime.mimo_harness import (_mimoagent_compaction_slice, HarnessError, _agent_query_kwargs, _collect_candidate, _context_window, _execution_identity, _failure_class, _is_compaction_retryable, _mimocode_tool_specs, _mimocode_capability_system_template, _completion_fence_needed, _stable_candidate_nudge_needed, _mimocode_local_compaction_projection,
                                  _prepare_workspace, _request_kwargs, build_receipt,
                                  preflight_budget, _safe_messages, _snapshot_candidate_checkpoint)
 from runtime.mimo_harness import _next_adaptive_step_limit
@@ -108,6 +108,13 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertFalse(_completion_fence_needed(agent, latest, True))
         agent.messages.append({"role": "assistant", "content": "done"})
         self.assertFalse(_completion_fence_needed(agent, latest, False))
+
+    def test_stable_candidate_nudge_requires_same_candidate_and_success(self):
+        rows = [{"patch_sha256": "a" * 64}, {"patch_sha256": "a" * 64}]
+        self.assertTrue(_stable_candidate_nudge_needed(rows, {"successful_tools": 1, "failed_tools": 0}, False))
+        self.assertFalse(_stable_candidate_nudge_needed(rows, {"successful_tools": 0, "failed_tools": 0}, False))
+        self.assertFalse(_stable_candidate_nudge_needed([{ "patch_sha256": "a" * 64 }, {"patch_sha256": "b" * 64}], {"successful_tools": 1, "failed_tools": 0}, False))
+        self.assertFalse(_stable_candidate_nudge_needed(rows, {"successful_tools": 1, "failed_tools": 0}, True))
 
     def test_public_query_uses_unwrapped_once(self):
         with self.assertRaises(ValueError):

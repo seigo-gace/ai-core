@@ -847,6 +847,13 @@ def _completion_fence_needed(agent: Any, latest: dict[str, Any] | None, used: bo
     return any(isinstance(row, dict) and row.get("role") == "assistant" and row.get("tool_calls")
                for row in reversed(messages[:-1]))
 
+def _stable_candidate_nudge_needed(checkpoints: list[dict[str, Any]], latest: dict[str, Any] | None, nudged: bool) -> bool:
+    """Return true only for a repeated non-empty candidate after successful tools."""
+    return (not nudged and len(checkpoints) >= 2
+            and checkpoints[-1]["patch_sha256"] == checkpoints[-2]["patch_sha256"]
+            and type(latest) is dict and latest.get("successful_tools", 0) > 0
+            and latest.get("failed_tools", 0) == 0)
+
 def _context_window(value: int | str | None) -> int:
     """Return the configured model context without silently accepting junk."""
     if value is None:
@@ -1949,6 +1956,8 @@ def run_task(
     agent._do_compact = retain_archive_after_native_compact
     adaptive_step_events: list[dict[str, Any]] = []
     candidate_checkpoints: list[dict[str, Any]] = []
+    candidate_stability_nudged = False
+    candidate_stability_events: list[dict[str, Any]] = []
     tool_turn_progress: list[dict[str, Any]] = []
     seen_tool_observations: set[str] = set()
     credited_turn_count = 0
@@ -1970,7 +1979,7 @@ def run_task(
     agent._run_tool_calls = tracked_run_tool_calls
     original_after_step = agent.after_step
     def adaptive_after_step() -> None:
-        nonlocal credited_turn_count, budget_observation_step, completion_fence_used
+        nonlocal credited_turn_count, budget_observation_step, completion_fence_used, candidate_stability_nudged
         original_after_step()
         current = agent._steps_taken
         checkpoint = _snapshot_candidate_checkpoint(work, candidate_dir, revision, current)
@@ -1979,6 +1988,12 @@ def run_task(
         if not adaptive_steps:
             return
         latest = tool_turn_progress[-1] if tool_turn_progress else None
+        if _stable_candidate_nudge_needed(candidate_checkpoints, latest, candidate_stability_nudged):
+            candidate_stability_nudged = True
+            agent.add_message("user", "The candidate has remained unchanged across consecutive successful tool checkpoints. If the requested change and verification are complete, stop and summarize; otherwise perform only a necessary correction.")
+            candidate_stability_events.append(dict(
+                after_step=current, patch_sha256=candidate_checkpoints[-1]["patch_sha256"],
+                reason="stable_candidate_completion_nudge"))
         if (latest and latest["failed_tools"] > 0 and latest["new_observations"] > 0
                 and budget_observation_step != current):
             current_budget = int(agent.model.config.model_kwargs.get("max_tokens", max_tokens))
@@ -2070,6 +2085,7 @@ def run_task(
             "maximum_limit": max_step_limit,
             "extensions": adaptive_step_events,
             "completion_fence_granted": completion_fence_used,
+            "candidate_stability_nudge": candidate_stability_events,
         }
         receipt["candidate"] = _collect_candidate(work, candidate_dir, revision)
         if receipt["candidate"]["bytes"] == 0 and candidate_checkpoints:
