@@ -26,6 +26,11 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+try:
+    from runtime.mimo_public_inference import select_effort_profile
+except ModuleNotFoundError:
+    from mimo_public_inference import select_effort_profile
+
 MIMOAGENT_COMMIT = "c3df8469f250b15e7906487a6d52be4c1827a509"
 DEFAULT_MODEL = "/models/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf"
 DEFAULT_CONTEXT_WINDOW = 16_384
@@ -102,58 +107,8 @@ def _adaptive_failure_output_budget(current: int, baseline: int, context_window:
 
 def _adaptive_effort_plan(task: str, step_limit: int, max_step_limit: int,
                           max_tokens: int, context_window: int) -> dict[str, Any]:
-    """Choose a conservative initial effort from observable task signals.
-
-    This is the small adapter between public planning/budgeting ideas and the
-    pinned mimoagent loop. It never calls a second model or changes the task;
-    the native loop remains responsible for later effort changes after real
-    tool progress, length-ended calls, and context events.
-    """
-    if not isinstance(task, str) or not task.strip():
-        raise ValueError("task must be a non-empty string")
-    if type(step_limit) is not int or step_limit < 1:
-        raise ValueError("invalid initial step limit")
-    if type(max_step_limit) is not int or max_step_limit < step_limit:
-        raise ValueError("invalid maximum step limit")
-    if type(max_tokens) is not int or max_tokens < 1:
-        raise ValueError("invalid output budget")
-    if type(context_window) is not int or context_window < max_tokens:
-        raise ValueError("invalid context window")
-    normalized = task.casefold()
-    signals = {
-        "long_request": len(task) >= 2400,
-        "repository_scope": any(word in normalized for word in
-                                 ("repository", "repo", "codebase", "source tree")),
-        "implementation_scope": any(word in normalized for word in
-                                     ("implement", "create", "add", "modify", "fix", "change")),
-        "debug_scope": any(word in normalized for word in
-                           ("debug", "failure", "bug", "root cause", "regression")),
-        "verification_scope": any(word in normalized for word in
-                                  ("test", "verify", "holdout", "regression", "reproduce")),
-        "dependency_scope": any(word in normalized for word in
-                                 ("dependency", "impact", "multi-file", "multiple files")),
-    }
-    score = sum(signals.values())
-    tier = 0 if score <= 1 else 1 if score <= 3 else 2
-    step_increment = min(4, tier * 2)
-    token_multiplier = (1.0, 1.25, 1.5)[tier]
-    initial_steps = min(max_step_limit, step_limit + step_increment)
-    initial_tokens = max_tokens
-    if tier:
-        initial_tokens = min(context_window // 4, max(max_tokens, int(max_tokens * token_multiplier)))
-    return {
-        "policy": "public-plan-and-budget-adapter",
-        "tier": tier,
-        "score": score,
-        "signals": signals,
-        "requested_step_limit": step_limit,
-        "initial_step_limit": initial_steps,
-        "maximum_step_limit": max_step_limit,
-        "requested_max_tokens": max_tokens,
-        "initial_max_tokens": initial_tokens,
-        "context_window": context_window,
-        "basis": "task-shape-only; later changes require native tool progress or a complete length-ended tool call",
-    }
+    """Compatibility entry point for the public effort-level adapter."""
+    return select_effort_profile(task, step_limit, max_step_limit, max_tokens, context_window)
 
 
 def _tool_outcome_succeeded(outcome: Any) -> bool:

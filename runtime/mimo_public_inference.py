@@ -7,10 +7,83 @@ from typing import Any
 
 MIMOCODE_REVISION = "044040f973cdcfbc0dc56ca89e68e1930e305ddc"
 LOOP_STREAK_TRIGGER_COUNT = 3
+EFFORT_LEVELS = ("low", "medium", "high")
 
 
 def _stable(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def select_effort_profile(
+    task: str,
+    step_limit: int,
+    max_step_limit: int,
+    max_tokens: int,
+    context_window: int,
+) -> dict[str, Any]:
+    """Adapt MiMo Code's effort-level idea to the local llama.cpp contract.
+
+    MiMo Code's provider adapter emits provider-specific reasoning fields. The
+    local AI Core Gate does not advertise one for llama.cpp, so this adapter
+    deliberately maps effort only to controls that are actually owned by the
+    pinned native loop: its initial step budget and ``max_tokens``. It never
+    sends an invented ``reasoning_effort`` field or silently changes the task.
+    """
+    if not isinstance(task, str) or not task.strip():
+        raise ValueError("task must be a non-empty string")
+    if type(step_limit) is not int or step_limit < 1:
+        raise ValueError("invalid initial step limit")
+    if type(max_step_limit) is not int or max_step_limit < step_limit:
+        raise ValueError("invalid maximum step limit")
+    if type(max_tokens) is not int or max_tokens < 1:
+        raise ValueError("invalid output budget")
+    if type(context_window) is not int or context_window < max_tokens:
+        raise ValueError("invalid context window")
+
+    normalized = task.casefold()
+    signals = {
+        "long_request": len(task) >= 2400,
+        "repository_scope": any(word in normalized for word in
+                                 ("repository", "repo", "codebase", "source tree")),
+        "implementation_scope": any(word in normalized for word in
+                                     ("implement", "create", "add", "modify", "fix", "change")),
+        "debug_scope": any(word in normalized for word in
+                           ("debug", "failure", "bug", "root cause", "regression")),
+        "verification_scope": any(word in normalized for word in
+                                  ("test", "verify", "holdout", "regression", "reproduce")),
+        "dependency_scope": any(word in normalized for word in
+                                 ("dependency", "impact", "multi-file", "multiple files")),
+    }
+    score = sum(signals.values())
+    tier = 0 if score <= 1 else 1 if score <= 3 else 2
+    level = EFFORT_LEVELS[tier]
+    step_increment = min(4, tier * 2)
+    token_multiplier = (1.0, 1.25, 1.5)[tier]
+    initial_steps = min(max_step_limit, step_limit + step_increment)
+    initial_tokens = max_tokens
+    if tier:
+        initial_tokens = min(context_window // 4, max(max_tokens, int(max_tokens * token_multiplier)))
+    return {
+        "policy": "public-mimocode-effort-level-adapter",
+        "public_asset": {
+            "name": "MiMoCode",
+            "component": "provider/transform.ts:effortOptions",
+            "revision": MIMOCODE_REVISION,
+        },
+        "level": level,
+        "tier": tier,
+        "score": score,
+        "signals": signals,
+        "requested_step_limit": step_limit,
+        "initial_step_limit": initial_steps,
+        "maximum_step_limit": max_step_limit,
+        "requested_max_tokens": max_tokens,
+        "initial_max_tokens": initial_tokens,
+        "context_window": context_window,
+        "wire_controls": ["native_loop_step_limit", "max_tokens"],
+        "reasoning_field": "not_sent; unsupported by the local llama.cpp/Gate contract",
+        "basis": "task-shape-only; later changes require native tool progress or a complete length-ended tool call",
+    }
 
 
 def tool_call_signature(messages: list[dict[str, Any]]) -> str:

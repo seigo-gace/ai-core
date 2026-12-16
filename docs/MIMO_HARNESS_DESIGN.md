@@ -437,6 +437,12 @@ This is an adaptive failure-avoidance connection, not a completion claim. Succes
 
 Verification covers signature stability, three-call admission, changed-argument rejection, one-shot behavior, and Docker full regression. Real-model reduction in repeated calls, completion quality, wall time, and KV/prefix reuse remain UNKNOWN until a new fixed-identity practical Run; existing Runs are not replayed for this deterministic connection. Rollback is the prior AI Core commit/image.
 
+## Direct MiMoCode effort-level policy adoption (2026-12-17)
+
+The initial adaptive budget selector now reuses the fixed MiMo Code `provider/transform.ts:effortOptions` level model at revision `044040f973cdcfbc0dc56ca89e68e1930e305ddc`. The local llama.cpp/Gate path does not advertise a provider-specific reasoning field, so the adapter intentionally does not send `reasoning_effort` or invent a hidden thinking parameter. It maps low/medium/high effort only to the controls that are real in this runtime: the pinned native loop's initial step limit and the OpenAI-compatible `max_tokens` request field. Later increases still require observed native progress or a complete length-ended tool turn.
+
+This replaces the duplicated task-shape policy in `mimo_harness.py` with the public-asset adapter in `runtime/mimo_public_inference.py`, records the selected level and the unsupported-field decision in the existing receipt, and keeps the model's task and required thinking intact. Rejected alternatives were sending an unrecognized reasoning field, treating a larger fixed budget as adaptive reasoning, or adding a second judge/planner. Docker regression must cover both the pure policy and the existing harness/Gate contracts. Real-model effort selection, quality, completion, wall-time, and token effects remain UNKNOWN until a distinct fixed-identity practical run; existing runs are not replayed for this deterministic connection. Rollback is the previous AI Core commit/image.
+
 ## Direct Aider RepoMap component adoption (2026-12-16)
 
 The repository-analysis path now directly installs and invokes the pinned Aider source at `5dc9490b`. `runtime/mimo_repository.py` uses Aider `RepoMap.get_tags` (which calls the public `get_tags_raw` Tree-sitter query path) and `get_ranked_tags` for definition extraction and repository prioritization, then adapts those tags into the existing bounded JSON contract and retains the existing local-import/LSP impact evidence. The full Aider application is not started and no second agent loop is introduced.

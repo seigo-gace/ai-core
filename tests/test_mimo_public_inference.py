@@ -1,6 +1,6 @@
 import unittest
 
-from runtime.mimo_public_inference import detect_tool_call_streak, tool_call_signature
+from runtime.mimo_public_inference import detect_tool_call_streak, select_effort_profile, tool_call_signature
 
 
 def assistant(name, arguments):
@@ -37,6 +37,27 @@ class PublicLoopStreakTests(unittest.TestCase):
     def test_invalid_trigger_is_rejected(self):
         with self.assertRaises(ValueError):
             detect_tool_call_streak([], trigger_count=1)
+
+
+class PublicEffortAdapterTests(unittest.TestCase):
+    def test_effort_level_maps_to_supported_local_controls(self):
+        result = select_effort_profile(
+            "Implement and debug a multi-file repository change, then run tests and verify the regression.",
+            8, 20, 768, 16384)
+        self.assertEqual(result["level"], "high")
+        self.assertEqual(result["initial_step_limit"], 12)
+        self.assertEqual(result["initial_max_tokens"], 1152)
+        self.assertEqual(result["wire_controls"], ["native_loop_step_limit", "max_tokens"])
+        self.assertNotIn("reasoning_effort", result["wire_controls"])
+
+    def test_simple_task_stays_at_low_effort(self):
+        result = select_effort_profile("Explain this function", 8, 20, 768, 16384)
+        self.assertEqual(result["level"], "low")
+        self.assertEqual(result["initial_max_tokens"], 768)
+
+    def test_effort_adapter_rejects_invalid_budget(self):
+        with self.assertRaises(ValueError):
+            select_effort_profile("fix a bug", 8, 20, 16384, 8192)
 
 
 if __name__ == "__main__":
