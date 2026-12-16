@@ -261,6 +261,77 @@ def _render(result: dict[str, Any], max_files: int, max_symbols: int, max_edges:
         or len(value["edges"]) < len(result["edges"])
     )
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+def _serialized_size(value: dict[str, Any]) -> int:
+
+
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+
+def _compact_result(result: dict[str, Any], revision: str, query: str, max_chars: int,
+                    file_items: list[dict[str, Any]], manifests: list[dict[str, Any]],
+                    symbol_items: list[dict[str, Any]], edge_items: list[dict[str, Any]],
+                    symbol_references: list[dict[str, Any]], impact: dict[str, list[str]]) -> dict[str, Any]:
+    """Return a hard-bounded index while retaining paths for focused retrieval.
+
+    The previous compact branch copied the complete impact lists.  On a broad
+    query that made the supposedly smaller result larger than the requested
+    limit.  Counts preserve the fact that data was omitted; bounded paths and
+    references preserve the handles needed for a subsequent focused query.
+    """
+    query_preview = query[:256]
+    compact: dict[str, Any] = {
+        "schema": result["schema"],
+        "revision": revision,
+        "query": query_preview,
+        "query_truncated": len(query_preview) < len(query),
+        "file_count": len(file_items),
+        "manifest_count": len(manifests),
+        "symbol_count": len(symbol_items),
+        "edge_count": len(edge_items),
+        "symbol_reference_count": len(symbol_references),
+        "impact_counts": {key: len(impact[key]) for key in ("matched", "dependencies", "dependents")},
+        "files": [],
+        "manifests": [],
+        "symbol_references": [],
+        "impact": {"matched": [], "dependencies": [], "dependents": []},
+        "analysis": result["analysis"],
+        "truncated": True,
+    }
+
+    def append_list(key: str, values: list[Any]) -> None:
+        for item in values:
+            candidate = dict(compact)
+            candidate[key] = [*compact[key], item]
+            if _serialized_size(candidate) > max_chars:
+                break
+            compact[key].append(item)
+
+    append_list("files", [item["path"] for item in file_items[:12]])
+    append_list("manifests", manifests[:8])
+    for key in ("matched", "dependencies", "dependents"):
+        for item in impact[key]:
+            candidate = dict(compact)
+            candidate["impact"] = {**compact["impact"], key: [*compact["impact"][key], item]}
+            if _serialized_size(candidate) > max_chars:
+                break
+            compact["impact"][key].append(item)
+    append_list("symbol_references", symbol_references)
+
+    if _serialized_size(compact) <= max_chars:
+        return compact
+    # Keep a valid, useful envelope even when metadata itself consumes the
+    # caller's unusually small budget. The revision/query are enough to issue
+    # a focused follow-up; omitted counts are intentionally not fabricated.
+    return {
+        "schema": result["schema"],
+        "revision": revision,
+        "query": query_preview,
+        "query_truncated": len(query_preview) < len(query),
+        "truncated": True,
+    }
+
+
+
 
 
 def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFAULT_MAX_CHARS) -> dict[str, Any]:
@@ -347,31 +418,15 @@ def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFA
         "truncated": False,
     }
     max_chars = max(2_000, min(int(max_chars), 24_000))
+    result["limits"]["max_chars"] = max_chars
     for file_limit, symbol_limit in ((MAX_FILES, MAX_SYMBOLS), (48, 96), (24, 48), (12, 24), (6, 12)):
         encoded = _render(result, file_limit, symbol_limit)
         if len(encoded) <= max_chars:
             return json.loads(encoded)
-    compact = {
-        "schema": result["schema"],
-        "revision": revision,
-        "query": query,
-        "file_count": len(file_items),
-        "manifest_count": len(manifests),
-        "symbol_count": len(symbol_items),
-        "edge_count": len(edge_items),
-        "symbol_references": [],
-        "impact": impact,
-        "analysis": result["analysis"],
-        "files": [item["path"] for item in file_items[:12]],
-        "manifests": manifests[:8],
-        "truncated": True,
-    }
-    for item in symbol_references:
-        compact["symbol_references"].append(item)
-        if len(json.dumps(compact, ensure_ascii=False, separators=(",", ":"))) > max_chars:
-            compact["symbol_references"].pop()
-            break
-    return compact
+    return _compact_result(
+        result, revision, query, max_chars, file_items, manifests,
+        symbol_items, edge_items, symbol_references, impact,
+    )
 
 _IMPORT_PATTERNS = (
     re.compile(r"^\s*import\s+(?:.+?\s+from\s+)?[\"']([^\"']+)[\"']"),

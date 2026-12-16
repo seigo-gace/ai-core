@@ -117,6 +117,31 @@ class RepositoryMapTests(unittest.TestCase):
         r=build_repo_map(root,query="lateTarget",max_chars=24000)
         self.assertTrue(any(x["source"]=="src/late-caller.cjs" and x["target"]=="src/late.cjs" and x["binding_resolution"]=="direct_require_member_syntax" for x in r["symbol_references"]))
 
+    def test_large_impact_compact_result_respects_requested_cap(self):
+        holder, root = self._repo()
+        self.addCleanup(holder.cleanup)
+        for index in range(500):
+            (root / "src" / f"module_{index:04d}_implementation_example.py").write_text(
+                "def example():\n    return None\n", encoding="utf-8"
+            )
+        subprocess.run(["git", "add", "."], cwd=root, check=True)
+        subprocess.run(["git", "commit", "-qm", "large impact fixture"], cwd=root, check=True)
+
+        for limit in (2_000, 12_000):
+            result = build_repo_map(root, query="example", max_chars=limit)
+            encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+            self.assertLessEqual(len(encoded), limit)
+            self.assertTrue(result["truncated"])
+            if "impact_counts" in result:
+                self.assertEqual(result["impact_counts"]["matched"], 500)
+            else:
+                self.assertLessEqual(len(result["impact"]["matched"]), 96)
+        long_query = build_repo_map(root, query="x" * 10_000, max_chars=2_000)
+        long_encoded = json.dumps(long_query, ensure_ascii=False, separators=(",", ":"))
+        self.assertLessEqual(len(long_encoded), 2_000)
+        self.assertTrue(long_query["query_truncated"])
+
+
     def test_output_is_bounded(self):
         holder, root = self._repo()
         self.addCleanup(holder.cleanup)

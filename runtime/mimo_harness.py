@@ -1084,7 +1084,7 @@ def _register_capability_tools() -> tuple[str, ...]:
             except ValueError as error:
                 raise ToolException(str(error)) from error
             return ToolOutput(
-                output=json.dumps(payload, ensure_ascii=False),
+                output=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
                 metadata={"repository_map": True, "query": query, "truncated": payload.get("truncated", False), "edge_count": len(payload.get("edges", [])), "semantic_lsp": payload.get("analysis", {}).get("semantic_lsp")},
             )
 
