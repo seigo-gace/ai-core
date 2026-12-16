@@ -1415,6 +1415,7 @@ def run_task(
     tool_names = tuple(dict.fromkeys((*MIMOCODE_CORE_TOOL_NAMES, "compact", *capability_tools)))
     tool_specs = _mimocode_tool_specs(tool_names)
     compaction_buffer = min(1024, max(256, context_window // 16))
+    compaction_warning_fraction = 0.68
     capability_profile = {
         "schema": "ai-core.mimo-capability-profile/v1",
         "public_asset": {"name": "mimoagent", "revision": MIMOAGENT_COMMIT},
@@ -1449,6 +1450,7 @@ def run_task(
             "context_window": context_window,
             "buffer_tokens": compaction_buffer,
             "threshold_tokens": context_window - compaction_buffer,
+            "warning_fraction": compaction_warning_fraction,
             "adapter_retry_limit": 1,
         },
         "trajectory_state": True,
@@ -1486,7 +1488,7 @@ def run_task(
         compaction_context_window=context_window,
         compaction_buffer_tokens=compaction_buffer,
         compaction_threshold_tokens=context_window - compaction_buffer,
-        context_usage_warn_fraction=0.82,
+        context_usage_warn_fraction=compaction_warning_fraction,
         show_context_usage=True,
         tools=tool_specs,
         msg_path=None,
