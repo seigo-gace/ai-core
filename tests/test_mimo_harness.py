@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from runtime.mimo_harness import (HarnessError, _agent_query_kwargs, _collect_candidate, _context_window, _execution_identity, _failure_class, _is_compaction_retryable, _mimocode_tool_specs,
                                  _prepare_workspace, _request_kwargs, build_receipt,
-                                 preflight_budget, _safe_messages)
+                                 preflight_budget, _safe_messages, _snapshot_candidate_checkpoint)
 from runtime.mimo_harness import _next_adaptive_step_limit
 from runtime.mimo_harness import _adaptive_compaction_threshold
 from runtime.mimo_harness import _adaptive_effort_plan
@@ -574,6 +574,24 @@ class MimoHarnessTests(unittest.TestCase):
                     expected_context_window=16384,
                 )
         self.assertEqual(opened.call_count, 1)
+
+    def test_candidate_checkpoint_uses_temporary_index_without_mutating_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            candidate = Path(tmp) / "candidate"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            (repo / "file.txt").write_text("base\n")
+            subprocess.run(["git", "add", "file.txt"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
+            (repo / "file.txt").write_text("changed\n")
+            checkpoint = _snapshot_candidate_checkpoint(repo, candidate, "HEAD", 1)
+            self.assertIsNotNone(checkpoint)
+            self.assertGreater(checkpoint["bytes"], 0)
+            self.assertEqual(subprocess.check_output(["git", "diff", "--cached"], cwd=repo, text=True), "")
+            self.assertEqual((repo / "file.txt").read_text(), "changed\n")
 
     def test_clean_source_is_cloned_and_candidate_is_saved_separately(self):
         with tempfile.TemporaryDirectory() as source_dir, tempfile.TemporaryDirectory() as work_dir, tempfile.TemporaryDirectory() as candidate_dir:

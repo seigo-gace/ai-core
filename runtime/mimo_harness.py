@@ -941,6 +941,57 @@ def _restore_native_candidate(work_repo: Path, revision: str, task: str,
         raise HarnessError("MIMO_RESUME_RESTORE_FAILED") from exc
 
 
+def _snapshot_candidate_checkpoint(work_repo: Path, candidate_dir: Path,
+                                    revision: str, step: int) -> dict[str, Any] | None:
+    """Save a non-mutating workspace checkpoint after a real agent turn.
+
+    Use a temporary Git index so checkpointing never changes the agent workspace
+    or its index. Checkpoints are evidence only; they become the final candidate
+    only when the agent later leaves no final diff, and remain independently
+    testable rather than being treated as accepted code.
+    """
+    checkpoint_dir = candidate_dir / "checkpoints"
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    index_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix=".mimo-index-", dir=checkpoint_dir,
+                                         delete=False) as handle:
+            index_path = Path(handle.name)
+        index_path.unlink(missing_ok=True)
+        env = os.environ.copy()
+        env["GIT_INDEX_FILE"] = str(index_path)
+        subprocess.run(["git", "read-tree", revision], cwd=work_repo,
+                       env=env, check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        subprocess.run(["git", "add", "-A", "--", "."], cwd=work_repo,
+                       env=env, check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        patch = subprocess.check_output(
+            ["git", "diff", "--cached", "--binary", revision],
+            cwd=work_repo, env=env, stderr=subprocess.DEVNULL)
+        status = subprocess.check_output(
+            ["git", "status", "--short"], cwd=work_repo, env=env,
+            text=True, stderr=subprocess.DEVNULL)
+        if not patch:
+            return None
+        patch_path = checkpoint_dir / f"step-{step:04d}.patch"
+        status_path = checkpoint_dir / f"step-{step:04d}.status"
+        patch_path.write_bytes(patch)
+        status_path.write_text(status, encoding="utf-8")
+        return {
+            "step": step,
+            "bytes": len(patch),
+            "patch": str(patch_path),
+            "status": str(status_path),
+            "patch_sha256": hashlib.sha256(patch).hexdigest(),
+        }
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    finally:
+        if index_path is not None:
+            index_path.unlink(missing_ok=True)
+
+
 def _collect_candidate(work_repo: Path, candidate_dir: Path, revision: str) -> dict[str, Any]:
     """Persist only the isolated candidate patch and status, never the source Repo."""
     candidate_dir.mkdir(parents=True, exist_ok=True)
@@ -1707,6 +1758,7 @@ def run_task(
                 agent.add_message("user",native_index)
     agent._do_compact = retain_archive_after_native_compact
     adaptive_step_events: list[dict[str, Any]] = []
+    candidate_checkpoints: list[dict[str, Any]] = []
     tool_turn_progress: list[dict[str, Any]] = []
     seen_tool_observations: set[str] = set()
     credited_turn_count = 0
@@ -1729,9 +1781,12 @@ def run_task(
     def adaptive_after_step() -> None:
         nonlocal credited_turn_count, budget_observation_step
         original_after_step()
+        current = agent._steps_taken
+        checkpoint = _snapshot_candidate_checkpoint(work, candidate_dir, revision, current)
+        if checkpoint is not None:
+            candidate_checkpoints.append(checkpoint)
         if not adaptive_steps:
             return
-        current = agent._steps_taken
         latest = tool_turn_progress[-1] if tool_turn_progress else None
         if (latest and latest["failed_tools"] > 0 and latest["new_observations"] > 0
                 and budget_observation_step != current):
@@ -1816,6 +1871,19 @@ def run_task(
             "extensions": adaptive_step_events,
         }
         receipt["candidate"] = _collect_candidate(work, candidate_dir, revision)
+        if receipt["candidate"]["bytes"] == 0 and candidate_checkpoints:
+            checkpoint = candidate_checkpoints[-1]
+            final_patch = Path(receipt["candidate"]["patch"])
+            final_status = Path(receipt["candidate"]["status"])
+            shutil.copyfile(checkpoint["patch"], final_patch)
+            shutil.copyfile(checkpoint["status"], final_status)
+            receipt["candidate"].update({
+                "bytes": checkpoint["bytes"],
+                "patch_sha256": checkpoint["patch_sha256"],
+                "source": "step_checkpoint",
+                "checkpoint_step": checkpoint["step"],
+            })
+        receipt["candidate_checkpoints"] = candidate_checkpoints
         receipt["wall_seconds"] = round(time.monotonic() - started, 3)
         receipt["paged_read_observations"] = paged_read_observations
         receipt["native_bash_observations"] = bash_archive.receipt()
