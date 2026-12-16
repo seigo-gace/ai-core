@@ -89,15 +89,26 @@ class MimoHarnessTests(unittest.TestCase):
     def test_capability_guidance_advertises_registered_tools_without_loading_bodies(self):
         template = _mimocode_capability_system_template(
             "base {{cwd}}",
-            ("skill_search", "skill_load", "repo_map", "lsp_lookup"),
+            ("skill_search", "skill_load", "repo_map", "read_budgeted", "lsp_lookup"),
             [{"name": "systematic-debugging", "description": "Find the root cause."}],
         )
         self.assertIn("base {{cwd}}", template)
         self.assertIn("skill_search", template)
+        self.assertIn("read_budgeted", template)
         self.assertIn("systematic-debugging", template)
         self.assertIn("bodies remain on demand", template)
         self.assertNotIn("NO FIXES WITHOUT ROOT CAUSE", template)
         self.assertIn("READ_CONTINUATION", template)
+
+    def test_public_budgeted_read_is_registered_in_native_tool_registry(self):
+        from runtime.mimo_harness import _register_capability_tools
+        from mimoagent.tools import mimocode as mimo_tools
+        names = _register_capability_tools()
+        self.assertIn("read_budgeted", names)
+        tool = mimo_tools.MIMOCODE_TOOL_CLASSES["read_budgeted"]({})
+        schema = tool.get_function_parameters()
+        self.assertEqual(schema["required"], ["file_path", "budget_tokens"])
+        self.assertEqual(schema["properties"]["budget_tokens"]["maximum"], 16_384)
 
     def test_completion_fence_only_covers_successful_pending_tool_turn(self):
         agent = type("Agent", (), {"messages": [

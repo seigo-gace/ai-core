@@ -421,6 +421,14 @@ The catalog also adds a thin connector Skill, `specification-first`, whose relat
 
 Verification: the fixed image `ai-core-mimo-harness:public-knowledge-v2` passed `9/9` capability tests and `81/81` complete `test_mimo*.py` Docker tests. The public Spec Kit template was fetched with blob SHA `ceb28776215a098e977650ac090c785dcbf53651`; its MIT license is preserved as `runtime/vendor/spec-kit-LICENSE` and copied into the image. Real-model selection frequency, completion quality, and wall-time effect remain UNKNOWN; no repeated practical Run was used for this deterministic knowledge integration. Rollback is the prior image/commit.
 
+## Direct MiMoCode budgeted-read component adoption (2026-12-17)
+
+The next context-selection unit reuses the fixed MiMo Code `session/budgeted-read.ts` behavior from `044040f973cdcfbc0dc56ca89e68e1930e305ddc`: the public four-characters-per-token estimate, bounded file read, and section-aware projection that keeps headings and referenced-file index lines before truncating section bodies. It is exposed as `read_budgeted` through the existing pinned `mimoagent` registry, so MiMo can choose a budgeted structural read for large specifications or design documents while native `read` remains available for exact line/range inspection.
+
+The adapter is read-only, workspace-confined, revision-independent for source files, and returns an explicit truncation/total-token envelope. It does not replace native `read`, inject document bodies into every prompt, create a second loop, or alter the existing evidence archive. The public TypeScript implementation is not copied as a service; only its bounded pure projection logic is adapted to the Python Tool contract. MCP deferred-tool search was not adopted here because this AI Core image has no compatible internal MCP catalog/dispatcher, and adding one would duplicate the native registry without a real approved backend.
+
+Verification must include direct helper cases, registered-tool schema/contract cases, and the complete Docker `test_mimo*.py` suite. Real-model selection frequency, wire-token reduction, KV/prefix reuse, completion quality, and wall-time effect remain UNKNOWN until a new fixed-identity practical Run; existing Runs are not replayed for this deterministic connection. Rollback is the prior AI Core commit/image.
+
 ## Direct Aider RepoMap component adoption (2026-12-16)
 
 The repository-analysis path now directly installs and invokes the pinned Aider source at `5dc9490b`. `runtime/mimo_repository.py` uses Aider `RepoMap.get_tags` (which calls the public `get_tags_raw` Tree-sitter query path) and `get_ranked_tags` for definition extraction and repository prioritization, then adapts those tags into the existing bounded JSON contract and retains the existing local-import/LSP impact evidence. The full Aider application is not started and no second agent loop is introduced.

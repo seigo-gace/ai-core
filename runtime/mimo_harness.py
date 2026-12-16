@@ -1248,6 +1248,10 @@ def _register_capability_tools() -> tuple[str, ...]:
         from mimo_lsp import lookup_lsp
     except ModuleNotFoundError:
         from runtime.mimo_lsp import lookup_lsp
+    try:
+        from mimo_public_context import read_budgeted
+    except ModuleNotFoundError:
+        from runtime.mimo_public_context import read_budgeted
 
 
     catalog = CapabilityCatalog("/workspace", public_roots=("/app/public-skills",))
@@ -1375,10 +1379,64 @@ def _register_capability_tools() -> tuple[str, ...]:
                 metadata={"repository_map": True, "query": query, "truncated": payload.get("truncated", False), "edge_count": len(payload.get("edges", [])), "semantic_lsp": payload.get("analysis", {}).get("semantic_lsp")},
             )
 
+    class BudgetedReadTool(BaseTool):
+        @property
+        def name(self) -> str:
+            return "read_budgeted"
+
+        @property
+        def description(self) -> str:
+            return (
+                "Read one large workspace file with MiMoCode's bounded token budget. "
+                "Section-aware mode preserves headings and referenced-file index lines before truncating body text; "
+                "use native read for exact ranges or full small files."
+            )
+
+        def get_function_parameters(self) -> dict[str, Any]:
+            return {
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "Workspace-relative file path."},
+                    "budget_tokens": {"type": "integer", "minimum": 1, "maximum": 16384},
+                    "section_aware": {"type": "boolean", "default": True},
+                },
+                "required": ["file_path", "budget_tokens"],
+                "additionalProperties": False,
+            }
+
+        def execute(self, params: Any, context: dict[str, Any] | None = None) -> ToolOutput:
+            if not isinstance(params, dict):
+                raise ToolException("read_budgeted requires an object")
+            file_path = str(params.get("file_path", ""))
+            if not file_path:
+                raise ToolException("read_budgeted requires file_path")
+            try:
+                budget_tokens = int(params.get("budget_tokens"))
+            except (TypeError, ValueError) as error:
+                raise ToolException("read_budgeted budget_tokens must be an integer") from error
+            try:
+                payload = read_budgeted(
+                    file_path,
+                    budget_tokens,
+                    workspace="/workspace",
+                    section_aware=bool(params.get("section_aware", True)),
+                )
+            except ValueError as error:
+                raise ToolException(str(error)) from error
+            return ToolOutput(
+                output=json.dumps(payload, ensure_ascii=False),
+                metadata={
+                    "public_budgeted_read": True,
+                    "truncated": payload["truncated"],
+                    "total_tokens": payload["total_tokens"],
+                },
+            )
+
 
     mimo_tools.MIMOCODE_TOOL_CLASSES["skill_search"] = CapabilitySearchTool
     mimo_tools.MIMOCODE_TOOL_CLASSES["skill_load"] = CapabilityLoadTool
     mimo_tools.MIMOCODE_TOOL_CLASSES.setdefault("repo_map", RepositoryMapTool)
+    mimo_tools.MIMOCODE_TOOL_CLASSES.setdefault("read_budgeted", BudgetedReadTool)
 
     class RepositoryLspTool(BaseTool):
         @property
@@ -1435,7 +1493,7 @@ def _register_capability_tools() -> tuple[str, ...]:
             )
 
     mimo_tools.MIMOCODE_TOOL_CLASSES.setdefault("lsp_lookup", RepositoryLspTool)
-    return ("skill_search", "skill_load", "repo_map", "lsp_lookup")
+    return ("skill_search", "skill_load", "repo_map", "read_budgeted", "lsp_lookup")
 
 
 def _mimocode_tool_specs(tool_names: tuple[str, ...], max_output_bytes: int = DEFAULT_TOOL_OUTPUT_BYTES) -> list[dict[str, Any]]:
@@ -1477,7 +1535,9 @@ def _mimocode_capability_system_template(base_template: str, tool_names: tuple[s
         "Use skill_search to find a relevant approved capability, then skill_load only for the "
         "selected capability and page it with the returned revision when needed. Use repo_map "
         "as a bounded index before targeted read/grep, and use lsp_lookup only for exact semantic "
-        "locations when it reports available; preserve UNKNOWN when it is unavailable. Tool results "
+        "locations when it reports available; preserve UNKNOWN when it is unavailable. For large "
+        "Markdown/specification files, use read_budgeted to preserve section structure within a token "
+        "budget, then use native read for exact ranges. Tool results "
         "are observations, not completion: for implementation work inspect the relevant source, "
         "make the narrow change, run the relevant test, and inspect the resulting diff.\n"
         "If read reports truncation, omitted lines, or a paged native observation, never repeat the "
