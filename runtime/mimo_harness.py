@@ -448,6 +448,35 @@ def _page_read_observations(messages: list[dict[str, Any]], archive_dir: Path, *
         yield list(projected), list(records)
 
 
+def _mimoagent_compaction_slice(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Use the pinned public mimoagent history surgery before local fallback.
+
+    The public helper only removes history before its latest compact boundary;
+    it does not run a model or mutate the caller. The Lord-owned archive and
+    admission gate remain authoritative when the public shape is unavailable.
+    """
+    # Keep the no-boundary fast path exactly as the existing admission contract:
+    # callers may rely on object identity and no archive side effects when the
+    # public surgery has nothing to remove.
+    if not any(
+        isinstance(row.get("content"), str) and "[compact boundary]" in row["content"]
+        for row in messages
+        if isinstance(row, dict)
+    ):
+        return messages, {"status": "SKIPPED", "asset": "mimoagent.compaction.surgery",
+                          "revision": MIMOAGENT_COMMIT, "reason": "NO_COMPACT_BOUNDARY"}
+    try:
+        from mimoagent.compaction.surgery import messages_for_compaction
+    except ImportError:
+        return messages, {"status": "UNAVAILABLE", "asset": "mimoagent.compaction.surgery",
+                          "revision": MIMOAGENT_COMMIT}
+    compacted = messages_for_compaction(messages)
+    if not isinstance(compacted, list) or not compacted:
+        raise HarnessError("MIMO_PUBLIC_COMPACTION_INVALID")
+    return compacted, {"status": "USED", "asset": "mimoagent.compaction.surgery",
+                       "revision": MIMOAGENT_COMMIT}
+
+
 def _compaction_read_projection(messages: list[dict[str, Any]], archive_dir: Path, admit, *, sensitive_values=()):
     """Admit native compaction with the smallest necessary read projection.
 
@@ -455,8 +484,11 @@ def _compaction_read_projection(messages: list[dict[str, Any]], archive_dir: Pat
     history or page every read just because the native summary was requested.
     Keep original messages and tool pairs intact until the first admitted copy.
     """
+    public_messages, public_receipt = _mimoagent_compaction_slice(messages)
     try:
-        return messages, [], admit(messages)
+        result = admit(public_messages)
+        result.setdefault("public_compaction", public_receipt)
+        return public_messages, [], result
     except HarnessError as error:
         if not _is_compaction_retryable(error.code):
             raise

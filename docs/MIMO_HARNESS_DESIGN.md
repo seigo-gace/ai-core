@@ -323,3 +323,12 @@ A clean two-file dependency fixture was used after the single-file slug task; th
 The exact candidate was materialized in a separate Docker-only verification copy. The public test and independent holdout both passed (`MULTIFILE_LABEL_HOLDOUT_PASS`). The receipt recorded the fixed Harness source revision and image digest. During this run the existing Compose contract was found to hard-code `ai-core-mimo-harness:local` while recording the requested image through environment variables; `compose.mimo-harness.yml` now resolves `image` from `MIMO_HARNESS_IMAGE`, and `docker compose config --images` plus the 47-test Harness suite pass with the fixed image.
 
 This evidence establishes multi-file dependency tracing, candidate generation, and independent quality, but not full 14-capability qualification, normal autonomous termination, Sandbox/Reviewer/delivery integration, or formal Lord acceptance. The candidate remains un-applied and the fixture remains outside the product repositories.
+
+
+## Fixed public compaction component adoption (2026-12-16)
+
+The MiMo Harness now directly reuses `mimoagent.compaction.surgery.messages_for_compaction` from the pinned `mimoagent` revision `c3df8469f250b15e7906487a6d52be4c1827a509`. This public function removes history before the latest compact boundary without invoking a model, mutating the caller, or owning RunAuthority. The Harness calls it before its existing admission and reversible archive fallback, while preserving the no-boundary identity path and retaining the existing native compact owner.
+
+This component was selected over a second agent/session loop or a full MiMo Code runtime because it supplies the needed history surgery with the smallest interface and no duplicate state owner. MiMo Code remains the reference for checkpoint-first/context behavior; its full CLI is not imported. The public component is an AI Core concern; DebugAI/Lord still owns later orchestration, approval, evidence, and delivery boundaries.
+
+The integration is fail-closed: an unavailable or invalid public helper is not converted into a successful compact, and existing admission, archive integrity, sensitive-value handling, and native fallback remain authoritative. Rollback is the prior local-only compaction path. Docker tests pass 49/49 for the Harness and 22/22 for repository, LSP, and capability contracts after the change. Real quality, completion, and wall-time impact remain UNKNOWN until a fixed-identity practical run; no model run was repeated for this non-inference component change.

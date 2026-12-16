@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from runtime.mimo_harness import (HarnessError, _agent_query_kwargs, _collect_candidate, _context_window, _execution_identity, _failure_class, _is_compaction_retryable, _mimocode_tool_specs,
+from runtime.mimo_harness import (_mimoagent_compaction_slice, HarnessError, _agent_query_kwargs, _collect_candidate, _context_window, _execution_identity, _failure_class, _is_compaction_retryable, _mimocode_tool_specs,
                                  _prepare_workspace, _request_kwargs, build_receipt,
                                  preflight_budget, _safe_messages, _snapshot_candidate_checkpoint)
 from runtime.mimo_harness import _next_adaptive_step_limit
@@ -40,6 +40,19 @@ def fake_json_load(response):
 
 
 class MimoHarnessTests(unittest.TestCase):
+    def test_public_mimoagent_compaction_surgery_is_used_for_existing_boundaries(self):
+        messages = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "old request"},
+            {"role": "user", "content": "[compact boundary]\ncompact_count: 1"},
+            {"role": "user", "content": "[compact summary]\nsummary"},
+            {"role": "assistant", "content": "latest"},
+        ]
+        compacted, receipt = _mimoagent_compaction_slice(messages)
+        self.assertEqual(receipt["status"], "USED")
+        self.assertEqual(receipt["asset"], "mimoagent.compaction.surgery")
+        self.assertEqual([row["content"] for row in compacted], ["system", "[compact summary]\nsummary", "latest"])
+
     def test_adaptive_step_limit_grows_only_within_bound(self):
         self.assertEqual(_next_adaptive_step_limit(6, 32), 9)
         self.assertEqual(_next_adaptive_step_limit(9, 32), 13)
