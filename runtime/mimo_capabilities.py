@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 
+SUPERPOWERS_REVISION = "522986dabe61efd8bee711a6ffe30df679cf6195"
 MIMOCODE_REVISION = "044040f973cdcfbc0dc56ca89e68e1930e305ddc"
 MAX_RESULTS = 4
 MAX_CONTENT_CHARS = 8_000
@@ -104,7 +105,8 @@ def _frontmatter_value(text: str, key: str) -> str | None:
 class CapabilityCatalog:
     """Bounded, workspace-only catalog with on-demand content loading."""
 
-    def __init__(self, workspace: str | Path):
+    def __init__(self, workspace: str | Path, public_roots: tuple[str | Path, ...] = ()):
+        self.public_roots = tuple(Path(root).resolve() for root in public_roots)
         self.workspace = Path(workspace).resolve()
         self._entries: dict[str, Capability] = {item.name: item for item in _BUILTIN}
         self._local_metadata = {}
@@ -113,20 +115,23 @@ class CapabilityCatalog:
 
     def _discover_local(self) -> None:
         roots = (
-            self.workspace / ".mimocode" / "skills",
-            self.workspace / ".agents" / "skills",
-            self.workspace / "skills",
+            (self.workspace / ".mimocode" / "skills", "workspace SKILL.md", "workspace-unloaded"),
+            (self.workspace / ".agents" / "skills", "workspace SKILL.md", "workspace-unloaded"),
+            (self.workspace / "skills", "workspace SKILL.md", "workspace-unloaded"),
+            *[(root, f"Superpowers public Skill body ({SUPERPOWERS_REVISION})", SUPERPOWERS_REVISION)
+              for root in self.public_roots],
         )
         self._entries = {item.name: item for item in _BUILTIN}
         self.collisions = []
         seen = set()
-        for root in roots:
+        for root, source, revision in roots:
             if not root.is_dir():
                 continue
             for path in sorted(root.rglob("SKILL.md"))[:64]:
                 try:
                     resolved = path.resolve(strict=True)
-                    resolved.relative_to(self.workspace)
+                    if not any((resolved == base or base in resolved.parents) for base in (self.workspace, *self.public_roots)):
+                        raise ValueError("skill outside allowed roots")
                     resolved.relative_to(root.resolve(strict=True))
                     stat = resolved.stat()
                     stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
@@ -142,7 +147,7 @@ class CapabilityCatalog:
                     continue
                 name = _frontmatter_value(text, "name") or resolved.parent.name
                 description = _frontmatter_value(text, "description") or "Workspace-provided development skill."
-                if name in self._entries:
+                if name in self._entries and not source.startswith("Superpowers public"):
                     self.collisions.append(name)
                     continue
                 self._entries[name] = Capability(
@@ -150,8 +155,8 @@ class CapabilityCatalog:
                     aliases=(),
                     description=description,
                     content="",
-                    source="workspace SKILL.md",
-                    revision="workspace-unloaded",
+                    source=source,
+                    revision=revision,
                     path=str(resolved),
                 )
 
@@ -205,8 +210,9 @@ class CapabilityCatalog:
             return item if offset == 0 and revision in (None, item.revision) else None
         try:
             resolved = Path(item.path).resolve(strict=True)
-            resolved.relative_to(self.workspace)
-            if resolved != Path(item.path):
+            if not any((resolved == root or root in resolved.parents) for root in (self.workspace, *self.public_roots)):
+                return None
+            if resolved != Path(item.path).resolve():
                 return None
             raw = resolved.read_bytes()
             version = "sha256:" + hashlib.sha256(raw).hexdigest()

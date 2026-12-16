@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from runtime.mimo_capabilities import CapabilityCatalog, MAX_CONTENT_CHARS, MIMOCODE_REVISION
+from runtime.mimo_capabilities import CapabilityCatalog, MAX_CONTENT_CHARS, MIMOCODE_REVISION, SUPERPOWERS_REVISION
 
 
 class CapabilityCatalogTests(unittest.TestCase):
@@ -79,6 +79,19 @@ class CapabilityCatalogTests(unittest.TestCase):
             self.assertIn("failure count", item.content)
             self.assertIn("verification-before-completion@522986dabe61efd8bee711a6ffe30df679cf6195", item.source)
 
+
+    def test_fixed_public_skill_body_is_selected_and_paged(self):
+        with tempfile.TemporaryDirectory() as root:
+            public_root = Path(__file__).parents[1] / "runtime" / "vendor" / "skills"
+            catalog = CapabilityCatalog(root, public_roots=(public_root,))
+            result = catalog.search("systematic debugging")
+            self.assertEqual(result[0]["name"], "systematic-debugging")
+            self.assertIn(SUPERPOWERS_REVISION, result[0]["source"])
+            item = catalog.load("systematic-debugging")
+            self.assertIsNotNone(item)
+            self.assertIn("NO FIXES WITHOUT ROOT CAUSE INVESTIGATION FIRST", item.content)
+            self.assertTrue(item.path.startswith(str(public_root)))
+            self.assertTrue(item.revision.startswith("sha256:"))
 
 if __name__ == "__main__":
     unittest.main()

@@ -1205,7 +1205,7 @@ def _register_capability_tools() -> tuple[str, ...]:
         from runtime.mimo_lsp import lookup_lsp
 
 
-    catalog = CapabilityCatalog("/workspace")
+    catalog = CapabilityCatalog("/workspace", public_roots=("/app/public-skills",))
 
     class CapabilitySearchTool(BaseTool):
         @property
@@ -1780,7 +1780,7 @@ def run_task(
         from mimo_capabilities import CapabilityCatalog
     except ModuleNotFoundError:
         from runtime.mimo_capabilities import CapabilityCatalog
-    capability_catalog = CapabilityCatalog("/workspace")
+    capability_catalog = CapabilityCatalog("/workspace", public_roots=("/app/public-skills",))
     tool_names = tuple(dict.fromkeys((*MIMOCODE_CORE_TOOL_NAMES, "compact", *capability_tools)))
     tool_specs = _mimocode_tool_specs(tool_names)
     compaction_buffer = min(1024, max(256, context_window // 16))

@@ -10,4 +10,6 @@ COPY runtime/mimo_harness.py /app/runtime/mimo_harness.py
 COPY runtime/mimo_lsp.py /app/runtime/mimo_lsp.py
 COPY runtime/mimo_capabilities.py /app/runtime/mimo_capabilities.py
 COPY runtime/mimo_repository.py /app/runtime/mimo_repository.py
+COPY runtime/vendor/skills /app/public-skills
+COPY runtime/vendor/LICENSE /app/public-skills/LICENSE
 ENTRYPOINT ["python3", "/app/runtime/mimo_harness.py"]
