@@ -332,3 +332,18 @@ The MiMo Harness now directly reuses `mimoagent.compaction.surgery.messages_for_
 This component was selected over a second agent/session loop or a full MiMo Code runtime because it supplies the needed history surgery with the smallest interface and no duplicate state owner. MiMo Code remains the reference for checkpoint-first/context behavior; its full CLI is not imported. The public component is an AI Core concern; DebugAI/Lord still owns later orchestration, approval, evidence, and delivery boundaries.
 
 The integration is fail-closed: an unavailable or invalid public helper is not converted into a successful compact, and existing admission, archive integrity, sensitive-value handling, and native fallback remain authoritative. Rollback is the prior local-only compaction path. Docker tests pass 49/49 for the Harness and 22/22 for repository, LSP, and capability contracts after the change. Real quality, completion, and wall-time impact remain UNKNOWN until a fixed-identity practical run; no model run was repeated for this non-inference component change.
+
+## Standalone local use
+
+The MiMo development AI is runnable without Lord through the existing Docker
+Compose harness. From this repository, invoke
+`scripts/run-mimo-development.sh /absolute/path/to/repository "task"` with the
+existing `AI_CORE_API_KEY` and Gate/model environment already configured. The
+repository is mounted read-only at `/source`, cloned into the container-only
+`/workspace`, and the candidate patch plus receipt are written to
+`MIMO_CANDIDATE_HOST` (default `/tmp/mimo-candidates`). Extra harness options,
+including `--step-limit`, `--max-tokens`, `--context-window`, and
+`--no-adaptive-effort`, are passed to the existing `mimo_harness.py` CLI. The
+wrapper adds no agent loop, approval authority, or host Node/Python execution;
+the existing candidate, receipt, and independent verification boundaries remain
+unchanged.
