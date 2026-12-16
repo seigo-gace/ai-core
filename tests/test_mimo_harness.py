@@ -704,8 +704,15 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertEqual(identity["context_window"], 16384)
         self.assertEqual(identity["model_weight_digest"], "UNKNOWN")
         self.assertEqual(identity["harness_image_digest"], "UNKNOWN")
+    def test_compose_uses_declared_harness_image_variable(self):
+        from pathlib import Path
+        compose = Path(__file__).resolve().parents[1] / "compose.mimo-harness.yml"
+        text = compose.read_text(encoding="utf-8")
+        self.assertIn("image: ${MIMO_HARNESS_IMAGE:-ai-core-mimo-harness:local}", text)
+
 if __name__ == "__main__":
     unittest.main()
+
 
 class NativeStreamTerminalRegression(unittest.TestCase):
     def test_stream_usage_and_wire_are_aligned(self):
