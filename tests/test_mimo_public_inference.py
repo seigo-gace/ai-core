@@ -1,6 +1,11 @@
 import unittest
 
-from runtime.mimo_public_inference import detect_tool_call_streak, select_effort_profile, tool_call_signature
+from runtime.mimo_public_inference import (
+    detect_tool_call_streak,
+    failure_recovery_guidance,
+    select_effort_profile,
+    tool_call_signature,
+)
 
 
 def assistant(name, arguments):
@@ -58,6 +63,12 @@ class PublicEffortAdapterTests(unittest.TestCase):
     def test_effort_adapter_rejects_invalid_budget(self):
         with self.assertRaises(ValueError):
             select_effort_profile("fix a bug", 8, 20, 16384, 8192)
+
+    def test_failure_guidance_is_bound_to_public_skill_and_is_actionable(self):
+        result = failure_recovery_guidance()
+        self.assertEqual(result["public_asset"]["skill"], "systematic-debugging")
+        self.assertIn("actual output", result["message"])
+        self.assertIn("skill_search", result["message"])
 
 
 if __name__ == "__main__":

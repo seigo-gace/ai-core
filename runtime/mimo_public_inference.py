@@ -6,6 +6,7 @@ from typing import Any
 
 
 MIMOCODE_REVISION = "044040f973cdcfbc0dc56ca89e68e1930e305ddc"
+SUPERPOWERS_REVISION = "522986dabe61efd8bee711a6ffe30df679cf6195"
 LOOP_STREAK_TRIGGER_COUNT = 3
 EFFORT_LEVELS = ("low", "medium", "high")
 
@@ -83,6 +84,24 @@ def select_effort_profile(
         "wire_controls": ["native_loop_step_limit", "max_tokens"],
         "reasoning_field": "not_sent; unsupported by the local llama.cpp/Gate contract",
         "basis": "task-shape-only; later changes require native tool progress or a complete length-ended tool call",
+    }
+
+
+def failure_recovery_guidance() -> dict[str, Any]:
+    """Return one bounded, public-Skill-backed correction cue for a new failure."""
+    return {
+        "public_asset": {
+            "name": "Superpowers",
+            "skill": "systematic-debugging",
+            "revision": SUPERPOWERS_REVISION,
+        },
+        "message": (
+            "A new tool execution failure is evidence, not completion. Diagnose the failure from its "
+            "actual output, then choose the smallest alternate inspection, edit, or test action and "
+            "re-run only the relevant validation. Do not replay the same call without changed inputs. "
+            "If the root cause is unclear, use skill_search for systematic-debugging and load only that "
+            "approved Skill on demand. Preserve UNKNOWN when a prerequisite cannot be verified."
+        ),
     }
 
 

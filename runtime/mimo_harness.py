@@ -27,9 +27,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from runtime.mimo_public_inference import select_effort_profile
+    from runtime.mimo_public_inference import failure_recovery_guidance, select_effort_profile
 except ModuleNotFoundError:
-    from mimo_public_inference import select_effort_profile
+    from mimo_public_inference import failure_recovery_guidance, select_effort_profile
 
 MIMOAGENT_COMMIT = "c3df8469f250b15e7906487a6d52be4c1827a509"
 DEFAULT_MODEL = "/models/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf"
@@ -1893,6 +1893,7 @@ def run_task(
     compaction_warning_fraction = 0.68
     adaptive_compaction_fraction = DEFAULT_ADAPTIVE_COMPACTION_FRACTION
     adaptive_compaction_threshold = _adaptive_compaction_threshold(context_window, adaptive_compaction_fraction, compaction_buffer)
+    failure_guidance_events: list[dict[str, Any]] = []
     capability_profile = {
         "schema": "ai-core.mimo-capability-profile/v1",
         "public_asset": {"name": "mimoagent", "revision": MIMOAGENT_COMMIT},
@@ -1939,6 +1940,11 @@ def run_task(
             "trigger_fraction": adaptive_compaction_fraction,
             "trigger_tokens": adaptive_compaction_threshold,
             "events": adaptive_context_events,
+            "failure_guidance": {
+                "enabled": adaptive_steps,
+                "selection": "one new distinct tool failure per run",
+                "events": failure_guidance_events,
+            },
             "loop_streak": {
                 "enabled": adaptive_steps,
                 "public_asset": {
@@ -2020,6 +2026,7 @@ def run_task(
     candidate_stability_nudged = False
     candidate_stability_events: list[dict[str, Any]] = []
     loop_streak_nudged = False
+    failure_guidance_used = False
     loop_streak_events: list[dict[str, Any]] = capability_profile["adaptive_inference"]["loop_streak"]["events"]
     tool_turn_progress: list[dict[str, Any]] = []
     seen_tool_observations: set[str] = set()
@@ -2042,7 +2049,7 @@ def run_task(
     agent._run_tool_calls = tracked_run_tool_calls
     original_after_step = agent.after_step
     def adaptive_after_step() -> None:
-        nonlocal credited_turn_count, budget_observation_step, completion_fence_used, candidate_stability_nudged, loop_streak_nudged
+        nonlocal credited_turn_count, budget_observation_step, completion_fence_used, candidate_stability_nudged, loop_streak_nudged, failure_guidance_used
         original_after_step()
         current = agent._steps_taken
         checkpoint = _snapshot_candidate_checkpoint(work, candidate_dir, revision, current)
@@ -2051,6 +2058,16 @@ def run_task(
         if not adaptive_steps:
             return
         latest = tool_turn_progress[-1] if tool_turn_progress else None
+        if (not failure_guidance_used and latest and latest["failed_tools"] > 0
+                and latest["new_observations"] > 0):
+            guidance = failure_recovery_guidance()
+            failure_guidance_used = True
+            agent.add_message("user", guidance["message"])
+            failure_guidance_events.append({
+                "after_step": current,
+                "reason": "new_failed_tool_observation",
+                "public_asset": guidance["public_asset"],
+            })
         if not loop_streak_nudged and latest and (latest["failed_tools"] > 0 or latest["new_observations"] == 0):
             streak = detect_tool_call_streak(agent.messages)
             if streak is not None:
