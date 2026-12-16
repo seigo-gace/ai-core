@@ -61,6 +61,18 @@ def _adaptive_compaction_threshold(context_window: int, warning_fraction: float,
     ))
 
 
+def _adaptive_compaction_input_threshold(context_window: int, output_budget: int,
+                                         buffer_tokens: int) -> int:
+    """Trigger before the next turn cannot admit its current output budget."""
+    if type(context_window) is not int or context_window < 1024:
+        raise ValueError("invalid context window")
+    if type(output_budget) is not int or output_budget < 1:
+        raise ValueError("invalid output budget")
+    if type(buffer_tokens) is not int or buffer_tokens < 0:
+        raise ValueError("invalid compaction buffer")
+    return max(1, context_window - output_budget - buffer_tokens)
+
+
 def _next_adaptive_output_budget(current: int, baseline: int, context_window: int) -> int:
     """Increase output capacity only after a length-ended tool turn."""
     if type(current) is not int or type(baseline) is not int or type(context_window) is not int:
@@ -1523,7 +1535,10 @@ def run_task(
             if adaptive_context and not is_compaction and agent_ref is not None:
                 input_tokens = result.get("input_tokens")
                 history_marker = (len(messages), input_tokens) if type(input_tokens) is int else None
-                if (history_marker is not None and input_tokens >= adaptive_compaction_threshold
+                current_output_budget = int(agent_ref.model.config.model_kwargs.get("max_tokens", max_tokens))
+                dynamic_compaction_threshold = _adaptive_compaction_input_threshold(
+                    context_window, current_output_budget, compaction_buffer)
+                if (history_marker is not None and input_tokens >= dynamic_compaction_threshold
                         and history_marker != auto_compaction_history
                         and auto_compactions < adaptive_context_limit):
                     original_messages = list(agent_ref.messages)
@@ -1563,6 +1578,8 @@ def run_task(
                                     adaptive_context_events.append({"status": "compacted",
                                                                      "input_tokens_before": input_tokens,
                                                                      "input_tokens_after": after_input,
+                                                                     "trigger_tokens": dynamic_compaction_threshold,
+                                                                     "output_budget": current_output_budget,
                                                                      "compactions": auto_compactions})
             token_before = _model_token_snapshot(self)
             result.setdefault("phase", "compaction" if is_compaction else "tool_turn")

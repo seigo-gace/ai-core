@@ -14,6 +14,7 @@ from runtime.mimo_harness import (HarnessError, _agent_query_kwargs, _collect_ca
                                  preflight_budget, _safe_messages, _snapshot_candidate_checkpoint)
 from runtime.mimo_harness import _next_adaptive_step_limit
 from runtime.mimo_harness import _adaptive_compaction_threshold
+from runtime.mimo_harness import _adaptive_compaction_input_threshold
 from runtime.mimo_harness import _adaptive_effort_plan
 from runtime.mimo_harness import _next_adaptive_output_budget
 from runtime.mimo_harness import _adaptive_failure_output_budget
@@ -65,6 +66,13 @@ class MimoHarnessTests(unittest.TestCase):
             _adaptive_compaction_threshold(1023, 0.90, 10)
         with self.assertRaises(ValueError):
             _adaptive_compaction_threshold(16384, 1.0, 1024)
+
+    def test_dynamic_compaction_threshold_reserves_current_output_budget(self):
+        self.assertEqual(_adaptive_compaction_input_threshold(16384, 1152, 1024), 14208)
+        self.assertEqual(_adaptive_compaction_input_threshold(16384, 4096, 1024), 11264)
+        with self.assertRaises(ValueError):
+            _adaptive_compaction_input_threshold(16384, 0, 1024)
+
     def test_public_query_uses_unwrapped_once(self):
         with self.assertRaises(ValueError):
             _adaptive_compaction_threshold(16384, 0.90, -1)
