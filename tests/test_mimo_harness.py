@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from runtime.mimo_harness import (_mimoagent_compaction_slice, HarnessError, _agent_query_kwargs, _collect_candidate, _context_window, _execution_identity, _failure_class, _is_compaction_retryable, _mimocode_tool_specs, _mimocode_local_compaction_projection,
+from runtime.mimo_harness import (_mimoagent_compaction_slice, HarnessError, _agent_query_kwargs, _collect_candidate, _context_window, _execution_identity, _failure_class, _is_compaction_retryable, _mimocode_tool_specs, _mimocode_capability_system_template, _mimocode_local_compaction_projection,
                                  _prepare_workspace, _request_kwargs, build_receipt,
                                  preflight_budget, _safe_messages, _snapshot_candidate_checkpoint)
 from runtime.mimo_harness import _next_adaptive_step_limit
@@ -85,6 +85,18 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertEqual(_adaptive_compaction_input_threshold(16384, 4096, 1024), 11264)
         with self.assertRaises(ValueError):
             _adaptive_compaction_input_threshold(16384, 0, 1024)
+
+    def test_capability_guidance_advertises_registered_tools_without_loading_bodies(self):
+        template = _mimocode_capability_system_template(
+            "base {{cwd}}",
+            ("skill_search", "skill_load", "repo_map", "lsp_lookup"),
+            [{"name": "systematic-debugging", "description": "Find the root cause."}],
+        )
+        self.assertIn("base {{cwd}}", template)
+        self.assertIn("skill_search", template)
+        self.assertIn("systematic-debugging", template)
+        self.assertIn("bodies remain on demand", template)
+        self.assertNotIn("NO FIXES WITHOUT ROOT CAUSE", template)
 
     def test_public_query_uses_unwrapped_once(self):
         with self.assertRaises(ValueError):

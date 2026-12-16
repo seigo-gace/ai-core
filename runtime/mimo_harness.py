@@ -1406,6 +1406,38 @@ def _mimocode_tool_specs(tool_names: tuple[str, ...], max_output_bytes: int = DE
         specs.append(spec)
     return specs
 
+
+def _mimocode_capability_system_template(base_template: str, tool_names: tuple[str, ...],
+                                         capabilities: list[dict[str, Any]]) -> str:
+    """Make harness-added public capabilities visible to the native MiMo prompt."""
+    if not isinstance(base_template, str) or not base_template:
+        raise ValueError("base system template must be non-empty")
+    if not isinstance(tool_names, tuple) or not all(isinstance(name, str) and name for name in tool_names):
+        raise ValueError("capability tool names must be non-empty strings")
+    rows = []
+    for item in capabilities:
+        if not isinstance(item, dict):
+            continue
+        name, description = item.get("name"), item.get("description")
+        if isinstance(name, str) and name and isinstance(description, str) and description:
+            rows.append(f"- {name}: {description[:240]}")
+    catalogue = "\n".join(rows) if rows else "- No additional capability body is currently mounted."
+    tools = ", ".join(tool_names)
+    return base_template + (
+        "\n\n## Additional development capabilities\n"
+        "The native MiMoCode loop is the only agent loop. This harness adds the following "
+        f"tools to that same loop: {tools}.\n"
+        "Choose them when the task benefits from them; do not call every tool by default. "
+        "Use skill_search to find a relevant approved capability, then skill_load only for the "
+        "selected capability and page it with the returned revision when needed. Use repo_map "
+        "as a bounded index before targeted read/grep, and use lsp_lookup only for exact semantic "
+        "locations when it reports available; preserve UNKNOWN when it is unavailable. Tool results "
+        "are observations, not completion: for implementation work inspect the relevant source, "
+        "make the narrow change, run the relevant test, and inspect the resulting diff.\n"
+        "Mounted capability catalogue (metadata only; bodies remain on demand):\n"
+        f"{catalogue}\n"
+    )
+
 def run_task(
     *,
     task: str,
@@ -1783,6 +1815,11 @@ def run_task(
     capability_catalog = CapabilityCatalog("/workspace", public_roots=("/app/public-skills",))
     tool_names = tuple(dict.fromkeys((*MIMOCODE_CORE_TOOL_NAMES, "compact", *capability_tools)))
     tool_specs = _mimocode_tool_specs(tool_names)
+    system_template = _mimocode_capability_system_template(
+        MimocodeAgentConfig().system_template,
+        capability_tools,
+        capability_catalog.summary(),
+    )
     compaction_buffer = min(1024, max(256, context_window // 16))
     compaction_warning_fraction = 0.68
     adaptive_compaction_fraction = DEFAULT_ADAPTIVE_COMPACTION_FRACTION
@@ -1869,6 +1906,7 @@ def run_task(
         model=model,
         env=env,
         config_class=MimocodeAgentConfig,
+        system_template=system_template,
         step_limit=step_limit,
         compaction_context_window=context_window,
         compaction_buffer_tokens=compaction_buffer,
