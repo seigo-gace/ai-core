@@ -1,6 +1,7 @@
 import unittest
 
 from runtime.mimo_public_inference import (
+    completion_verification_guidance,
     detect_tool_call_streak,
     failure_recovery_guidance,
     select_effort_profile,
@@ -69,6 +70,12 @@ class PublicEffortAdapterTests(unittest.TestCase):
         self.assertEqual(result["public_asset"]["skill"], "systematic-debugging")
         self.assertIn("actual output", result["message"])
         self.assertIn("skill_search", result["message"])
+
+    def test_completion_guidance_preserves_unknown_and_uses_public_skill(self):
+        result = completion_verification_guidance()
+        self.assertEqual(result["public_asset"]["skill"], "verification-before-completion")
+        self.assertIn("preserve UNKNOWN", result["message"])
+        self.assertIn("without regenerating", result["message"])
 
 
 if __name__ == "__main__":

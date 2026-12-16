@@ -105,6 +105,23 @@ def failure_recovery_guidance() -> dict[str, Any]:
     }
 
 
+def completion_verification_guidance() -> dict[str, Any]:
+    """Return a bounded public-Skill cue before treating a stable candidate as done."""
+    return {
+        "public_asset": {
+            "name": "Superpowers",
+            "skill": "verification-before-completion",
+            "revision": SUPERPOWERS_REVISION,
+        },
+        "message": (
+            "A stable candidate is not proof of completion. Use the existing verification-before-completion "
+            "Skill on demand if needed, then check the requested behavior with the relevant test or holdout. "
+            "If verification is incomplete or unavailable, preserve UNKNOWN; otherwise summarize the verified "
+            "result without regenerating the candidate."
+        ),
+    }
+
+
 def tool_call_signature(messages: list[dict[str, Any]]) -> str:
     """Return the latest assistant tool-call signature, or an empty string."""
     for message in reversed(messages):

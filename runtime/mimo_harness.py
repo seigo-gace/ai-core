@@ -27,9 +27,17 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from runtime.mimo_public_inference import failure_recovery_guidance, select_effort_profile
+    from runtime.mimo_public_inference import (
+        completion_verification_guidance,
+        failure_recovery_guidance,
+        select_effort_profile,
+    )
 except ModuleNotFoundError:
-    from mimo_public_inference import failure_recovery_guidance, select_effort_profile
+    from mimo_public_inference import (
+        completion_verification_guidance,
+        failure_recovery_guidance,
+        select_effort_profile,
+    )
 
 MIMOAGENT_COMMIT = "c3df8469f250b15e7906487a6d52be4c1827a509"
 DEFAULT_MODEL = "/models/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf"
@@ -2086,10 +2094,12 @@ def run_task(
                 })
         if _stable_candidate_nudge_needed(candidate_checkpoints, latest, candidate_stability_nudged):
             candidate_stability_nudged = True
-            agent.add_message("user", "The candidate has remained unchanged across consecutive successful tool checkpoints. If the requested change and verification are complete, stop and summarize; otherwise perform only a necessary correction.")
+            guidance = completion_verification_guidance()
+            agent.add_message("user", guidance["message"])
             candidate_stability_events.append(dict(
                 after_step=current, patch_sha256=candidate_checkpoints[-1]["patch_sha256"],
-                reason="stable_candidate_completion_nudge"))
+                reason="stable_candidate_completion_nudge",
+                public_asset=guidance["public_asset"]))
         if (latest and latest["failed_tools"] > 0 and latest["new_observations"] > 0
                 and budget_observation_step != current):
             current_budget = int(agent.model.config.model_kwargs.get("max_tokens", max_tokens))
