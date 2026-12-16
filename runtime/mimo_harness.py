@@ -1919,6 +1919,10 @@ def run_task(
     preflights: list[dict[str, Any]] = []
     capability_tools = _register_capability_tools()
     try:
+        from mimo_public_inference import detect_tool_call_streak
+    except ModuleNotFoundError:
+        from runtime.mimo_public_inference import detect_tool_call_streak
+    try:
         from mimo_capabilities import CapabilityCatalog
     except ModuleNotFoundError:
         from runtime.mimo_capabilities import CapabilityCatalog
@@ -1980,6 +1984,15 @@ def run_task(
             "trigger_fraction": adaptive_compaction_fraction,
             "trigger_tokens": adaptive_compaction_threshold,
             "events": adaptive_context_events,
+            "loop_streak": {
+                "enabled": adaptive_steps,
+                "public_asset": {
+                    "name": "MiMoCode",
+                    "component": "session/prompt/loop-streak.ts",
+                    "revision": "044040f973cdcfbc0dc56ca89e68e1930e305ddc",
+                },
+                "events": [],
+            },
             "output_budget_adaptation": {
                 "baseline_max_tokens": max_tokens,
                 "ceiling_max_tokens": max(max_tokens, context_window // 4),
@@ -2051,6 +2064,8 @@ def run_task(
     candidate_checkpoints: list[dict[str, Any]] = []
     candidate_stability_nudged = False
     candidate_stability_events: list[dict[str, Any]] = []
+    loop_streak_nudged = False
+    loop_streak_events: list[dict[str, Any]] = capability_profile["adaptive_inference"]["loop_streak"]["events"]
     tool_turn_progress: list[dict[str, Any]] = []
     seen_tool_observations: set[str] = set()
     credited_turn_count = 0
@@ -2072,7 +2087,7 @@ def run_task(
     agent._run_tool_calls = tracked_run_tool_calls
     original_after_step = agent.after_step
     def adaptive_after_step() -> None:
-        nonlocal credited_turn_count, budget_observation_step, completion_fence_used, candidate_stability_nudged
+        nonlocal credited_turn_count, budget_observation_step, completion_fence_used, candidate_stability_nudged, loop_streak_nudged
         original_after_step()
         current = agent._steps_taken
         checkpoint = _snapshot_candidate_checkpoint(work, candidate_dir, revision, current)
@@ -2081,6 +2096,22 @@ def run_task(
         if not adaptive_steps:
             return
         latest = tool_turn_progress[-1] if tool_turn_progress else None
+        if not loop_streak_nudged and latest and (latest["failed_tools"] > 0 or latest["new_observations"] == 0):
+            streak = detect_tool_call_streak(agent.messages)
+            if streak is not None:
+                loop_streak_nudged = True
+                agent.add_message(
+                    "user",
+                    "The same tool-call pattern has repeated without a new useful observation. "
+                    "Inspect the latest result, change the necessary action or range, and do not replay "
+                    "the identical call unless the task evidence requires it.",
+                )
+                loop_streak_events.append({
+                    "after_step": current,
+                    "reason": "repeated_tool_call_without_new_observation",
+                    "length": streak["length"],
+                    "signature_sha256": hashlib.sha256(streak["signature"].encode()).hexdigest(),
+                })
         if _stable_candidate_nudge_needed(candidate_checkpoints, latest, candidate_stability_nudged):
             candidate_stability_nudged = True
             agent.add_message("user", "The candidate has remained unchanged across consecutive successful tool checkpoints. If the requested change and verification are complete, stop and summarize; otherwise perform only a necessary correction.")

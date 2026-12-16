@@ -429,6 +429,14 @@ The adapter is read-only, workspace-confined, revision-independent for source fi
 
 Verification must include direct helper cases, registered-tool schema/contract cases, and the complete Docker `test_mimo*.py` suite. Real-model selection frequency, wire-token reduction, KV/prefix reuse, completion quality, and wall-time effect remain UNKNOWN until a new fixed-identity practical Run; existing Runs are not replayed for this deterministic connection. Rollback is the prior AI Core commit/image.
 
+## Direct MiMoCode loop-streak recovery component adoption (2026-12-17)
+
+The adaptive path now adopts the useful boundary of MiMo Code `session/prompt/loop-streak.ts` at fixed revision `044040f973cdcfbc0dc56ca89e68e1930e305ddc`. Because the pinned Python agent exposes OpenAI-compatible messages rather than MiMo Code's typed `MessageV2` reasoning parts, the adapter uses only stable assistant tool-call names and arguments. After three identical recent tool-call signatures, it emits at most one existing-loop user hint when the latest turn failed or produced no new observation; it never deletes history, replays a tool, promotes a candidate, or creates another loop.
+
+This is an adaptive failure-avoidance connection, not a completion claim. Successful repeated reads with changed ranges are not a streak, and successful new observations do not trigger the hint. The event is recorded in the existing adaptive receipt for later quality/time comparison. Public full-message crop/persistence was not adopted because it would require MiMo Code's typed session store and would duplicate RunAuthority; exact observations remain under the existing reversible archive/compaction path.
+
+Verification covers signature stability, three-call admission, changed-argument rejection, one-shot behavior, and Docker full regression. Real-model reduction in repeated calls, completion quality, wall time, and KV/prefix reuse remain UNKNOWN until a new fixed-identity practical Run; existing Runs are not replayed for this deterministic connection. Rollback is the prior AI Core commit/image.
+
 ## Direct Aider RepoMap component adoption (2026-12-16)
 
 The repository-analysis path now directly installs and invokes the pinned Aider source at `5dc9490b`. `runtime/mimo_repository.py` uses Aider `RepoMap.get_tags` (which calls the public `get_tags_raw` Tree-sitter query path) and `get_ranked_tags` for definition extraction and repository prioritization, then adapts those tags into the existing bounded JSON contract and retains the existing local-import/LSP impact evidence. The full Aider application is not started and no second agent loop is introduced.
