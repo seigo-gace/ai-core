@@ -32,6 +32,7 @@ DEFAULT_TOOL_OUTPUT_BYTES = 16_384
 DEFAULT_READ_MAX_VIEW_LINES = 1_200
 DEFAULT_BASH_MAX_OUTPUT_LINES = 800
 DEFAULT_ADAPTIVE_MAX_STEPS = 32
+DEFAULT_ADAPTIVE_COMPACTION_FRACTION = 0.90
 
 COMPACTION_RETRY_CODES = frozenset({"MIMO_CONTEXT_BUDGET_EXCEEDED", "LOCAL_CHAT_CONTEXT_INSUFFICIENT"})
 
@@ -45,6 +46,30 @@ def _next_adaptive_step_limit(current: int, maximum: int) -> int:
         raise ValueError("invalid adaptive step limits")
     growth = max(2, min(8, current // 2))
     return min(maximum, current + growth)
+
+
+def _adaptive_compaction_threshold(context_window: int, warning_fraction: float, buffer_tokens: int) -> int:
+    if type(context_window) is not int or context_window < 1024:
+        raise ValueError("invalid context window")
+    if not isinstance(warning_fraction, (int, float)) or not 0 < warning_fraction < 1:
+        raise ValueError("invalid compaction fraction")
+    if type(buffer_tokens) is not int or buffer_tokens < 0:
+        raise ValueError("invalid compaction buffer")
+    return max(1, min(
+        context_window - buffer_tokens,
+        int(context_window * warning_fraction),
+    ))
+
+
+def _next_adaptive_output_budget(current: int, baseline: int, context_window: int) -> int:
+    """Increase output capacity only after a length-ended tool turn."""
+    if type(current) is not int or type(baseline) is not int or type(context_window) is not int:
+        raise ValueError("invalid output budget values")
+    if current < 1 or baseline < 1 or context_window < baseline:
+        raise ValueError("invalid output budget values")
+    ceiling = max(baseline, context_window // 4)
+    return min(ceiling, max(baseline, current * 2))
+
 
 
 def _tool_outcome_succeeded(outcome: Any) -> bool:
@@ -1187,6 +1212,7 @@ def run_task(
     timeout: float = 3600.0,
     receipt_path: str | None = None,
     adaptive_steps: bool = True,
+    adaptive_context: bool = True,
     max_step_limit: int | None = None,
 ) -> dict[str, Any]:
     """Run one MiMo task in the pinned public native loop and Docker sandbox."""
@@ -1198,6 +1224,7 @@ def run_task(
         raise HarnessError("MIMO_MAX_STEP_LIMIT_INVALID", {
             "step_limit": step_limit, "max_step_limit": max_step_limit,
         })
+    adaptive_context_limit = max(1, min(4, max_step_limit // 8))
     try:
         from mimoagent.agents.mimocode import MimocodeAgent, MimocodeAgentConfig
         from mimoagent.tools.mimocode import MIMOCODE_CORE_TOOL_NAMES
@@ -1206,7 +1233,11 @@ def run_task(
     except ImportError as error:
         raise HarnessError("MIMOAGENT_DEPENDENCY_UNAVAILABLE") from error
 
+    adaptive_output_budget_events: list[dict[str, Any]] = []
     agent_ref: Any = None
+    adaptive_context_events: list[dict[str, Any]] = []
+    auto_compaction_history: tuple[int, int] | None = None
+    auto_compactions = 0
     request_metrics: list[dict[str, Any]] = []
     paged_read_observations: list[dict[str, Any]] = []
     observation_archive = Path(tempfile.mkdtemp(prefix="mimo-read-observations-"))
@@ -1221,11 +1252,16 @@ def run_task(
 
         def _query_streaming(self, messages, call_kwargs):
             # Reuse the existing mimoagent SDK and indexed chunk aggregation.
-            return _validate_native_stream_result(*super()._query_streaming(messages, call_kwargs))
+            token_count, payload, finish_reason = _validate_native_stream_result(*super()._query_streaming(messages, call_kwargs))
+            self.last_finish_reason = finish_reason
+            return token_count, payload, finish_reason
 
         def query(self, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+            nonlocal auto_compaction_history
+            nonlocal auto_compactions
             is_compaction, call_kwargs, wire_kwargs = _agent_query_kwargs(self.config.model_kwargs, kwargs)
             correlation_id = uuid.uuid4().hex
+            self.last_finish_reason = None
             compaction_pages = []
             def admit(projected):
                 return preflight_budget(
@@ -1346,6 +1382,51 @@ def run_task(
                                                 "error_code": final_error.code, "admission": _admission_details(final_error)})
                         raise
                     result["phase"] = "tool_turn_after_compaction"
+            if adaptive_context and not is_compaction and agent_ref is not None:
+                input_tokens = result.get("input_tokens")
+                history_marker = (len(messages), input_tokens) if type(input_tokens) is int else None
+                if (history_marker is not None and input_tokens >= adaptive_compaction_threshold
+                        and history_marker != auto_compaction_history
+                        and auto_compactions < adaptive_context_limit):
+                    original_messages = list(agent_ref.messages)
+                    auto_compaction_history = history_marker
+                    before = getattr(agent_ref, "_compact_count", 0)
+                    try:
+                        agent_ref._do_compact()
+                    except Exception as error:
+                        agent_ref.messages = original_messages
+                        adaptive_context_events.append({"status": "failed", "input_tokens": input_tokens,
+                                                         "error_code": getattr(error, "code", type(error).__name__)})
+                    else:
+                        if getattr(agent_ref, "_compact_count", 0) <= before:
+                            agent_ref.messages = original_messages
+                            adaptive_context_events.append({"status": "no_change", "input_tokens": input_tokens})
+                        else:
+                            compact_messages = agent_ref.messages
+                            try:
+                                compact_result = admit(compact_messages)
+                            except HarnessError as compact_error:
+                                agent_ref.messages = original_messages
+                                adaptive_context_events.append({"status": "rejected", "input_tokens": input_tokens,
+                                                                 "error_code": compact_error.code,
+                                                                 "admission": _admission_details(compact_error)})
+                            else:
+                                after_input = compact_result.get("input_tokens")
+                                if type(after_input) is not int or after_input >= input_tokens:
+                                    agent_ref.messages = original_messages
+                                    adaptive_context_events.append({"status": "no_reduction",
+                                                                     "input_tokens": input_tokens,
+                                                                     "input_tokens_after": after_input})
+                                else:
+                                    auto_compactions += 1
+                                    messages = compact_messages
+                                    result = compact_result
+                                    result["phase"] = "tool_turn_after_auto_compact"
+                                    adaptive_context_events.append({"status": "compacted",
+                                                                     "input_tokens_before": input_tokens,
+                                                                     "input_tokens_after": after_input,
+                                                                     "compactions": auto_compactions})
+            token_before = _model_token_snapshot(self)
             result.setdefault("phase", "compaction" if is_compaction else "tool_turn")
             preflights.append(result)
             if compaction_pages:
@@ -1355,7 +1436,6 @@ def run_task(
                     "observation_count":len(compaction_pages),
                     "input_tokens":result.get("input_tokens"),
                     "correlation_id":correlation_id})
-            token_before = _model_token_snapshot(self)
             request_started = time.monotonic()
             try:
                 wire_kwargs["extra_headers"] = {
@@ -1377,6 +1457,19 @@ def run_task(
                     "failure": failure,
                 })
                 raise
+            finish_reason = getattr(self, "last_finish_reason", None)
+            if (adaptive_context and not is_compaction and finish_reason == "length"
+                    and isinstance(response, dict) and response.get("tool_calls")):
+                current_budget = int(self.config.model_kwargs.get("max_tokens", max_tokens))
+                next_budget = _next_adaptive_output_budget(current_budget, max_tokens, context_window)
+                if next_budget > current_budget:
+                    self.config.model_kwargs["max_tokens"] = next_budget
+                    adaptive_output_budget_events.append({
+                        "reason": "length_ended_complete_tool_call",
+                        "previous_max_tokens": current_budget,
+                        "next_max_tokens": next_budget,
+                        "step": getattr(agent_ref, "_steps_taken", None),
+                    })
             request_metrics.append({
                 "status": "ok",
                 "phase": result["phase"],
@@ -1416,6 +1509,8 @@ def run_task(
     tool_specs = _mimocode_tool_specs(tool_names)
     compaction_buffer = min(1024, max(256, context_window // 16))
     compaction_warning_fraction = 0.68
+    adaptive_compaction_fraction = DEFAULT_ADAPTIVE_COMPACTION_FRACTION
+    adaptive_compaction_threshold = _adaptive_compaction_threshold(context_window, adaptive_compaction_fraction, compaction_buffer)
     capability_profile = {
         "schema": "ai-core.mimo-capability-profile/v1",
         "public_asset": {"name": "mimoagent", "revision": MIMOAGENT_COMMIT},
@@ -1452,6 +1547,19 @@ def run_task(
             "threshold_tokens": context_window - compaction_buffer,
             "warning_fraction": compaction_warning_fraction,
             "adapter_retry_limit": 1,
+        },
+        "adaptive_inference": {
+            "enabled": adaptive_context,
+            "max_auto_compactions": adaptive_context_limit,
+            "trigger": "public-mimocode-overflow-check+native-compaction",
+            "trigger_fraction": adaptive_compaction_fraction,
+            "trigger_tokens": adaptive_compaction_threshold,
+            "events": adaptive_context_events,
+            "output_budget_adaptation": {
+                "baseline_max_tokens": max_tokens,
+                "ceiling_max_tokens": max(max_tokens, context_window // 4),
+                "events": adaptive_output_budget_events,
+            },
         },
         "trajectory_state": True,
         "native_token_preflight": True,
@@ -1619,6 +1727,7 @@ def main() -> int:
     parser.add_argument("--repo", required=True)
     parser.add_argument("--base-url", default=os.environ.get("AI_CORE_BASE_URL", "http://127.0.0.1:18189/v1"))
     parser.add_argument("--api-key", default=os.environ.get("AI_CORE_API_KEY", ""))
+    parser.add_argument("--adaptive-context", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--model", default=os.environ.get("MIMO_MODEL", DEFAULT_MODEL))
     parser.add_argument("--step-limit", type=int, default=32)
     parser.add_argument("--max-tokens", type=int, default=512)
@@ -1634,6 +1743,7 @@ def main() -> int:
             model_name=args.model,
             step_limit=args.step_limit, max_tokens=args.max_tokens, temperature=args.temperature,
             context_window=args.context_window,
+            adaptive_context=args.adaptive_context,
             receipt_path=args.receipt,
             adaptive_steps=args.adaptive_steps, max_step_limit=args.max_step_limit,
         )

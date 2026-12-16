@@ -13,6 +13,8 @@ from runtime.mimo_harness import (HarnessError, _agent_query_kwargs, _collect_ca
                                  _prepare_workspace, _request_kwargs, build_receipt,
                                  preflight_budget, _safe_messages)
 from runtime.mimo_harness import _next_adaptive_step_limit
+from runtime.mimo_harness import _adaptive_compaction_threshold
+from runtime.mimo_harness import _next_adaptive_output_budget
 from runtime.mimo_harness import _call_unwrapped_query
 from runtime.mimo_harness import _tool_outcome_succeeded
 
@@ -39,12 +41,31 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertEqual(_next_adaptive_step_limit(6, 32), 9)
         self.assertEqual(_next_adaptive_step_limit(9, 32), 13)
         self.assertEqual(_next_adaptive_step_limit(30, 32), 32)
+
         with self.assertRaises(ValueError):
             _next_adaptive_step_limit(0, 32)
         with self.assertRaises(ValueError):
             _next_adaptive_step_limit(8, 7)
 
+    def test_adaptive_compaction_threshold_uses_window_and_buffer(self):
+        self.assertEqual(_adaptive_compaction_threshold(16384, 0.90, 1024), 14745)
+        self.assertEqual(_adaptive_compaction_threshold(16384, 0.99, 1024), 15360)
+        with self.assertRaises(ValueError):
+            _adaptive_compaction_threshold(1023, 0.90, 10)
+        with self.assertRaises(ValueError):
+            _adaptive_compaction_threshold(16384, 1.0, 1024)
     def test_public_query_uses_unwrapped_once(self):
+        with self.assertRaises(ValueError):
+            _adaptive_compaction_threshold(16384, 0.90, -1)
+
+    def test_adaptive_output_budget_only_grows_with_valid_values(self):
+        self.assertEqual(_next_adaptive_output_budget(768, 768, 16384), 1536)
+        self.assertEqual(_next_adaptive_output_budget(1536, 768, 16384), 3072)
+        self.assertEqual(_next_adaptive_output_budget(768, 768, 1024), 768)
+        with self.assertRaises(ValueError):
+            _next_adaptive_output_budget(0, 768, 16384)
+        with self.assertRaises(ValueError):
+            _next_adaptive_output_budget(768, 0, 16384)
         calls = []
         def implementation(instance, messages, **kwargs):
             calls.append((instance, messages, kwargs))
