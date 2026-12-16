@@ -19,7 +19,9 @@ repo_path=$(realpath "$repo_path")
 candidate_path=${MIMO_CANDIDATE_HOST:-/tmp/mimo-candidates}
 mkdir -p "$candidate_path"
 
-exec docker compose -f compose.mimo-harness.yml --profile mimo-harness run --rm \
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+compose_file="$script_dir/../compose.mimo-harness.yml"
+exec docker compose -f "$compose_file" --profile mimo-harness run --rm \
   -e MIMO_SOURCE_HOST="$repo_path" \
   -e MIMO_CANDIDATE_HOST="$candidate_path" \
   mimo-harness \
