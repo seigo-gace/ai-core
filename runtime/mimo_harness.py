@@ -47,6 +47,10 @@ DEFAULT_READ_MAX_VIEW_LINES = 1_200
 DEFAULT_BASH_MAX_OUTPUT_LINES = 800
 DEFAULT_ADAPTIVE_MAX_STEPS = 32
 DEFAULT_ADAPTIVE_COMPACTION_FRACTION = 0.90
+# Pinned mimoagent's public native catalogue. Keep this import-free so the
+# offline receipt and contract helpers remain usable before the image loads
+# the optional public package.
+_MIMOCODE_CORE_TOOL_NAMES = ("bash", "read", "write", "edit", "grep", "glob", "task")
 # MiMo Code applies a bounded, reversible projection to completed tool
 # results before a compaction request. Keep the exact output in the existing
 # observation archive; this is a context projection, not evidence deletion.
@@ -1517,6 +1521,33 @@ def _mimocode_tool_specs(tool_names: tuple[str, ...], max_output_bytes: int = DE
     return specs
 
 
+def _mimocode_runtime_tool_names(task: str, capability_tools: tuple[str, ...]) -> tuple[str, ...]:
+    """Select the initial public tool schema without removing capabilities.
+
+    The pinned public agent supports a native ``task`` tool, but its schema is
+    the largest single definition and is only useful when the request asks for
+    delegation or parallel work. Keep it available for those tasks; otherwise
+    defer it so ordinary single-agent work does not pay its context cost. The
+    existing core edit/read tools and on-demand capability tools remain the
+    same, and no second loop is created.
+    """
+    if not isinstance(task, str) or not task.strip():
+        raise ValueError("task must be a non-empty string")
+    if not isinstance(capability_tools, tuple) or not all(
+        isinstance(name, str) and name for name in capability_tools
+    ):
+        raise ValueError("capability tools must be non-empty strings")
+    normalized = task.casefold()
+    delegation = any(signal in normalized for signal in (
+        "delegate", "delegation", "subagent", "sub-agent", "parallel work",
+        "parallelize", "independent agent", "分担", "並列",
+    ))
+    core = tuple(name for name in _MIMOCODE_CORE_TOOL_NAMES if name != "task")
+    if delegation:
+        core = (*core, "task")
+    return tuple(dict.fromkeys((*core, "compact", *capability_tools)))
+
+
 def _mimocode_capability_system_template(base_template: str, tool_names: tuple[str, ...],
                                          capabilities: list[dict[str, Any]]) -> str:
     """Make harness-added public capabilities visible to the native MiMo prompt."""
@@ -2001,7 +2032,7 @@ def run_task(
     except ModuleNotFoundError:
         from runtime.mimo_capabilities import CapabilityCatalog
     capability_catalog = CapabilityCatalog("/workspace", public_roots=("/app/public-skills",))
-    tool_names = tuple(dict.fromkeys((*MIMOCODE_CORE_TOOL_NAMES, "compact", *capability_tools)))
+    tool_names = _mimocode_runtime_tool_names(task, capability_tools)
     tool_specs = _mimocode_tool_specs(tool_names)
     system_template = _mimocode_capability_system_template(
         MimocodeAgentConfig().system_template,
@@ -2017,6 +2048,12 @@ def run_task(
         "schema": "ai-core.mimo-capability-profile/v1",
         "public_asset": {"name": "mimoagent", "revision": MIMOAGENT_COMMIT},
         "tool_catalogue": list(tool_names),
+        "tool_selection": {
+            "policy": "public-agent-core-plus-on-demand-capabilities",
+            "delegation_tool": "task",
+            "delegation_tool_included": "task" in tool_names,
+            "reason": "included only when the request explicitly asks for delegation or parallel work",
+        },
         "skill_retrieval": {
             "public_asset": {"name": "MiMoCode", "revision": "044040f973cdcfbc0dc56ca89e68e1930e305ddc"},
             "selection": "exact-name-or-token-relevance",

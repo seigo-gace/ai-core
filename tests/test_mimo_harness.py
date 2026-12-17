@@ -20,6 +20,7 @@ from runtime.mimo_harness import _next_adaptive_output_budget
 from runtime.mimo_harness import _adaptive_failure_output_budget
 from runtime.mimo_harness import _call_unwrapped_query
 from runtime.mimo_harness import _tool_outcome_succeeded
+from runtime.mimo_harness import _mimocode_runtime_tool_names
 
 
 class FakeResponse:
@@ -71,6 +72,15 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertEqual(plan["initial_step_limit"], 12)
         self.assertEqual(plan["initial_max_tokens"], 1152)
         self.assertEqual(_adaptive_effort_plan("Explain this function", 8, 20, 768, 16384)["tier"], 0)
+
+    def test_runtime_tool_selection_defers_large_task_schema_until_delegation(self):
+        extra = ("skill_search", "skill_load", "repo_map", "read_budgeted", "lsp_lookup")
+        ordinary = _mimocode_runtime_tool_names("Fix the parser and run its tests", extra)
+        delegated = _mimocode_runtime_tool_names("Delegate parallel work to an independent subagent", extra)
+        self.assertNotIn("task", ordinary)
+        self.assertIn("task", delegated)
+        self.assertEqual(ordinary[:7], ("bash", "read", "write", "edit", "grep", "glob", "compact"))
+        self.assertEqual(ordinary[-5:], extra)
 
     def test_adaptive_compaction_threshold_uses_window_and_buffer(self):
         self.assertEqual(_adaptive_compaction_threshold(16384, 0.90, 1024), 14745)
