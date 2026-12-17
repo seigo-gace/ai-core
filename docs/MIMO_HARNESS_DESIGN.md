@@ -640,3 +640,142 @@ Model Gate tests without caller-provided HOME/XDG overrides, plus Python
 compilation and Node 20.19.2, Python 3.12.14, and ripgrep 14.1.1 checks.
 This verifies the container boundary only; it does not imply live model
 acceptance or candidate promotion.
+
+## Prefix-cache capacity for maximum CPU prefill reuse (2026-12-17)
+
+The live MiMo process already used the measured 16,384 context, 5 threads, and CPUs 0-4. Its llama.cpp prompt cache did not. Ten runtime warnings recorded eviction of entries from 460 MiB to 1,588 MiB because `--cache-ram 2048` cannot retain the previous tool-schema prefix while storing the next one. That forces the cold prefill path the design measured at roughly 250 seconds for a 6,500-token prompt. The resident model was 6.07 GiB inside the 9 GiB container cap, so two cache entries did not fit there. The parent cgroup remained at 15.5 GiB of its 36 GiB maximum.
+
+The Gate admits a backend only when its memory limit matches the declared 9,216 MiB contract, so raising that limit returns `BACKEND_MEMORY_LIMIT_MISMATCH` and is not available. Inside that contract the resident f16 model already used about 6.6 GiB, leaving too little room for two f16 prompt-cache copies. The active command in `/tmp/ai-core-cpu8-runtime/mimo-transition-compose.full6.yml` keeps 16,384 context, 5 threads, CPUs 0-4, `--cache-ram 2048`, and the 9,216 MiB limit, and sets llama.cpp `--cache-type-k q8_0 --cache-type-v q8_0`. Health is checked on the Unix socket. Other models are unchanged. This is not a 262,144-context claim.
+
+Measured on the recreated container after the Gate accepted it: a 5,054-token prompt took 202.1 seconds with `cache_n` 0 (about 25 tokens/second, the same cold-prefill rate already measured). The identical second request reused 5,050 tokens, processed 4 new tokens in 353 ms, and returned in 0.74 seconds. Resident memory was 3.62 GiB of 9 GiB and the container healthcheck was healthy. No new prompt-cache eviction was recorded for that pair. The first request still pays the full CPU prefill; later turns with the same prefix do not.
+
+## Model Gate credential is not a webhook gateway key (2026-12-17)
+
+The MiMo harness authenticates to the existing per-model OpenAI-compatible Model
+Gate with `AI_CORE_API_KEY` (Bearer, minimum length 16). That variable is
+owned by the ai-core runtime and is distinct from webhook gateway credentials
+such as `INTERNAL_EVENT_API_TOKEN`, `ADMIN_TOKEN`, inbound webhook secrets,
+`WEBHOOK_GATEWAY_INTERNAL_TOKEN`, and `MANAGED_CONFIG_API_TOKEN`. Sending a
+webhook gateway token to the Gate is rejected; it is not a substitute for the
+Model Gate key.
+
+When the shell wrapper runs without `AI_CORE_API_KEY` already exported, the
+harness resolves the key from the environment, optional `MIMO_ENV_FILE`, or the
+existing `/home/admin1/projects/ai-core/.env` source when present. Only
+`AI_CORE_API_KEY` is read from those files; webhook env files are not passed
+implicitly. This loading path does not restart containers, change Gate
+admission, or by itself qualify practical MiMo completion.
+
+## Public Aider reference mapping (2026-12-17)
+
+The pinned Aider RepoMap `get_tags()` reference tags (`kind: ref`) are now
+retained as `aider_references` on the bounded `repo_map` result, alongside the
+existing definition symbols and ranked paths. This is the public Tree-sitter
+identifier reference mapping from the same read-only `RepoMap.__new__` adapter;
+the separate typed `symbol_references` call-candidate contract is unchanged.
+`grep-ast` already maps `.js` and `.ts`, but not `.cjs` or `.cts`; those files
+are parsed by the same public JavaScript/TypeScript parser through that
+existing extension map, without a second grammar.
+This mapping seam does not, by itself, qualify practical MiMo completion or
+candidate acceptance.
+
+## Unchanged-candidate cause and failure selection (2026-12-17)
+
+Receipt file SHA-256
+`7e4896f89a79081a3be2a9887723a7f5243b78efa6726b66a1d1d422e11dada7`
+finished `LimitsExceeded` after 13 steps, 13 model calls, 2 compactions,
+118036 input tokens, 6191 output tokens, and 101926 cache-read tokens.
+All 13 checkpoint patch SHA-256 values are
+`56d74c0f2159af67d11099af814a76a8a5d970af66e99c0b100c6b15f773c18d`
+(4015 bytes). The diff did not change because the surviving tool calls are
+two `bash` calls. `edit`, `write`, `skill_search`, `skill_load`, and
+`repo_map` were available and were not called. The model read
+`/workspace/test/priority.test.cjs` and `/workspace/src/priority-queue.cjs`.
+The only archived bash result is return code 1. `post_edit_validation`
+stayed disabled, so the repository test was not the executed command.
+Output budget moved 1152 → 2304 after a length-ended turn with no dispatched
+tool call, then 2304 → 4096 after the failed tool observation. The following
+complete turns spent that budget on text, including 1016 and 2352 output
+tokens. Prefix reuse worked and is not the cause. Compaction left the
+original failure in the user message.
+
+Raising the step or token cap, adding another completion sentence, or adding
+another recovery path does not create the missing `edit` call. Failure text
+such as "failing assertion" previously ranked
+`verification-before-completion` first, because "failing" did not match the
+public "failure" term and `AssertionError` was one opaque token. Selection
+now stems those failure forms together, splits camel-case identifiers, and
+uses the existing `assertion` alias on `root-cause-analysis`. A failure query
+returns `root-cause-analysis` first and keeps `systematic-debugging` in the
+bounded results. This selection change does not by itself qualify the
+unchanged candidate or practical completion.
+
+## Termination classification (2026-12-17)
+
+The stopped supervisor shell exited 137 after 464.022 seconds. That value is
+SIGKILL. It does not match a configured timeout: the development script had
+no `timeout` wrapper, and the harness wall budget remains 3600 seconds.
+The container was already removed by `--rm`, so its cgroup `memory.events`
+cannot be read. The kernel journal for that window has no OOM entry, and the
+current session cgroup reports `oom_kill 0`. The recorded exit is therefore
+`sigkill`, not `timeout` or `oom_suspected`. `oom_suspected` is used only when
+a readable cgroup v2 `memory.events` counter is non-zero. GNU `timeout` exit
+124 is `timeout`. Exit 143 after the SIGTERM handler runs is `sigterm`.
+
+No receipt remained because the process had no SIGTERM handler and SIGKILL
+does not run a finalizer. The four checkpoints were complete 4015-byte files
+with one SHA, so the missing update is identical content, not a torn write
+and not a missed snapshot interval.
+
+`filelock` 3.32.3 (MIT) now locks checkpoint publication. Each checkpoint is
+fsynced and renamed, and `manifest.json` records the generation, byte size,
+patch SHA-256, and manifest SHA-256. SIGTERM publishes one checkpoint and an
+atomic receipt before exit 143. Docker `init: true` supplies tini for future
+runs, and `stop_grace_period: 20s` is the grace before SIGKILL. A wall timeout
+is applied only when `MIMO_RUN_TIMEOUT_SECONDS` is set, through GNU `timeout
+--signal=TERM --kill-after`. Peak RSS comes from `resource.getrusage`.
+`faulthandler` records fatal traces and does not own SIGTERM. This does not
+qualify practical completion.
+
+## Identical candidate and rejected stream ledger (2026-12-17)
+
+The 4015-byte checkpoint is the git diff of the resumed candidate, including
+the diff header and the `priority-queue.cjs` change. It is not a fixed-size
+header. Resume `c94fddb41af7` wrote three checkpoints after three completed
+steps, all SHA-256
+`56d74c0f2159af67d11099af814a76a8a5d970af66e99c0b100c6b15f773c18d`.
+The snapshot function ran. The bytes did not change because the workspace
+diff did not change. A git or rename failure is no longer discarded: it is
+stored on `checkpoint_write_failures` and is not given a patch SHA.
+
+`token_usage.output_tokens` sums accepted model returns only. The resume
+receipt's 145 tokens are 53 + 46 + 46 from the three accepted turns. A later
+stream with `finish_reason=length` and no tool call raises
+`MIMO_STREAM_LENGTH_EXHAUSTED` before that return, so its completion tokens
+never enter the accepted ledger. That is why 145 can sit beside a 1152 or
+2304 cap. The cap is the provider's per-stream `max_tokens`, not a running
+total of accepted output. Plain-text length exhaustion now keeps a
+`rejected_stream` account (this stream's completion tokens, character counts,
+tool-call count) and does not double `max_tokens`. A length-ended tool call
+can still use the existing one-step budget increase. `ModelQueryError` with
+this code classifies as `model_query_error`, separate from process exit 137.
+`quality_output_tokens` keeps the accepted ledger. `consumed_output_tokens`
+adds rejected completion tokens. The 452 second retry's real completion count
+was not stored, so that run remains an unmeasured gap. It is not evidence of
+a passed practical task.
+
+## Local next gate before another PriorityQueue run (2026-12-17)
+
+Project Current has no `EXACT_NEXT_GATE` field in this workspace, so this
+section is the harness record only. It is not a new Project field.
+Another PriorityQueue model run stays closed until `node test/priority.test.cjs`
+passes on the candidate under test. The corrected pop, which saves the root
+value before moving the last element, passes that file at
+`/tmp/mimo-pq-fifo-fix-20261217` with Node v22.23.1. That correction is not a
+MiMo-authored completion. The baseline fixture commit was not changed.
+Exit 137 of the earlier supervisor remains `sigkill`. The kernel journal for
+05:25–05:40 UTC has no OOM or killed-process entry, and the container cgroup
+was removed by `--rm`, so the sender is unidentified and `oom_suspected` is
+not available. `checkpoint_write_failures` records step and error type with
+no patch SHA. Identical checkpoint bytes still advance `generation`,
+`step_index`, and `verification_status` without rewriting the patch.

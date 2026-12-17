@@ -23,6 +23,11 @@ from runtime.mimo_harness import _call_unwrapped_query
 from runtime.mimo_harness import _tool_outcome_succeeded
 from runtime.mimo_harness import _mimocode_runtime_tool_names
 from runtime.mimo_harness import _safe_validation_command, _select_post_edit_validation_command, _with_post_edit_validation
+from runtime.mimo_harness import (
+    _post_edit_validation_event_from_outcome,
+    _resume_baseline_validation_message,
+    _resume_baseline_validation_needed,
+)
 
 
 class FakeResponse:
@@ -84,6 +89,20 @@ class MimoHarnessTests(unittest.TestCase):
             self.assertIsNone(
                 _select_post_edit_validation_command(workspace, "Implement the fix and run focused tests")
             )
+            self.assertEqual(
+                _select_post_edit_validation_command(
+                    workspace,
+                    "Implement the fix, add focused regression coverage, and run the repository test",
+                ),
+                "npm test",
+            )
+            self.assertEqual(
+                _select_post_edit_validation_command(
+                    workspace,
+                    "Implement the fix with focused regression and run the repo test",
+                ),
+                "npm test",
+            )
 
     def test_aider_style_validation_preserves_edit_observation_and_returns_failure(self):
         result = _with_post_edit_validation(
@@ -97,6 +116,37 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertIn("AssertionError", result.output)
         self.assertEqual(result.metadata["post_edit_validation"]["status"], "FAIL")
         self.assertEqual(result.metadata["returncode"], 1)
+
+    def test_resume_baseline_validation_only_when_resume_and_command_exist(self):
+        self.assertFalse(_resume_baseline_validation_needed(None, "npm test"))
+        self.assertFalse(_resume_baseline_validation_needed({}, None))
+        self.assertFalse(_resume_baseline_validation_needed(None, None))
+        self.assertTrue(
+            _resume_baseline_validation_needed(
+                {"schema": "ai-core.mimo-resume/v1", "patch_sha256": "a" * 64},
+                "npm test",
+            )
+        )
+
+    def test_resume_baseline_validation_message_uses_bounded_post_edit_feedback(self):
+        raw = "AssertionError: expected p30, received p50\n" + ("x" * 20_000)
+        message = _resume_baseline_validation_message(
+            {"output": raw, "success": False,
+             "metadata": {"cwd": "/workspace", "returncode": 1, "duration": 3}},
+            "npm test",
+        )
+        self.assertIn("Resume baseline", message)
+        self.assertIn("[AIDER_AUTO_TEST] npm test: FAIL", message)
+        self.assertIn("AssertionError", message)
+        event = _post_edit_validation_event_from_outcome(
+            {"output": raw, "success": False, "metadata": {"returncode": 1, "duration": 3}},
+            "npm test",
+            reason="resume_baseline",
+            step=0,
+        )
+        self.assertEqual(event["reason"], "resume_baseline")
+        self.assertEqual(event["status"], "FAIL")
+        self.assertEqual(event["returncode"], 1)
 
     def test_aider_style_validation_bounds_failure_feedback_but_keeps_digest(self):
         raw = "first failure line\n" + ("x" * 20_000) + "\nlast failure line"
@@ -215,6 +265,17 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertFalse(_stable_candidate_nudge_needed(rows, {"successful_tools": 0, "failed_tools": 0}, False))
         self.assertFalse(_stable_candidate_nudge_needed([{ "patch_sha256": "a" * 64 }, {"patch_sha256": "b" * 64}], {"successful_tools": 1, "failed_tools": 0}, False))
         self.assertFalse(_stable_candidate_nudge_needed(rows, {"successful_tools": 1, "failed_tools": 0}, True))
+        baseline = "a" * 64
+        self.assertFalse(
+            _stable_candidate_nudge_needed(
+                rows, {"successful_tools": 1, "failed_tools": 0}, False, baseline_patch_sha=baseline
+            )
+        )
+        self.assertTrue(
+            _stable_candidate_nudge_needed(
+                rows, {"successful_tools": 1, "failed_tools": 0}, False, baseline_patch_sha="b" * 64
+            )
+        )
 
     def test_public_query_uses_unwrapped_once(self):
         with self.assertRaises(ValueError):
@@ -916,6 +977,83 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertEqual(identity["context_window"], 16384)
         self.assertEqual(identity["model_weight_digest"], "UNKNOWN")
         self.assertEqual(identity["harness_image_digest"], "UNKNOWN")
+    def test_rejected_length_stream_is_outside_the_accepted_output_ledger(self):
+        from types import SimpleNamespace
+        from runtime.mimo_harness import (
+            HarnessError, _length_budget_retry_allowed, _record_checkpoint,
+            _snapshot_candidate_checkpoint, _validate_native_stream_result,
+        )
+        accepted_output_tokens = 53 + 46 + 46
+        usage = SimpleNamespace(input_tokens=9255, output_tokens=1152)
+        with self.assertRaises(HarnessError) as caught:
+            _validate_native_stream_result(usage, {"content": "explanation"}, "length")
+        account = caught.exception.details
+        self.assertEqual(account["scope"], "rejected_stream")
+        self.assertFalse(account["cumulative"])
+        self.assertEqual(account["output_tokens"], 1152)
+        self.assertEqual(account["tool_calls"], 0)
+        self.assertTrue(account["accepted_output_excluded"])
+        self.assertNotEqual(accepted_output_tokens, account["output_tokens"])
+        self.assertFalse(_length_budget_retry_allowed(caught.exception))
+        partial = {"content": None, "tool_calls": [
+            {"id": "call_1", "function": {"name": "edit", "arguments": "{"}},
+        ]}
+        with self.assertRaises(HarnessError) as tool_cut:
+            _validate_native_stream_result(SimpleNamespace(input_tokens=20, output_tokens=8), partial, "length")
+        self.assertEqual(tool_cut.exception.details["tool_calls"], 1)
+        self.assertTrue(_length_budget_retry_allowed(tool_cut.exception))
+        complete = {
+            "content": None,
+            "tool_calls": [
+                {"id": "call_complete", "function": {"name": "edit", "arguments": '{"path": "x"}'}},
+            ],
+        }
+        validated = _validate_native_stream_result(
+            SimpleNamespace(input_tokens=20, output_tokens=8), complete, "length",
+        )
+        self.assertEqual(validated[2], "length")
+        with self.assertRaises(HarnessError) as empty_name:
+            _validate_native_stream_result(
+                SimpleNamespace(input_tokens=20, output_tokens=8),
+                {"tool_calls": [{"id": "call_x", "function": {"name": "", "arguments": "{}"}}]},
+                "length",
+            )
+        self.assertEqual(empty_name.exception.code, "MIMO_STREAM_LENGTH_EXHAUSTED")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            record = _snapshot_candidate_checkpoint(repo, Path(tmp) / "candidate", "HEAD", 1)
+            checkpoints: list[dict] = []
+            failures: list[dict] = []
+            _record_checkpoint(record, checkpoints, failures)
+            self.assertEqual(checkpoints, [])
+        self.assertEqual(failures[0]["error_type"], "CalledProcessError")
+        self.assertIsNone(failures[0]["patch_sha256"])
+        class FakeModel:
+            class token_stats:
+                input_tokens = 9255
+                output_tokens = accepted_output_tokens
+                cache_read_tokens = 0
+                cache_creation_tokens = 0
+            config = type("Config", (), {"model_name": "mimo"})()
+        receipt = build_receipt(
+            type("Agent", (), {"model": FakeModel(), "messages": []})(),
+            "ModelQueryError",
+            "MIMO_STREAM_LENGTH_EXHAUSTED",
+            task="task",
+            preflight=[],
+            generation={"temperature": 0.6, "max_tokens": 1152, "stream": True},
+            request_metrics=[{"stream_account": account}],
+            failure={"error_code": "MIMO_STREAM_LENGTH_EXHAUSTED"},
+        )
+        self.assertEqual(receipt["token_usage"]["quality_output_tokens"], accepted_output_tokens)
+        self.assertEqual(receipt["token_usage"]["output_tokens"], accepted_output_tokens)
+        self.assertEqual(
+            receipt["token_usage"]["consumed_output_tokens"],
+            accepted_output_tokens + account["output_tokens"],
+        )
+
     def test_compose_uses_declared_harness_image_variable(self):
         from pathlib import Path
         compose = Path(__file__).resolve().parents[1] / "compose.mimo-harness.yml"

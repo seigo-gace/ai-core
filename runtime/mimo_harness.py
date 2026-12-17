@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import faulthandler
 import json
 import re
 import os
+import signal
 import stat
 import subprocess
 import shutil
@@ -26,6 +28,20 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+try:
+    from runtime.mimo_supervision import (
+        SupervisionInterrupt,
+        atomic_write_text,
+        publish_checkpoint,
+        supervision_fields,
+    )
+except ModuleNotFoundError:
+    from mimo_supervision import (
+        SupervisionInterrupt,
+        atomic_write_text,
+        publish_checkpoint,
+        supervision_fields,
+    )
 try:
     from runtime.mimo_public_inference import (
         completion_verification_guidance,
@@ -56,6 +72,7 @@ _MIMOCODE_CORE_TOOL_NAMES = ("bash", "read", "write", "edit", "grep", "glob", "t
 # from a project file or model output as an execution policy.
 _POST_EDIT_TEST_SIGNALS = ("test", "tests", "pytest", "regression", "verify", "検証", "テスト")
 _FOCUSED_TEST_SIGNALS = ("focused", "related", "relevant", "targeted", "specific", "局所", "関連", "対象")
+_REPOSITORY_TEST_SIGNALS = ("repository test", "repo test")
 _UNSAFE_VALIDATION_CHARS = frozenset(";&|<>`$\n\r")
 # MiMo Code applies a bounded, reversible projection to completed tool
 # results before a compaction request. Keep the exact output in the existing
@@ -237,7 +254,10 @@ def _select_post_edit_validation_command(workspace: Path, task: str) -> str | No
     explicit = _explicit_validation_command(task)
     if explicit:
         return _declared_npm_validation_command(workspace, explicit)
-    if any(signal in task.casefold() for signal in _FOCUSED_TEST_SIGNALS):
+    task_folded = task.casefold()
+    if any(signal in task_folded for signal in _FOCUSED_TEST_SIGNALS):
+        if any(signal in task_folded for signal in _REPOSITORY_TEST_SIGNALS):
+            return _declared_npm_validation_command(workspace, "npm test")
         return None
     return _declared_npm_validation_command(workspace, "npm test")
 
@@ -319,6 +339,75 @@ def _with_post_edit_validation(outcome: Any, validation: Any, command: str) -> A
         success=passed,
         metadata=metadata,
     )
+
+
+def _resume_baseline_validation_needed(resume_binding: Any, command: str | None) -> bool:
+    """Return whether the harness should run one repository test before the first model turn."""
+    return bool(resume_binding and command)
+
+
+def _validation_outcome_fields(validation: Any) -> tuple[str, dict[str, Any]]:
+    if isinstance(validation, dict):
+        metadata = validation.get("metadata", {}) or {}
+        output = str(validation.get("output", "") or "")
+    else:
+        metadata = getattr(validation, "metadata", {}) or {}
+        output = str(getattr(validation, "output", "") or "")
+    if not isinstance(metadata, dict):
+        metadata = {}
+    return output, metadata
+
+
+def _post_edit_validation_event_from_outcome(
+    validation: Any,
+    command: str,
+    *,
+    reason: str | None = None,
+    step: Any = None,
+    edited_tool_calls: int | None = None,
+) -> dict[str, Any]:
+    output, metadata = _validation_outcome_fields(validation)
+    event: dict[str, Any] = {
+        "status": "PASS" if _tool_outcome_succeeded(validation) else "FAIL",
+        "command": command,
+        "returncode": metadata.get("returncode"),
+        "duration": metadata.get("duration"),
+        "output_sha256": hashlib.sha256(output.encode("utf-8")).hexdigest(),
+        "output_bytes": len(output.encode("utf-8")),
+    }
+    if reason is not None:
+        event["reason"] = reason
+    if step is not None:
+        event["step"] = step
+    if edited_tool_calls is not None:
+        event["edited_tool_calls"] = edited_tool_calls
+    return event
+
+
+def _run_post_edit_validation_action(agent: Any, command: str) -> Any:
+    """Execute one declared test through the native BashTool path."""
+    return agent.execute_action({
+        "tool": "bash",
+        "params": {"command": command, "cwd": "/workspace"},
+    })
+
+
+def _resume_baseline_validation_message(validation: Any, command: str) -> str:
+    outcome = _with_post_edit_validation(
+        {
+            "output": (
+                "Resume baseline: the preserved candidate is already applied in /workspace. "
+                "Use this repository test result as current correction evidence."
+            ),
+            "success": True,
+            "metadata": {},
+        },
+        validation,
+        command,
+    )
+    if isinstance(outcome, dict):
+        return str(outcome.get("output", "") or "").strip()
+    return str(getattr(outcome, "output", "") or "").strip()
 
 
 def _tool_outcome_succeeded(outcome: Any) -> bool:
@@ -479,6 +568,35 @@ def _agent_query_kwargs(model_kwargs: dict[str, Any], query_kwargs: dict[str, An
 
 
 
+def _stream_generation_account(token_count, payload, finish_reason) -> dict[str, Any]:
+    """Count one rejected stream. Accepted turns stay on a separate ledger."""
+    output_tokens = getattr(token_count, "output_tokens", None)
+    input_tokens = getattr(token_count, "input_tokens", None)
+    content = payload.get("content") or ""
+    reasoning = payload.get("reasoning_content") or ""
+    calls = payload.get("tool_calls") or []
+    return {
+        "scope": "rejected_stream",
+        "counted": "provider_completion_tokens_for_this_stream",
+        "cumulative": False,
+        "finish_reason": finish_reason,
+        "output_tokens": output_tokens if type(output_tokens) is int else None,
+        "input_tokens": input_tokens if type(input_tokens) is int else None,
+        "content_chars": len(content) if isinstance(content, str) else None,
+        "reasoning_chars": len(reasoning) if isinstance(reasoning, str) else None,
+        "tool_calls": len(calls),
+        "accepted_output_excluded": True,
+    }
+
+
+def _length_budget_retry_allowed(error: BaseException) -> bool:
+    """Raise the output budget only for a length-ended tool call, not plain text."""
+    details = getattr(error, "details", None)
+    if not isinstance(details, dict):
+        return False
+    return details.get("finish_reason") == "length" and type(details.get("tool_calls")) is int and details["tool_calls"] > 0
+
+
 def _validate_native_stream_result(token_count, payload, finish_reason):
     """The pinned mimoagent collector assembles indexed chunks; authorize only
     a terminal, fully accounted result. Gate owns SSE [DONE] and physical lease.
@@ -490,17 +608,18 @@ def _validate_native_stream_result(token_count, payload, finish_reason):
         raise HarnessError("MIMO_STREAM_USAGE_MISSING")
     calls = payload.get("tool_calls") or []
     if finish_reason == "length" and not calls:
-        # The pinned public client already preserves a non-empty length-ended
-        # payload. A complete tool call can be dispatched safely because the
-        # model turn is structurally complete and no tool has run yet; plain
-        # text or an empty payload cannot be resumed without replaying an
-        # uncertain generation, so retain the fail-closed boundary there.
-        raise HarnessError("MIMO_STREAM_LENGTH_EXHAUSTED")
+        # Plain text that hits the provider length cap is rejected. Its
+        # completion tokens are not added to the accepted output ledger.
+        raise HarnessError(
+            "MIMO_STREAM_LENGTH_EXHAUSTED",
+            _stream_generation_account(token_count, payload, finish_reason),
+        )
     if bool(calls) != (finish_reason in ("tool_calls", "length")):
         raise HarnessError("MIMO_STREAM_TOOL_TERMINAL_MISMATCH")
     def incomplete_tool_call():
         code = "MIMO_STREAM_LENGTH_EXHAUSTED" if finish_reason == "length" else "MIMO_STREAM_TOOL_INCOMPLETE"
-        raise HarnessError(code)
+        details = _stream_generation_account(token_count, payload, finish_reason) if code == "MIMO_STREAM_LENGTH_EXHAUSTED" else None
+        raise HarnessError(code, details)
     ids = set()
     for call in calls:
         ident, fn = call.get("id"), call.get("function") or {}
@@ -510,7 +629,9 @@ def _validate_native_stream_result(token_count, payload, finish_reason):
         try:
             arguments = json.loads(fn.get("arguments", ""))
         except (TypeError, ValueError) as error:
-            raise HarnessError("MIMO_STREAM_LENGTH_EXHAUSTED" if finish_reason == "length" else "MIMO_STREAM_TOOL_INCOMPLETE") from error
+            code = "MIMO_STREAM_LENGTH_EXHAUSTED" if finish_reason == "length" else "MIMO_STREAM_TOOL_INCOMPLETE"
+            details = _stream_generation_account(token_count, payload, finish_reason) if code == "MIMO_STREAM_LENGTH_EXHAUSTED" else None
+            raise HarnessError(code, details) from error
         if not isinstance(arguments, dict):
             incomplete_tool_call()
     return token_count, payload, finish_reason
@@ -1111,8 +1232,15 @@ def _completion_fence_needed(agent: Any, latest: dict[str, Any] | None, used: bo
     return any(isinstance(row, dict) and row.get("role") == "assistant" and row.get("tool_calls")
                for row in reversed(messages[:-1]))
 
-def _stable_candidate_nudge_needed(checkpoints: list[dict[str, Any]], latest: dict[str, Any] | None, nudged: bool) -> bool:
+def _stable_candidate_nudge_needed(
+    checkpoints: list[dict[str, Any]],
+    latest: dict[str, Any] | None,
+    nudged: bool,
+    baseline_patch_sha: str | None = None,
+) -> bool:
     """Return true only for a repeated non-empty candidate after successful tools."""
+    if baseline_patch_sha and len(checkpoints) >= 1 and checkpoints[-1]["patch_sha256"] == baseline_patch_sha:
+        return False
     return (not nudged and len(checkpoints) >= 2
             and checkpoints[-1]["patch_sha256"] == checkpoints[-2]["patch_sha256"]
             and type(latest) is dict and latest.get("successful_tools", 0) > 0
@@ -1334,6 +1462,22 @@ def _restore_native_candidate(work_repo: Path, revision: str, task: str,
         raise HarnessError("MIMO_RESUME_RESTORE_FAILED") from exc
 
 
+def _record_checkpoint(record: dict[str, Any] | None, checkpoints: list[dict[str, Any]],
+                        failures: list[dict[str, Any]]) -> None:
+    """Keep a successful snapshot. A failed write stays on the receipt."""
+    if not isinstance(record, dict):
+        return
+    if record.get("write_failed"):
+        failures.append({
+            "step": record.get("step"),
+            "error_type": record.get("error_type"),
+            "bytes": record.get("bytes", 0),
+            "patch_sha256": None,
+        })
+        return
+    checkpoints.append(record)
+
+
 def _snapshot_candidate_checkpoint(work_repo: Path, candidate_dir: Path,
                                     revision: str, step: int) -> dict[str, Any] | None:
     """Save a non-mutating workspace checkpoint after a real agent turn.
@@ -1367,19 +1511,15 @@ def _snapshot_candidate_checkpoint(work_repo: Path, candidate_dir: Path,
             text=True, stderr=subprocess.DEVNULL)
         if not patch:
             return None
-        patch_path = checkpoint_dir / f"step-{step:04d}.patch"
-        status_path = checkpoint_dir / f"step-{step:04d}.status"
-        patch_path.write_bytes(patch)
-        status_path.write_text(status, encoding="utf-8")
+        return publish_checkpoint(checkpoint_dir, step=step, patch=patch, status=status)
+    except (OSError, subprocess.CalledProcessError) as error:
         return {
             "step": step,
-            "bytes": len(patch),
-            "patch": str(patch_path),
-            "status": str(status_path),
-            "patch_sha256": hashlib.sha256(patch).hexdigest(),
+            "write_failed": True,
+            "error_type": type(error).__name__,
+            "bytes": 0,
+            "patch_sha256": None,
         }
-    except (OSError, subprocess.CalledProcessError):
-        return None
     finally:
         if index_path is not None:
             index_path.unlink(missing_ok=True)
@@ -1412,6 +1552,18 @@ def _collect_candidate(work_repo: Path, candidate_dir: Path, revision: str) -> d
             "patch_sha256": hashlib.sha256(patch).hexdigest()}
 
 
+def _rejected_stream_output_total(request_metrics: list[dict[str, Any]] | None) -> int:
+    total = 0
+    for metric in request_metrics or []:
+        account = metric.get("stream_account")
+        if not isinstance(account, dict):
+            continue
+        output_tokens = account.get("output_tokens")
+        if type(output_tokens) is int:
+            total += output_tokens
+    return total
+
+
 def build_receipt(
     agent: Any,
     status: str,
@@ -1428,6 +1580,21 @@ def build_receipt(
     sensitive_values=(),
 ) -> dict[str, Any]:
     stats = getattr(agent.model, "token_stats", None)
+    accepted_output_tokens = getattr(stats, "output_tokens", None)
+    token_usage = {
+        "input_tokens": getattr(stats, "input_tokens", None),
+        "output_tokens": accepted_output_tokens,
+        "cache_read_tokens": getattr(stats, "cache_read_tokens", None),
+        "cache_creation_tokens": getattr(stats, "cache_creation_tokens", None),
+    }
+    rejected_output_tokens = _rejected_stream_output_total(request_metrics)
+    token_usage["quality_output_tokens"] = accepted_output_tokens if type(accepted_output_tokens) is int else None
+    if type(accepted_output_tokens) is int:
+        token_usage["consumed_output_tokens"] = accepted_output_tokens + rejected_output_tokens
+    elif rejected_output_tokens:
+        token_usage["consumed_output_tokens"] = rejected_output_tokens
+    else:
+        token_usage["consumed_output_tokens"] = None
     receipt = {
         "schema": "ai-core.mimo-harness-receipt/v1",
         "public_asset": {"name": "mimoagent", "revision": MIMOAGENT_COMMIT},
@@ -1438,12 +1605,7 @@ def build_receipt(
         "steps": getattr(agent, "_steps_taken", None),
         "model_calls": getattr(agent.model, "n_calls", None),
         "compactions": getattr(agent, "_compact_count", None),
-        "token_usage": {
-            "input_tokens": getattr(stats, "input_tokens", None),
-            "output_tokens": getattr(stats, "output_tokens", None),
-            "cache_read_tokens": getattr(stats, "cache_read_tokens", None),
-            "cache_creation_tokens": getattr(stats, "cache_creation_tokens", None),
-        },
+        "token_usage": token_usage,
         "generation": generation,
         "preflight": preflight,
         "performance": {
@@ -1892,6 +2054,26 @@ def run_task(
 
     adaptive_output_budget_events: list[dict[str, Any]] = []
     agent_ref: Any = None
+    resume_baseline_pending = False
+    post_edit_validation_command_holder: list[str | None] = [None]
+    post_edit_validation_events_holder: list[list[dict[str, Any]]] = []
+
+    def _maybe_inject_resume_baseline_validation() -> None:
+        nonlocal resume_baseline_pending
+        command = post_edit_validation_command_holder[0]
+        events = post_edit_validation_events_holder[0] if post_edit_validation_events_holder else None
+        if not resume_baseline_pending or agent_ref is None or not command or events is None:
+            return
+        resume_baseline_pending = False
+        validation = _run_post_edit_validation_action(agent_ref, command)
+        events.append(_post_edit_validation_event_from_outcome(
+            validation,
+            command,
+            reason="resume_baseline",
+            step=getattr(agent_ref, "_steps_taken", None),
+        ))
+        agent_ref.add_message("user", _resume_baseline_validation_message(validation, command))
+
     adaptive_context_events: list[dict[str, Any]] = []
     auto_compaction_history: tuple[int, int] | None = None
     auto_compactions = 0
@@ -1907,9 +2089,11 @@ def run_task(
             self.last_stream_ttft_ms: float | None = None
 
         def _query(self, messages: list[dict[str, Any]], **kwargs: Any) -> tuple[Any, dict[str, Any]]:
+            _maybe_inject_resume_baseline_validation()
             return _call_unwrapped_query(OpenAIChatModel, self, messages, kwargs)
 
         def _query_streaming(self, messages, call_kwargs):
+            _maybe_inject_resume_baseline_validation()
             # Keep mimoagent's public indexed-chunk contract, while retaining
             # llama.cpp's additive ``timings`` extension from the final chunk.
             # The upstream method intentionally discards unknown provider
@@ -2229,7 +2413,11 @@ def run_task(
                     error_code = getattr(error, "code", type(error).__name__)
                     current_budget = int(self.config.model_kwargs.get("max_tokens", max_tokens))
                     next_budget = _next_adaptive_output_budget(current_budget, max_tokens, context_window)
+                    stream_account = getattr(error, "details", None)
+                    if not isinstance(stream_account, dict):
+                        stream_account = None
                     if (error_code == "MIMO_STREAM_LENGTH_EXHAUSTED"
+                            and _length_budget_retry_allowed(error)
                             and (adaptive_effort or adaptive_steps)
                             and not length_recovery_attempted
                             and next_budget > current_budget):
@@ -2263,6 +2451,7 @@ def run_task(
                                 "next_max_tokens": next_budget,
                                 "correlation_id": correlation_id,
                                 "recovered_from_correlation_id": previous_correlation_id,
+                                "stream_account": stream_account,
                             })
                             continue
                     failure = _error_observation(
@@ -2275,22 +2464,11 @@ def run_task(
                         "wall_seconds": round(time.monotonic() - request_started, 6),
                         "error_code": error_code,
                         "failure": failure,
+                        "stream_account": stream_account,
+                        "requested_max_tokens": current_budget,
                     })
                     raise
                 break
-            finish_reason = getattr(self, "last_finish_reason", None)
-            if (adaptive_context and not is_compaction and finish_reason == "length"
-                    and isinstance(response, dict) and response.get("tool_calls")):
-                current_budget = int(self.config.model_kwargs.get("max_tokens", max_tokens))
-                next_budget = _next_adaptive_output_budget(current_budget, max_tokens, context_window)
-                if next_budget > current_budget:
-                    self.config.model_kwargs["max_tokens"] = next_budget
-                    adaptive_output_budget_events.append({
-                        "reason": "length_ended_complete_tool_call",
-                        "previous_max_tokens": current_budget,
-                        "next_max_tokens": next_budget,
-                        "step": getattr(agent_ref, "_steps_taken", None),
-                    })
             request_metrics.append({
                 "status": "ok",
                 "phase": result["phase"],
@@ -2313,6 +2491,8 @@ def run_task(
     revision = _prepare_workspace(source, work)
     post_edit_validation_command = _select_post_edit_validation_command(work, task)
     post_edit_validation_events: list[dict[str, Any]] = []
+    post_edit_validation_command_holder[0] = post_edit_validation_command
+    post_edit_validation_events_holder.append(post_edit_validation_events)
     candidate_dir = Path(os.environ.get("MIMO_CANDIDATE_DIR", "/candidate")).resolve()
     resume_manifest=os.environ.get("MIMO_RESUME_MANIFEST")
     resume_digest=os.environ.get("MIMO_RESUME_MANIFEST_SHA256")
@@ -2323,6 +2503,8 @@ def run_task(
             raise HarnessError("MIMO_RESUME_BINDING_REQUIRED")
         prior_context,resume_binding=_restore_native_candidate(work,revision,task,resume_manifest,resume_digest)
         effective_task=task+prior_context
+    resume_baseline_pending = _resume_baseline_validation_needed(
+        resume_binding, post_edit_validation_command)
     preflights: list[dict[str, Any]] = []
     capability_tools = _register_capability_tools()
     try:
@@ -2499,6 +2681,7 @@ def run_task(
     agent._do_compact = retain_archive_after_native_compact
     adaptive_step_events: list[dict[str, Any]] = []
     candidate_checkpoints: list[dict[str, Any]] = []
+    checkpoint_write_failures: list[dict[str, Any]] = []
     candidate_stability_nudged = False
     candidate_stability_events: list[dict[str, Any]] = []
     loop_streak_nudged = False
@@ -2525,28 +2708,13 @@ def run_task(
                 # test after every individual file operation. The existing
                 # BashTool and LocalEnvironment remain the only execution
                 # boundary; this is not a second Agent Loop.
-                validation = agent.execute_action({
-                    "tool": "bash",
-                    "params": {"command": post_edit_validation_command, "cwd": "/workspace"},
-                })
-                post_edit_validation_events.append({
-                    "step": getattr(agent, "_steps_taken", None),
-                    "edited_tool_calls": len(edit_indexes),
-                    "status": "PASS" if _tool_outcome_succeeded(validation) else "FAIL",
-                    "command": post_edit_validation_command,
-                    "returncode": (validation.get("metadata", {}) or {}).get("returncode")
-                    if isinstance(validation, dict) else None,
-                    "duration": (validation.get("metadata", {}) or {}).get("duration")
-                    if isinstance(validation, dict) else None,
-                    "output_sha256": hashlib.sha256(
-                        str(validation.get("output", "") if isinstance(validation, dict) else "")
-                        .encode("utf-8")
-                    ).hexdigest(),
-                    "output_bytes": len(
-                        str(validation.get("output", "") if isinstance(validation, dict) else "")
-                        .encode("utf-8")
-                    ),
-                })
+                validation = _run_post_edit_validation_action(agent, post_edit_validation_command)
+                post_edit_validation_events.append(_post_edit_validation_event_from_outcome(
+                    validation,
+                    post_edit_validation_command,
+                    step=getattr(agent, "_steps_taken", None),
+                    edited_tool_calls=len(edit_indexes),
+                ))
                 outcomes[edit_indexes[-1]] = _with_post_edit_validation(
                     outcomes[edit_indexes[-1]], validation, post_edit_validation_command)
         tool_turn_progress.append({
@@ -2565,8 +2733,7 @@ def run_task(
         original_after_step()
         current = agent._steps_taken
         checkpoint = _snapshot_candidate_checkpoint(work, candidate_dir, revision, current)
-        if checkpoint is not None:
-            candidate_checkpoints.append(checkpoint)
+        _record_checkpoint(checkpoint, candidate_checkpoints, checkpoint_write_failures)
         if not adaptive_steps:
             return
         latest = tool_turn_progress[-1] if tool_turn_progress else None
@@ -2596,7 +2763,12 @@ def run_task(
                     "length": streak["length"],
                     "signature_sha256": hashlib.sha256(streak["signature"].encode()).hexdigest(),
                 })
-        if _stable_candidate_nudge_needed(candidate_checkpoints, latest, candidate_stability_nudged):
+        resume_baseline_patch_sha = (
+            resume_binding.get("patch_sha256") if isinstance(resume_binding, dict) else None
+        )
+        if _stable_candidate_nudge_needed(
+            candidate_checkpoints, latest, candidate_stability_nudged, resume_baseline_patch_sha
+        ):
             candidate_stability_nudged = True
             guidance = completion_verification_guidance()
             agent.add_message("user", guidance["message"])
@@ -2656,12 +2828,30 @@ def run_task(
     agent.after_step = adaptive_after_step
     started = time.monotonic()
     run_started_at = datetime.now(timezone.utc).isoformat()
+    faulthandler.enable(all_threads=False)
+    forced_checkpoint: dict[str, Any] | None = None
+    interrupted: SupervisionInterrupt | None = None
+
+    def _on_sigterm(signum: int, _frame: object) -> None:
+        raise SupervisionInterrupt(signum)
+
+    previous_term = signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         try:
             status, message = agent.run(effective_task)
             failure = None
             if status != "Idle" and request_metrics and isinstance(request_metrics[-1].get("failure"), dict):
                 failure = request_metrics[-1]["failure"]
+        except SupervisionInterrupt as stop:
+            interrupted = stop
+            forced_checkpoint = _snapshot_candidate_checkpoint(
+                work, candidate_dir, revision,
+                (candidate_checkpoints[-1]["step"] + 1) if candidate_checkpoints else 1,
+            )
+            _record_checkpoint(forced_checkpoint, candidate_checkpoints, checkpoint_write_failures)
+            status = "Interrupted"
+            message = "sigterm"
+            failure = None
         except Exception as error:
             status = "FAILED"
             message = getattr(error, "code", type(error).__name__)
@@ -2712,15 +2902,26 @@ def run_task(
                 "checkpoint_step": checkpoint["step"],
             })
         receipt["candidate_checkpoints"] = candidate_checkpoints
+        receipt["checkpoint_write_failures"] = checkpoint_write_failures
         receipt["wall_seconds"] = round(time.monotonic() - started, 3)
         receipt["paged_read_observations"] = paged_read_observations
         receipt["native_bash_observations"] = bash_archive.receipt()
         if resume_binding:
             receipt["resume_binding"]=resume_binding
+        if interrupted is not None:
+            receipt["supervision"] = supervision_fields(
+                reason="sigterm",
+                returncode=128 + interrupted.signum,
+                signum=interrupted.signum,
+                started_at=run_started_at,
+                finished_at=run_finished_at,
+                checkpoint=forced_checkpoint,
+            )
         if receipt_path:
-            Path(receipt_path).write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
+            atomic_write_text(Path(receipt_path), json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
         return receipt
     finally:
+        signal.signal(signal.SIGTERM, previous_term)
         cleanup = getattr(env, "cleanup", None)
         if callable(cleanup):
             cleanup()
