@@ -83,7 +83,10 @@ if [[ -n "${MIMO_RUN_TIMEOUT_SECONDS:-}" ]]; then
     -e "MIMO_RUN_TIMEOUT_SECONDS=$MIMO_RUN_TIMEOUT_SECONDS"
     -e "MIMO_RUN_KILL_AFTER_SECONDS=$kill_after"
   )
-  run_prefix=(timeout --verbose --signal=TERM --kill-after="${kill_after}" "${MIMO_RUN_TIMEOUT_SECONDS}")
+  # --foreground keeps TERM on the compose client rather than moving it to a
+  # detached process group; Compose can then stop the run container using its
+  # declared SIGTERM/20s grace contract.
+  run_prefix=(timeout --foreground --verbose --signal=TERM --kill-after="${kill_after}" "${MIMO_RUN_TIMEOUT_SECONDS}")
 fi
 exec "${run_prefix[@]}" docker compose "${compose_env_args[@]}" -f "$compose_file" --profile mimo-harness run --rm \
   -e MIMO_SOURCE_HOST="$repo_path" \

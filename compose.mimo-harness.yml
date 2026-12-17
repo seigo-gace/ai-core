@@ -7,6 +7,9 @@ services:
       dockerfile: Dockerfile.mimo-harness
     image: ${MIMO_HARNESS_IMAGE:-ai-core-mimo-harness:local}
     init: true
+    # Keep Docker stop and the external timeout on the same signal that the
+    # harness handles for checkpoint/receipt publication.
+    stop_signal: SIGTERM
     stop_grace_period: 20s
     network_mode: host
     volumes:

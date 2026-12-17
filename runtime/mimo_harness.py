@@ -761,7 +761,9 @@ def _agent_query_kwargs(model_kwargs: dict[str, Any], query_kwargs: dict[str, An
 
 
 
-def _stream_generation_account(token_count, payload, finish_reason) -> dict[str, Any]:
+def _stream_generation_account(
+    token_count, payload, finish_reason, *, truncation_kind: str | None = None
+) -> dict[str, Any]:
     """Count one rejected stream. Accepted turns stay on a separate ledger."""
     output_tokens = getattr(token_count, "output_tokens", None)
     input_tokens = getattr(token_count, "input_tokens", None)
@@ -778,6 +780,12 @@ def _stream_generation_account(token_count, payload, finish_reason) -> dict[str,
         "content_chars": len(content) if isinstance(content, str) else None,
         "reasoning_chars": len(reasoning) if isinstance(reasoning, str) else None,
         "tool_calls": len(calls),
+        # These are observed structural classifications, not inferred from a
+        # missing receipt.  The validator supplies the kind only when it has
+        # rejected a length-ended body as plain text or an incomplete call.
+        "truncation_kind": truncation_kind,
+        "tool_call_truncated": truncation_kind == "tool_call",
+        "body_truncated": truncation_kind == "body",
         "accepted_output_excluded": True,
     }
 
@@ -787,7 +795,12 @@ def _length_budget_retry_allowed(error: BaseException) -> bool:
     details = getattr(error, "details", None)
     if not isinstance(details, dict):
         return False
-    return details.get("finish_reason") == "length" and type(details.get("tool_calls")) is int and details["tool_calls"] > 0
+    return (
+        details.get("finish_reason") == "length"
+        and details.get("truncation_kind") == "tool_call"
+        and type(details.get("tool_calls")) is int
+        and details["tool_calls"] > 0
+    )
 
 
 def _validate_native_stream_result(token_count, payload, finish_reason):
@@ -805,13 +818,16 @@ def _validate_native_stream_result(token_count, payload, finish_reason):
         # completion tokens are not added to the accepted output ledger.
         raise HarnessError(
             "MIMO_STREAM_LENGTH_EXHAUSTED",
-            _stream_generation_account(token_count, payload, finish_reason),
+            _stream_generation_account(token_count, payload, finish_reason, truncation_kind="body"),
         )
     if bool(calls) != (finish_reason in ("tool_calls", "length")):
         raise HarnessError("MIMO_STREAM_TOOL_TERMINAL_MISMATCH")
     def incomplete_tool_call():
         code = "MIMO_STREAM_LENGTH_EXHAUSTED" if finish_reason == "length" else "MIMO_STREAM_TOOL_INCOMPLETE"
-        details = _stream_generation_account(token_count, payload, finish_reason) if code == "MIMO_STREAM_LENGTH_EXHAUSTED" else None
+        details = (
+            _stream_generation_account(token_count, payload, finish_reason, truncation_kind="tool_call")
+            if code == "MIMO_STREAM_LENGTH_EXHAUSTED" else None
+        )
         raise HarnessError(code, details)
     ids = set()
     for call in calls:
@@ -823,7 +839,10 @@ def _validate_native_stream_result(token_count, payload, finish_reason):
             arguments = json.loads(fn.get("arguments", ""))
         except (TypeError, ValueError) as error:
             code = "MIMO_STREAM_LENGTH_EXHAUSTED" if finish_reason == "length" else "MIMO_STREAM_TOOL_INCOMPLETE"
-            details = _stream_generation_account(token_count, payload, finish_reason) if code == "MIMO_STREAM_LENGTH_EXHAUSTED" else None
+            details = (
+                _stream_generation_account(token_count, payload, finish_reason, truncation_kind="tool_call")
+                if code == "MIMO_STREAM_LENGTH_EXHAUSTED" else None
+            )
             raise HarnessError(code, details) from error
         if not isinstance(arguments, dict):
             incomplete_tool_call()
@@ -1811,6 +1830,11 @@ def build_receipt(
             "started_at": started_at,
             "finished_at": finished_at,
             "request_metrics": request_metrics or [],
+            "rejected_streams": [
+                metric["stream_account"]
+                for metric in request_metrics or []
+                if isinstance(metric.get("stream_account"), dict)
+            ],
             **_performance_phase_totals(request_metrics or []),
         },
         # Additive public capability evidence; no hidden reasoning is stored.

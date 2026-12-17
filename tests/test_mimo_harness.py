@@ -1003,6 +1003,9 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertFalse(account["cumulative"])
         self.assertEqual(account["output_tokens"], 1152)
         self.assertEqual(account["tool_calls"], 0)
+        self.assertEqual(account["truncation_kind"], "body")
+        self.assertTrue(account["body_truncated"])
+        self.assertFalse(account["tool_call_truncated"])
         self.assertTrue(account["accepted_output_excluded"])
         self.assertNotEqual(accepted_output_tokens, account["output_tokens"])
         self.assertFalse(_length_budget_retry_allowed(caught.exception))
@@ -1012,6 +1015,9 @@ class MimoHarnessTests(unittest.TestCase):
         with self.assertRaises(HarnessError) as tool_cut:
             _validate_native_stream_result(SimpleNamespace(input_tokens=20, output_tokens=8), partial, "length")
         self.assertEqual(tool_cut.exception.details["tool_calls"], 1)
+        self.assertEqual(tool_cut.exception.details["truncation_kind"], "tool_call")
+        self.assertTrue(tool_cut.exception.details["tool_call_truncated"])
+        self.assertFalse(tool_cut.exception.details["body_truncated"])
         self.assertTrue(_length_budget_retry_allowed(tool_cut.exception))
         complete = {
             "content": None,
@@ -1064,12 +1070,14 @@ class MimoHarnessTests(unittest.TestCase):
             receipt["token_usage"]["consumed_output_tokens"],
             accepted_output_tokens + account["output_tokens"],
         )
+        self.assertEqual(receipt["performance"]["rejected_streams"], [account])
 
     def test_compose_uses_declared_harness_image_variable(self):
         from pathlib import Path
         compose = Path(__file__).resolve().parents[1] / "compose.mimo-harness.yml"
         text = compose.read_text(encoding="utf-8")
         self.assertIn("image: ${MIMO_HARNESS_IMAGE:-ai-core-mimo-harness:local}", text)
+        self.assertIn("stop_signal: SIGTERM", text)
 
 if __name__ == "__main__":
     unittest.main()
