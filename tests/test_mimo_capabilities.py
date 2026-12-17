@@ -127,6 +127,18 @@ class CapabilityCatalogTests(unittest.TestCase):
             self.assertTrue(item.revision.startswith("sha256:"))
             self.assertEqual(item.skill_files, ())
 
+    def test_search_revision_is_accepted_for_first_public_load(self):
+        with tempfile.TemporaryDirectory() as root:
+            public_root = Path(__file__).parents[1] / "runtime" / "vendor" / "skills"
+            catalog = CapabilityCatalog(root, public_roots=(public_root,))
+            result = catalog.search("systematic debugging")
+            item = catalog.load(result[0]["name"], revision=result[0]["revision"])
+            self.assertIsNotNone(item)
+            self.assertTrue(item.revision.startswith("sha256:"))
+            self.assertIsNone(catalog.load(result[0]["name"], offset=1, revision=result[0]["revision"]))
+            paged = catalog.load(item.name, offset=1, revision=item.revision)
+            self.assertIsNotNone(paged)
+
     def test_workspace_skill_load_exposes_bounded_related_files(self):
         with tempfile.TemporaryDirectory() as root:
             skill = Path(root) / ".agents" / "skills" / "local-check"

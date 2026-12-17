@@ -288,7 +288,12 @@ class CapabilityCatalog:
                 return None
             raw = resolved.read_bytes()
             version = "sha256:" + hashlib.sha256(raw).hexdigest()
-            if revision is not None and revision != version:
+            # A search result carries the pinned public/workspace discovery
+            # revision. Accept that value only for the first page; later
+            # pages remain bound to the content hash returned by this load.
+            discovery_revision = item.revision
+            allowed_revisions = (version,) if offset else (version, discovery_revision)
+            if revision is not None and revision not in allowed_revisions:
                 return None
             content = raw.decode("utf-8", errors="replace")
             if offset > len(content):
