@@ -210,6 +210,8 @@ class SupervisionTests(unittest.TestCase):
             self.assertEqual(wrapped.returncode, 0, msg=wrapped.stderr)
             wrapped_text = capture.read_text(encoding="utf-8")
             self.assertIn("timeout --signal=TERM --kill-after=5 30 docker compose ", wrapped_text)
+            self.assertIn("-e MIMO_RUN_TIMEOUT_SECONDS=30", wrapped_text)
+            self.assertIn("-e MIMO_RUN_KILL_AFTER_SECONDS=5", wrapped_text)
 
 
 if __name__ == "__main__":
