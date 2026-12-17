@@ -537,6 +537,52 @@ def _model_token_delta(before: dict[str, int | None], after: dict[str, int | Non
     return delta
 
 
+def _llama_timings(value: Any) -> dict[str, int | float] | None:
+    """Keep only numeric llama.cpp timing/cache fields from a response.
+
+    llama.cpp exposes these fields as an additive response extension when
+    ``timings_per_token`` is requested.  They are provider measurements, not
+    estimates derived from wall time.  Unknown or nested non-numeric fields
+    are deliberately ignored so receipts cannot retain provider internals.
+    """
+    if not isinstance(value, dict):
+        return None
+    allowed = {
+        "prompt_n", "prompt_ms", "prompt_per_second", "predicted_n",
+        "predicted_ms", "predicted_per_second", "cache_n", "cache_hits",
+        "cache_misses",
+    }
+    result: dict[str, int | float] = {}
+    for key in allowed:
+        item = value.get(key)
+        if type(item) in (int, float) and item >= 0:
+            result[key] = item
+    return result or None
+
+
+def _performance_phase_totals(request_metrics: list[dict[str, Any]]) -> dict[str, float | int | None]:
+    """Aggregate only provider-reported phases; never infer them from wall time."""
+    rows = [row.get("provider_timings") for row in request_metrics
+            if isinstance(row, dict) and isinstance(row.get("provider_timings"), dict)]
+    if not rows:
+        return {
+            "ttft_seconds": None,
+            "prefill_seconds": None,
+            "decode_seconds": None,
+            "provider_timing_requests": 0,
+            "provider_timing_unknown_reason": "llama.cpp did not return timings_per_token data",
+        }
+    prompt_ms = sum(row["prompt_ms"] for row in rows if type(row.get("prompt_ms")) in (int, float))
+    predicted_ms = sum(row["predicted_ms"] for row in rows if type(row.get("predicted_ms")) in (int, float))
+    return {
+        "ttft_seconds": None,
+        "prefill_seconds": round(prompt_ms / 1000, 6) if prompt_ms else None,
+        "decode_seconds": round(predicted_ms / 1000, 6) if predicted_ms else None,
+        "provider_timing_requests": len(rows),
+        "provider_timing_unknown_reason": "llama.cpp does not expose TTFT in this response contract",
+    }
+
+
 class _BashObservationArchive:
     """Capture native decoded output before BashTool's first irreversible cut.
 
@@ -1154,10 +1200,7 @@ def build_receipt(
             "started_at": started_at,
             "finished_at": finished_at,
             "request_metrics": request_metrics or [],
-            "ttft_seconds": None,
-            "prefill_seconds": None,
-            "decode_seconds": None,
-            "unknown_reason": "the current local Gate/client contract does not expose provider phase timings",
+            **_performance_phase_totals(request_metrics or []),
         },
         # Additive public capability evidence; no hidden reasoning is stored.
         "capability_profile": capability_profile or {},
@@ -1580,12 +1623,74 @@ def run_task(
     paged_indexes = {}
 
     class BudgetedOpenAIChatModel(OpenAIChatModel):
+        def __init__(self, **kwargs: Any):
+            super().__init__(**kwargs)
+            self.last_provider_timings: dict[str, int | float] | None = None
+
         def _query(self, messages: list[dict[str, Any]], **kwargs: Any) -> tuple[Any, dict[str, Any]]:
             return _call_unwrapped_query(OpenAIChatModel, self, messages, kwargs)
 
         def _query_streaming(self, messages, call_kwargs):
-            # Reuse the existing mimoagent SDK and indexed chunk aggregation.
-            token_count, payload, finish_reason = _validate_native_stream_result(*super()._query_streaming(messages, call_kwargs))
+            # Keep mimoagent's public indexed-chunk contract, while retaining
+            # llama.cpp's additive ``timings`` extension from the final chunk.
+            # The upstream method intentionally discards unknown provider
+            # fields, so this is the smallest adapter at the model boundary;
+            # it does not add a second loop or state owner.
+            stream_options = dict(call_kwargs.pop("stream_options", None) or {})
+            stream_options.setdefault("include_usage", True)
+            stream = self.client.chat.completions.create(
+                model=self.config.model_name, messages=messages, stream=True,
+                stream_options=stream_options, **call_kwargs
+            )
+            content_parts: list[str] = []
+            reasoning_parts: list[str] = []
+            signature_parts: list[str] = []
+            tool_calls: dict[int, dict] = {}
+            usage = None
+            finish_reason = None
+            provider_timings = None
+            for chunk in stream:
+                usage = getattr(chunk, "usage", None) or usage
+                extra = getattr(chunk, "model_extra", None)
+                if isinstance(extra, dict):
+                    provider_timings = _llama_timings(extra.get("timings")) or provider_timings
+                if not getattr(chunk, "choices", None):
+                    continue
+                finish_reason = getattr(chunk.choices[0], "finish_reason", None) or finish_reason
+                delta = chunk.choices[0].delta
+                if delta is None:
+                    continue
+                if delta.content:
+                    content_parts.append(delta.content)
+                reasoning = getattr(delta, "reasoning_content", None)
+                if reasoning:
+                    reasoning_parts.append(reasoning)
+                sig = getattr(delta, "reasoning_signature", None)
+                if sig:
+                    signature_parts.append(sig)
+                for tc in delta.tool_calls or []:
+                    slot = tool_calls.setdefault(
+                        tc.index, {"id": None, "type": "function",
+                                    "function": {"name": "", "arguments": ""}})
+                    if tc.id:
+                        slot["id"] = tc.id
+                    if tc.type:
+                        slot["type"] = tc.type
+                    if tc.function:
+                        slot["function"]["name"] += tc.function.name or ""
+                        slot["function"]["arguments"] += tc.function.arguments or ""
+            payload: dict[str, Any] = {"content": "".join(content_parts) or None}
+            if tool_calls:
+                payload["tool_calls"] = [tool_calls[i] for i in sorted(tool_calls)]
+            if reasoning_parts:
+                payload["reasoning_content"] = "".join(reasoning_parts)
+            if signature_parts:
+                payload["reasoning_signature"] = "".join(signature_parts)
+            self.last_provider_timings = provider_timings
+            from mimoagent.models.openai_chat import _extract_token_stats
+            token_count = _extract_token_stats(usage)
+            token_count, payload, finish_reason = _validate_native_stream_result(
+                token_count, payload, finish_reason)
             self.last_finish_reason = finish_reason
             return token_count, payload, finish_reason
 
@@ -1819,6 +1924,11 @@ def run_task(
                     "correlation_id":correlation_id})
             request_started = time.monotonic()
             try:
+                # Non-streaming native compaction is intentionally handled by
+                # the pinned public query path, which does not expose unknown
+                # response extensions. Never attribute a prior stream's
+                # timings to this request.
+                self.last_provider_timings = None
                 wire_kwargs["extra_headers"] = {
                     **(self.config.model_kwargs.get("extra_headers") or {}),
                     **(wire_kwargs.get("extra_headers") or {}),
@@ -1856,6 +1966,7 @@ def run_task(
                 "phase": result["phase"],
                 "correlation_id": correlation_id,
                 "wire_token_usage": _model_token_delta(token_before, _model_token_snapshot(self)),
+                "provider_timings": self.last_provider_timings,
                 "wall_seconds": round(time.monotonic() - request_started, 6),
                 "input_tokens": result.get("input_tokens"),
                 "requested_max_tokens": result.get("requested_max_tokens"),
@@ -1985,6 +2096,13 @@ def run_task(
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": stream_enabled,
+            # These are native llama.cpp request controls.  cache_prompt
+            # enables prefix reuse; timings_per_token exposes measured
+            # prefill/decode data.  MiMo's template requires an explicit
+            # thinking choice so the selected capability is reproducible.
+            "cache_prompt": True,
+            "timings_per_token": True,
+            "chat_template_kwargs": {"enable_thinking": True},
             "extra_headers": {"X-AI-Core-Client": "mimo-harness"},
         },
         timeout=timeout,

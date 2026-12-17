@@ -432,6 +432,37 @@ class MimoHarnessTests(unittest.TestCase):
         b["cache_read_tokens"]=None
         self.assertIsNone(_model_token_delta(a,b)["input_tokens_not_cached"])
 
+    def test_llama_timings_keep_measured_phase_and_cache_fields_only(self):
+        from runtime.mimo_harness import _llama_timings, _performance_phase_totals
+        timings = _llama_timings({
+            "prompt_n": 1200, "prompt_ms": 345.5,
+            "predicted_n": 40, "predicted_ms": 7100,
+            "cache_n": 900, "private_trace": "discard",
+        })
+        self.assertEqual(timings, {
+            "prompt_n": 1200, "prompt_ms": 345.5,
+            "predicted_n": 40, "predicted_ms": 7100,
+            "cache_n": 900,
+        })
+        self.assertEqual(_performance_phase_totals([
+            {"provider_timings": timings},
+            {"provider_timings": None},
+        ]), {
+            "ttft_seconds": None,
+            "prefill_seconds": 0.3455,
+            "decode_seconds": 7.1,
+            "provider_timing_requests": 1,
+            "provider_timing_unknown_reason": "llama.cpp does not expose TTFT in this response contract",
+        })
+
+    def test_llama_timings_missing_stays_unknown(self):
+        from runtime.mimo_harness import _llama_timings, _performance_phase_totals
+        self.assertIsNone(_llama_timings({"timings": "not-a-measurement"}))
+        result = _performance_phase_totals([{"provider_timings": None}])
+        self.assertIsNone(result["prefill_seconds"])
+        self.assertIsNone(result["decode_seconds"])
+        self.assertEqual(result["provider_timing_requests"], 0)
+
     def test_native_bash_archive_before_truncation_no_duplicate_effect(self):
         from runtime.mimo_harness import _BashObservationArchive, _install_bash_observation_archive
         from mimoagent.tools.mimocode.bash import BashTool
