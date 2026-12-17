@@ -1,5 +1,12 @@
 FROM python:3.12-slim
 
+# The component runs read-only with a writable tmpfs supplied by Compose.
+# Keep mimoagent/Aider state out of the image and out of the host even when
+# this image is invoked directly instead of through the Compose profile.
+ENV HOME=/tmp \
+    XDG_CONFIG_HOME=/tmp/config \
+    XDG_CACHE_HOME=/tmp/cache
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates nodejs npm ripgrep \
     && ln -s /usr/bin/nodejs /usr/local/bin/node \

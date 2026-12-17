@@ -625,3 +625,18 @@ field as `harness_first_meaningful_stream_event` rather than inferring it from
 wall time. Non-streaming compaction requests remain `UNKNOWN`. This is an
 additive measurement only: it does not change the pinned mimoagent loop,
 retry policy, cache settings, or candidate acceptance.
+
+## Read-only Docker defaults (2026-12-17)
+
+`Dockerfile.mimo-harness` now sets `HOME=/tmp`, `XDG_CONFIG_HOME=/tmp/config`,
+and `XDG_CACHE_HOME=/tmp/cache` in the image. This keeps mimoagent and Aider
+configuration writes inside the Compose-provided temporary filesystem even when
+the image is invoked directly; the source remains read-only and candidate
+output remains on the explicitly mounted candidate volume. With
+`ai-core-mimo-harness:ttft-v3` (manifest
+`sha256:43c4893351b3fffdb73ec4d21322306f5436284809157153752457e8c222f88a`),
+the Docker-only verification passed 104/104 MiMo Harness tests and 107/107
+Model Gate tests without caller-provided HOME/XDG overrides, plus Python
+compilation and Node 20.19.2, Python 3.12.14, and ripgrep 14.1.1 checks.
+This verifies the container boundary only; it does not imply live model
+acceptance or candidate promotion.
