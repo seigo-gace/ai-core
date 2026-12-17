@@ -564,4 +564,20 @@ failure feedback attached to the existing native observation. The Aider
 `reflected_message` field is not copied into a second retry/state machine; the
 same pinned MiMo loop receives the returned failure observation. This is an
 explicit adapter decision, not a claim that the custom code is Aider's direct
-runtime implementation.
+ runtime implementation.
+
+## Bounded failure projection verification (2026-12-17)
+
+Commit `efd9f388c` connects the failure projection to MiMoCode's pinned
+`bound_output` implementation. A deterministic Docker test with a 20,000-byte
+failure retained the first and last diagnostic lines, reduced the model-visible
+projection to at most 8,192 bytes, and preserved the SHA-256 and original byte
+count in the post-edit receipt. The rebuilt image is
+`ai-core-mimo-harness:aider-post-edit-v4`
+(`sha256:8a080447313d5410c64c576141550005da18c869ac814394ab5991bed1a82aa9`).
+Docker-only verification passed 102/102 MiMo tests, 107/107 Model Gate tests,
+Python compilation with a writable `/tmp` pycache, and Node 20.19.2, Python
+3.12.14, and ripgrep 14.1.1 availability. Compose profile expansion also
+passed with a non-secret validation placeholder; no model, container, or live
+runtime was restarted. This is a context/feedback improvement, not proof of
+MiMo practical completion or candidate acceptance.
