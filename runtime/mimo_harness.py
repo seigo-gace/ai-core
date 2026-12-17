@@ -1786,7 +1786,8 @@ def _mimocode_runtime_tool_names(task: str, capability_tools: tuple[str, ...]) -
     normalized = task.casefold()
     delegation = any(signal in normalized for signal in (
         "delegate", "delegation", "subagent", "sub-agent", "parallel work",
-        "parallelize", "independent agent", "分担", "並列",
+        "parallelize", "independent agent", "委任", "委譲", "サブエージェント",
+        "子エージェント", "開発を任せ", "代理", "分担", "並列",
     ))
     core = tuple(name for name in _MIMOCODE_CORE_TOOL_NAMES if name != "task")
     if delegation:

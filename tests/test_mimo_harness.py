@@ -153,8 +153,10 @@ class MimoHarnessTests(unittest.TestCase):
         extra = ("skill_search", "skill_load", "repo_map", "read_budgeted", "lsp_lookup")
         ordinary = _mimocode_runtime_tool_names("Fix the parser and run its tests", extra)
         delegated = _mimocode_runtime_tool_names("Delegate parallel work to an independent subagent", extra)
+        japanese_delegated = _mimocode_runtime_tool_names("この作業を開発サブエージェントへ委任", extra)
         self.assertNotIn("task", ordinary)
         self.assertIn("task", delegated)
+        self.assertIn("task", japanese_delegated)
         self.assertEqual(ordinary[:7], ("bash", "read", "write", "edit", "grep", "glob", "compact"))
         self.assertEqual(ordinary[-5:], extra)
 
