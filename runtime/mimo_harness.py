@@ -586,6 +586,8 @@ def _build_generation_receipt(
     requested_max_tokens: int,
     stream: bool,
     seed: int | None,
+    tool_choice: str | None = None,
+    enable_thinking: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     sampler_request, sampler_generation = _explicit_sampler_fields()
     generation = {
@@ -595,6 +597,8 @@ def _build_generation_receipt(
         "stream": stream,
         "seed": seed,
         "sampler_source": _LLAMA_SAMPLER_SOURCE,
+        "tool_choice": tool_choice,
+        "enable_thinking": enable_thinking,
         **sampler_generation,
     }
     return generation, sampler_request
@@ -2167,10 +2171,19 @@ def run_task(
     adaptive_effort: bool = True,
     max_step_limit: int | None = None,
     seed: int | None = None,
+    tool_choice: str | None = None,
+    enable_thinking: bool = True,
+    omit_skill_tools: bool = False,
 ) -> dict[str, Any]:
     """Run one MiMo task in the pinned public native loop and Docker sandbox."""
     if seed is not None and type(seed) is not int:
         raise HarnessError("MIMO_SEED_INVALID", {"seed": seed})
+    if tool_choice is not None and tool_choice not in ("auto", "none", "required"):
+        raise HarnessError("MIMO_TOOL_CHOICE_INVALID", {"tool_choice": tool_choice})
+    if type(enable_thinking) is not bool:
+        raise HarnessError("MIMO_ENABLE_THINKING_INVALID", {"enable_thinking": enable_thinking})
+    if type(omit_skill_tools) is not bool:
+        raise HarnessError("MIMO_OMIT_SKILL_TOOLS_INVALID", {"omit_skill_tools": omit_skill_tools})
     if type(step_limit) is not int or step_limit < 1:
         raise HarnessError("MIMO_STEP_LIMIT_INVALID", {"step_limit": step_limit})
     if max_step_limit is None:
@@ -2670,6 +2683,8 @@ def run_task(
         resume_binding, post_edit_validation_command)
     preflights: list[dict[str, Any]] = []
     capability_tools = _register_capability_tools()
+    if omit_skill_tools:
+        capability_tools = tuple(name for name in capability_tools if name not in ("skill_search", "skill_load"))
     try:
         from mimo_public_inference import detect_tool_call_streak
     except ModuleNotFoundError:
@@ -2789,6 +2804,8 @@ def run_task(
         requested_max_tokens=requested_max_tokens,
         stream=stream_enabled,
         seed=seed,
+        tool_choice=tool_choice,
+        enable_thinking=enable_thinking,
     )
     model_request_kwargs: dict[str, Any] = {
         "base_url": base_url,
@@ -2802,12 +2819,14 @@ def run_task(
         # thinking choice so the selected capability is reproducible.
         "cache_prompt": True,
         "timings_per_token": True,
-        "chat_template_kwargs": {"enable_thinking": True},
+        "chat_template_kwargs": {"enable_thinking": enable_thinking},
         "extra_headers": {"X-AI-Core-Client": "mimo-harness"},
         **sampler_request_fields,
     }
     if seed is not None:
         model_request_kwargs["seed"] = seed
+    if tool_choice is not None:
+        model_request_kwargs["tool_choice"] = tool_choice
     model = BudgetedOpenAIChatModel(
         model_name=model_name,
         model_kwargs=model_request_kwargs,
@@ -3117,6 +3136,9 @@ def main() -> int:
     parser.add_argument("--receipt", default=None)
     parser.add_argument("--adaptive-steps", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--max-step-limit", type=int, default=None)
+    parser.add_argument("--tool-choice", choices=("auto", "none", "required"), default=None)
+    parser.add_argument("--enable-thinking", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--omit-skill-tools", action="store_true")
     args = parser.parse_args()
     try:
         receipt = run_task(
@@ -3129,6 +3151,8 @@ def main() -> int:
             adaptive_effort=args.adaptive_effort,
             receipt_path=args.receipt,
             adaptive_steps=args.adaptive_steps, max_step_limit=args.max_step_limit,
+            tool_choice=args.tool_choice, enable_thinking=args.enable_thinking,
+            omit_skill_tools=args.omit_skill_tools,
         )
     except HarnessError as error:
         print(json.dumps({"schema": "ai-core.mimo-harness-error/v1", "code": error.code, "details": error.details}, ensure_ascii=False))
