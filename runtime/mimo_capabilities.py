@@ -30,6 +30,14 @@ BM25_SCORE_WEIGHT = 0.55
 QUERY_COVERAGE_WEIGHT = 0.35
 SCORE_PRECISION = 4
 STEM_MIN_LENGTH = 3
+# The public systematic-debugging description says "test failure". Observed
+# failure text says "failing" or "failed". These are the same selection term.
+_FAILURE_STEMS = {
+    "fail": "fail",
+    "failed": "fail",
+    "failing": "fail",
+    "failure": "fail",
+}
 
 
 @dataclass(frozen=True)
@@ -62,7 +70,7 @@ _BUILTIN = (
     ),
     Capability(
         name="root-cause-analysis",
-        aliases=("causal debugging", "failure diagnosis", "regression analysis", "root cause"),
+        aliases=("causal debugging", "failure diagnosis", "regression analysis", "root cause", "assertion"),
         description="Separate symptom, trigger, mechanism, and contributing configuration from a real failure.",
         content=(
             "Preserve the original failure and its inputs. Compare the observed output with the contract, "
@@ -100,7 +108,9 @@ _BUILTIN = (
 
 
 def _tokens(value: str) -> list[str]:
-    normalized = value.casefold()
+    spaced = re.sub(r"([a-z\d])([A-Z])", r"\1 \2", value)
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", spaced)
+    normalized = spaced.casefold()
     words = re.findall(r"[^\W_]+", normalized, flags=re.UNICODE)
     tokens: list[str] = []
     for word in words:
@@ -111,6 +121,7 @@ def _tokens(value: str) -> list[str]:
             continue
         if len(word) > STEM_MIN_LENGTH and word.endswith("s") and not word.endswith("ss"):
             word = word[:-1]
+        word = _FAILURE_STEMS.get(word, word)
         tokens.append(word)
     return tokens
 
