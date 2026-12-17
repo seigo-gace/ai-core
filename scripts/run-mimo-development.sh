@@ -23,6 +23,7 @@ else
 fi
 mkdir -p "$candidate_path"
 candidate_path=$(realpath "$candidate_path")
+supervision_log="$candidate_path/supervision.log"
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo_root=$(cd -- "$script_dir/.." && pwd)
@@ -65,6 +66,9 @@ compose_timeout_env_args=()
 printf '[%s] harness_wrapper_start outer_timeout=%s kill_after=%s\n' \
   "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   "${MIMO_RUN_TIMEOUT_SECONDS:-none}" "${MIMO_RUN_KILL_AFTER_SECONDS:-none}" >&2
+printf '[%s] harness_wrapper_start outer_timeout=%s kill_after=%s\n' \
+  "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  "${MIMO_RUN_TIMEOUT_SECONDS:-none}" "${MIMO_RUN_KILL_AFTER_SECONDS:-none}" >> "$supervision_log"
 if [[ -n "${MIMO_RUN_TIMEOUT_SECONDS:-}" ]]; then
   if [[ ! "${MIMO_RUN_TIMEOUT_SECONDS}" =~ ^[0-9]+([.][0-9]+)?$ || "${MIMO_RUN_TIMEOUT_SECONDS}" == 0 ]]; then
     echo "MIMO_RUN_TIMEOUT_SECONDS must be a positive number" >&2
@@ -88,4 +92,9 @@ exec "${run_prefix[@]}" docker compose "${compose_env_args[@]}" -f "$compose_fil
   "${compose_debug_env_args[@]}" \
   "${compose_resume_env_args[@]}" \
   mimo-harness \
-  --task "$task" --repo /workspace --receipt /candidate/receipt.json "$@"
+  --task "$task" --repo /workspace --receipt /candidate/receipt.json "$@" \
+  2> >(while IFS= read -r line; do
+    stamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    printf '[%s] %s\n' "$stamp" "$line" >> "$supervision_log"
+    printf '[%s] %s\n' "$stamp" "$line" >&2
+  done)

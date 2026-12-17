@@ -732,9 +732,10 @@ management process was added; the existing checkpoint and SIGTERM handling is
 used unchanged.
 
 The next-run receipt also records when Python observed SIGTERM and when receipt
-publication began. The existing shell wrapper emits a UTC startup line and
-enables GNU timeout's verbose TERM/KILL events, so the existing `stderr.txt`
-also carries external termination observations when no final receipt survives.
+publication began. The existing shell wrapper persists a UTC startup line and
+enables GNU timeout's verbose TERM/KILL events; timestamped stderr lines are
+also copied into the candidate's `supervision.log`, so external termination
+observations survive even when no final receipt survives.
 A Docker-only mock HTTP test exercises SIGTERM while a short client request is
 blocked and requires checkpoint/receipt publication within the configured
 20-second grace. This is diagnostic evidence, not reconstruction of a missing

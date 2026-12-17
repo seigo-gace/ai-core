@@ -269,6 +269,8 @@ class SupervisionTests(unittest.TestCase):
             )
             self.assertEqual(wrapped.returncode, 0, msg=wrapped.stderr)
             self.assertIn("harness_wrapper_start", wrapped.stderr)
+            supervision_log = (candidate / "supervision.log").read_text(encoding="utf-8")
+            self.assertIn("harness_wrapper_start", supervision_log)
             wrapped_text = capture.read_text(encoding="utf-8")
             self.assertIn("timeout --verbose --signal=TERM --kill-after=5 30 docker compose ", wrapped_text)
             self.assertIn("-e MIMO_RUN_TIMEOUT_SECONDS=30", wrapped_text)
