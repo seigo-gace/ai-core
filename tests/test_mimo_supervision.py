@@ -233,20 +233,15 @@ class SupervisionTests(unittest.TestCase):
             stub_bin = workspace / "bin"
             stub_bin.mkdir()
             capture = workspace / "commands"
-            (stub_bin / "timeout").write_text(
-                "#!/usr/bin/env bash\n"
-                f'printf "timeout %s\\n" "$*" >>"{capture}"\n'
-                "exit 0\n",
-                encoding="utf-8",
-            )
             (stub_bin / "docker").write_text(
                 "#!/usr/bin/env bash\n"
                 f'printf "docker %s\\n" "$*" >>"{capture}"\n'
+                'if [[ "$1" == "compose" && "$*" == *" -d"* ]]; then printf "container-fixture\\n"; fi\n'
+                'if [[ "$1" == "wait" ]]; then printf "0\\n"; fi\n'
                 "exit 0\n",
                 encoding="utf-8",
             )
-            for name in ("timeout", "docker"):
-                (stub_bin / name).chmod(0o755)
+            (stub_bin / "docker").chmod(0o755)
             env = os.environ.copy()
             env.pop("MIMO_RUN_TIMEOUT_SECONDS", None)
             env["PATH"] = f"{stub_bin}{os.pathsep}{env.get('PATH', '')}"
@@ -258,7 +253,6 @@ class SupervisionTests(unittest.TestCase):
             )
             self.assertEqual(plain.returncode, 0, msg=plain.stderr)
             plain_text = capture.read_text(encoding="utf-8")
-            self.assertNotIn("timeout ", plain_text)
             self.assertIn("docker compose ", plain_text)
             capture.write_text("", encoding="utf-8")
             env["MIMO_RUN_TIMEOUT_SECONDS"] = "30"
@@ -272,9 +266,53 @@ class SupervisionTests(unittest.TestCase):
             supervision_log = (candidate / "supervision.log").read_text(encoding="utf-8")
             self.assertIn("harness_wrapper_start", supervision_log)
             wrapped_text = capture.read_text(encoding="utf-8")
-            self.assertIn("timeout --foreground --verbose --signal=TERM --kill-after=5 30 docker compose ", wrapped_text)
+            self.assertIn("docker compose ", wrapped_text)
+            self.assertIn("run -d", wrapped_text)
+            self.assertIn("wait container-fixture", wrapped_text)
             self.assertIn("-e MIMO_RUN_TIMEOUT_SECONDS=30", wrapped_text)
             self.assertIn("-e MIMO_RUN_KILL_AFTER_SECONDS=5", wrapped_text)
+
+    def test_timeout_wrapper_signals_detached_container_before_kill(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            repo = workspace / "repo"
+            repo.mkdir()
+            candidate = workspace / "candidate"
+            candidate.mkdir()
+            stub_bin = workspace / "bin"
+            stub_bin.mkdir()
+            capture = workspace / "commands"
+            state = workspace / "container.state"
+            (stub_bin / "docker").write_text(
+                "#!/usr/bin/env bash\n"
+                f'state="{state}"\n'
+                f'printf "docker %s\\n" "$*" >>"{capture}"\n'
+                'if [[ "$1" == "compose" && "$*" == *" -d"* ]]; then printf "container-fixture\\n"; printf "running" >"$state"; exit 0; fi\n'
+                'if [[ "$1" == "wait" ]]; then while [[ -f "$state" && "$(cat "$state")" == "running" ]]; do sleep 0.01; done; printf "143\\n"; exit 0; fi\n'
+                'if [[ "$1" == "inspect" ]]; then [[ -f "$state" && "$(cat "$state")" == "running" ]] && printf "true\\n" || printf "false\\n"; exit 0; fi\n'
+                'if [[ "$1" == "kill" ]]; then if [[ "$3" == "TERM" ]]; then printf "stopped" >"$state"; fi; if [[ "$3" == "KILL" ]]; then printf "killed" >"$state"; fi; exit 0; fi\n'
+                'if [[ "$1" == "logs" || "$1" == "rm" ]]; then exit 0; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            (stub_bin / "docker").chmod(0o755)
+            env = os.environ.copy()
+            env["PATH"] = f"{stub_bin}{os.pathsep}{env.get('PATH', '')}"
+            env["AI_CORE_API_KEY"] = "fixture-gate-key-abcdef0123456789"
+            env["MIMO_CANDIDATE_HOST"] = str(candidate)
+            env["MIMO_RUN_TIMEOUT_SECONDS"] = "0.2"
+            env["MIMO_RUN_KILL_AFTER_SECONDS"] = "0.2"
+            completed = subprocess.run(
+                ["bash", str(SCRIPT), str(repo), "fixture task"],
+                env=env, capture_output=True, text=True, check=False,
+                timeout=10,
+            )
+            self.assertEqual(completed.returncode, 143, msg=completed.stderr)
+            commands = capture.read_text(encoding="utf-8")
+            self.assertIn("kill --signal TERM container-fixture", commands)
+            self.assertNotIn("kill --signal KILL container-fixture", commands)
+            supervision_log = (candidate / "supervision.log").read_text(encoding="utf-8")
+            self.assertIn("timeout_send_term", supervision_log)
 
 
 if __name__ == "__main__":

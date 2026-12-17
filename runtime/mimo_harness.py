@@ -19,9 +19,11 @@ import signal
 import stat
 import subprocess
 import shutil
+import sys
 import time
 import tempfile
 import hashlib
+import importlib.util
 import urllib.error
 import urllib.request
 import uuid
@@ -56,6 +58,7 @@ except ModuleNotFoundError:
     )
 
 MIMOAGENT_COMMIT = "c3df8469f250b15e7906487a6d52be4c1827a509"
+EFFGEN_COMMIT = "37de05a6b4ed01c90ee38b9c254a162927ca2ac2"
 DEFAULT_MODEL = "/models/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf"
 DEFAULT_CONTEXT_WINDOW = 16_384
 DEFAULT_TOOL_OUTPUT_BYTES = 16_384
@@ -166,6 +169,9 @@ def _next_adaptive_output_budget(current: int, baseline: int, context_window: in
         raise ValueError("invalid output budget values")
     ceiling = max(baseline, context_window // 4)
     return min(ceiling, max(baseline, current * 2))
+
+
+MAX_LENGTH_BUDGET_RECOVERIES = 2
 
 
 
@@ -790,14 +796,25 @@ def _stream_generation_account(
     }
 
 
-def _length_budget_retry_allowed(error: BaseException) -> bool:
-    """Raise the output budget only for a length-ended tool call, not plain text."""
+def _length_budget_retry_allowed(
+    error: BaseException,
+    recovery_count: int = 0,
+    max_recoveries: int = MAX_LENGTH_BUDGET_RECOVERIES,
+) -> bool:
+    """Allow bounded recovery for a body or tool-call length cut."""
+    if type(recovery_count) is not int or type(max_recoveries) is not int:
+        return False
+    if recovery_count < 0 or max_recoveries < 0 or recovery_count >= max_recoveries:
+        return False
     details = getattr(error, "details", None)
     if not isinstance(details, dict):
         return False
+    if details.get("finish_reason") != "length":
+        return False
+    if details.get("truncation_kind") == "body":
+        return bool(details.get("body_truncated"))
     return (
-        details.get("finish_reason") == "length"
-        and details.get("truncation_kind") == "tool_call"
+        details.get("truncation_kind") == "tool_call"
         and type(details.get("tool_calls")) is int
         and details["tool_calls"] > 0
     )
@@ -2217,6 +2234,107 @@ def _mimocode_capability_system_template(base_template: str, tool_names: tuple[s
         f"{catalogue}\n"
     )
 
+
+def _effgen_compress_skill_messages(
+    messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Apply one optional EffGen prompt-optimization component.
+
+    This is deliberately narrower than EffGen's agent runtime: only the body
+    returned by an existing ``skill_load`` observation is optimized, once.  A
+    skill's JSON envelope, tool name, revision, source and paging fields stay
+    intact.  Code observations, user requests, system instructions and prior
+    history are never compressed by this experiment.
+
+    The public EffGen source is mounted at ``MIMO_EFFGEN_SOURCE`` only for the
+    experiment.  The normal harness remains unchanged when the flag is off.
+    """
+    if os.environ.get("MIMO_EFFGEN_PROMPT_COMPRESSION") != "1":
+        return messages, {"status": "DISABLED", "asset": "effGen"}
+    source = Path(os.environ.get("MIMO_EFFGEN_SOURCE", "/opt/effgen")).resolve()
+    if not (source / "effgen" / "prompts" / "optimizer.py").is_file():
+        raise HarnessError("MIMO_EFFGEN_SOURCE_UNAVAILABLE", {"source": str(source)})
+    try:
+        # Load the published, dependency-light component directly. Importing
+        # ``effgen.prompts`` would initialize the whole optional framework
+        # (transformers/psutil/etc.) even though this experiment only needs
+        # optimizer.py and the component itself uses the stdlib only.
+        module_name = "_ai_core_effgen_prompt_optimizer"
+        spec = importlib.util.spec_from_file_location(
+            module_name, source / "effgen" / "prompts" / "optimizer.py"
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError("optimizer module spec unavailable")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+        ModelSize = module.ModelSize
+        OptimizationConfig = module.OptimizationConfig
+        PromptOptimizer = module.PromptOptimizer
+    except Exception as error:  # pragma: no cover - image/runtime dependency boundary
+        raise HarnessError("MIMO_EFFGEN_IMPORT_FAILED", {"source": str(source)}) from error
+    optimizer = PromptOptimizer(OptimizationConfig(
+        model_size=ModelSize.LARGE,
+        max_prompt_tokens=8_192,
+        max_context_tokens=16_384,
+        compress_aggressively=True,
+        use_bullet_points=False,
+        use_structured_output=False,
+        simplify_language=True,
+        remove_redundancy=True,
+        target_compression_ratio=0.8,
+    ))
+    applied: list[dict[str, Any]] = []
+    for row in messages:
+        if row.get("role") != "tool" or row.get("name") != "skill_load":
+            continue
+        if row.get("effgen_prompt_optimized") is True:
+            continue
+        raw = row.get("content")
+        if not isinstance(raw, str):
+            continue
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        body = payload.get("content") if isinstance(payload, dict) else None
+        if not isinstance(body, str) or not body.strip():
+            continue
+        result = optimizer.optimize(body, preserve_format=True)
+        optimized = result.optimized_prompt
+        if not isinstance(optimized, str) or len(optimized) >= len(body):
+            continue
+        required_markers = (
+            "NO FIXES WITHOUT ROOT CAUSE INVESTIGATION FIRST",
+            "Phase 1", "Phase 2", "Phase 3", "Phase 4",
+            "Read Error Messages Carefully", "Reproduce Consistently",
+            "Check Recent Changes", "Trace Data Flow",
+            "Create Failing Test Case", "Verify Fix", "Single Fix",
+        )
+        optimized_folded = optimized.casefold()
+        if any(marker.casefold() not in optimized_folded for marker in required_markers):
+            continue
+        payload["content"] = optimized
+        row["content"] = json.dumps(payload, ensure_ascii=False)
+        row["effgen_prompt_optimized"] = True
+        applied.append({
+            "tool": "skill_load",
+            "original_chars": len(body),
+            "optimized_chars": len(optimized),
+            "compression_ratio": round(len(optimized) / len(body), 6),
+            "original_tokens": result.original_tokens,
+            "optimized_tokens": result.optimized_tokens,
+            "techniques": list(result.techniques_applied),
+        })
+    return messages, {
+        "status": "APPLIED" if applied else "NO_CHANGE",
+        "asset": "effGen",
+        "revision": EFFGEN_COMMIT,
+        "component": "effgen.prompts.optimizer.PromptOptimizer",
+        "target": "skill_load.content only",
+        "events": applied,
+    }
+
 def run_task(
     *,
     task: str,
@@ -2288,6 +2406,7 @@ def run_task(
         raise HarnessError("MIMOAGENT_DEPENDENCY_UNAVAILABLE") from error
 
     adaptive_output_budget_events: list[dict[str, Any]] = []
+    length_budget_recovery_count = 0
     agent_ref: Any = None
     resume_baseline_pending = False
     post_edit_validation_command_holder: list[str | None] = [None]
@@ -2313,6 +2432,7 @@ def run_task(
     auto_compaction_history: tuple[int, int] | None = None
     auto_compactions = 0
     request_metrics: list[dict[str, Any]] = []
+    effgen_compression_events: list[dict[str, Any]] = []
     paged_read_observations: list[dict[str, Any]] = []
     observation_archive = Path(tempfile.mkdtemp(prefix="mimo-read-observations-"))
     paged_indexes = {}
@@ -2406,8 +2526,14 @@ def run_task(
             return token_count, payload, finish_reason
 
         def query(self, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+            nonlocal length_budget_recovery_count
             nonlocal auto_compaction_history
             nonlocal auto_compactions
+            messages, compression_event = _effgen_compress_skill_messages(messages)
+            if compression_event.get("status") == "APPLIED":
+                effgen_compression_events.extend(compression_event.get("events", []))
+                if agent_ref is not None:
+                    agent_ref.messages = messages
             is_compaction, call_kwargs, wire_kwargs = _agent_query_kwargs(self.config.model_kwargs, kwargs)
             correlation_id = uuid.uuid4().hex
             self.last_finish_reason = None
@@ -2657,11 +2783,12 @@ def run_task(
                     if not isinstance(stream_account, dict):
                         stream_account = None
                     if (error_code == "MIMO_STREAM_LENGTH_EXHAUSTED"
-                            and _length_budget_retry_allowed(error)
+                            and _length_budget_retry_allowed(error, length_budget_recovery_count)
                             and (adaptive_effort or adaptive_steps)
                             and not length_recovery_attempted
                             and next_budget > current_budget):
                         length_recovery_attempted = True
+                        length_budget_recovery_count += 1
                         previous_correlation_id = correlation_id
                         correlation_id = uuid.uuid4().hex
                         self.config.model_kwargs["max_tokens"] = next_budget
@@ -2679,6 +2806,9 @@ def run_task(
                             result["phase"] = "tool_turn_after_length_budget"
                             adaptive_output_budget_events.append({
                                 "reason": "stream_length_exhaustion",
+                                "recovery_number": length_budget_recovery_count,
+                                "max_recoveries": MAX_LENGTH_BUDGET_RECOVERIES,
+                                "truncation_kind": (stream_account or {}).get("truncation_kind"),
                                 "previous_max_tokens": current_budget,
                                 "next_max_tokens": next_budget,
                                 "step": getattr(agent_ref, "_steps_taken", None),
@@ -2839,11 +2969,24 @@ def run_task(
             "output_budget_adaptation": {
                 "baseline_max_tokens": max_tokens,
                 "ceiling_max_tokens": max(max_tokens, context_window // 4),
+                "length_budget_recovery_policy": {
+                    "enabled": True,
+                    "max_recoveries": MAX_LENGTH_BUDGET_RECOVERIES,
+                    "growth": "existing doubling up to context ceiling",
+                    "body_truncation_included": True,
+                },
                 "events": adaptive_output_budget_events,
             },
         },
         "trajectory_state": True,
         "native_token_preflight": True,
+        "prompt_optimization": {
+            "enabled": os.environ.get("MIMO_EFFGEN_PROMPT_COMPRESSION") == "1",
+            "public_asset": {"name": "effGen", "revision": EFFGEN_COMMIT},
+            "component": "effgen.prompts.optimizer.PromptOptimizer",
+            "target": "skill_load.content only; no system/history/code observation compression",
+            "events": effgen_compression_events,
+        },
         "context_window_configured": context_window,
         "container_execution": {"workspace": "/workspace", "node_host_execution": False},
         "post_edit_validation": {

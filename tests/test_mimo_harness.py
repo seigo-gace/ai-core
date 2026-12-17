@@ -1008,7 +1008,9 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertFalse(account["tool_call_truncated"])
         self.assertTrue(account["accepted_output_excluded"])
         self.assertNotEqual(accepted_output_tokens, account["output_tokens"])
-        self.assertFalse(_length_budget_retry_allowed(caught.exception))
+        self.assertTrue(_length_budget_retry_allowed(caught.exception))
+        self.assertTrue(_length_budget_retry_allowed(caught.exception, recovery_count=1))
+        self.assertFalse(_length_budget_retry_allowed(caught.exception, recovery_count=2))
         partial = {"content": None, "tool_calls": [
             {"id": "call_1", "function": {"name": "edit", "arguments": "{"}},
         ]}
@@ -1019,6 +1021,8 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertTrue(tool_cut.exception.details["tool_call_truncated"])
         self.assertFalse(tool_cut.exception.details["body_truncated"])
         self.assertTrue(_length_budget_retry_allowed(tool_cut.exception))
+        self.assertEqual(_next_adaptive_output_budget(768, 768, 16384), 1536)
+        self.assertEqual(_next_adaptive_output_budget(1536, 768, 16384), 3072)
         complete = {
             "content": None,
             "tool_calls": [
