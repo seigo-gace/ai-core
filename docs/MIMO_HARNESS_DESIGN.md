@@ -805,3 +805,15 @@ generation, and `model_query_error` inside that image. Do not use the model
 container. The original 22 Lord rows stay unrun. Rows touched by this harness
 change, when those rows are later re-run, are E07, E08, and E14. R6 and R7
 consume the candidate evidence but their Lord tests are not this image.
+
+## Phase A receipt timing (2026-12-17)
+
+Current remains GitHub Issue #41. This file is not that Current.
+`performance.ttft_seconds` stays the client first-meaningful-stream measurement
+and is not replaced. `performance.ttft_proxy_prompt_ms` is the sum of
+provider `prompt_ms` values and is a prefill-time proxy, not TTFT.
+`generation.seed` records the requested seed, or null when omitted.
+`top_k=40`, `top_p=0.95`, and `repeat_penalty=1.0` are the llama-server help
+defaults and are sent explicitly. Thinking token counts go only to
+`MIMO_PHASE_A_DEBUG_LOG` when that variable is set, at
+`/candidate/phase-a-debug.jsonl` for a harness run. They are not receipt fields.

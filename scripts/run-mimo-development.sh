@@ -45,6 +45,10 @@ if [[ -n "${MIMO_ENV_FILE:-}" ]]; then
   [[ -f "$MIMO_ENV_FILE" ]] || { echo "MIMO_ENV_FILE must be an existing file" >&2; exit 64; }
   compose_env_args+=(--env-file "$MIMO_ENV_FILE")
 fi
+compose_debug_env_args=()
+if [[ -n "${MIMO_PHASE_A_DEBUG_LOG:-}" ]]; then
+  compose_debug_env_args+=(-e "MIMO_PHASE_A_DEBUG_LOG=$MIMO_PHASE_A_DEBUG_LOG")
+fi
 compose_resume_env_args=()
 if [[ -n "${MIMO_RESUME_MANIFEST:-}" || -n "${MIMO_RESUME_MANIFEST_SHA256:-}" ]]; then
   if [[ -z "${MIMO_RESUME_MANIFEST:-}" || -z "${MIMO_RESUME_MANIFEST_SHA256:-}" ]]; then
@@ -68,6 +72,7 @@ fi
 exec "${run_prefix[@]}" docker compose "${compose_env_args[@]}" -f "$compose_file" --profile mimo-harness run --rm \
   -e MIMO_SOURCE_HOST="$repo_path" \
   -e MIMO_CANDIDATE_HOST="$candidate_path" \
+  "${compose_debug_env_args[@]}" \
   "${compose_resume_env_args[@]}" \
   mimo-harness \
   --task "$task" --repo /workspace --receipt /candidate/receipt.json "$@"
