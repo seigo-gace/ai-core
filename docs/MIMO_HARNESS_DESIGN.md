@@ -492,3 +492,41 @@ The harness now reuses the existing `_next_adaptive_output_budget` policy at thi
 This is an adaptive response to observed generation exhaustion, not a fixed max-token increase or a Skill/Nudge. Focused Docker regression remains 98/98 after the implementation. A new real practical run is required to measure recovery quality and completion; the prior failed run is retained as the triggering evidence and is not rewritten.
 
 The changed-condition practical run used the same preserved PriorityQueue fixture with adaptive effort enabled. It reached the eight-step bound with `LimitsExceeded`, 8 model calls, 69,690 input tokens (67,576 cache reads), 3,102 output tokens, and 477.117 seconds wall time. The native output budgets progressed 1,152 -> 2,304 -> 4,096; provider timings reported 96.070 seconds prefill and 377.441 seconds decode. MiMo produced a 3,917-byte source/test candidate, but it did not reach independent verification or final completion, so this is evidence of deeper reasoning and candidate production, not acceptance. The candidate remains un-applied and its quality is not promoted by the receipt. No `MIMO_STREAM_LENGTH_EXHAUSTED` recovery event occurred in this run; the new path remains covered by the focused contract suite and awaits a naturally length-ended real turn.
+
+## Public investigation-tool runtime dependency (2026-12-17)
+
+The preserved candidate-continuation receipts exposed an execution-environment defect separate from candidate quality: the pinned public `mimoagent` investigation path attempted to use `rg`, found no system `ripgrep`, and rejected its downloaded fallback as non-runnable. The Harness image now installs the mature Debian `ripgrep` executable alongside the existing Git/Node/npm tools. This changes no Native Loop, Tool schema, authorization, workspace, or candidate policy; it makes the already-registered public search capability executable inside the Docker boundary. Verification requires an image-level `rg --version`, the existing 98-test MiMo regression, and a changed-condition candidate continuation; the latter remains UNKNOWN until a new Run. Rollback is the prior Harness image/Dockerfile.
+
+## Direct Aider post-edit test feedback component (2026-12-17)
+
+The Harness now adopts the narrow behavior of the pinned Aider `5dc9490b`
+`base_coder.auto_test` and `commands.cmd_test` components. After the native
+MiMo loop completes a tool turn containing one or more successful `edit` or
+`write` calls, the existing authorized `BashTool` runs one declared repository
+test command and attaches a bounded PASS/FAIL observation to the last edit
+result. A failing result therefore returns the exit code and bounded test
+output to the same pinned `mimoagent` loop for local correction, while a
+passing result contributes only a compact receipt marker. The test runs once
+per completed edit turn, not once per file operation.
+
+The adapter does not start Aider, add an Agent Loop, execute arbitrary
+`package.json` script text, apply a candidate, or weaken independent Sandbox
+verification. It selects `npm test` only when the task requests testing and
+the workspace declares a non-empty `scripts.test`; an explicitly configured
+command is accepted only from the bounded `npm test`, `pytest`, `python -m
+pytest`, `go test ./...`, or `cargo test` families with shell composition
+characters rejected. Execution remains inside the existing `/workspace`
+LocalEnvironment and the existing observation archive/authorization boundary.
+Raw test output is model-visible only on failure; receipts retain status,
+return code, duration, digest, and byte count rather than raw output.
+
+This directly addresses the preserved PriorityQueue continuation evidence:
+three long correction Runs produced candidates but never returned a native
+test observation, so MiMo could not repair the import/export and single-item
+heap defects in the same practical turn. The prior candidate remains
+unapplied; this change improves the feedback path and does not make that
+candidate accepted. Docker verification must cover the bounded command
+selection, edit-observation preservation, complete `test_mimo*.py` regression,
+and unchanged Model Gate regression. Real completion, quality, wall-time, and
+token effects remain UNKNOWN until a new fixed-source Run uses the rebuilt
+image.

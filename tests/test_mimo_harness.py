@@ -21,6 +21,7 @@ from runtime.mimo_harness import _adaptive_failure_output_budget
 from runtime.mimo_harness import _call_unwrapped_query
 from runtime.mimo_harness import _tool_outcome_succeeded
 from runtime.mimo_harness import _mimocode_runtime_tool_names
+from runtime.mimo_harness import _safe_validation_command, _select_post_edit_validation_command, _with_post_edit_validation
 
 
 class FakeResponse:
@@ -41,6 +42,39 @@ def fake_json_load(response):
 
 
 class MimoHarnessTests(unittest.TestCase):
+    def test_aider_style_validation_command_is_bounded(self):
+        self.assertEqual(_safe_validation_command("npm test"), "npm test")
+        self.assertEqual(_safe_validation_command("pytest tests/test_unit.py"), "pytest tests/test_unit.py")
+        self.assertEqual(_safe_validation_command("python3 -m pytest"), "python3 -m pytest")
+        self.assertIsNone(_safe_validation_command("npm test; cat /secret"))
+        self.assertIsNone(_safe_validation_command("./run-all-tests.sh"))
+
+    def test_aider_style_validation_uses_declared_package_test_only_for_verification_tasks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            (workspace / "package.json").write_text(
+                json.dumps({"scripts": {"test": "node test.js", "build": "node build.js"}}),
+                encoding="utf-8",
+            )
+            self.assertIsNone(_select_post_edit_validation_command(workspace, "Inspect the repository"))
+            self.assertEqual(
+                _select_post_edit_validation_command(workspace, "Implement the fix and run tests"),
+                "npm test",
+            )
+
+    def test_aider_style_validation_preserves_edit_observation_and_returns_failure(self):
+        result = _with_post_edit_validation(
+            {"output": "Edit applied successfully.", "success": True, "metadata": {"diff": "diff"}},
+            {"output": "AssertionError: expected 1, got 0", "success": False,
+             "metadata": {"cwd": "/workspace", "returncode": 1, "duration": 2}},
+            "npm test",
+        )
+        self.assertFalse(result.success)
+        self.assertIn("Edit applied successfully.", result.output)
+        self.assertIn("AssertionError", result.output)
+        self.assertEqual(result.metadata["post_edit_validation"]["status"], "FAIL")
+        self.assertEqual(result.metadata["returncode"], 1)
+
     def test_public_mimoagent_compaction_surgery_is_used_for_existing_boundaries(self):
         messages = [
             {"role": "system", "content": "system"},

@@ -51,6 +51,11 @@ DEFAULT_ADAPTIVE_COMPACTION_FRACTION = 0.90
 # offline receipt and contract helpers remain usable before the image loads
 # the optional public package.
 _MIMOCODE_CORE_TOOL_NAMES = ("bash", "read", "write", "edit", "grep", "glob", "task")
+# Aider's ``auto_test`` only runs when a repository test command is configured.
+# Keep the same opt-in-by-task behavior, but never accept arbitrary shell text
+# from a project file or model output as an execution policy.
+_POST_EDIT_TEST_SIGNALS = ("test", "tests", "pytest", "regression", "verify", "検証", "テスト")
+_UNSAFE_VALIDATION_CHARS = frozenset(";&|<>`$\n\r")
 # MiMo Code applies a bounded, reversible projection to completed tool
 # results before a compaction request. Keep the exact output in the existing
 # observation archive; this is a context projection, not evidence deletion.
@@ -121,6 +126,123 @@ def _adaptive_effort_plan(task: str, step_limit: int, max_step_limit: int,
                           max_tokens: int, context_window: int) -> dict[str, Any]:
     """Compatibility entry point for the public effort-level adapter."""
     return select_effort_profile(task, step_limit, max_step_limit, max_tokens, context_window)
+
+
+def _safe_validation_command(command: str) -> str | None:
+    """Accept only a bounded test entrypoint for Aider-style post-edit checks.
+
+    The command executes inside the already isolated LocalEnvironment. Shell
+    composition is still rejected here: a repository's arbitrary script text
+    must not silently become a new Harness policy.
+    """
+    if not isinstance(command, str):
+        return None
+    command = command.strip()
+    if not command or any(char in command for char in _UNSAFE_VALIDATION_CHARS):
+        return None
+    tokens = command.split()
+    if not tokens:
+        return None
+    if tokens[0] == "npm":
+        if len(tokens) == 2 and tokens[1] == "test":
+            return command
+        if len(tokens) >= 3 and tokens[1] == "run" and tokens[2] == "test":
+            return command
+        return None
+    if tokens[0] == "pytest":
+        return command
+    if tokens[:3] in (["python", "-m", "pytest"], ["python3", "-m", "pytest"]):
+        return command
+    if tokens[0] == "go" and tokens[1:] == ["test", "./..."]:
+        return command
+    if tokens[0] == "cargo" and tokens[1:] == ["test"]:
+        return command
+    return None
+
+
+def _select_post_edit_validation_command(workspace: Path, task: str) -> str | None:
+    """Select one declared repository test entrypoint without inventing a loop.
+
+    This is the narrow integration point for Aider's ``auto_test`` behavior:
+    only implementation tasks that ask for verification get a post-edit run,
+    and package metadata contributes the fixed ``npm test`` entrypoint rather
+    than arbitrary script contents.
+    """
+    if not isinstance(task, str) or not any(signal in task.casefold() for signal in _POST_EDIT_TEST_SIGNALS):
+        return None
+    configured = _safe_validation_command(os.environ.get("MIMO_VALIDATION_COMMAND", ""))
+    if configured:
+        return configured
+    package = workspace / "package.json"
+    try:
+        payload = json.loads(package.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    scripts = payload.get("scripts") if isinstance(payload, dict) else None
+    if isinstance(scripts, dict) and isinstance(scripts.get("test"), str) and scripts["test"].strip():
+        return "npm test"
+    return None
+
+
+def _with_post_edit_validation(outcome: Any, validation: Any, command: str) -> Any:
+    """Attach Aider-style test feedback to the edited ToolOutput.
+
+    The test is executed after all edits in one native tool turn and the
+    result is returned as the last edit's observation. That preserves one
+    Native Loop and lets the next model turn repair a real failure; it does not
+    auto-apply or promote a candidate.
+    """
+    from mimoagent.tools.base import ToolOutput
+
+    original_output = str(
+        outcome.get("output", "") if isinstance(outcome, dict)
+        else getattr(outcome, "output", "") or ""
+    )
+    validation_output = str(
+        validation.get("output", "") if isinstance(validation, dict)
+        else getattr(validation, "output", "") or ""
+    )
+    validation_metadata = (
+        validation.get("metadata", {}) if isinstance(validation, dict)
+        else getattr(validation, "metadata", {}) or {}
+    )
+    if not isinstance(validation_metadata, dict):
+        validation_metadata = {}
+    passed = _tool_outcome_succeeded(validation)
+    event = {
+        "command": command,
+        "status": "PASS" if passed else "FAIL",
+        "returncode": validation_metadata.get("returncode"),
+        "duration": validation_metadata.get("duration"),
+        "output_sha256": hashlib.sha256(validation_output.encode("utf-8")).hexdigest(),
+        "output_bytes": len(validation_output.encode("utf-8")),
+    }
+    if passed:
+        suffix = f"\n[AIDER_AUTO_TEST] {command}: PASS"
+    else:
+        suffix = (
+            f"\n[AIDER_AUTO_TEST] {command}: FAIL\n"
+            "The edit was applied in the isolated workspace, but the declared test failed. "
+            "Use this failure as correction evidence and repair only the necessary files.\n"
+            f"{validation_output}"
+        )
+    original_metadata = (
+        outcome.get("metadata", {}) if isinstance(outcome, dict)
+        else getattr(outcome, "metadata", {}) or {}
+    )
+    if not isinstance(original_metadata, dict):
+        original_metadata = {}
+    metadata = {
+        **original_metadata,
+        "cwd": validation_metadata.get("cwd", "/workspace"),
+        "returncode": validation_metadata.get("returncode"),
+        "post_edit_validation": event,
+    }
+    return ToolOutput(
+        output=(original_output + suffix).strip(),
+        success=passed,
+        metadata=metadata,
+    )
 
 
 def _tool_outcome_succeeded(outcome: Any) -> bool:
@@ -2053,6 +2175,8 @@ def run_task(
     if work != Path("/workspace"):
         raise HarnessError("MIMO_REPOSITORY_MUST_BE_CONTAINER_WORKSPACE")
     revision = _prepare_workspace(source, work)
+    post_edit_validation_command = _select_post_edit_validation_command(work, task)
+    post_edit_validation_events: list[dict[str, Any]] = []
     candidate_dir = Path(os.environ.get("MIMO_CANDIDATE_DIR", "/candidate")).resolve()
     resume_manifest=os.environ.get("MIMO_RESUME_MANIFEST")
     resume_digest=os.environ.get("MIMO_RESUME_MANIFEST_SHA256")
@@ -2162,6 +2286,17 @@ def run_task(
         "native_token_preflight": True,
         "context_window_configured": context_window,
         "container_execution": {"workspace": "/workspace", "node_host_execution": False},
+        "post_edit_validation": {
+            "enabled": post_edit_validation_command is not None,
+            "public_basis": {
+                "name": "Aider",
+                "component": "base_coder.auto_test + commands.cmd_test",
+                "revision": "5dc9490bb35f9729ef2c95d00a19ccd30c26339c",
+            },
+            "command": post_edit_validation_command,
+            "policy": "one declared test after each completed native edit turn; failure is returned to the same loop",
+            "events": post_edit_validation_events,
+        },
     }
     stream_mode = os.environ.get("MIMO_STREAM_MODE", "1")
     if stream_mode not in ("0", "1"):
@@ -2242,6 +2377,42 @@ def run_task(
 
     def tracked_run_tool_calls(tool_calls: list[dict[str, Any]]) -> list[Any]:
         outcomes = original_run_tool_calls(tool_calls)
+        if post_edit_validation_command:
+            edit_indexes = [
+                index for index, call in enumerate(tool_calls)
+                if ((call.get("function") or {}).get("name") in ("edit", "write")
+                    and _tool_outcome_succeeded(outcomes[index]))
+            ]
+            if edit_indexes:
+                # Run once after the complete native edit turn, matching
+                # Aider's edited-file batch semantics instead of executing a
+                # test after every individual file operation. The existing
+                # BashTool and LocalEnvironment remain the only execution
+                # boundary; this is not a second Agent Loop.
+                validation = agent.execute_action({
+                    "tool": "bash",
+                    "params": {"command": post_edit_validation_command, "cwd": "/workspace"},
+                })
+                post_edit_validation_events.append({
+                    "step": getattr(agent, "_steps_taken", None),
+                    "edited_tool_calls": len(edit_indexes),
+                    "status": "PASS" if _tool_outcome_succeeded(validation) else "FAIL",
+                    "command": post_edit_validation_command,
+                    "returncode": (validation.get("metadata", {}) or {}).get("returncode")
+                    if isinstance(validation, dict) else None,
+                    "duration": (validation.get("metadata", {}) or {}).get("duration")
+                    if isinstance(validation, dict) else None,
+                    "output_sha256": hashlib.sha256(
+                        str(validation.get("output", "") if isinstance(validation, dict) else "")
+                        .encode("utf-8")
+                    ).hexdigest(),
+                    "output_bytes": len(
+                        str(validation.get("output", "") if isinstance(validation, dict) else "")
+                        .encode("utf-8")
+                    ),
+                })
+                outcomes[edit_indexes[-1]] = _with_post_edit_validation(
+                    outcomes[edit_indexes[-1]], validation, post_edit_validation_command)
         tool_turn_progress.append({
             "tool_count": len(outcomes),
             "successful_tools": sum(_tool_outcome_succeeded(outcome) for outcome in outcomes),
