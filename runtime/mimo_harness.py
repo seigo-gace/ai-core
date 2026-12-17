@@ -63,6 +63,7 @@ DEFAULT_READ_MAX_VIEW_LINES = 1_200
 DEFAULT_BASH_MAX_OUTPUT_LINES = 800
 DEFAULT_ADAPTIVE_MAX_STEPS = 32
 DEFAULT_ADAPTIVE_COMPACTION_FRACTION = 0.90
+DEFAULT_TERMINATION_GRACE_SECONDS = 20.0
 # Pinned mimoagent's public native catalogue. Keep this import-free so the
 # offline receipt and contract helpers remain usable before the image loads
 # the optional public package.
@@ -83,6 +84,45 @@ COMPACTION_RETRY_CODES = frozenset({"MIMO_CONTEXT_BUDGET_EXCEEDED", "LOCAL_CHAT_
 
 def _is_compaction_retryable(code: str) -> bool:
     return code in COMPACTION_RETRY_CODES
+
+
+def _positive_float(value: str | None) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def _model_request_timeout(
+    configured_timeout: float,
+    *,
+    outer_timeout: float | None = None,
+    termination_grace: float | None = None,
+) -> float:
+    """Keep one public model request inside the existing outer-stop contract.
+
+    The external ``timeout --kill-after`` wrapper owns the wall budget. When
+    it is configured, the public OpenAI-compatible client must return before
+    the wrapper's grace period expires so the existing SIGTERM checkpoint and
+    receipt path can run. Without that wrapper, preserve the caller's public
+    client timeout unchanged.
+    """
+    if configured_timeout <= 0:
+        raise ValueError("configured_timeout must be positive")
+    if outer_timeout is None:
+        return configured_timeout
+    if outer_timeout <= 0:
+        raise ValueError("outer_timeout must be positive")
+    grace = DEFAULT_TERMINATION_GRACE_SECONDS if termination_grace is None else termination_grace
+    if grace <= 0:
+        raise ValueError("termination_grace must be positive")
+    # Keep one second for Python signal delivery and receipt publication after
+    # the model request returns, while never creating a zero timeout.
+    available = max(1.0, outer_timeout - grace - 1.0)
+    return min(configured_timeout, available)
 
 
 def _next_adaptive_step_limit(current: int, maximum: int) -> int:
@@ -2827,10 +2867,26 @@ def run_task(
         model_request_kwargs["seed"] = seed
     if tool_choice is not None:
         model_request_kwargs["tool_choice"] = tool_choice
+    outer_timeout = _positive_float(os.environ.get("MIMO_RUN_TIMEOUT_SECONDS"))
+    termination_grace = _positive_float(os.environ.get("MIMO_RUN_KILL_AFTER_SECONDS"))
+    model_timeout = _model_request_timeout(
+        timeout,
+        outer_timeout=outer_timeout,
+        termination_grace=termination_grace,
+    )
+    capability_profile["termination_contract"] = {
+        "outer_timeout_seconds": outer_timeout,
+        "termination_grace_seconds": termination_grace,
+        "model_request_timeout_seconds": model_timeout,
+        "receipt_headroom_seconds": (
+            None if outer_timeout is None else max(0.0, outer_timeout - model_timeout)
+        ),
+        "public_basis": "mimoagent OpenAI-compatible client plus existing GNU timeout/SIGTERM checkpoint",
+    }
     model = BudgetedOpenAIChatModel(
         model_name=model_name,
         model_kwargs=model_request_kwargs,
-        timeout=timeout,
+        timeout=model_timeout,
         max_retries=0,
     )
     # The harness process itself is the Docker component. The compose profile

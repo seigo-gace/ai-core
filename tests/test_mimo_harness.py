@@ -10,7 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from runtime.mimo_harness import (_mimoagent_compaction_slice, HarnessError, _agent_query_kwargs, _collect_candidate, _context_window, _execution_identity, _failure_class, _is_compaction_retryable, _mimocode_tool_specs, _mimocode_capability_system_template, _completion_fence_needed, _stable_candidate_nudge_needed, _mimocode_local_compaction_projection,
+from runtime.mimo_harness import (_mimoagent_compaction_slice, HarnessError, _agent_query_kwargs, _collect_candidate, _context_window, _execution_identity, _failure_class, _is_compaction_retryable, _mimocode_tool_specs, _mimocode_capability_system_template, _completion_fence_needed, _stable_candidate_nudge_needed, _mimocode_local_compaction_projection, _model_request_timeout,
                                  _prepare_workspace, _request_kwargs, build_receipt,
                                  preflight_budget, _safe_messages, _snapshot_candidate_checkpoint)
 from runtime.mimo_harness import _next_adaptive_step_limit
@@ -48,6 +48,15 @@ def fake_json_load(response):
 
 
 class MimoHarnessTests(unittest.TestCase):
+    def test_model_request_timeout_leaves_existing_termination_headroom(self):
+        self.assertEqual(_model_request_timeout(3600), 3600)
+        self.assertEqual(_model_request_timeout(3600, outer_timeout=420, termination_grace=20), 399)
+        self.assertEqual(_model_request_timeout(420, outer_timeout=420, termination_grace=20), 399)
+        with self.assertRaises(ValueError):
+            _model_request_timeout(0)
+        with self.assertRaises(ValueError):
+            _model_request_timeout(100, outer_timeout=0)
+
     def test_aider_style_validation_command_is_bounded(self):
         self.assertEqual(_safe_validation_command("npm test"), "npm test")
         self.assertEqual(_safe_validation_command("npm run test:unit"), "npm run test:unit")

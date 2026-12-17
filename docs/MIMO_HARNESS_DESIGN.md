@@ -710,6 +710,33 @@ returns `root-cause-analysis` first and keeps `systematic-debugging` in the
 bounded results. This selection change does not by itself qualify the
 unchanged candidate or practical completion.
 
+## Outer timeout and public request headroom (2026-12-17)
+
+The Phase B runner's external wall contract is `timeout --signal=TERM
+--kill-after=<grace>`. The harness previously passed its default 3,600-second
+public OpenAI-compatible client timeout through even when the runner's wall
+budget was 420 seconds. A model request that was still blocked at the wall
+deadline could therefore consume the entire 20-second Docker grace period;
+the existing SIGTERM checkpoint/receipt path did not get a chance to publish
+before the container was killed.
+
+The existing public `mimoagent` client remains the request owner. The runner
+now passes its already-selected wall/grace values into the same Docker
+component, and the harness derives one request timeout that leaves one second
+of headroom after the grace period. With a 420-second wall budget and a
+20-second grace, the client timeout is 399 seconds. Direct invocations without
+the external wrapper preserve their configured timeout. The receipt records
+the effective termination contract so a future run can distinguish a model
+timeout from an outer supervisor timeout. No retry, loop, checkpoint store, or
+management process was added; the existing checkpoint and SIGTERM handling is
+used unchanged.
+
+This is a source-only correction for subsequent controlled runs. It does not
+retroactively repair the two missing Phase B receipts or alter the active
+fixed image. The next verification must use a new fixed harness image and
+compare timeout receipt completeness and practical outcome against the
+preserved Phase B evidence.
+
 ## Termination classification (2026-12-17)
 
 The stopped supervisor shell exited 137 after 464.022 seconds. That value is
