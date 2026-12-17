@@ -44,8 +44,10 @@ def fake_json_load(response):
 class MimoHarnessTests(unittest.TestCase):
     def test_aider_style_validation_command_is_bounded(self):
         self.assertEqual(_safe_validation_command("npm test"), "npm test")
+        self.assertEqual(_safe_validation_command("npm run test:unit"), "npm run test:unit")
         self.assertEqual(_safe_validation_command("pytest tests/test_unit.py"), "pytest tests/test_unit.py")
         self.assertEqual(_safe_validation_command("python3 -m pytest"), "python3 -m pytest")
+        self.assertEqual(_safe_validation_command("node --test test/unit.cjs"), "node --test test/unit.cjs")
         self.assertIsNone(_safe_validation_command("npm test; cat /secret"))
         self.assertIsNone(_safe_validation_command("./run-all-tests.sh"))
 
@@ -60,6 +62,15 @@ class MimoHarnessTests(unittest.TestCase):
             self.assertEqual(
                 _select_post_edit_validation_command(workspace, "Implement the fix and run tests"),
                 "npm test",
+            )
+            self.assertEqual(
+                _select_post_edit_validation_command(
+                    workspace, "Implement the fix and run `node --test test/priority.test.cjs`"
+                ),
+                "node --test test/priority.test.cjs",
+            )
+            self.assertIsNone(
+                _select_post_edit_validation_command(workspace, "Implement the fix and run focused tests")
             )
 
     def test_aider_style_validation_preserves_edit_observation_and_returns_failure(self):

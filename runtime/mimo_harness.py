@@ -55,6 +55,7 @@ _MIMOCODE_CORE_TOOL_NAMES = ("bash", "read", "write", "edit", "grep", "glob", "t
 # Keep the same opt-in-by-task behavior, but never accept arbitrary shell text
 # from a project file or model output as an execution policy.
 _POST_EDIT_TEST_SIGNALS = ("test", "tests", "pytest", "regression", "verify", "検証", "テスト")
+_FOCUSED_TEST_SIGNALS = ("focused", "related", "relevant", "targeted", "specific", "局所", "関連", "対象")
 _UNSAFE_VALIDATION_CHARS = frozenset(";&|<>`$\n\r")
 # MiMo Code applies a bounded, reversible projection to completed tool
 # results before a compaction request. Keep the exact output in the existing
@@ -146,17 +147,46 @@ def _safe_validation_command(command: str) -> str | None:
     if tokens[0] == "npm":
         if len(tokens) == 2 and tokens[1] == "test":
             return command
-        if len(tokens) >= 3 and tokens[1] == "run" and tokens[2] == "test":
+        if len(tokens) == 3 and tokens[1] == "run" and (
+            tokens[2] == "test" or tokens[2].startswith("test:")
+        ):
             return command
         return None
     if tokens[0] == "pytest":
         return command
     if tokens[:3] in (["python", "-m", "pytest"], ["python3", "-m", "pytest"]):
         return command
+    if tokens[0] == "node" and len(tokens) >= 2 and tokens[1] == "--test":
+        return command
     if tokens[0] == "go" and tokens[1:] == ["test", "./..."]:
         return command
     if tokens[0] == "cargo" and tokens[1:] == ["test"]:
         return command
+    return None
+
+
+def _explicit_validation_command(task: str) -> str | None:
+    """Extract only an explicitly requested, bounded test command.
+
+    Aider receives ``test_cmd`` from its caller; it does not infer a full
+    repository test from package metadata. Preserve that property for focused
+    MiMo tasks by accepting a command in backticks or immediately after a
+    test-action verb, then passing it through the same allowlist.
+    """
+    if not isinstance(task, str):
+        return None
+    candidates = re.findall(r"`([^`]+)`", task)
+    candidates.extend(re.findall(
+        r"(?:run|execute|rerun|using|with)\s+((?:npm\s+(?:test|run\s+test(?::[\w.-]+)?)|"
+        r"pytest(?:\s+[^\s,.;]+)*|python3?\s+-m\s+pytest(?:\s+[^\s,.;]+)*|"
+        r"node\s+--test(?:\s+[^\s,.;]+)*|go\s+test\s+\./\.\.\.|cargo\s+test))",
+        task,
+        flags=re.IGNORECASE,
+    ))
+    for candidate in candidates:
+        command = _safe_validation_command(candidate)
+        if command:
+            return command
     return None
 
 
@@ -173,6 +203,11 @@ def _select_post_edit_validation_command(workspace: Path, task: str) -> str | No
     configured = _safe_validation_command(os.environ.get("MIMO_VALIDATION_COMMAND", ""))
     if configured:
         return configured
+    explicit = _explicit_validation_command(task)
+    if explicit:
+        return explicit
+    if any(signal in task.casefold() for signal in _FOCUSED_TEST_SIGNALS):
+        return None
     package = workspace / "package.json"
     try:
         payload = json.loads(package.read_text(encoding="utf-8"))

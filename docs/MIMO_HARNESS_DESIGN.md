@@ -511,11 +511,14 @@ per completed edit turn, not once per file operation.
 
 The adapter does not start Aider, add an Agent Loop, execute arbitrary
 `package.json` script text, apply a candidate, or weaken independent Sandbox
-verification. It selects `npm test` only when the task requests testing and
-the workspace declares a non-empty `scripts.test`; an explicitly configured
-command is accepted only from the bounded `npm test`, `pytest`, `python -m
-pytest`, `go test ./...`, or `cargo test` families with shell composition
-characters rejected. Execution remains inside the existing `/workspace`
+verification. It selects `npm test` only when the task requests a repository
+test and the workspace declares a non-empty `scripts.test`; a focused task
+must provide an explicit bounded command (for example ``node --test
+test/foo.cjs``) rather than silently expanding to the repository-wide suite.
+An explicitly configured command is accepted only from the bounded `npm test`,
+`npm run test:<name>`, `pytest`, `python -m pytest`, `node --test`, `go test
+./...`, or `cargo test` families with shell composition characters rejected.
+Execution remains inside the existing `/workspace`
 LocalEnvironment and the existing observation archive/authorization boundary.
 Raw test output is model-visible only on failure; receipts retain status,
 return code, duration, digest, and byte count rather than raw output.
@@ -530,3 +533,25 @@ selection, edit-observation preservation, complete `test_mimo*.py` regression,
 and unchanged Model Gate regression. Real completion, quality, wall-time, and
 token effects remain UNKNOWN until a new fixed-source Run uses the rebuilt
 image.
+
+### Aider source-level reuse boundary
+
+The pinned Aider source was compared directly at `5dc9490b`. `base_coder.py`
+implements the reusable sequencing rule: after one edit batch,
+`auto_test` calls `commands.cmd_test(test_cmd)` once, and only a failing result
+is assigned to `reflected_message`. `commands.py` delegates `cmd_test` to
+`cmd_run`, which invokes Aider's `run_cmd` and formats non-zero output.
+
+The full `Commands`/`Coder` objects are not imported into this Harness. The
+image installs the pinned Aider source without its optional dependency graph,
+and importing the full coder requires Aider-owned model, IO, editor and state
+objects. More importantly, calling Aider's `run_cmd` directly would bypass the
+existing authorized `BashTool`/`LocalEnvironment` boundary and its observation
+archive. That would be a second execution contract, not a time-saving reuse.
+Therefore the Harness reuses the Aider behavior at the smallest safe seam: one
+test after one successful native edit turn, bounded command selection, and
+failure feedback attached to the existing native observation. The Aider
+`reflected_message` field is not copied into a second retry/state machine; the
+same pinned MiMo loop receives the returned failure observation. This is an
+explicit adapter decision, not a claim that the custom code is Aider's direct
+runtime implementation.
