@@ -1953,32 +1953,74 @@ def run_task(
                     "observation_count":len(compaction_pages),
                     "input_tokens":result.get("input_tokens"),
                     "correlation_id":correlation_id})
-            request_started = time.monotonic()
-            try:
-                # Non-streaming native compaction is intentionally handled by
-                # the pinned public query path, which does not expose unknown
-                # response extensions. Never attribute a prior stream's
-                # timings to this request.
-                self.last_provider_timings = None
-                wire_kwargs["extra_headers"] = {
-                    **(self.config.model_kwargs.get("extra_headers") or {}),
-                    **(wire_kwargs.get("extra_headers") or {}),
-                    "X-AI-Core-Correlation-ID": correlation_id,
-                }
-                response = super().query(messages, **wire_kwargs)
-            except Exception as error:
-                failure = _error_observation(
-                    error, stage="inference",
-                    endpoint=(self.config.model_kwargs.get("base_url") or self.config.base_url or base_url).rstrip("/") + "/chat/completions",
-                    correlation_id=correlation_id, started=request_started)
-                request_metrics.append({
-                    "status": "error",
-                    "phase": result["phase"],
-                    "wall_seconds": round(time.monotonic() - request_started, 6),
-                    "error_code": getattr(error, "code", type(error).__name__),
-                    "failure": failure,
-                })
-                raise
+            length_recovery_attempted = False
+            while True:
+                request_started = time.monotonic()
+                try:
+                    # Non-streaming native compaction is intentionally handled by
+                    # the pinned public query path, which does not expose unknown
+                    # response extensions. Never attribute a prior stream's
+                    # timings to this request.
+                    self.last_provider_timings = None
+                    wire_kwargs["extra_headers"] = {
+                        **(self.config.model_kwargs.get("extra_headers") or {}),
+                        **(wire_kwargs.get("extra_headers") or {}),
+                        "X-AI-Core-Correlation-ID": correlation_id,
+                    }
+                    response = super().query(messages, **wire_kwargs)
+                except Exception as error:
+                    error_code = getattr(error, "code", type(error).__name__)
+                    current_budget = int(self.config.model_kwargs.get("max_tokens", max_tokens))
+                    next_budget = _next_adaptive_output_budget(current_budget, max_tokens, context_window)
+                    if (error_code == "MIMO_STREAM_LENGTH_EXHAUSTED"
+                            and (adaptive_effort or adaptive_steps)
+                            and not length_recovery_attempted
+                            and next_budget > current_budget):
+                        length_recovery_attempted = True
+                        previous_correlation_id = correlation_id
+                        correlation_id = uuid.uuid4().hex
+                        self.config.model_kwargs["max_tokens"] = next_budget
+                        call_kwargs["max_tokens"] = next_budget
+                        wire_kwargs["max_tokens"] = next_budget
+                        try:
+                            recovered_result = admit(messages)
+                        except HarnessError:
+                            # The new budget must be admitted by the same Gate
+                            # before a retry; otherwise preserve the original
+                            # length failure and its evidence.
+                            correlation_id = previous_correlation_id
+                        else:
+                            result = recovered_result
+                            result["phase"] = "tool_turn_after_length_budget"
+                            adaptive_output_budget_events.append({
+                                "reason": "stream_length_exhaustion",
+                                "previous_max_tokens": current_budget,
+                                "next_max_tokens": next_budget,
+                                "step": getattr(agent_ref, "_steps_taken", None),
+                            })
+                            request_metrics.append({
+                                "status": "recovered",
+                                "phase": "length_budget",
+                                "error_code": error_code,
+                                "previous_max_tokens": current_budget,
+                                "next_max_tokens": next_budget,
+                                "correlation_id": correlation_id,
+                                "recovered_from_correlation_id": previous_correlation_id,
+                            })
+                            continue
+                    failure = _error_observation(
+                        error, stage="inference",
+                        endpoint=(self.config.model_kwargs.get("base_url") or self.config.base_url or base_url).rstrip("/") + "/chat/completions",
+                        correlation_id=correlation_id, started=request_started)
+                    request_metrics.append({
+                        "status": "error",
+                        "phase": result["phase"],
+                        "wall_seconds": round(time.monotonic() - request_started, 6),
+                        "error_code": error_code,
+                        "failure": failure,
+                    })
+                    raise
+                break
             finish_reason = getattr(self, "last_finish_reason", None)
             if (adaptive_context and not is_compaction and finish_reason == "length"
                     and isinstance(response, dict) and response.get("tool_calls")):
