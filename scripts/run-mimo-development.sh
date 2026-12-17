@@ -68,6 +68,10 @@ if [[ -n "${MIMO_RUN_TIMEOUT_SECONDS:-}" ]]; then
     exit 64
   fi
   kill_after="${MIMO_RUN_KILL_AFTER_SECONDS:-20}"
+  if [[ ! "$kill_after" =~ ^[0-9]+([.][0-9]+)?$ || "$kill_after" == 0 ]]; then
+    echo "MIMO_RUN_KILL_AFTER_SECONDS must be a positive number" >&2
+    exit 64
+  fi
   compose_timeout_env_args+=(
     -e "MIMO_RUN_TIMEOUT_SECONDS=$MIMO_RUN_TIMEOUT_SECONDS"
     -e "MIMO_RUN_KILL_AFTER_SECONDS=$kill_after"
