@@ -762,26 +762,51 @@ def _llama_timings(value: Any) -> dict[str, int | float] | None:
     return result or None
 
 
+def _stream_delta_has_payload(delta: Any) -> bool:
+    """Identify the first meaningful streamed model event, not an empty role chunk."""
+    if delta is None:
+        return False
+    for field in ("content", "reasoning_content", "reasoning_signature", "tool_calls"):
+        value = getattr(delta, field, None)
+        if value:
+            return True
+    return False
+
+
 def _performance_phase_totals(request_metrics: list[dict[str, Any]]) -> dict[str, float | int | None]:
-    """Aggregate only provider-reported phases; never infer them from wall time."""
+    """Aggregate measured stream TTFT and provider-reported phases.
+
+    TTFT is measured at the client boundary because llama.cpp's additive
+    ``timings`` object reports prompt/decode phases but not time-to-first
+    meaningful stream event. Prefill/decode remain provider values; neither is
+    inferred from wall time.
+    """
     rows = [row.get("provider_timings") for row in request_metrics
             if isinstance(row, dict) and isinstance(row.get("provider_timings"), dict)]
+    ttft_values = [row.get("ttft_ms") for row in request_metrics
+                   if isinstance(row, dict) and type(row.get("ttft_ms")) in (int, float)
+                   and row.get("ttft_ms") >= 0]
+    ttft_seconds = round(sum(ttft_values) / 1000, 6) if ttft_values else None
     if not rows:
         return {
-            "ttft_seconds": None,
+            "ttft_seconds": ttft_seconds,
+            "ttft_measurements": len(ttft_values),
             "prefill_seconds": None,
             "decode_seconds": None,
             "provider_timing_requests": 0,
             "provider_timing_unknown_reason": "llama.cpp did not return timings_per_token data",
+            "ttft_source": "harness_first_meaningful_stream_event" if ttft_values else "UNKNOWN",
         }
     prompt_ms = sum(row["prompt_ms"] for row in rows if type(row.get("prompt_ms")) in (int, float))
     predicted_ms = sum(row["predicted_ms"] for row in rows if type(row.get("predicted_ms")) in (int, float))
     return {
-        "ttft_seconds": None,
+        "ttft_seconds": ttft_seconds,
+        "ttft_measurements": len(ttft_values),
         "prefill_seconds": round(prompt_ms / 1000, 6) if prompt_ms else None,
         "decode_seconds": round(predicted_ms / 1000, 6) if predicted_ms else None,
         "provider_timing_requests": len(rows),
-        "provider_timing_unknown_reason": "llama.cpp does not expose TTFT in this response contract",
+        "provider_timing_unknown_reason": "llama.cpp did not return prompt/decode timing for every phase" if not prompt_ms and not predicted_ms else None,
+        "ttft_source": "harness_first_meaningful_stream_event" if ttft_values else "UNKNOWN",
     }
 
 
@@ -1878,6 +1903,7 @@ def run_task(
         def __init__(self, **kwargs: Any):
             super().__init__(**kwargs)
             self.last_provider_timings: dict[str, int | float] | None = None
+            self.last_stream_ttft_ms: float | None = None
 
         def _query(self, messages: list[dict[str, Any]], **kwargs: Any) -> tuple[Any, dict[str, Any]]:
             return _call_unwrapped_query(OpenAIChatModel, self, messages, kwargs)
@@ -1890,6 +1916,8 @@ def run_task(
             # it does not add a second loop or state owner.
             stream_options = dict(call_kwargs.pop("stream_options", None) or {})
             stream_options.setdefault("include_usage", True)
+            stream_started = time.perf_counter()
+            first_payload_at: float | None = None
             stream = self.client.chat.completions.create(
                 model=self.config.model_name, messages=messages, stream=True,
                 stream_options=stream_options, **call_kwargs
@@ -1912,6 +1940,8 @@ def run_task(
                 delta = chunk.choices[0].delta
                 if delta is None:
                     continue
+                if first_payload_at is None and _stream_delta_has_payload(delta):
+                    first_payload_at = time.perf_counter()
                 if delta.content:
                     content_parts.append(delta.content)
                 reasoning = getattr(delta, "reasoning_content", None)
@@ -1939,6 +1969,10 @@ def run_task(
             if signature_parts:
                 payload["reasoning_signature"] = "".join(signature_parts)
             self.last_provider_timings = provider_timings
+            self.last_stream_ttft_ms = (
+                round((first_payload_at - stream_started) * 1000, 3)
+                if first_payload_at is not None else None
+            )
             from mimoagent.models.openai_chat import _extract_token_stats
             token_count = _extract_token_stats(usage)
             token_count, payload, finish_reason = _validate_native_stream_result(
@@ -2183,6 +2217,7 @@ def run_task(
                     # response extensions. Never attribute a prior stream's
                     # timings to this request.
                     self.last_provider_timings = None
+                    self.last_stream_ttft_ms = None
                     wire_kwargs["extra_headers"] = {
                         **(self.config.model_kwargs.get("extra_headers") or {}),
                         **(wire_kwargs.get("extra_headers") or {}),
@@ -2261,6 +2296,7 @@ def run_task(
                 "correlation_id": correlation_id,
                 "wire_token_usage": _model_token_delta(token_before, _model_token_snapshot(self)),
                 "provider_timings": self.last_provider_timings,
+                "ttft_ms": self.last_stream_ttft_ms,
                 "wall_seconds": round(time.monotonic() - request_started, 6),
                 "input_tokens": result.get("input_tokens"),
                 "requested_max_tokens": result.get("requested_max_tokens"),

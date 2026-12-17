@@ -531,23 +531,36 @@ class MimoHarnessTests(unittest.TestCase):
             "cache_n": 900,
         })
         self.assertEqual(_performance_phase_totals([
-            {"provider_timings": timings},
+            {"provider_timings": timings, "ttft_ms": 125.0},
             {"provider_timings": None},
         ]), {
-            "ttft_seconds": None,
+            "ttft_seconds": 0.125,
+            "ttft_measurements": 1,
             "prefill_seconds": 0.3455,
             "decode_seconds": 7.1,
             "provider_timing_requests": 1,
-            "provider_timing_unknown_reason": "llama.cpp does not expose TTFT in this response contract",
+            "provider_timing_unknown_reason": None,
+            "ttft_source": "harness_first_meaningful_stream_event",
         })
 
     def test_llama_timings_missing_stays_unknown(self):
         from runtime.mimo_harness import _llama_timings, _performance_phase_totals
         self.assertIsNone(_llama_timings({"timings": "not-a-measurement"}))
         result = _performance_phase_totals([{"provider_timings": None}])
+        self.assertIsNone(result["ttft_seconds"])
+        self.assertEqual(result["ttft_measurements"], 0)
         self.assertIsNone(result["prefill_seconds"])
         self.assertIsNone(result["decode_seconds"])
         self.assertEqual(result["provider_timing_requests"], 0)
+
+    def test_stream_payload_detection_ignores_empty_role_chunk(self):
+        from runtime.mimo_harness import _stream_delta_has_payload
+        empty = type("Delta", (), {"content": None, "reasoning_content": None, "reasoning_signature": None, "tool_calls": []})()
+        content = type("Delta", (), {"content": "first", "reasoning_content": None, "reasoning_signature": None, "tool_calls": []})()
+        tool = type("Delta", (), {"content": None, "reasoning_content": None, "reasoning_signature": None, "tool_calls": [{"index": 0}]})()
+        self.assertFalse(_stream_delta_has_payload(empty))
+        self.assertTrue(_stream_delta_has_payload(content))
+        self.assertTrue(_stream_delta_has_payload(tool))
 
     def test_native_bash_archive_before_truncation_no_duplicate_effect(self):
         from runtime.mimo_harness import _BashObservationArchive, _install_bash_observation_archive

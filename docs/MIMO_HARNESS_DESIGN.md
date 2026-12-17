@@ -574,6 +574,18 @@ reasoning remains excluded, and the existing native observation archive keeps
 its own redaction path. This is a safety-preserving persistence correction; it
 does not add a trajectory store or a second agent loop.
 
+## Docker verification after stream timing evidence (2026-12-17)
+
+The rebuilt Docker component `ai-core-mimo-harness:ttft-v1` passed 104/104
+MiMo Harness tests and 107/107 Model Gate tests, plus Python compilation and
+the container Node/Python/ripgrep checks. Its manifest digest is
+`sha256:7fbd095f16358f4a38b49b09931fd82d4f0856d9eca1b1d6b482528e5b6be527`.
+The first attempt without the Compose temporary `HOME`/`XDG_CONFIG_HOME`
+bindings was rejected by the read-only filesystem; the corrected run used the
+same Docker-only temporary configuration boundary as Compose. No live model or
+container was restarted, and no practical MiMo acceptance is inferred from
+these source/container tests.
+
 ## Bounded failure projection verification (2026-12-17)
 
 Commit `efd9f388c` connects the failure projection to MiMoCode's pinned
@@ -601,3 +613,15 @@ compilation, and the container Node/Python/ripgrep checks. The image manifest
 is `sha256:dc77c4e9bf46294d5e4a86cd702a26ffba61607258d8cf51151d24e5997aefcc`.
 No live model or container was restarted; this is a persistence safety result,
 not a MiMo capability or practical-completion result.
+
+## Stream TTFT evidence (2026-12-17)
+
+The Harness now records `ttft_ms` for each streaming model request at the
+client boundary, from stream creation until the first non-empty content,
+thinking, signature, or tool-call delta. Empty role/usage chunks do not count.
+llama.cpp `timings_per_token` remains the source for prompt/prefill and decode
+measurements; its response does not provide TTFT, so the receipt labels this
+field as `harness_first_meaningful_stream_event` rather than inferring it from
+wall time. Non-streaming compaction requests remain `UNKNOWN`. This is an
+additive measurement only: it does not change the pinned mimoagent loop,
+retry policy, cache settings, or candidate acceptance.
