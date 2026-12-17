@@ -62,6 +62,9 @@ if [[ -n "${MIMO_RESUME_MANIFEST:-}" || -n "${MIMO_RESUME_MANIFEST_SHA256:-}" ]]
 fi
 run_prefix=()
 compose_timeout_env_args=()
+printf '[%s] harness_wrapper_start outer_timeout=%s kill_after=%s\n' \
+  "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  "${MIMO_RUN_TIMEOUT_SECONDS:-none}" "${MIMO_RUN_KILL_AFTER_SECONDS:-none}" >&2
 if [[ -n "${MIMO_RUN_TIMEOUT_SECONDS:-}" ]]; then
   if [[ ! "${MIMO_RUN_TIMEOUT_SECONDS}" =~ ^[0-9]+([.][0-9]+)?$ || "${MIMO_RUN_TIMEOUT_SECONDS}" == 0 ]]; then
     echo "MIMO_RUN_TIMEOUT_SECONDS must be a positive number" >&2
@@ -76,7 +79,7 @@ if [[ -n "${MIMO_RUN_TIMEOUT_SECONDS:-}" ]]; then
     -e "MIMO_RUN_TIMEOUT_SECONDS=$MIMO_RUN_TIMEOUT_SECONDS"
     -e "MIMO_RUN_KILL_AFTER_SECONDS=$kill_after"
   )
-  run_prefix=(timeout --signal=TERM --kill-after="${kill_after}" "${MIMO_RUN_TIMEOUT_SECONDS}")
+  run_prefix=(timeout --verbose --signal=TERM --kill-after="${kill_after}" "${MIMO_RUN_TIMEOUT_SECONDS}")
 fi
 exec "${run_prefix[@]}" docker compose "${compose_env_args[@]}" -f "$compose_file" --profile mimo-harness run --rm \
   -e MIMO_SOURCE_HOST="$repo_path" \

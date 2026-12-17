@@ -194,6 +194,8 @@ def supervision_fields(
     finished_at: str | None,
     checkpoint: dict[str, Any] | None = None,
     cgroup_dir: Path | None = None,
+    signal_received_at: str | None = None,
+    receipt_write_started_at: str | None = None,
 ) -> dict[str, Any]:
     """Record the fields needed to tell timeout, OOM, SIGTERM, and SIGKILL apart."""
     if cgroup_dir is None:
@@ -208,6 +210,8 @@ def supervision_fields(
         "exit_reason": reason,
         "started_at": started_at,
         "finished_at": finished_at,
+        "signal_received_at": signal_received_at,
+        "receipt_write_started_at": receipt_write_started_at,
         "pid": os.getpid(),
         "peak_rss_kb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         "cgroup_memory": memory,
@@ -223,6 +227,7 @@ def install_sigterm_receipt(receipt_path: Path, checkpoint_dir: Path, patch: byt
     started_at = datetime.now(timezone.utc).isoformat()
 
     def _handler(signum: int, _frame: object) -> None:
+        signal_received_at = datetime.now(timezone.utc).isoformat()
         record = publish_checkpoint(
             checkpoint_dir,
             step=1,
@@ -231,6 +236,7 @@ def install_sigterm_receipt(receipt_path: Path, checkpoint_dir: Path, patch: byt
             verification_status="not_run",
         )
         finished_at = datetime.now(timezone.utc).isoformat()
+        receipt_write_started_at = datetime.now(timezone.utc).isoformat()
         payload = {
             "schema": "ai-core.mimo-harness-receipt/v1",
             "status": "Interrupted",
@@ -241,6 +247,8 @@ def install_sigterm_receipt(receipt_path: Path, checkpoint_dir: Path, patch: byt
                 started_at=started_at,
                 finished_at=finished_at,
                 checkpoint=record,
+                signal_received_at=signal_received_at,
+                receipt_write_started_at=receipt_write_started_at,
             ),
             "candidate_checkpoints": [record],
         }

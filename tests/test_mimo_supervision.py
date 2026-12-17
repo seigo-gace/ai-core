@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import unittest
 from pathlib import Path
 
@@ -158,10 +159,69 @@ class SupervisionTests(unittest.TestCase):
             self.assertEqual(saved["supervision"]["exit_reason"], "sigterm")
             self.assertEqual(saved["supervision"]["exit_code"], 143)
             self.assertEqual(saved["supervision"]["signal"], signal.SIGTERM)
+            self.assertTrue(saved["supervision"]["signal_received_at"])
+            self.assertTrue(saved["supervision"]["receipt_write_started_at"])
             self.assertEqual(saved["supervision"]["checkpoint_generation"], 1)
             self.assertTrue(saved["supervision"]["checkpoint_patch_sha256"])
             self.assertTrue(saved["supervision"]["peak_rss_kb"] > 0)
             self.assertEqual((checkpoints / "step-0001.patch").read_bytes(), b"forced-checkpoint\n")
+
+    def test_sigterm_during_short_timeout_http_mock_publishes_within_grace(self):
+        class SlowHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                time.sleep(2)
+                self.send_response(200)
+                self.end_headers()
+                try:
+                    self.wfile.write(b"ok")
+                except BrokenPipeError:
+                    pass
+
+            def log_message(self, *_args):
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), SlowHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = root / "receipt.json"
+                checkpoints = root / "checkpoints"
+                ready = root / "ready"
+                script = (
+                    "import sys, time, urllib.request\n"
+                    "from pathlib import Path\n"
+                    "sys.path.insert(0, sys.argv[1])\n"
+                    "from runtime.mimo_supervision import install_sigterm_receipt\n"
+                    "install_sigterm_receipt(Path(sys.argv[2]), Path(sys.argv[3]), b'http-checkpoint\\n')\n"
+                    "Path(sys.argv[4]).write_text('ready')\n"
+                    "urllib.request.urlopen(sys.argv[5], timeout=0.25).read()\n"
+                )
+                process = subprocess.Popen(
+                    ["python3", "-c", script, str(ROOT), str(receipt), str(checkpoints),
+                     str(ready), f"http://127.0.0.1:{server.server_port}/slow"],
+                    cwd=ROOT,
+                )
+                deadline = time.monotonic() + 5
+                while not ready.exists():
+                    if time.monotonic() > deadline:
+                        process.kill()
+                        self.fail("HTTP mock process did not become ready")
+                    time.sleep(0.02)
+                started = time.monotonic()
+                process.send_signal(signal.SIGTERM)
+                self.assertEqual(process.wait(timeout=20), 143)
+                self.assertLess(time.monotonic() - started, 20)
+                saved = json.loads(receipt.read_text(encoding="utf-8"))
+                self.assertEqual(saved["status"], "Interrupted")
+                self.assertEqual(saved["supervision"]["exit_reason"], "sigterm")
+                self.assertTrue(saved["supervision"]["signal_received_at"])
+                self.assertTrue(saved["supervision"]["receipt_write_started_at"])
+                self.assertEqual((checkpoints / "step-0001.patch").read_bytes(), b"http-checkpoint\n")
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_timeout_wrapper_is_opt_in(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -209,7 +269,7 @@ class SupervisionTests(unittest.TestCase):
             )
             self.assertEqual(wrapped.returncode, 0, msg=wrapped.stderr)
             wrapped_text = capture.read_text(encoding="utf-8")
-            self.assertIn("timeout --signal=TERM --kill-after=5 30 docker compose ", wrapped_text)
+            self.assertIn("timeout --verbose --signal=TERM --kill-after=5 30 docker compose ", wrapped_text)
             self.assertIn("-e MIMO_RUN_TIMEOUT_SECONDS=30", wrapped_text)
             self.assertIn("-e MIMO_RUN_KILL_AFTER_SECONDS=5", wrapped_text)
 

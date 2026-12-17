@@ -3080,8 +3080,11 @@ def run_task(
     faulthandler.enable(all_threads=False)
     forced_checkpoint: dict[str, Any] | None = None
     interrupted: SupervisionInterrupt | None = None
+    sigterm_received_at: str | None = None
 
     def _on_sigterm(signum: int, _frame: object) -> None:
+        nonlocal sigterm_received_at
+        sigterm_received_at = datetime.now(timezone.utc).isoformat()
         raise SupervisionInterrupt(signum)
 
     previous_term = signal.signal(signal.SIGTERM, _on_sigterm)
@@ -3156,6 +3159,8 @@ def run_task(
         receipt["native_bash_observations"] = bash_archive.receipt()
         if resume_binding:
             receipt["resume_binding"]=resume_binding
+        receipt_write_started_at = datetime.now(timezone.utc).isoformat()
+        receipt["receipt_write_started_at"] = receipt_write_started_at
         if interrupted is not None:
             receipt["supervision"] = supervision_fields(
                 reason="sigterm",
@@ -3164,6 +3169,8 @@ def run_task(
                 started_at=run_started_at,
                 finished_at=run_finished_at,
                 checkpoint=forced_checkpoint,
+                signal_received_at=sigterm_received_at,
+                receipt_write_started_at=receipt_write_started_at,
             )
         if receipt_path:
             atomic_write_text(Path(receipt_path), json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
