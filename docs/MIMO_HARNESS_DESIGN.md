@@ -766,16 +766,42 @@ a passed practical task.
 
 ## Local next gate before another PriorityQueue run (2026-12-17)
 
-Project Current has no `EXACT_NEXT_GATE` field in this workspace, so this
-section is the harness record only. It is not a new Project field.
-Another PriorityQueue model run stays closed until `node test/priority.test.cjs`
-passes on the candidate under test. The corrected pop, which saves the root
-value before moving the last element, passes that file at
-`/tmp/mimo-pq-fifo-fix-20261217` with Node v22.23.1. That correction is not a
-MiMo-authored completion. The baseline fixture commit was not changed.
-Exit 137 of the earlier supervisor remains `sigkill`. The kernel journal for
-05:25–05:40 UTC has no OOM or killed-process entry, and the container cgroup
-was removed by `--rm`, so the sender is unidentified and `oom_suspected` is
-not available. `checkpoint_write_failures` records step and error type with
-no patch SHA. Identical checkpoint bytes still advance `generation`,
-`step_index`, and `verification_status` without rewriting the patch.
+Canonical Current is GitHub Issue #41
+(`https://github.com/seigo-gace/debug-ai/issues/41`). This design file is the
+harness design record, not that Current. The same gate is copied onto Issue #41.
+`EXACT_NEXT_GATE`: do not start another PriorityQueue model run until
+`node test/priority.test.cjs` passes on the candidate under test, and do not
+treat a passing copy as MiMo acceptance.
+
+The FIFO pop correction is test-logic verification only. The candidate stays
+in `docs/candidates/priority-queue-fifo-pop-fix-20261217.patch`. It is not in
+the product source, and it is not a MiMo capability result. The fixture commit
+stays at `e21d2af40530140709833d9a5a1685227825fe4c` because that commit is the
+task baseline MiMo was asked to change; replacing it would hide the task.
+
+Exit 137 remains `sigkill` with sender unidentified. The kernel journal and
+`dmesg` for the stop window have no OOM or killed-process line, and `--rm`
+removed the container cgroup, so `oom_suspected` is not available.
+`psutil` and `pytest-timeout` stay unused for this scope and are re-evaluated
+before a P1 production re-run. `filelock==3.32.3` is the exact pin in
+`runtime/requirements-mimo.txt` (MIT). There is no second lockfile.
+A local SIGTERM receipt plus checkpoint write measured 0.012 seconds, against
+`stop_grace_period: 20s`.
+
+Harness image rebuild, after `runtime/mimo_supervision.py` is copied into the
+image:
+
+```
+docker build -f Dockerfile.mimo-harness -t ai-core-mimo-harness:supervision-account-20261217 .
+```
+
+Built manifest list `sha256:6af143dca5fd765aff3b6de6073259c001876550a56aaf5d1baf02dfbcad5251`.
+Inside that image, the identical-checkpoint generation test and the rejected-stream
+ledger test passed. `model_query_error` is classified separately from exit 137.
+Image `filelock` is 3.32.3. The model container was not part of this build.
+
+Then run the small unittest module for rejected-stream accounting, checkpoint
+generation, and `model_query_error` inside that image. Do not use the model
+container. The original 22 Lord rows stay unrun. Rows touched by this harness
+change, when those rows are later re-run, are E07, E08, and E14. R6 and R7
+consume the candidate evidence but their Lord tests are not this image.

@@ -11,6 +11,7 @@ from pathlib import Path
 from runtime.mimo_supervision import (
     atomic_write_bytes,
     classify_exit,
+    classify_harness_status,
     install_sigterm_receipt,
     publish_checkpoint,
     read_cgroup_memory,
@@ -21,6 +22,16 @@ SCRIPT = ROOT / "scripts" / "run-mimo-development.sh"
 
 
 class SupervisionTests(unittest.TestCase):
+    def test_length_exhausted_receipt_is_model_query_error(self) -> None:
+        self.assertEqual(
+            classify_harness_status(status="ModelQueryError", error_code="MIMO_STREAM_LENGTH_EXHAUSTED"),
+            "model_query_error",
+        )
+        self.assertNotEqual(
+            classify_exit(returncode=137, elapsed_seconds=464.022, term_observed=False),
+            "model_query_error",
+        )
+
     def test_observed_137_is_external_sigkill_not_a_configured_timeout(self) -> None:
         reason = classify_exit(
             returncode=137,

@@ -1,0 +1,124 @@
+diff -ruN --exclude .git --exclude node_modules /tmp/mimo-p1-feature-20261216/src/priority-queue.cjs /tmp/mimo-pq-fifo-fix-20261217/src/priority-queue.cjs
+--- /tmp/mimo-p1-feature-20261216/src/priority-queue.cjs	2026-12-16 01:57:40.956226899 +0100
++++ /tmp/mimo-pq-fifo-fix-20261217/src/priority-queue.cjs	2026-12-17 07:17:56.731613853 +0100
+@@ -1,18 +1,53 @@
+ "use strict";
+ 
++// Entries are ordered by priority; ties are broken by the monotonically
++// increasing seq so equal priorities pop in insertion (FIFO) order.
++function rank(a, b) {
++  if (a.priority !== b.priority) return a.priority < b.priority ? -1 : 1;
++  return a.seq < b.seq ? -1 : 1;
++}
++
+ class PriorityQueue {
+   constructor() {
+     this.items = [];
++    this.seq = 0;
+   }
+ 
+   push(value, priority = 0) {
+     if (!Number.isFinite(priority)) throw new TypeError("priority must be finite");
+-    this.items.push({ value, priority });
+-    this.items.sort((a, b) => a.priority - b.priority);
++    this.items.push({ value, priority, seq: this.seq++ });
++    let i = this.items.length - 1;
++    for (;;) {
++      const parent = (i - 1) >> 1;
++      if (parent < 0 || rank(this.items[parent], this.items[i]) <= 0) break;
++      const parentEntry = this.items[parent];
++      this.items[parent] = this.items[i];
++      this.items[i] = parentEntry;
++      i = parent;
++    }
+   }
+ 
+   pop() {
+-    return this.items.shift()?.value;
++    if (this.items.length === 0) return undefined;
++    if (this.items.length === 1) return this.items.pop().value;
++    const result = this.items[0].value;
++    const last = this.items.pop();
++    this.items[0] = last;
++    let i = 0;
++    for (;;) {
++      const left = i * 2 + 1, right = left + 1;
++      let child = -1;
++      if (left < this.items.length) {
++        child = left;
++        if (right < this.items.length && rank(this.items[right], this.items[left]) < 0) child = right;
++      }
++      if (child < 0 || rank(this.items[child], this.items[i]) >= 0) break;
++      const childEntry = this.items[child];
++      this.items[child] = this.items[i];
++      this.items[i] = childEntry;
++      i = child;
++    }
++    return result;
+   }
+ 
+   size() {
+@@ -20,3 +55,4 @@
+   }
+ }
+ 
++module.exports = PriorityQueue;
+diff -ruN --exclude .git --exclude node_modules /tmp/mimo-p1-feature-20261216/test/priority.test.cjs /tmp/mimo-pq-fifo-fix-20261217/test/priority.test.cjs
+--- /tmp/mimo-p1-feature-20261216/test/priority.test.cjs	2026-12-16 01:57:40.957226889 +0100
++++ /tmp/mimo-pq-fifo-fix-20261217/test/priority.test.cjs	2026-12-17 07:18:00.274579822 +0100
+@@ -2,6 +2,7 @@
+ const assert = require("node:assert/strict");
+ const PriorityQueue = require("../src/index.cjs");
+ 
++// Basic priority ordering.
+ const queue = new PriorityQueue();
+ queue.push("normal", 5);
+ queue.push("urgent", 1);
+@@ -9,5 +10,47 @@
+ assert.equal(queue.pop(), "urgent");
+ assert.equal(queue.pop(), "normal");
+ assert.equal(queue.pop(), undefined);
++
++// Equal priorities are popped in insertion order (FIFO).
++const fifo = new PriorityQueue();
++[30, 40, 20, 50].forEach((priority) => fifo.push(`p${priority}`, priority));
++[20, 30, 40, 50].forEach((priority) => assert.equal(fifo.pop(), `p${priority}`));
++
++const fifoSecondPop = new PriorityQueue();
++[30, 40, 20, 50].forEach((priority) => fifoSecondPop.push(`p${priority}`, priority));
++assert.equal(fifoSecondPop.pop(), "p20");
++assert.equal(fifoSecondPop.pop(), "p30");
++
++// Equal priorities interleave correctly with differing priorities.
++const mixed = new PriorityQueue();
++mixed.push("high", 10);
++mixed.push("equal-a", 10);
++mixed.push("low", 5);
++mixed.push("equal-b", 10);
++assert.equal(mixed.pop(), "low");
++assert.equal(mixed.pop(), "high");
++assert.equal(mixed.pop(), "equal-a");
++assert.equal(mixed.pop(), "equal-b");
++
++// Negative priorities work, FIFO holds among them too.
++const negatives = new PriorityQueue();
++negatives.push("first", 1);
++negatives.push("second", -1);
++negatives.push("third", -1);
++assert.equal(negatives.pop(), "second");
++assert.equal(negatives.pop(), "third");
++assert.equal(negatives.pop(), "first");
++
++// Non-finite priorities are rejected.
+ assert.throws(() => queue.push("bad", Infinity), TypeError);
++assert.throws(() => queue.push("bad", -Infinity), TypeError);
++assert.throws(() => queue.push("bad", NaN), TypeError);
++
++// Size reflects the number of queued entries.
++assert.equal(new PriorityQueue().size(), 0);
++assert.equal(new PriorityQueue().pop(), undefined);
++const sized = new PriorityQueue();
++sized.push("x", 0);
++assert.equal(sized.size(), 1);
++
+ console.log("PUBLIC_PRIORITY_QUEUE_COMPLETE");
