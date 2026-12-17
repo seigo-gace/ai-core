@@ -1,3 +1,4 @@
+import hashlib
 import json
 import subprocess
 import sys
@@ -96,6 +97,25 @@ class MimoHarnessTests(unittest.TestCase):
         self.assertIn("AssertionError", result.output)
         self.assertEqual(result.metadata["post_edit_validation"]["status"], "FAIL")
         self.assertEqual(result.metadata["returncode"], 1)
+
+    def test_aider_style_validation_bounds_failure_feedback_but_keeps_digest(self):
+        raw = "first failure line\n" + ("x" * 20_000) + "\nlast failure line"
+        result = _with_post_edit_validation(
+            {"output": "Edit applied successfully.", "success": True},
+            {"output": raw, "success": False,
+             "metadata": {"cwd": "/workspace", "returncode": 1, "duration": 2}},
+            "npm test",
+        )
+        event = result.metadata["post_edit_validation"]
+        self.assertTrue(event["feedback_truncated"])
+        self.assertLess(event["feedback_bytes"], event["output_bytes"])
+        self.assertLessEqual(event["feedback_bytes"], 8192)
+        self.assertEqual(
+            event["output_sha256"],
+            hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+        )
+        self.assertIn("first failure line", result.output)
+        self.assertIn("last failure line", result.output)
 
     def test_public_mimoagent_compaction_surgery_is_used_for_existing_boundaries(self):
         messages = [

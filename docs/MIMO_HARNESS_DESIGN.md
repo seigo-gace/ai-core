@@ -525,6 +525,14 @@ LocalEnvironment and the existing observation archive/authorization boundary.
 Raw test output is model-visible only on failure; receipts retain status,
 return code, duration, digest, and byte count rather than raw output.
 
+When a declared test fails, the model-visible failure projection reuses
+MiMoCode's pinned `bound_output` head/tail rule with an 8,192-byte ceiling.
+The native Bash observation archive still retains the exact decoded output and
+the receipt records both the original digest/size and the projected size. This
+prevents a verbose test log from consuming the next reasoning turn while
+preserving a deterministic path to the original evidence; it does not rerun,
+hide, or convert an incomplete test result into PASS.
+
 This directly addresses the preserved PriorityQueue continuation evidence:
 three long correction Runs produced candidates but never returned a native
 test observation, so MiMo could not repair the import/export and single-item

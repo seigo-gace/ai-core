@@ -267,6 +267,22 @@ def _with_post_edit_validation(outcome: Any, validation: Any, command: str) -> A
     if not isinstance(validation_metadata, dict):
         validation_metadata = {}
     passed = _tool_outcome_succeeded(validation)
+    # Reuse MiMoCode's own head/tail output boundary for model-visible failure
+    # feedback. The existing native Bash archive retains the exact decoded
+    # result, so shortening this projection does not discard evidence or
+    # authorize a second test execution.
+    feedback_output = validation_output
+    feedback_truncated = False
+    if not passed:
+        try:
+            from mimoagent.tools.mimocode.bash import bound_output
+            feedback_output, feedback_truncated = bound_output(
+                validation_output, 400, COMPACTION_TOOL_RESULT_LIMIT
+            )
+        except ImportError:
+            # The public tool is an image dependency. Keep the existing
+            # bounded validation result if an offline contract test lacks it.
+            pass
     event = {
         "command": command,
         "status": "PASS" if passed else "FAIL",
@@ -274,6 +290,8 @@ def _with_post_edit_validation(outcome: Any, validation: Any, command: str) -> A
         "duration": validation_metadata.get("duration"),
         "output_sha256": hashlib.sha256(validation_output.encode("utf-8")).hexdigest(),
         "output_bytes": len(validation_output.encode("utf-8")),
+        "feedback_bytes": len(feedback_output.encode("utf-8")),
+        "feedback_truncated": feedback_truncated,
     }
     if passed:
         suffix = f"\n[AIDER_AUTO_TEST] {command}: PASS"
@@ -282,7 +300,7 @@ def _with_post_edit_validation(outcome: Any, validation: Any, command: str) -> A
             f"\n[AIDER_AUTO_TEST] {command}: FAIL\n"
             "The edit was applied in the isolated workspace, but the declared test failed. "
             "Use this failure as correction evidence and repair only the necessary files.\n"
-            f"{validation_output}"
+            f"{feedback_output}"
         )
     original_metadata = (
         outcome.get("metadata", {}) if isinstance(outcome, dict)
