@@ -566,6 +566,14 @@ same pinned MiMo loop receives the returned failure observation. This is an
 explicit adapter decision, not a claim that the custom code is Aider's direct
  runtime implementation.
 
+## Receipt credential redaction (2026-12-17)
+
+The receipt boundary now recursively redacts the authenticated Gate key from
+visible message content and nested tool arguments before persistence. Hidden
+reasoning remains excluded, and the existing native observation archive keeps
+its own redaction path. This is a safety-preserving persistence correction; it
+does not add a trajectory store or a second agent loop.
+
 ## Bounded failure projection verification (2026-12-17)
 
 Commit `efd9f388c` connects the failure projection to MiMoCode's pinned
@@ -581,3 +589,15 @@ Python compilation with a writable `/tmp` pycache, and Node 20.19.2, Python
 passed with a non-secret validation placeholder; no model, container, or live
 runtime was restarted. This is a context/feedback improvement, not proof of
 MiMo practical completion or candidate acceptance.
+
+## Receipt credential redaction verification (2026-12-17)
+
+The current source change adds recursive masking of the authenticated Gate key from
+receipt-visible message content and nested tool arguments while retaining the
+existing hidden-reasoning filter. The receipt contract test verifies that the
+credential is absent from serialized output. Docker-only verification of the
+changed image passed 103/103 MiMo tests, 107/107 Model Gate tests, Python
+compilation, and the container Node/Python/ripgrep checks. The image manifest
+is `sha256:dc77c4e9bf46294d5e4a86cd702a26ffba61607258d8cf51151d24e5997aefcc`.
+No live model or container was restarted; this is a persistence safety result,
+not a MiMo capability or practical-completion result.

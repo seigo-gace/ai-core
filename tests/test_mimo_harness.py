@@ -854,6 +854,15 @@ class MimoHarnessTests(unittest.TestCase):
         }])
         self.assertEqual(result, [{"role": "assistant", "content": "answer", "tool_calls": [{"id": "call-1"}]}])
 
+    def test_receipt_redacts_runtime_credentials_recursively(self):
+        result = _safe_messages([{
+            "role": "tool",
+            "content": "Authorization Bearer secret-token",
+            "tool_calls": [{"function": {"arguments": "secret-token"}}],
+        }], sensitive_values=("secret-token",))
+        self.assertNotIn("secret-token", json.dumps(result))
+        self.assertIn("[REDACTED]", json.dumps(result))
+
     def test_receipt_records_effective_generation_settings(self):
         class FakeModel:
             token_stats = None

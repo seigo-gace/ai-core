@@ -1186,14 +1186,36 @@ def preflight_budget(
     return result
 
 
-def _safe_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Remove hidden reasoning fields from persisted receipts."""
+def _redact_sensitive_value(value: Any, sensitive_values: tuple[str, ...]) -> Any:
+    """Redact known runtime credentials from recursively persisted values."""
+    if isinstance(value, str):
+        result = value
+        for secret in sensitive_values:
+            if secret:
+                result = result.replace(secret, "[REDACTED]")
+        return result
+    if isinstance(value, list):
+        return [_redact_sensitive_value(item, sensitive_values) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_sensitive_value(item, sensitive_values) for item in value)
+    if isinstance(value, dict):
+        return {
+            key: _redact_sensitive_value(item, sensitive_values)
+            for key, item in value.items()
+        }
+    return value
+
+
+def _safe_messages(messages: list[dict[str, Any]], *, sensitive_values=()) -> list[dict[str, Any]]:
+    """Remove hidden reasoning and known runtime credentials from receipts."""
     hidden = {"reasoning_content", "reasoning_signature", "encrypted_content", "thinking_blocks"}
+    secrets = tuple(value for value in sensitive_values if isinstance(value, str) and value)
     result = []
     for message in messages:
         if not isinstance(message, dict):
             continue
-        result.append({key: value for key, value in message.items() if key not in hidden})
+        visible = {key: value for key, value in message.items() if key not in hidden}
+        result.append(_redact_sensitive_value(visible, secrets))
     return result
 
 
@@ -1378,6 +1400,7 @@ def build_receipt(
     started_at: str | None = None,
     finished_at: str | None = None,
     failure: dict[str, Any] | None = None,
+    sensitive_values=(),
 ) -> dict[str, Any]:
     stats = getattr(agent.model, "token_stats", None)
     receipt = {
@@ -1406,7 +1429,7 @@ def build_receipt(
         },
         # Additive public capability evidence; no hidden reasoning is stored.
         "capability_profile": capability_profile or {},
-        "messages": _safe_messages(getattr(agent, "messages", [])),
+        "messages": _safe_messages(getattr(agent, "messages", []), sensitive_values=sensitive_values),
     }
     if failure is not None:
         receipt["failure"] = failure
@@ -2625,6 +2648,7 @@ def run_task(
             started_at=run_started_at,
             finished_at=run_finished_at,
             failure=failure,
+            sensitive_values=(api_key,),
         )
         receipt["source_revision"] = revision
         receipt["execution_identity"] = _execution_identity(source_revision=revision, model_name=model_name, base_url=base_url, context_window=context_window, capability_profile=capability_profile)
