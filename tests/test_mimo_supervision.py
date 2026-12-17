@@ -268,6 +268,7 @@ class SupervisionTests(unittest.TestCase):
                 env=env, capture_output=True, text=True, check=False,
             )
             self.assertEqual(wrapped.returncode, 0, msg=wrapped.stderr)
+            self.assertIn("harness_wrapper_start", wrapped.stderr)
             wrapped_text = capture.read_text(encoding="utf-8")
             self.assertIn("timeout --verbose --signal=TERM --kill-after=5 30 docker compose ", wrapped_text)
             self.assertIn("-e MIMO_RUN_TIMEOUT_SECONDS=30", wrapped_text)
