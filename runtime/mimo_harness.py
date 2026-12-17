@@ -528,6 +528,155 @@ def _admission_details(error):
             if type(error.details.get(key)) is int}
 
 
+# Read on 2026-12-17 from `docker run --rm ghcr.io/ggml-org/llama.cpp:server --help`.
+# The harness image has no Docker socket, so a live run must not shell out.
+_LLAMA_SAMPLER_DEFAULTS: dict[str, float | int] = {
+    "top_k": 40,
+    "top_p": 0.95,
+    "repeat_penalty": 1.0,
+}
+_LLAMA_SAMPLER_SOURCE = (
+    "ghcr.io/ggml-org/llama.cpp:server --help; "
+    "top-k sampling (default: 40); "
+    "top-p sampling (default: 0.95); "
+    "penalize repeat sequence of tokens (default: 1.00)"
+)
+
+
+def _parse_llama_server_sampler_defaults(help_text: str) -> dict[str, float | int]:
+    """Parse explicit sampler defaults from ``llama-server --help`` text."""
+    patterns = {
+        "top_k": r"top-k sampling \(default:\s*(\d+)",
+        "top_p": r"top-p sampling \(default:\s*([0-9.]+)",
+        "repeat_penalty": r"penalize repeat sequence of tokens \(default:\s*([0-9.]+)",
+    }
+    found: dict[str, float | int] = {}
+    for name, pattern in patterns.items():
+        match = re.search(pattern, help_text)
+        if not match:
+            continue
+        raw = match.group(1)
+        found[name] = int(raw) if name == "top_k" else float(raw)
+    return found
+
+
+def _cached_llama_sampler_defaults() -> dict[str, float | int]:
+    return dict(_LLAMA_SAMPLER_DEFAULTS)
+
+
+def _explicit_sampler_fields() -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return request kwargs and generation metadata for llama.cpp sampler defaults."""
+    defaults = _cached_llama_sampler_defaults()
+    request: dict[str, Any] = {}
+    generation: dict[str, Any] = {}
+    for name in ("top_p", "top_k", "repeat_penalty"):
+        value = defaults.get(name)
+        if type(value) in (int, float):
+            request[name] = value
+            generation[name] = value
+        else:
+            generation[name] = {"source": "unread"}
+    return request, generation
+
+
+def _build_generation_receipt(
+    *,
+    temperature: float,
+    max_tokens: int,
+    requested_max_tokens: int,
+    stream: bool,
+    seed: int | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    sampler_request, sampler_generation = _explicit_sampler_fields()
+    generation = {
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "requested_max_tokens": requested_max_tokens,
+        "stream": stream,
+        "seed": seed,
+        "sampler_source": _LLAMA_SAMPLER_SOURCE,
+        **sampler_generation,
+    }
+    return generation, sampler_request
+
+
+def _phase_a_debug_log_path() -> str | None:
+    value = os.environ.get("MIMO_PHASE_A_DEBUG_LOG")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value
+
+
+def _write_phase_a_thinking_debug(record: dict[str, Any]) -> None:
+    path = _phase_a_debug_log_path()
+    if path is None:
+        return
+    payload = {
+        "thinking_tokens": record.get("thinking_tokens"),
+        "thinking_finished": record.get("thinking_finished"),
+    }
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+
+def _provider_thinking_tokens(usage: Any) -> int | None:
+    if usage is None:
+        return None
+    for container in (getattr(usage, "completion_tokens_details", None),
+                      getattr(usage, "model_extra", None)):
+        if isinstance(container, dict):
+            for key in ("reasoning_tokens", "thinking_tokens"):
+                value = container.get(key)
+                if type(value) is int and value >= 0:
+                    return value
+        elif container is not None:
+            for key in ("reasoning_tokens", "thinking_tokens"):
+                value = getattr(container, key, None)
+                if type(value) is int and value >= 0:
+                    return value
+    return None
+
+
+def _indexed_tool_calls_complete(tool_calls: dict[int, dict[str, Any]]) -> bool:
+    if not tool_calls:
+        return False
+    for call in (tool_calls[i] for i in sorted(tool_calls)):
+        fn = call.get("function") or {}
+        name = fn.get("name")
+        arguments = fn.get("arguments")
+        if not isinstance(name, str) or not name:
+            return False
+        if not isinstance(arguments, str):
+            return False
+        try:
+            parsed = json.loads(arguments)
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(parsed, dict):
+            return False
+    return True
+
+
+def _phase_a_thinking_finished(
+    reasoning_parts: list[str],
+    content_parts: list[str],
+    tool_calls: dict[int, dict[str, Any]],
+    finish_reason: str | None,
+) -> bool | None:
+    if not "".join(reasoning_parts):
+        return None
+    complete_tools = _indexed_tool_calls_complete(tool_calls)
+    has_content = bool("".join(content_parts))
+    if has_content or complete_tools:
+        return True
+    if finish_reason == "length" and not complete_tools:
+        return False
+    return False
+
+
 def _request_kwargs(model_kwargs: dict[str, Any], query_kwargs: dict[str, Any]) -> dict[str, Any]:
     """Build the exact chat body without client-only SDK options."""
     merged = dict(model_kwargs)
@@ -908,21 +1057,27 @@ def _performance_phase_totals(request_metrics: list[dict[str, Any]]) -> dict[str
                    if isinstance(row, dict) and type(row.get("ttft_ms")) in (int, float)
                    and row.get("ttft_ms") >= 0]
     ttft_seconds = round(sum(ttft_values) / 1000, 6) if ttft_values else None
+    prompt_ms_total = sum(
+        row["prompt_ms"] for row in rows if type(row.get("prompt_ms")) in (int, float)
+    ) if rows else 0.0
+    ttft_proxy_prompt_ms = round(prompt_ms_total, 3) if prompt_ms_total else None
     if not rows:
         return {
             "ttft_seconds": ttft_seconds,
             "ttft_measurements": len(ttft_values),
+            "ttft_proxy_prompt_ms": ttft_proxy_prompt_ms,
             "prefill_seconds": None,
             "decode_seconds": None,
             "provider_timing_requests": 0,
             "provider_timing_unknown_reason": "llama.cpp did not return timings_per_token data",
             "ttft_source": "harness_first_meaningful_stream_event" if ttft_values else "UNKNOWN",
         }
-    prompt_ms = sum(row["prompt_ms"] for row in rows if type(row.get("prompt_ms")) in (int, float))
+    prompt_ms = prompt_ms_total
     predicted_ms = sum(row["predicted_ms"] for row in rows if type(row.get("predicted_ms")) in (int, float))
     return {
         "ttft_seconds": ttft_seconds,
         "ttft_measurements": len(ttft_values),
+        "ttft_proxy_prompt_ms": ttft_proxy_prompt_ms,
         "prefill_seconds": round(prompt_ms / 1000, 6) if prompt_ms else None,
         "decode_seconds": round(predicted_ms / 1000, 6) if predicted_ms else None,
         "provider_timing_requests": len(rows),
@@ -2011,8 +2166,11 @@ def run_task(
     adaptive_context: bool = True,
     adaptive_effort: bool = True,
     max_step_limit: int | None = None,
+    seed: int | None = None,
 ) -> dict[str, Any]:
     """Run one MiMo task in the pinned public native loop and Docker sandbox."""
+    if seed is not None and type(seed) is not int:
+        raise HarnessError("MIMO_SEED_INVALID", {"seed": seed})
     if type(step_limit) is not int or step_limit < 1:
         raise HarnessError("MIMO_STEP_LIMIT_INVALID", {"step_limit": step_limit})
     if max_step_limit is None:
@@ -2160,6 +2318,11 @@ def run_task(
             )
             from mimoagent.models.openai_chat import _extract_token_stats
             token_count = _extract_token_stats(usage)
+            _write_phase_a_thinking_debug({
+                "thinking_tokens": _provider_thinking_tokens(usage),
+                "thinking_finished": _phase_a_thinking_finished(
+                    reasoning_parts, content_parts, tool_calls, finish_reason),
+            })
             token_count, payload, finish_reason = _validate_native_stream_result(
                 token_count, payload, finish_reason)
             self.last_finish_reason = finish_reason
@@ -2620,23 +2783,34 @@ def run_task(
     if stream_mode not in ("0", "1"):
         raise HarnessError("MIMO_STREAM_MODE_INVALID")
     stream_enabled = stream_mode == "1"
+    generation_record, sampler_request_fields = _build_generation_receipt(
+        temperature=temperature,
+        max_tokens=max_tokens,
+        requested_max_tokens=requested_max_tokens,
+        stream=stream_enabled,
+        seed=seed,
+    )
+    model_request_kwargs: dict[str, Any] = {
+        "base_url": base_url,
+        "api_key": api_key,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": stream_enabled,
+        # These are native llama.cpp request controls.  cache_prompt
+        # enables prefix reuse; timings_per_token exposes measured
+        # prefill/decode data.  MiMo's template requires an explicit
+        # thinking choice so the selected capability is reproducible.
+        "cache_prompt": True,
+        "timings_per_token": True,
+        "chat_template_kwargs": {"enable_thinking": True},
+        "extra_headers": {"X-AI-Core-Client": "mimo-harness"},
+        **sampler_request_fields,
+    }
+    if seed is not None:
+        model_request_kwargs["seed"] = seed
     model = BudgetedOpenAIChatModel(
         model_name=model_name,
-        model_kwargs={
-            "base_url": base_url,
-            "api_key": api_key,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "stream": stream_enabled,
-            # These are native llama.cpp request controls.  cache_prompt
-            # enables prefix reuse; timings_per_token exposes measured
-            # prefill/decode data.  MiMo's template requires an explicit
-            # thinking choice so the selected capability is reproducible.
-            "cache_prompt": True,
-            "timings_per_token": True,
-            "chat_template_kwargs": {"enable_thinking": True},
-            "extra_headers": {"X-AI-Core-Client": "mimo-harness"},
-        },
+        model_kwargs=model_request_kwargs,
         timeout=timeout,
         max_retries=0,
     )
@@ -2868,8 +3042,7 @@ def run_task(
             message,
             task=task,
             preflight=preflights,
-            generation={"temperature": temperature, "max_tokens": max_tokens,
-                        "requested_max_tokens": requested_max_tokens, "stream": stream_enabled},
+            generation=generation_record,
             capability_profile=capability_profile,
             request_metrics=request_metrics,
             started_at=run_started_at,
@@ -2939,6 +3112,7 @@ def main() -> int:
     parser.add_argument("--step-limit", type=int, default=32)
     parser.add_argument("--max-tokens", type=int, default=512)
     parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--context-window", type=int, default=None)
     parser.add_argument("--receipt", default=None)
     parser.add_argument("--adaptive-steps", action=argparse.BooleanOptionalAction, default=True)
@@ -2949,6 +3123,7 @@ def main() -> int:
             task=args.task, repo=args.repo, base_url=args.base_url, api_key=args.api_key,
             model_name=args.model,
             step_limit=args.step_limit, max_tokens=args.max_tokens, temperature=args.temperature,
+            seed=args.seed,
             context_window=args.context_window,
             adaptive_context=args.adaptive_context,
             adaptive_effort=args.adaptive_effort,

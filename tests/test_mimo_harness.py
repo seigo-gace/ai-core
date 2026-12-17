@@ -599,6 +599,7 @@ class MimoHarnessTests(unittest.TestCase):
         ]), {
             "ttft_seconds": 0.125,
             "ttft_measurements": 1,
+            "ttft_proxy_prompt_ms": 345.5,
             "prefill_seconds": 0.3455,
             "decode_seconds": 7.1,
             "provider_timing_requests": 1,
@@ -612,6 +613,7 @@ class MimoHarnessTests(unittest.TestCase):
         result = _performance_phase_totals([{"provider_timings": None}])
         self.assertIsNone(result["ttft_seconds"])
         self.assertEqual(result["ttft_measurements"], 0)
+        self.assertIsNone(result["ttft_proxy_prompt_ms"])
         self.assertIsNone(result["prefill_seconds"])
         self.assertIsNone(result["decode_seconds"])
         self.assertEqual(result["provider_timing_requests"], 0)
@@ -1181,3 +1183,91 @@ class NativeStreamTerminalRegression(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             projected, records = next(_page_read_observations(messages, Path(directory)))
             self.assertEqual(records[0]["tool_call_id"], "old")
+
+
+class PhaseAHarnessContractTests(unittest.TestCase):
+    def test_build_generation_receipt_seed_optional(self):
+        from runtime.mimo_harness import _build_generation_receipt
+        with patch("runtime.mimo_harness._cached_llama_sampler_defaults", return_value={"top_p": 0.95, "top_k": 40, "repeat_penalty": 1.0}):
+            generation, request_fields = _build_generation_receipt(
+                temperature=0.6, max_tokens=512, requested_max_tokens=768, stream=True, seed=42,
+            )
+        self.assertEqual(generation["seed"], 42)
+        self.assertEqual(request_fields, {"top_p": 0.95, "top_k": 40, "repeat_penalty": 1.0})
+        with patch("runtime.mimo_harness._cached_llama_sampler_defaults", return_value={"top_p": 0.95, "top_k": 40, "repeat_penalty": 1.0}):
+            generation, request_fields = _build_generation_receipt(
+                temperature=1.0, max_tokens=512, requested_max_tokens=512, stream=False, seed=None,
+            )
+        self.assertIsNone(generation["seed"])
+        self.assertNotIn("seed", request_fields)
+
+    def test_sampler_defaults_match_llama_server_help(self):
+        from runtime.mimo_harness import (
+            _LLAMA_SAMPLER_DEFAULTS,
+            _cached_llama_sampler_defaults,
+            _parse_llama_server_sampler_defaults,
+        )
+        help_text = "\n".join([
+            "--top-k N                               top-k sampling (default: 40, 0 = disabled)",
+            "--top-p N                               top-p sampling (default: 0.95, 1.0 = disabled)",
+            "--repeat-penalty N                      penalize repeat sequence of tokens (default: 1.00, 1.0 = disabled)",
+        ])
+        self.assertEqual(_parse_llama_server_sampler_defaults(help_text), _LLAMA_SAMPLER_DEFAULTS)
+        self.assertEqual(_cached_llama_sampler_defaults(), _LLAMA_SAMPLER_DEFAULTS)
+
+    def test_ttft_proxy_prompt_ms_tracks_prompt_ms_without_touching_ttft_seconds(self):
+        from runtime.mimo_harness import _performance_phase_totals
+        rows = [
+            {"provider_timings": {"prompt_ms": 100.25, "predicted_ms": 50}, "ttft_ms": 12.0},
+            {"provider_timings": {"prompt_ms": 200.5, "predicted_ms": 25}, "ttft_ms": 18.0},
+        ]
+        totals = _performance_phase_totals(rows)
+        self.assertEqual(totals["ttft_proxy_prompt_ms"], 300.75)
+        self.assertEqual(totals["ttft_seconds"], 0.03)
+        self.assertEqual(totals["prefill_seconds"], 0.30075)
+
+    def test_phase_a_debug_log_unset_writes_nothing(self):
+        from runtime import mimo_harness
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "debug.jsonl"
+            previous = os.environ.pop("MIMO_PHASE_A_DEBUG_LOG", None)
+            try:
+                mimo_harness._write_phase_a_thinking_debug({"thinking_tokens": 3, "thinking_finished": True})
+            finally:
+                if previous is None:
+                    os.environ.pop("MIMO_PHASE_A_DEBUG_LOG", None)
+                else:
+                    os.environ["MIMO_PHASE_A_DEBUG_LOG"] = previous
+            self.assertFalse(path.exists())
+
+    def test_phase_a_debug_log_records_only_thinking_fields(self):
+        from runtime import mimo_harness
+        from runtime.mimo_harness import build_receipt
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "debug.jsonl"
+            previous = os.environ.get("MIMO_PHASE_A_DEBUG_LOG")
+            os.environ["MIMO_PHASE_A_DEBUG_LOG"] = str(path)
+            try:
+                mimo_harness._write_phase_a_thinking_debug({
+                    "thinking_tokens": 12,
+                    "thinking_finished": False,
+                    "reasoning_content": "hidden",
+                })
+                receipt = build_receipt(
+                    type("Agent", (), {"model": type("Model", (), {"token_stats": None, "config": type("Config", (), {"model_name": "mimo"})()})(), "messages": []})(),
+                    "DONE",
+                    "ok",
+                    task="task",
+                    preflight=[],
+                    generation={"temperature": 1.0, "max_tokens": 64, "stream": True},
+                )
+            finally:
+                if previous is None:
+                    os.environ.pop("MIMO_PHASE_A_DEBUG_LOG", None)
+                else:
+                    os.environ["MIMO_PHASE_A_DEBUG_LOG"] = previous
+            lines = path.read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(json.loads(lines[0]), {"thinking_tokens": 12, "thinking_finished": False})
+            self.assertNotIn("thinking_tokens", receipt)
+            self.assertNotIn("thinking_finished", receipt)
