@@ -2,10 +2,37 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from runtime.mimo_capabilities import CapabilityCatalog, MAX_CONTENT_CHARS, MIMOCODE_REVISION, SUPERPOWERS_REVISION
+from runtime.mimo_capabilities import (
+    CapabilityCatalog,
+    MAX_CONTENT_CHARS,
+    MIMOCODE_REVISION,
+    SUPERPOWERS_REVISION,
+    capability_search_payload,
+)
 
 
 class CapabilityCatalogTests(unittest.TestCase):
+    def test_search_payload_preserves_results_and_adds_optional_load_handoff(self):
+        result = capability_search_payload([{
+            "capability_id": "test-and-verify",
+            "name": "test-and-verify",
+            "revision": MIMOCODE_REVISION,
+            "description": "bounded verification",
+        }])
+        self.assertEqual(result["status"], "matched")
+        self.assertEqual(result["results"][0]["name"], "test-and-verify")
+        self.assertEqual(result["recommended_load"], {
+            "tool": "skill_load",
+            "name": "test-and-verify",
+            "revision": MIMOCODE_REVISION,
+            "instruction": "Load this selected capability only if it matches the task.",
+        })
+
+    def test_search_payload_does_not_invent_load_for_empty_results(self):
+        result = capability_search_payload([])
+        self.assertEqual(result["status"], "no_match")
+        self.assertNotIn("recommended_load", result)
+
     def test_exact_and_relevance_search_are_bounded(self):
         with tempfile.TemporaryDirectory() as root:
             catalog = CapabilityCatalog(root)

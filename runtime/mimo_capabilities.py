@@ -310,3 +310,34 @@ class CapabilityCatalog:
         return Capability(item.name, item.aliases, item.description, content[offset:end], item.source,
                           version, str(resolved), len(content), end if end < len(content) else None,
                           tuple(skill_files))
+
+
+def capability_search_payload(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build the bounded public search response with a load handoff.
+
+    MiMoCode keeps discovery and loading separate. The handoff is metadata,
+    not an automatic load: the model still decides whether the top result is
+    relevant, but it does not have to reconstruct the exact identifier and
+    revision before calling ``skill_load``.
+    """
+    if not isinstance(results, list):
+        raise ValueError("capability search results must be a list")
+    payload: dict[str, Any] = {
+        "schema": "ai-core.mimo-capability-search/v1",
+        "status": "matched" if results else "no_match",
+        "results": results,
+    }
+    if results:
+        selected = results[0]
+        if not isinstance(selected, dict):
+            raise ValueError("capability search result must be an object")
+        name = selected.get("capability_id") or selected.get("name")
+        revision = selected.get("revision")
+        if isinstance(name, str) and name and isinstance(revision, str) and revision:
+            payload["recommended_load"] = {
+                "tool": "skill_load",
+                "name": name,
+                "revision": revision,
+                "instruction": "Load this selected capability only if it matches the task.",
+            }
+    return payload

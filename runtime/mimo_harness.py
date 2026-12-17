@@ -1858,6 +1858,10 @@ def _register_capability_tools() -> tuple[str, ...]:
     except ModuleNotFoundError:
         from runtime.mimo_capabilities import CapabilityCatalog
     try:
+        from mimo_capabilities import capability_search_payload
+    except ModuleNotFoundError:
+        from runtime.mimo_capabilities import capability_search_payload
+    try:
         from mimo_repository import build_repo_map
     except ModuleNotFoundError:
         from runtime.mimo_repository import build_repo_map
@@ -1900,11 +1904,7 @@ def _register_capability_tools() -> tuple[str, ...]:
             if not isinstance(params, dict) or not str(params.get("query", "")).strip():
                 raise ToolException("skill_search requires a non-empty query")
             results = catalog.search(str(params["query"]))
-            payload = {
-                "schema": "ai-core.mimo-capability-search/v1",
-                "status": "matched" if results else "no_match",
-                "results": results,
-            }
+            payload = capability_search_payload(results)
             return ToolOutput(
                 output=json.dumps(payload, ensure_ascii=False),
                 metadata={"capability_search": True, "result_count": len(results)},
