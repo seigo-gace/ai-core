@@ -516,9 +516,11 @@ test and the workspace declares a non-empty `scripts.test`; a focused task
 must provide an explicit bounded command (for example ``node --test
 test/foo.cjs``) rather than silently expanding to the repository-wide suite.
 An explicitly configured command is accepted only from the bounded `npm test`,
-`npm run test:<name>`, `pytest`, `python -m pytest`, `node --test`, `go test
-./...`, or `cargo test` families with shell composition characters rejected.
-Execution remains inside the existing `/workspace`
+`npm run test:<name>` (only when that exact script is declared), `pytest`,
+`python -m pytest`, `node --test`, `go test ./...`, or `cargo test` families
+with shell composition characters rejected. Task text and environment values
+select candidates but do not authorize undeclared npm scripts. Execution
+remains inside the existing `/workspace`
 LocalEnvironment and the existing observation archive/authorization boundary.
 Raw test output is model-visible only on failure; receipts retain status,
 return code, duration, digest, and byte count rather than raw output.

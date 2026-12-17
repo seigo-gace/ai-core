@@ -70,6 +70,17 @@ class MimoHarnessTests(unittest.TestCase):
                 "node --test test/priority.test.cjs",
             )
             self.assertIsNone(
+                _select_post_edit_validation_command(workspace, "Implement the fix and run `npm run test:unit`")
+            )
+            (workspace / "package.json").write_text(
+                json.dumps({"scripts": {"test": "node test.js", "test:unit": "node unit.js"}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                _select_post_edit_validation_command(workspace, "Implement the fix and run `npm run test:unit`"),
+                "npm run test:unit",
+            )
+            self.assertIsNone(
                 _select_post_edit_validation_command(workspace, "Implement the fix and run focused tests")
             )
 

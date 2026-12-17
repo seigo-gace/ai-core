@@ -190,6 +190,34 @@ def _explicit_validation_command(task: str) -> str | None:
     return None
 
 
+def _declared_npm_validation_command(workspace: Path, command: str) -> str | None:
+    """Admit an npm test entrypoint only when package metadata declares it.
+
+    The command text is not an authorization source. The existing isolated
+    BashTool remains the execution boundary, while this check prevents a task
+    or environment variable from selecting an undeclared package script.
+    """
+    tokens = command.split()
+    if tokens == ["npm", "test"]:
+        script_name = "test"
+    elif len(tokens) == 3 and tokens[:2] == ["npm", "run"] and re.fullmatch(
+        r"test:[A-Za-z0-9._-]+", tokens[2]
+    ):
+        script_name = tokens[2]
+    else:
+        return command
+    package = workspace / "package.json"
+    try:
+        payload = json.loads(package.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    scripts = payload.get("scripts") if isinstance(payload, dict) else None
+    if not isinstance(scripts, dict):
+        return None
+    value = scripts.get(script_name)
+    return command if isinstance(value, str) and value.strip() else None
+
+
 def _select_post_edit_validation_command(workspace: Path, task: str) -> str | None:
     """Select one declared repository test entrypoint without inventing a loop.
 
@@ -200,23 +228,18 @@ def _select_post_edit_validation_command(workspace: Path, task: str) -> str | No
     """
     if not isinstance(task, str) or not any(signal in task.casefold() for signal in _POST_EDIT_TEST_SIGNALS):
         return None
-    configured = _safe_validation_command(os.environ.get("MIMO_VALIDATION_COMMAND", ""))
+    configured_raw = os.environ.get("MIMO_VALIDATION_COMMAND", "").strip()
+    configured = _safe_validation_command(configured_raw)
+    if configured_raw and not configured:
+        return None
     if configured:
-        return configured
+        return _declared_npm_validation_command(workspace, configured)
     explicit = _explicit_validation_command(task)
     if explicit:
-        return explicit
+        return _declared_npm_validation_command(workspace, explicit)
     if any(signal in task.casefold() for signal in _FOCUSED_TEST_SIGNALS):
         return None
-    package = workspace / "package.json"
-    try:
-        payload = json.loads(package.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return None
-    scripts = payload.get("scripts") if isinstance(payload, dict) else None
-    if isinstance(scripts, dict) and isinstance(scripts.get("test"), str) and scripts["test"].strip():
-        return "npm test"
-    return None
+    return _declared_npm_validation_command(workspace, "npm test")
 
 
 def _with_post_edit_validation(outcome: Any, validation: Any, command: str) -> Any:
