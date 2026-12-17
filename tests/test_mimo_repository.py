@@ -40,6 +40,25 @@ class RepositoryMapTests(unittest.TestCase):
         subprocess.run(["git", "commit", "-qm", "fixture"], cwd=root, check=True)
         return holder, root
 
+    def test_aider_reference_mapping_retains_repomap_ref_tags(self):
+        try:
+            import aider.repomap  # noqa: F401
+        except (ImportError, OSError):
+            self.skipTest("aider.repomap unavailable")
+
+        holder, root = self._repo()
+        self.addCleanup(holder.cleanup)
+        result = build_repo_map(root, query="keyFor")
+        matches = [
+            item
+            for item in result.get("aider_references", [])
+            if item.get("name") == "keyFor"
+            and item.get("source") == "aider-tree-sitter"
+            and isinstance(item.get("line"), int)
+            and item["line"] > 0
+        ]
+        self.assertTrue(matches)
+
     def test_map_contains_revision_manifest_and_symbols(self):
         holder, root = self._repo()
         self.addCleanup(holder.cleanup)

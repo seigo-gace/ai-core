@@ -249,6 +249,7 @@ def _render(result: dict[str, Any], max_files: int, max_symbols: int, max_edges:
     value["files"] = result["files"][:max_files]
     value["symbols"] = result["symbols"][:max_symbols]
     value["symbol_references"] = result["symbol_references"][:max_edges]
+    value["aider_references"] = result.get("aider_references", [])[:max_edges]
     value["edges"] = result["edges"][:max_edges]
     value["impact"] = {
         "matched": result["impact"]["matched"][:max_files],
@@ -259,10 +260,13 @@ def _render(result: dict[str, Any], max_files: int, max_symbols: int, max_edges:
         len(value["files"]) < len(result["files"])
         or len(value["symbols"]) < len(result["symbols"])
         or len(value["symbol_references"]) < len(result["symbol_references"])
+        or len(value["aider_references"]) < len(result.get("aider_references", []))
         or len(value["edges"]) < len(result["edges"])
     )
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-def _aider_symbols(root: Path, paths: list[str], query: str) -> tuple[dict[str, list[dict[str, Any]]], list[str]] | None:
+def _aider_symbols(
+    root: Path, paths: list[str], query: str,
+) -> tuple[dict[str, list[dict[str, Any]]], list[str], list[dict[str, Any]]] | None:
     """Use Aider's pinned Tree-sitter RepoMap primitives when available."""
     try:
         from aider.repomap import RepoMap
@@ -271,8 +275,17 @@ def _aider_symbols(root: Path, paths: list[str], query: str) -> tuple[dict[str, 
 
     class ReadOnlyRepoMapIO:
         def read_text(self, filename: str) -> str:
+            path = Path(filename)
+            # grep-ast maps .js/.ts but not the CommonJS/CTS siblings. Reading the
+            # real file through the public extension keeps RepoMap's parser.
+            if not path.is_file():
+                sibling = {".js": ".cjs", ".ts": ".cts"}.get(path.suffix.casefold())
+                if sibling:
+                    alternate = path.with_suffix(sibling)
+                    if alternate.is_file():
+                        path = alternate
             try:
-                return Path(filename).read_text(encoding="utf-8", errors="replace")
+                return path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 return ""
 
@@ -344,7 +357,54 @@ def _aider_symbols(root: Path, paths: list[str], query: str) -> tuple[dict[str, 
                 "source": "aider-tree-sitter",
             })
         by_file[relative] = definitions
-    return by_file, ranked_paths
+    try:
+        from grep_ast import filename_to_lang
+    except (ImportError, OSError):
+        filename_to_lang = None
+    alias_suffix = {".cjs": ".js", ".cts": ".ts"}
+    seen_refs: set[tuple[str, str, int]] = set()
+    aider_references: list[dict[str, Any]] = []
+
+    def _collect_refs(relative: str, tags: list[Any]) -> None:
+        for tag in tags:
+            if getattr(tag, "kind", None) != "ref" or len(aider_references) >= MAX_SYMBOL_REFERENCES:
+                continue
+            name = str(getattr(tag, "name", "") or "")
+            if not name:
+                continue
+            line = int(tag.line) + 1
+            identity = (relative, name, line)
+            if identity in seen_refs:
+                continue
+            seen_refs.add(identity)
+            aider_references.append({
+                "file": relative,
+                "name": name,
+                "line": line,
+                "kind": "reference",
+                "source": "aider-tree-sitter",
+            })
+
+    for relative, tags in tag_by_file.items():
+        _collect_refs(relative, tags)
+        if len(aider_references) >= MAX_SYMBOL_REFERENCES:
+            break
+    if filename_to_lang is not None and len(aider_references) < MAX_SYMBOL_REFERENCES:
+        for relative in paths:
+            path = root / relative
+            if not path.is_file() or filename_to_lang(path.name):
+                continue
+            public_suffix = alias_suffix.get(path.suffix.casefold())
+            if not public_suffix:
+                continue
+            try:
+                aliased = list(repo.get_tags_raw(str(path.with_suffix(public_suffix)), relative))
+            except (OSError, RuntimeError, ValueError):
+                continue
+            _collect_refs(relative, aliased)
+            if len(aider_references) >= MAX_SYMBOL_REFERENCES:
+                break
+    return by_file, ranked_paths, aider_references
 
 
 def _serialized_size(value: dict[str, Any]) -> int:
@@ -436,6 +496,7 @@ def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFA
     aider_result = _aider_symbols(root, paths, query)
     aider_by_file = aider_result[0] if aider_result else None
     aider_ranked_paths = aider_result[1] if aider_result else []
+    aider_references = aider_result[2] if aider_result else []
     aider_rank = {path: index for index, path in enumerate(aider_ranked_paths)}
     known_paths = set(paths)
     file_items: list[dict[str, Any]] = []
@@ -506,12 +567,14 @@ def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFA
         "symbols": symbol_items,
         "edges": edge_items,
         "symbol_references": symbol_references,
+        "aider_references": aider_references,
         "impact": impact,
         "analysis": {
             "mode": "bounded-static",
             "symbol_reference_semantics": "typed syntax candidates; unresolved binding and non-call references are not callers; verify with existing LSP or source",
             "semantic_lsp": "unavailable-in-harness",
             "unresolved_imports": sum(1 for edge in edge_items if not edge.get("resolved")),
+            "aider_reference_count": len(aider_references),
             "aider_basis": (
                 f"Aider RepoMap { _AIDER_REPOMAP_REVISION } get_tags/get_tags_raw/get_ranked_tags"
                 if aider_result is not None
