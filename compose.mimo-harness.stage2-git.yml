@@ -7,6 +7,7 @@ services:
       - ./scripts/mimo-harness-stage2-entrypoint.sh:/opt/stage2/mimo-harness-entrypoint.sh:ro
     entrypoint: ["/bin/sh", "/opt/stage2/mimo-harness-entrypoint.sh"]
     environment:
+      PYTHONPATH: /app/runtime
       GIT_CONFIG_COUNT: "3"
       GIT_CONFIG_KEY_0: safe.directory
       GIT_CONFIG_VALUE_0: /source
