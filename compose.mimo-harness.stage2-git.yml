@@ -3,7 +3,7 @@ services:
   mimo-harness:
   # Host runner (admin1) reads /candidate/receipt.json; harness runs as root and may write 0600.
     volumes:
-      - ./runtime/mimo_harness.py:/app/runtime/mimo_harness.py:ro
+      - ./runtime/mimo_harness.stage2-preflight.py:/app/runtime/mimo_harness.py:ro
       - ./scripts/mimo-harness-stage2-entrypoint.sh:/opt/stage2/mimo-harness-entrypoint.sh:ro
     entrypoint: ["/bin/sh", "/opt/stage2/mimo-harness-entrypoint.sh"]
     environment:
