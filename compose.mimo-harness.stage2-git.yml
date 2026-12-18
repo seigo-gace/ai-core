@@ -1,0 +1,13 @@
+# Stage 2 only: nested worktree gitfile resolves via common gitdir on host (identical-path mount).
+services:
+  mimo-harness:
+    volumes:
+      - /home/admin1/projects/ai-core/.worktrees/source-import-20261013/.git:/home/admin1/projects/ai-core/.worktrees/source-import-20261013/.git:ro
+    environment:
+      GIT_CONFIG_COUNT: "3"
+      GIT_CONFIG_KEY_0: safe.directory
+      GIT_CONFIG_VALUE_0: /source
+      GIT_CONFIG_KEY_1: safe.directory
+      GIT_CONFIG_VALUE_1: /home/admin1/projects/ai-core/.worktrees/source-import-20261013/.git
+      GIT_CONFIG_KEY_2: safe.directory
+      GIT_CONFIG_VALUE_2: /source/.git

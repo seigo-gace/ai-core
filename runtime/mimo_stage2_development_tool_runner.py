@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -74,6 +75,10 @@ _CONTAINER_WORKSPACE = "/workspace"
 _PLANNED_REPO = _CONTAINER_WORKSPACE
 _WRAPPER_SCRIPT = str(_HARNESS_ROOT / "scripts" / "run-mimo-development.sh")
 _COMPOSE_FILE = str(_HARNESS_ROOT / "compose.mimo-harness.yml")
+_COMPOSE_STAGE2_GIT_OVERRIDE = str(_HARNESS_ROOT / "compose.mimo-harness.stage2-git.yml")
+_STAGE2_GIT_COMMON_DIR_HOST = (
+    "/home/admin1/projects/ai-core/.worktrees/source-import-20261013/.git"
+)
 _PLANNED_TOOLS: tuple[str, ...] = (
     "skill_search",
     "skill_load",
@@ -382,6 +387,23 @@ def _live_execution_blockers(
     return blockers
 
 
+def _planned_stage2_git_container_visibility() -> dict[str, Any]:
+    return {
+        "compose_stage2_git_override": _COMPOSE_STAGE2_GIT_OVERRIDE,
+        "compose_stage2_git_override_basename": "compose.mimo-harness.stage2-git.yml",
+        "git_common_dir_host": _STAGE2_GIT_COMMON_DIR_HOST,
+        "git_common_dir_container_mount": {
+            "host_path": _STAGE2_GIT_COMMON_DIR_HOST,
+            "container_path": _STAGE2_GIT_COMMON_DIR_HOST,
+            "mode": "ro",
+            "reason": "worktree .git gitfile commondir resolves via identical-path common gitdir mount",
+        },
+        "mimo_compose_override_env": "MIMO_COMPOSE_OVERRIDE",
+        "safe_directory_includes_git_common_dir": True,
+        "production_compose_unchanged": True,
+    }
+
+
 def _planned_containerized_harness_launch(
     *,
     mimo_source_host: str,
@@ -392,6 +414,8 @@ def _planned_containerized_harness_launch(
     return {
         "wrapper_script": _WRAPPER_SCRIPT,
         "compose_file": _COMPOSE_FILE,
+        "stage2_git_container_visibility": _planned_stage2_git_container_visibility(),
+        "mimo_compose_override": _COMPOSE_STAGE2_GIT_OVERRIDE,
         "mimo_source_host": mimo_source_host,
         "harness_repo_arg": _CONTAINER_WORKSPACE,
         "receipt_in_container": _RECEIPT_IN_CONTAINER,
@@ -653,6 +677,9 @@ def _harness_launch_env(
     base["MIMO_MODEL"] = str(overrides["MIMO_MODEL"])
     base["MIMO_CANDIDATE_HOST"] = str(candidate_host.resolve())
     base["MIMO_COMPOSE_FILE"] = str(launch["compose_file"])
+    compose_override = launch.get("mimo_compose_override")
+    if isinstance(compose_override, str) and compose_override.strip():
+        base["MIMO_COMPOSE_OVERRIDE"] = compose_override
     return base
 
 
@@ -667,15 +694,25 @@ def _build_harness_wrapper_argv(plan: Mapping[str, Any]) -> list[str]:
     ]
 
 
+def _compose_file_argv_for_plan(plan: Mapping[str, Any] | None) -> list[str]:
+    argv = ["-f", _COMPOSE_FILE]
+    if plan is not None:
+        launch = plan.get("planned_containerized_harness_launch") or {}
+        override = launch.get("mimo_compose_override")
+        if isinstance(override, str) and override.strip():
+            argv.extend(["-f", override])
+    return argv
+
+
 def _cleanup_leftover_harness_compose(
     *,
+    plan: Mapping[str, Any] | None = None,
     docker_cmd_runner: DockerCmdRunner | None,
 ) -> dict[str, Any]:
     argv = [
         "docker",
         "compose",
-        "-f",
-        _COMPOSE_FILE,
+        *_compose_file_argv_for_plan(plan),
         "--profile",
         "mimo-harness",
         "rm",
@@ -697,6 +734,69 @@ def _load_candidate_harness_receipt(candidate_host: Path) -> dict[str, Any]:
     if not receipt_path.is_file():
         return {}
     return json.loads(receipt_path.read_text(encoding="utf-8"))
+
+
+def _disposable_gate_serve_argv(
+    *,
+    listen_host: str,
+    listen_port: int,
+    upstream_root: str,
+) -> list[str]:
+    return [
+        sys.executable,
+        "-m",
+        "runtime.mimo_stage2_disposable_gate",
+        "--serve",
+        "--listen-host",
+        listen_host,
+        "--listen-port",
+        str(listen_port),
+        "--upstream-root",
+        upstream_root,
+    ]
+
+
+def _start_disposable_gate_process(
+    *,
+    listen_host: str,
+    listen_port: int,
+    upstream_root: str,
+    subprocess_runner: SubprocessRunner | None = None,
+) -> subprocess.Popen[str]:
+    argv = _disposable_gate_serve_argv(
+        listen_host=listen_host,
+        listen_port=listen_port,
+        upstream_root=upstream_root,
+    )
+    _ = subprocess_runner
+    return subprocess.Popen(
+        argv,
+        cwd=str(_HARNESS_ROOT),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def _stop_disposable_gate_process(proc: subprocess.Popen[str] | None) -> dict[str, Any]:
+    if proc is None:
+        return {"stopped": False, "reason": "not_started"}
+    returncode = proc.poll()
+    if returncode is not None:
+        return {"stopped": True, "already_exited": True, "returncode": returncode}
+    proc.terminate()
+    try:
+        final = proc.wait(timeout=15.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        final = proc.wait(timeout=5.0)
+    stderr_tail = ""
+    if proc.stderr is not None:
+        try:
+            stderr_tail = (proc.stderr.read() or "")[-2000:]
+        except OSError:
+            pass
+    return {"stopped": True, "returncode": final, "stderr_tail": stderr_tail}
 
 
 def orchestrate_live_stage2_development_tool_run(
@@ -747,6 +847,11 @@ def orchestrate_live_stage2_development_tool_run(
 
     harness_receipt: dict[str, Any] = {}
     wrapper_meta: dict[str, Any] = {}
+    gate_proc: subprocess.Popen[str] | None = None
+    gate_host_port = int(plan["planned_disposable_gate_host_port"])
+    gate_listen_host = "127.0.0.1"
+    gate_root = f"http://{gate_listen_host}:{gate_host_port}"
+    upstream_root = f"http://127.0.0.1:{host_port}"
     started = time.monotonic()
     try:
         _docker_rm(container_name, docker_cmd_runner)
@@ -759,9 +864,36 @@ def orchestrate_live_stage2_development_tool_run(
         if docker_meta["returncode"] != 0:
             raise RuntimeError(f"docker run failed: {docker_meta['stderr']}")
         host_root = f"http://127.0.0.1:{host_port}"
-        health_wait_s = _wait_server_healthy(host_root, http_get_fn=http_get_fn)
+        llama_health_wait_s = _wait_server_healthy(host_root, http_get_fn=http_get_fn)
         _write_json(out_dir / "docker_meta.json", docker_meta)
-        _write_json(out_dir / "health_wait_seconds.json", {"seconds": health_wait_s})
+        _write_json(
+            out_dir / "llama_health_wait_seconds.json",
+            {"seconds": llama_health_wait_s},
+        )
+
+        gate_proc = _start_disposable_gate_process(
+            listen_host=gate_listen_host,
+            listen_port=gate_host_port,
+            upstream_root=upstream_root,
+            subprocess_runner=subprocess_runner,
+        )
+        gate_health_wait_s = _wait_server_healthy(gate_root, http_get_fn=http_get_fn)
+        _write_json(
+            out_dir / "disposable_gate_meta.json",
+            {
+                "argv": _disposable_gate_serve_argv(
+                    listen_host=gate_listen_host,
+                    listen_port=gate_host_port,
+                    upstream_root=upstream_root,
+                ),
+                "listen_host": gate_listen_host,
+                "listen_port": gate_host_port,
+                "upstream_root": upstream_root,
+                "pid": gate_proc.pid,
+                "health_wait_seconds": gate_health_wait_s,
+                "not_production_model_gate_serve": True,
+            },
+        )
 
         harness_env = _harness_launch_env(plan, candidate_host=candidate_host)
         wrapper_argv = _build_harness_wrapper_argv(plan)
@@ -815,6 +947,8 @@ def orchestrate_live_stage2_development_tool_run(
             "planned_repo": _CONTAINER_WORKSPACE,
             "planned_source_host": plan.get("planned_source_host"),
             "ai_core_base_url": base_url,
+            "disposable_gate_started": True,
+            "disposable_gate_listen_port": gate_host_port,
             "evidence_dir": str(out_dir),
             "harness_status": harness_receipt.get("status"),
             "harness_wrapper_returncode": wrapper_proc.returncode,
@@ -825,8 +959,10 @@ def orchestrate_live_stage2_development_tool_run(
         _write_json(out_dir / "stage2_dev_tools_receipt.json", receipt)
         return receipt
     finally:
+        gate_stop = _stop_disposable_gate_process(gate_proc)
+        _write_json(out_dir / "disposable_gate_teardown.json", gate_stop)
         _docker_rm(container_name, docker_cmd_runner)
-        cleanup = _cleanup_leftover_harness_compose(docker_cmd_runner=docker_cmd_runner)
+        cleanup = _cleanup_leftover_harness_compose(plan=plan, docker_cmd_runner=docker_cmd_runner)
         _write_json(out_dir / "harness_compose_cleanup.json", cleanup)
 
 
@@ -962,6 +1098,14 @@ def _dry_run_self_check(receipt: Mapping[str, Any]) -> None:
         raise RuntimeError("dry-run self-check failed: must not plan live against dirty working tree")
     if launch.get("harness_repo_arg") != _CONTAINER_WORKSPACE:
         raise RuntimeError("dry-run self-check failed: harness_repo_arg")
+    if launch.get("mimo_compose_override") != _COMPOSE_STAGE2_GIT_OVERRIDE:
+        raise RuntimeError("dry-run self-check failed: mimo_compose_override")
+    git_vis = launch.get("stage2_git_container_visibility") or {}
+    if git_vis.get("git_common_dir_host") != _STAGE2_GIT_COMMON_DIR_HOST:
+        raise RuntimeError("dry-run self-check failed: git common dir host")
+    mount = git_vis.get("git_common_dir_container_mount") or {}
+    if mount.get("host_path") != _STAGE2_GIT_COMMON_DIR_HOST:
+        raise RuntimeError("dry-run self-check failed: git common dir mount")
     overrides = launch.get("compose_env_overrides") or {}
     harness_url = str(overrides.get("AI_CORE_BASE_URL") or "")
     _assert_harness_base_url_is_disposable_gate_not_native_llama(harness_url)
