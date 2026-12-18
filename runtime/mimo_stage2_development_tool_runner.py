@@ -76,9 +76,6 @@ _PLANNED_REPO = _CONTAINER_WORKSPACE
 _WRAPPER_SCRIPT = str(_HARNESS_ROOT / "scripts" / "run-mimo-development.sh")
 _COMPOSE_FILE = str(_HARNESS_ROOT / "compose.mimo-harness.yml")
 _COMPOSE_STAGE2_GIT_OVERRIDE = str(_HARNESS_ROOT / "compose.mimo-harness.stage2-git.yml")
-_STAGE2_GIT_COMMON_DIR_HOST = (
-    "/home/admin1/projects/ai-core/.worktrees/source-import-20261013/.git"
-)
 _PLANNED_TOOLS: tuple[str, ...] = (
     "skill_search",
     "skill_load",
@@ -92,7 +89,7 @@ _PLANNED_CONTAINER = "mimo-bench-stage2-dev-tools"
 _PLANNED_DISPOSABLE_GATE_CONTAINER = "mimo-bench-stage2-disposable-gate"
 _DISPOSABLE_GATE_MODULE = "runtime/mimo_stage2_disposable_gate.py"
 _PLANNED_CLEAN_SOURCE_HOST = (
-    "/home/admin1/projects/ai-core/.worktrees/mimo-stage2-clean-20261219"
+    "/home/admin1/projects/ai-core/.worktrees/mimo-stage2-standalone-20261219"
 )
 _COMPOSE_HARNESS_IMAGE_DEFAULT = "ai-core-mimo-harness:local"
 _PRODUCTION_IMAGE_DIGEST_FORBIDDEN = "sha256:fffcc1af"
@@ -218,11 +215,6 @@ def _native_llama_preflight_insufficiency_record() -> dict[str, Any]:
     }
 
 
-def _snapshot_has_git_metadata(snapshot_path: Path) -> bool:
-    git_path = snapshot_path / ".git"
-    return git_path.is_dir() or git_path.is_file()
-
-
 def _inspect_snapshot_repository() -> dict[str, Any]:
     snapshot_path = Path(_PLANNED_CLEAN_SOURCE_HOST)
     if not snapshot_path.is_dir():
@@ -233,8 +225,10 @@ def _inspect_snapshot_repository() -> dict[str, Any]:
             "head": None,
             "porcelain_count": None,
             "clean": None,
+            "standalone_git_dotgit_is_directory": False,
         }
-    if not _snapshot_has_git_metadata(snapshot_path):
+    git_path = snapshot_path / ".git"
+    if git_path.is_file():
         return {
             "path": _PLANNED_CLEAN_SOURCE_HOST,
             "exists": True,
@@ -242,12 +236,23 @@ def _inspect_snapshot_repository() -> dict[str, Any]:
             "head": None,
             "porcelain_count": None,
             "clean": None,
-            "nested_worktree_git_required": True,
+            "standalone_git_dotgit_is_directory": False,
+            "worktree_gitfile_present": True,
+        }
+    if not git_path.is_dir():
+        return {
+            "path": _PLANNED_CLEAN_SOURCE_HOST,
+            "exists": True,
+            "git_available": False,
+            "head": None,
+            "porcelain_count": None,
+            "clean": None,
+            "standalone_git_dotgit_is_directory": False,
         }
     inspected = _inspect_source_repository(snapshot_path)
     inspected["exists"] = True
     inspected["git_available"] = inspected.get("git_available", True)
-    inspected["nested_worktree_git_required"] = False
+    inspected["standalone_git_dotgit_is_directory"] = True
     return inspected
 
 
@@ -310,11 +315,14 @@ def _planned_live_source_snapshot_record(
         "git_ready_for_live": git_ready,
         "commit_dirty_harness_tree": False,
         "method": (
-            "nested git worktree under ai-core/.worktrees; sync Stage 2 runtime files; "
-            "commit only inside nested worktree (not harness /tmp tree)"
+            "standalone git clone under ai-core/.worktrees (real .git directory); "
+            "sync Stage 2 harness overlay files; commit only inside standalone checkout"
         ),
         "top_level_under_home_admin1_projects": False,
-        "tmp_stage2_clean_snapshot_used_for_live": False,
+        "standalone_git_dotgit_is_directory": snapshot_inspected.get(
+            "standalone_git_dotgit_is_directory"
+        ),
+        "worktree_gitfile_live_source_forbidden": True,
     }
 
 
@@ -337,27 +345,38 @@ def _live_execution_blockers(
     if snapshot_inspected.get("exists") is not True:
         blockers.append(
             {
-                "code": "NESTED_LIVE_SOURCE_MISSING",
+                "code": "STANDALONE_LIVE_SOURCE_MISSING",
                 "path": snapshot_inspected.get("path"),
-                "resolution": "use existing nested worktree under ai-core/.worktrees",
+                "resolution": "clone standalone checkout under ai-core/.worktrees (real .git directory)",
+            }
+        )
+    elif snapshot_inspected.get("standalone_git_dotgit_is_directory") is not True:
+        blockers.append(
+            {
+                "code": "STANDALONE_LIVE_SOURCE_DOTGIT_NOT_DIRECTORY",
+                "path": snapshot_inspected.get("path"),
+                "worktree_gitfile_present": snapshot_inspected.get("worktree_gitfile_present"),
+                "resolution": (
+                    "live source must be a standalone clone (.git directory), not a linked worktree gitfile"
+                ),
             }
         )
     elif snapshot_inspected.get("git_available") is not True:
         blockers.append(
             {
-                "code": "NESTED_LIVE_SOURCE_GIT_UNAVAILABLE",
+                "code": "STANDALONE_LIVE_SOURCE_GIT_UNAVAILABLE",
                 "path": snapshot_inspected.get("path"),
-                "resolution": "nested worktree must expose git metadata (worktree gitfile); no /tmp git init",
+                "resolution": "standalone checkout must expose normal git metadata; no /tmp git init",
             }
         )
     elif snapshot_inspected.get("clean") is not True:
         blockers.append(
             {
-                "code": "NESTED_LIVE_SOURCE_NOT_CLEAN",
+                "code": "STANDALONE_LIVE_SOURCE_NOT_CLEAN",
                 "path": snapshot_inspected.get("path"),
                 "head": snapshot_inspected.get("head"),
                 "porcelain_count": snapshot_inspected.get("porcelain_count"),
-                "resolution": "commit Stage 2 runtime sync inside nested worktree until porcelain empty",
+                "resolution": "commit Stage 2 harness sync inside standalone checkout until porcelain empty",
             }
         )
     if gate_self_check.get("self_check_passed") is not True:
@@ -372,7 +391,7 @@ def _live_execution_blockers(
             {
                 "code": "STAGE2_LIVE_LEAD_ACCEPTANCE_PENDING",
                 "resolution": (
-                    "Lead must accept nested clean worktree and disposable preflight proxy before live"
+                    "Lead must accept standalone live source and disposable preflight proxy before live"
                 ),
             }
         )
@@ -383,15 +402,11 @@ def _planned_stage2_git_container_visibility() -> dict[str, Any]:
     return {
         "compose_stage2_git_override": _COMPOSE_STAGE2_GIT_OVERRIDE,
         "compose_stage2_git_override_basename": "compose.mimo-harness.stage2-git.yml",
-        "git_common_dir_host": _STAGE2_GIT_COMMON_DIR_HOST,
-        "git_common_dir_container_mount": {
-            "host_path": _STAGE2_GIT_COMMON_DIR_HOST,
-            "container_path": _STAGE2_GIT_COMMON_DIR_HOST,
-            "mode": "ro",
-            "reason": "worktree .git gitfile commondir resolves via identical-path common gitdir mount",
-        },
+        "live_source_standalone_dotgit_directory": True,
+        "git_common_dir_host_mount": None,
         "mimo_compose_override_env": "MIMO_COMPOSE_OVERRIDE",
-        "safe_directory_includes_git_common_dir": True,
+        "safe_directory_includes_workspace": True,
+        "safe_directory_workspace_path": "/workspace",
         "production_compose_unchanged": True,
     }
 
@@ -673,6 +688,75 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def _resolve_compose_api_key_for_cleanup(source_env: Mapping[str, str] | None = None) -> str | None:
+    base = dict(source_env or os.environ)
+    existing = (base.get("AI_CORE_API_KEY") or "").strip()
+    if existing:
+        return existing
+    try:
+        from runtime.mimo_gate_credential import resolve_model_gate_key
+    except ModuleNotFoundError:
+        from mimo_gate_credential import resolve_model_gate_key  # type: ignore[no-redef]
+    try:
+        return resolve_model_gate_key(base)
+    except Exception:
+        return None
+
+
+def _stage2_compose_cleanup_env(source_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    base = dict(source_env or os.environ)
+    key = _resolve_compose_api_key_for_cleanup(base)
+    if key:
+        base["AI_CORE_API_KEY"] = key
+    return base
+
+
+def _redact_secret_literals(text: str, secrets: Sequence[str]) -> str:
+    redacted = text
+    for value in secrets:
+        if isinstance(value, str) and len(value) >= 8:
+            redacted = redacted.replace(value, "[REDACTED]")
+    return redacted
+
+
+def _persist_wrapper_subprocess_output(
+    out_dir: Path,
+    wrapper_proc: subprocess.CompletedProcess[str],
+    *,
+    redact_values: Sequence[str] = (),
+) -> dict[str, Any]:
+    stdout = _redact_secret_literals(wrapper_proc.stdout or "", redact_values)
+    stderr = _redact_secret_literals(wrapper_proc.stderr or "", redact_values)
+    (out_dir / "harness_wrapper_stdout.txt").write_text(stdout, encoding="utf-8")
+    (out_dir / "harness_wrapper_stderr.txt").write_text(stderr, encoding="utf-8")
+    harness_error: dict[str, Any] | None = None
+    for blob in (stdout, stderr):
+        trimmed = blob.strip()
+        if not trimmed:
+            continue
+        for line in reversed(trimmed.splitlines()):
+            candidate = line.strip()
+            if not candidate.startswith("{"):
+                continue
+            try:
+                payload = json.loads(candidate)
+            except json.JSONDecodeError:
+                continue
+            if payload.get("schema") == "ai-core.mimo-harness-error/v1":
+                harness_error = payload
+                break
+        if harness_error is not None:
+            break
+    if harness_error is not None:
+        _write_json(out_dir / "harness_error.json", harness_error)
+    return {
+        "stdout_bytes": len(stdout.encode("utf-8")),
+        "stderr_bytes": len(stderr.encode("utf-8")),
+        "stderr_lines": len(stderr.splitlines()),
+        "harness_error_persisted": harness_error is not None,
+    }
+
+
 def _harness_launch_env(
     plan: Mapping[str, Any],
     *,
@@ -720,6 +804,7 @@ def _cleanup_leftover_harness_compose(
     *,
     plan: Mapping[str, Any] | None = None,
     docker_cmd_runner: DockerCmdRunner | None,
+    source_env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     argv = [
         "docker",
@@ -732,12 +817,19 @@ def _cleanup_leftover_harness_compose(
         "-s",
         "mimo-harness",
     ]
-    proc = _run_docker_cmd(argv, docker_cmd_runner=docker_cmd_runner)
+    cleanup_env = _stage2_compose_cleanup_env(source_env)
+    if docker_cmd_runner is not None:
+        proc = _run_docker_cmd(argv, docker_cmd_runner=docker_cmd_runner)
+    else:
+        proc = subprocess.run(argv, capture_output=True, text=True, check=False, env=cleanup_env)
     return {
         "argv": argv,
         "returncode": proc.returncode,
         "stdout": (proc.stdout or "").strip(),
         "stderr": (proc.stderr or "").strip(),
+        "ai_core_api_key_resolved_for_compose_interpolation": bool(
+            (cleanup_env.get("AI_CORE_API_KEY") or "").strip()
+        ),
     }
 
 
@@ -828,7 +920,7 @@ def orchestrate_live_stage2_development_tool_run(
     container_name = str(plan["planned_container_name"])
     if plan.get("live_execution_blocked"):
         raise Stage2DevToolsRefusedError(
-            "refused: Stage 2 live execution blockers remain (nested clean source and disposable Gate required)"
+            "refused: Stage 2 live execution blockers remain (standalone live source and disposable Gate required)"
         )
     out_dir = evidence_dir or _new_evidence_dir()
     candidate_host = out_dir / "candidate"
@@ -860,6 +952,7 @@ def orchestrate_live_stage2_development_tool_run(
     harness_receipt: dict[str, Any] = {}
     wrapper_meta: dict[str, Any] = {}
     gate_proc: subprocess.Popen[str] | None = None
+    harness_launch_env_for_cleanup: dict[str, str] | None = None
     gate_host_port = int(plan["planned_disposable_gate_host_port"])
     gate_listen_host = "127.0.0.1"
     gate_root = f"http://{gate_listen_host}:{gate_host_port}"
@@ -908,6 +1001,7 @@ def orchestrate_live_stage2_development_tool_run(
         )
 
         harness_env = _harness_launch_env(plan, candidate_host=candidate_host)
+        harness_launch_env_for_cleanup = harness_env
         wrapper_argv = _build_harness_wrapper_argv(plan)
         runner = subprocess_runner or subprocess.run
         wrapper_proc = runner(
@@ -918,12 +1012,24 @@ def orchestrate_live_stage2_development_tool_run(
             text=True,
             check=False,
         )
+        redact_values: list[str] = []
+        resolved_key = _resolve_compose_api_key_for_cleanup(harness_env)
+        if resolved_key:
+            redact_values.append(resolved_key)
+        wrapper_io = _persist_wrapper_subprocess_output(
+            out_dir,
+            wrapper_proc,
+            redact_values=redact_values,
+        )
         wrapper_meta = {
             "argv": wrapper_argv,
             "returncode": wrapper_proc.returncode,
             "wrapper_script": launch["wrapper_script"],
             "mimo_candidate_host": str(candidate_host.resolve()),
-            "stderr_lines": len((wrapper_proc.stderr or "").splitlines()),
+            "stderr_lines": wrapper_io["stderr_lines"],
+            "stdout_persisted": True,
+            "stderr_persisted": True,
+            "harness_error_persisted": wrapper_io["harness_error_persisted"],
         }
         _write_json(out_dir / "harness_wrapper_meta.json", wrapper_meta)
 
@@ -974,7 +1080,11 @@ def orchestrate_live_stage2_development_tool_run(
         gate_stop = _stop_disposable_gate_process(gate_proc)
         _write_json(out_dir / "disposable_gate_teardown.json", gate_stop)
         _docker_rm(container_name, docker_cmd_runner)
-        cleanup = _cleanup_leftover_harness_compose(plan=plan, docker_cmd_runner=docker_cmd_runner)
+        cleanup = _cleanup_leftover_harness_compose(
+            plan=plan,
+            docker_cmd_runner=docker_cmd_runner,
+            source_env=harness_launch_env_for_cleanup,
+        )
         _write_json(out_dir / "harness_compose_cleanup.json", cleanup)
 
 
@@ -1122,7 +1232,7 @@ def _dry_run_self_check(receipt: Mapping[str, Any]) -> None:
         raise RuntimeError("dry-run self-check failed: planned_containerized_harness_launch")
     if launch.get("mimo_source_host") != _PLANNED_CLEAN_SOURCE_HOST:
         raise RuntimeError(
-            "dry-run self-check failed: launch must use nested clean worktree host path not dirty tree"
+            "dry-run self-check failed: launch must use standalone live source host path not dirty tree"
         )
     if launch.get("mimo_source_host") == _PLANNED_SOURCE_HOST and inspected.get("clean") is False:
         raise RuntimeError("dry-run self-check failed: must not plan live against dirty working tree")
@@ -1131,11 +1241,12 @@ def _dry_run_self_check(receipt: Mapping[str, Any]) -> None:
     if launch.get("mimo_compose_override") != _COMPOSE_STAGE2_GIT_OVERRIDE:
         raise RuntimeError("dry-run self-check failed: mimo_compose_override")
     git_vis = launch.get("stage2_git_container_visibility") or {}
-    if git_vis.get("git_common_dir_host") != _STAGE2_GIT_COMMON_DIR_HOST:
-        raise RuntimeError("dry-run self-check failed: git common dir host")
-    mount = git_vis.get("git_common_dir_container_mount") or {}
-    if mount.get("host_path") != _STAGE2_GIT_COMMON_DIR_HOST:
-        raise RuntimeError("dry-run self-check failed: git common dir mount")
+    if git_vis.get("safe_directory_includes_workspace") is not True:
+        raise RuntimeError("dry-run self-check failed: safe.directory must include /workspace")
+    if git_vis.get("live_source_standalone_dotgit_directory") is not True:
+        raise RuntimeError("dry-run self-check failed: standalone live source contract")
+    if snapshot_inspected.get("standalone_git_dotgit_is_directory") is not True:
+        raise RuntimeError("dry-run self-check failed: snapshot .git must be a directory")
     overrides = launch.get("compose_env_overrides") or {}
     harness_url = str(overrides.get("AI_CORE_BASE_URL") or "")
     _assert_harness_base_url_is_disposable_gate_not_native_llama(harness_url)
