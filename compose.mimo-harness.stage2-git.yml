@@ -1,6 +1,7 @@
 # Stage 2 only: live source is a standalone checkout (.git directory); copytree writes under /workspace.
 services:
   mimo-harness:
+    image: ai-core-mimo-harness:phase-b-20261217
   # Host runner (admin1) reads /candidate/receipt.json; harness runs as root and may write 0600.
     volumes:
       - ./runtime/mimo_harness.stage2-preflight.py:/app/runtime/mimo_harness.py:ro

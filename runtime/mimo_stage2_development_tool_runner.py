@@ -92,6 +92,7 @@ _PLANNED_CLEAN_SOURCE_HOST = (
     "/home/admin1/projects/ai-core/.worktrees/mimo-stage2-standalone-20261219"
 )
 _COMPOSE_HARNESS_IMAGE_DEFAULT = "ai-core-mimo-harness:local"
+_STAGE2_PINNED_HARNESS_IMAGE = "ai-core-mimo-harness:phase-b-20261217"
 _PRODUCTION_IMAGE_DIGEST_FORBIDDEN = "sha256:fffcc1af"
 _PRODUCTION_GATE_CONTAINER = "ai-core-model-gate"
 _FORBIDDEN_PRODUCTION_GATE_PORTS: tuple[int, ...] = (18189, 18184, 18185)
@@ -186,12 +187,19 @@ def _inspect_source_repository(repo_path: Path) -> dict[str, Any]:
 
 def _resolve_planned_harness_image(env: Mapping[str, str]) -> dict[str, Any]:
     env_image = env.get("MIMO_HARNESS_IMAGE")
-    resolved = env_image if isinstance(env_image, str) and env_image.strip() else _COMPOSE_HARNESS_IMAGE_DEFAULT
+    env_present = isinstance(env_image, str) and bool(env_image.strip())
+    if env_present:
+        resolved = str(env_image).strip()
+        source = "MIMO_HARNESS_IMAGE"
+    else:
+        resolved = _STAGE2_PINNED_HARNESS_IMAGE
+        source = "stage2_runner_pinned_default"
     return {
         "resolved_image": resolved,
-        "source": "MIMO_HARNESS_IMAGE" if env_image else "compose.mimo-harness.yml_default",
+        "source": source,
         "compose_default": _COMPOSE_HARNESS_IMAGE_DEFAULT,
-        "mimo_harness_image_env_present": bool(env_image),
+        "stage2_pinned_default": _STAGE2_PINNED_HARNESS_IMAGE,
+        "mimo_harness_image_env_present": env_present,
     }
 
 
@@ -771,6 +779,9 @@ def _harness_launch_env(
     base["MIMO_SOURCE_HOST"] = str(launch["mimo_source_host"])
     base["AI_CORE_BASE_URL"] = str(overrides["AI_CORE_BASE_URL"])
     base["MIMO_MODEL"] = str(overrides["MIMO_MODEL"])
+    harness_image = overrides.get("MIMO_HARNESS_IMAGE")
+    if isinstance(harness_image, str) and harness_image.strip():
+        base["MIMO_HARNESS_IMAGE"] = harness_image.strip()
     base["MIMO_CANDIDATE_HOST"] = str(candidate_host.resolve())
     base["MIMO_COMPOSE_FILE"] = str(launch["compose_file"])
     compose_override = launch.get("mimo_compose_override")
