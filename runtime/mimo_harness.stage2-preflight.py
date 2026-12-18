@@ -1974,7 +1974,7 @@ def _register_capability_tools() -> tuple[str, ...]:
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string", "description": "Workspace-relative file path."},
-                    "budget_tokens": {"type": "integer", "minimum": 1, "maximum": 16384},
+                    "budget_tokens": {"type": "integer", "minimum": 1, "maximum": 2048},
                     "section_aware": {"type": "boolean", "default": True},
                 },
                 "required": ["file_path", "budget_tokens"],

@@ -13,7 +13,7 @@ from typing import Any
 
 MIMOCODE_REVISION = "044040f973cdcfbc0dc56ca89e68e1930e305ddc"
 CHARS_PER_TOKEN = 4
-MAX_BUDGET_TOKENS = 16_384
+MAX_BUDGET_TOKENS = 2_048
 INDEX_LINE = re.compile(r"^- See \S+\.md \(\d+")
 
 
@@ -133,7 +133,11 @@ def read_budgeted(
     if total_tokens <= budget_tokens:
         result = {"text": text, "truncated": False, "total_tokens": total_tokens}
     elif section_aware:
-        result = _section_projection(resolved, text, budget_tokens, total_tokens)
+        _, sections = _parse_sections(text)
+        if sections:
+            result = _section_projection(resolved, text, budget_tokens, total_tokens)
+        else:
+            result = _plain_projection(resolved, text, budget_tokens, total_tokens)
     else:
         result = _plain_projection(resolved, text, budget_tokens, total_tokens)
     return {
