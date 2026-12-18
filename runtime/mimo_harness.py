@@ -1522,7 +1522,7 @@ def preflight_budget(
     if type(requested) is not int or requested < 1:
         raise HarnessError("MIMO_OUTPUT_BUDGET_REQUIRED")
     payload = {"model": model, "messages": messages, **request_kwargs}
-    payload.setdefault("stream", False)
+    payload["stream"] = False
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
