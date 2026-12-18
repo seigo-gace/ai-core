@@ -271,8 +271,18 @@ class CapabilityCatalog:
             for score, item, reason in rows[: max(1, min(limit, MAX_RESULTS))]
         ]
 
-    def load(self, name: str, offset: int = 0, revision: str | None = None) -> Capability | None:
+    def load(
+        self,
+        name: str,
+        offset: int = 0,
+        revision: str | None = None,
+        *,
+        max_content_chars: int | None = None,
+    ) -> Capability | None:
         self._discover_local()
+        page_chars = MAX_CONTENT_CHARS if max_content_chars is None else max_content_chars
+        if type(page_chars) is not int or page_chars < 1:
+            return None
         if type(offset) is not int or offset < 0 or (offset and not revision):
             return None
         item = self._entries.get(name)
@@ -300,7 +310,7 @@ class CapabilityCatalog:
                 return None
         except (OSError, ValueError):
             return None
-        end = min(len(content), offset + MAX_CONTENT_CHARS)
+        end = min(len(content), offset + page_chars)
         skill_files: list[str] = []
         try:
             base = resolved.parent

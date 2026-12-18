@@ -79,7 +79,17 @@ _UNSAFE_VALIDATION_CHARS = frozenset(";&|<>`$\n\r")
 # observation archive; this is a context projection, not evidence deletion.
 COMPACTION_TOOL_RESULT_LIMIT = 8_192
 
-COMPACTION_RETRY_CODES = frozenset({"MIMO_CONTEXT_BUDGET_EXCEEDED", "LOCAL_CHAT_CONTEXT_INSUFFICIENT"})
+COMPACTION_RETRY_CODES = frozenset({
+    "MIMO_CONTEXT_BUDGET_EXCEEDED",
+    "LOCAL_CHAT_CONTEXT_INSUFFICIENT",
+    "MIMO_CONTEXT_INSUFFICIENT",
+})
+
+# Disposable Gate Stage 2 uses a 16k context window. One tool observation must
+# not consume multiple kilo-tokens of the next preflight admission slot.
+STAGE2_SKILL_LOAD_PAGE_CHARS = 3_200
+STAGE2_NATIVE_GREP_PREVIEW_BYTES = 4_096
+STAGE2_TOOL_OBSERVATION_MAX_BYTES = 6_000
 
 def _is_compaction_retryable(code: str) -> bool:
     return code in COMPACTION_RETRY_CODES
@@ -1241,6 +1251,44 @@ def _install_bash_observation_archive(agent, archive):
     agent._emit_outcome=emit
 
 
+def _install_grep_observation_archive(agent, archive):
+    """Bound native grep output before it enters the tool-turn context budget."""
+    tool = agent.tool_registry.get("grep")
+    if tool is None:
+        return
+    original_execute = tool.execute
+
+    def execute(params, context=None):
+        outcome = original_execute(params, context)
+        if not isinstance(getattr(outcome, "output", None), str):
+            return outcome
+        raw = outcome.output.encode("utf-8")
+        if len(raw) <= archive.preview_bytes:
+            return outcome
+        pattern = str(params.get("pattern", "")) if isinstance(params, dict) else ""
+        path = str(params.get("path", ".")) if isinstance(params, dict) else "."
+        command = f"grep pattern={pattern} path={path}"
+        cwd = "/workspace"
+        env = (context or {}).get("env")
+        if env is not None:
+            cwd = str(getattr(env, "cwd", None) or cwd)
+        projected, oid = archive.capture(
+            {"output": outcome.output, "returncode": 0, "reason": "ok"},
+            command=command,
+            cwd=cwd,
+            tool_name="grep",
+            source=path,
+        )
+        outcome.output = projected["output"]
+        metadata = dict(outcome.metadata or {})
+        if oid:
+            metadata["native_observation_id"] = oid
+        outcome.metadata = metadata
+        return outcome
+
+    tool.execute = execute
+
+
 def _verified_observation_range(path, root, digest, size, offset, limit, *, byte_range=False, max_bytes=16384):
     """Read only a registered current-run object, verify the bytes returned."""
     if type(offset) is not int or type(limit) is not int or offset < 1 or limit < 1:
@@ -1897,9 +1945,17 @@ def _register_capability_tools() -> tuple[str, ...]:
         def execute(self, params: Any, context: dict[str, Any] | None = None) -> ToolOutput:
             if not isinstance(params, dict) or not str(params.get("name", "")).strip():
                 raise ToolException("skill_load requires an exact name")
-            item = catalog.load(str(params["name"]), params.get("offset", 0), params.get("revision"))
+            item = catalog.load(
+                str(params["name"]),
+                params.get("offset", 0),
+                params.get("revision"),
+                max_content_chars=STAGE2_SKILL_LOAD_PAGE_CHARS,
+            )
             if item is None:
                 return ToolOutput(output="Capability not found", success=False, metadata={"capability_load": True})
+            skill_files = list(item.skill_files)
+            if len(skill_files) > 5:
+                skill_files = [*skill_files[:5], f"... {len(item.skill_files) - 5} more related files omitted; page content first"]
             payload = {
                 "schema": "ai-core.mimo-capability/v1",
                 "name": item.name,
@@ -1909,10 +1965,21 @@ def _register_capability_tools() -> tuple[str, ...]:
                 "content": item.content,
                 "total_chars": item.total_chars,
                 "next_offset": item.next_offset,
-                "skill_files": list(item.skill_files),
+                "skill_files": skill_files,
             }
+            if item.next_offset is not None:
+                payload["continuation"] = {
+                    "offset": item.next_offset,
+                    "revision": item.revision,
+                    "instruction": "Call skill_load again with the same name, this revision, and offset.",
+                }
+            output = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            if len(output.encode("utf-8")) > STAGE2_TOOL_OBSERVATION_MAX_BYTES:
+                raise ToolException(
+                    "skill_load observation exceeds Stage 2 budget; page with offset/revision"
+                )
             return ToolOutput(
-                output=json.dumps(payload, ensure_ascii=False),
+                output=output,
                 metadata={"capability_load": True, "name": item.name, "revision": item.revision},
             )
 
@@ -2858,8 +2925,9 @@ def run_task(
     agent_ref = agent
     bash_archive = _BashObservationArchive(
         candidate_dir / "native-observations" / uuid.uuid4().hex,
-        sensitive_values=(api_key,), preview_bytes=4096)
+        sensitive_values=(api_key,), preview_bytes=STAGE2_NATIVE_GREP_PREVIEW_BYTES)
     _install_bash_observation_archive(agent, bash_archive)
+    _install_grep_observation_archive(agent, bash_archive)
     _install_read_observation_archive(agent, bash_archive, paged_read_observations, observation_archive, paged_indexes)
     original_do_compact = agent._do_compact
     def retain_archive_after_native_compact():
