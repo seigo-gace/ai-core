@@ -86,7 +86,9 @@ _PLANNED_GATE_HOST_PORT = 18425
 _PLANNED_CONTAINER = "mimo-bench-stage2-dev-tools"
 _PLANNED_DISPOSABLE_GATE_CONTAINER = "mimo-bench-stage2-disposable-gate"
 _DISPOSABLE_GATE_MODULE = "runtime/mimo_stage2_disposable_gate.py"
-_PLANNED_CLEAN_SOURCE_HOST = "/tmp/ai-core-mimo-harness-stage2-clean"
+_PLANNED_CLEAN_SOURCE_HOST = (
+    "/home/admin1/projects/ai-core/.worktrees/mimo-stage2-clean-20261219"
+)
 _COMPOSE_HARNESS_IMAGE_DEFAULT = "ai-core-mimo-harness:local"
 _PRODUCTION_IMAGE_DIGEST_FORBIDDEN = "sha256:fffcc1af"
 _PRODUCTION_GATE_CONTAINER = "ai-core-model-gate"
@@ -211,19 +213,36 @@ def _native_llama_preflight_insufficiency_record() -> dict[str, Any]:
     }
 
 
+def _snapshot_has_git_metadata(snapshot_path: Path) -> bool:
+    git_path = snapshot_path / ".git"
+    return git_path.is_dir() or git_path.is_file()
+
+
 def _inspect_snapshot_repository() -> dict[str, Any]:
     snapshot_path = Path(_PLANNED_CLEAN_SOURCE_HOST)
     if not snapshot_path.is_dir():
         return {
             "path": _PLANNED_CLEAN_SOURCE_HOST,
             "exists": False,
-            "git_available": None,
+            "git_available": False,
             "head": None,
             "porcelain_count": None,
             "clean": None,
         }
+    if not _snapshot_has_git_metadata(snapshot_path):
+        return {
+            "path": _PLANNED_CLEAN_SOURCE_HOST,
+            "exists": True,
+            "git_available": False,
+            "head": None,
+            "porcelain_count": None,
+            "clean": None,
+            "nested_worktree_git_required": True,
+        }
     inspected = _inspect_source_repository(snapshot_path)
     inspected["exists"] = True
+    inspected["git_available"] = inspected.get("git_available", True)
+    inspected["nested_worktree_git_required"] = False
     return inspected
 
 
@@ -276,16 +295,21 @@ def _planned_live_source_snapshot_record(
 ) -> dict[str, Any]:
     exists = snapshot_inspected.get("exists") is True
     clean = snapshot_inspected.get("clean") is True
+    git_ready = exists and snapshot_inspected.get("git_available") is True and clean
     return {
         "planned_path": _PLANNED_CLEAN_SOURCE_HOST,
         "exists": exists,
-        "clean": clean if exists else None,
-        "created_in_this_dispatch": exists and clean,
+        "git_available": snapshot_inspected.get("git_available"),
+        "clean": clean if exists and snapshot_inspected.get("git_available") else None,
+        "created_in_this_dispatch": False,
+        "git_ready_for_live": git_ready,
         "commit_dirty_harness_tree": False,
         "method": (
-            "copy /tmp/ai-core-mimo-harness to planned_path; local git commit only inside snapshot"
+            "nested git worktree under ai-core/.worktrees; sync Stage 2 runtime files; "
+            "commit only inside nested worktree (not harness /tmp tree)"
         ),
         "top_level_under_home_admin1_projects": False,
+        "tmp_stage2_clean_snapshot_used_for_live": False,
     }
 
 
@@ -303,17 +327,33 @@ def _live_execution_blockers(
                 "path": inspected.get("path"),
                 "head": inspected.get("head"),
                 "porcelain_count": inspected.get("porcelain_count"),
-                "resolution": "live uses clean snapshot host mount only",
+                "resolution": "live uses nested clean worktree host mount only",
             }
         )
-    if snapshot_inspected.get("exists") is not True or snapshot_inspected.get("clean") is not True:
+    if snapshot_inspected.get("exists") is not True:
         blockers.append(
             {
-                "code": "SNAPSHOT_NOT_CLEAN_OR_MISSING",
+                "code": "NESTED_LIVE_SOURCE_MISSING",
                 "path": snapshot_inspected.get("path"),
-                "exists": snapshot_inspected.get("exists"),
-                "clean": snapshot_inspected.get("clean"),
-                "resolution": "maintain clean committed snapshot at planned_path",
+                "resolution": "use existing nested worktree under ai-core/.worktrees",
+            }
+        )
+    elif snapshot_inspected.get("git_available") is not True:
+        blockers.append(
+            {
+                "code": "NESTED_LIVE_SOURCE_GIT_UNAVAILABLE",
+                "path": snapshot_inspected.get("path"),
+                "resolution": "nested worktree must expose git metadata (worktree gitfile); no /tmp git init",
+            }
+        )
+    elif snapshot_inspected.get("clean") is not True:
+        blockers.append(
+            {
+                "code": "NESTED_LIVE_SOURCE_NOT_CLEAN",
+                "path": snapshot_inspected.get("path"),
+                "head": snapshot_inspected.get("head"),
+                "porcelain_count": snapshot_inspected.get("porcelain_count"),
+                "resolution": "commit Stage 2 runtime sync inside nested worktree until porcelain empty",
             }
         )
     if gate_self_check.get("self_check_passed") is not True:
@@ -334,7 +374,9 @@ def _live_execution_blockers(
     blockers.append(
         {
             "code": "STAGE2_LIVE_LEAD_ACCEPTANCE_PENDING",
-            "resolution": "Lead must accept clean snapshot and disposable preflight proxy before live",
+            "resolution": (
+                "Lead must accept nested clean worktree and disposable preflight proxy before live"
+            ),
         }
     )
     return blockers
@@ -674,7 +716,7 @@ def orchestrate_live_stage2_development_tool_run(
     container_name = str(plan["planned_container_name"])
     if plan.get("live_execution_blocked"):
         raise Stage2DevToolsRefusedError(
-            "refused: Stage 2 live execution blockers remain (source clean snapshot and disposable Gate required)"
+            "refused: Stage 2 live execution blockers remain (nested clean source and disposable Gate required)"
         )
     out_dir = evidence_dir or _new_evidence_dir()
     candidate_host = out_dir / "candidate"
@@ -892,23 +934,17 @@ def _dry_run_self_check(receipt: Mapping[str, Any]) -> None:
     if receipt.get("planned_repo") != _CONTAINER_WORKSPACE:
         raise RuntimeError("dry-run self-check failed: planned_repo must be /workspace not host path")
     inspected = receipt.get("source_repository_inspected") or {}
-    if inspected.get("clean") is not False:
-        raise RuntimeError("dry-run self-check failed: expected working tree dirty")
     snapshot_inspected = receipt.get("snapshot_repository_inspected") or {}
     if snapshot_inspected.get("exists") is not True:
-        raise RuntimeError("dry-run self-check failed: snapshot must exist")
-    if snapshot_inspected.get("clean") is not True:
-        raise RuntimeError("dry-run self-check failed: snapshot must be clean")
-    if snapshot_inspected.get("porcelain_count") != 0:
-        raise RuntimeError("dry-run self-check failed: snapshot porcelain must be empty")
+        raise RuntimeError("dry-run self-check failed: snapshot directory must exist")
     if inspected.get("path") != _PLANNED_SOURCE_HOST:
         raise RuntimeError("dry-run self-check failed: inspected path")
     live_source = str(receipt.get("planned_live_mimo_source_host") or "")
     if live_source != _PLANNED_CLEAN_SOURCE_HOST:
         raise RuntimeError("dry-run self-check failed: planned_live_mimo_source_host")
     snapshot = receipt.get("planned_live_source_snapshot") or {}
-    if snapshot.get("exists") is not True or snapshot.get("clean") is not True:
-        raise RuntimeError("dry-run self-check failed: planned_live_source_snapshot must be clean")
+    if snapshot.get("exists") is not True:
+        raise RuntimeError("dry-run self-check failed: planned_live_source_snapshot must exist")
     in_container = receipt.get("planned_in_container_run_task") or {}
     if in_container.get("repo") != _CONTAINER_WORKSPACE:
         raise RuntimeError("dry-run self-check failed: in-container repo")
@@ -919,7 +955,9 @@ def _dry_run_self_check(receipt: Mapping[str, Any]) -> None:
     if not isinstance(launch, dict):
         raise RuntimeError("dry-run self-check failed: planned_containerized_harness_launch")
     if launch.get("mimo_source_host") != _PLANNED_CLEAN_SOURCE_HOST:
-        raise RuntimeError("dry-run self-check failed: launch must use clean snapshot host path not dirty tree")
+        raise RuntimeError(
+            "dry-run self-check failed: launch must use nested clean worktree host path not dirty tree"
+        )
     if launch.get("mimo_source_host") == _PLANNED_SOURCE_HOST and inspected.get("clean") is False:
         raise RuntimeError("dry-run self-check failed: must not plan live against dirty working tree")
     if launch.get("harness_repo_arg") != _CONTAINER_WORKSPACE:
