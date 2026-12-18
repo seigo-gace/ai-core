@@ -1,6 +1,10 @@
 # Stage 2 only: live source is a standalone checkout (.git directory); copytree writes under /workspace.
 services:
   mimo-harness:
+  # Host runner (admin1) reads /candidate/receipt.json; harness runs as root and may write 0600.
+    volumes:
+      - ./scripts/mimo-harness-stage2-entrypoint.sh:/opt/stage2/mimo-harness-entrypoint.sh:ro
+    entrypoint: ["/bin/sh", "/opt/stage2/mimo-harness-entrypoint.sh"]
     environment:
       GIT_CONFIG_COUNT: "3"
       GIT_CONFIG_KEY_0: safe.directory
