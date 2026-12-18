@@ -323,16 +323,15 @@ def _live_execution_blockers(
     inspected: Mapping[str, Any],
     snapshot_inspected: Mapping[str, Any],
     gate_self_check: Mapping[str, Any],
+    lead_authorized: bool,
 ) -> list[dict[str, Any]]:
     blockers: list[dict[str, Any]] = []
-    if inspected.get("clean") is False:
+    if not lead_authorized:
         blockers.append(
             {
-                "code": "WORKING_TREE_DIRTY_NOT_USED_FOR_LIVE",
-                "path": inspected.get("path"),
-                "head": inspected.get("head"),
-                "porcelain_count": inspected.get("porcelain_count"),
-                "resolution": "live uses nested clean worktree host mount only",
+                "code": "LEAD_AUTHORIZATION_REQUIRED",
+                "required_env": _LEAD_AUTH_ENV,
+                "resolution": f"set {_LEAD_AUTH_ENV} to authorize Stage 2 development-tool live execution",
             }
         )
     if snapshot_inspected.get("exists") is not True:
@@ -368,22 +367,15 @@ def _live_execution_blockers(
                 "resolution": "fix runtime/mimo_stage2_disposable_gate offline contract self-check",
             }
         )
-    else:
+    if not lead_authorized:
         blockers.append(
             {
-                "code": "DISPOSABLE_GATE_NOT_STARTED",
-                "port": _PLANNED_GATE_HOST_PORT,
-                "resolution": "start disposable preflight proxy at authorized live time (not in dry-run)",
+                "code": "STAGE2_LIVE_LEAD_ACCEPTANCE_PENDING",
+                "resolution": (
+                    "Lead must accept nested clean worktree and disposable preflight proxy before live"
+                ),
             }
         )
-    blockers.append(
-        {
-            "code": "STAGE2_LIVE_LEAD_ACCEPTANCE_PENDING",
-            "resolution": (
-                "Lead must accept nested clean worktree and disposable preflight proxy before live"
-            ),
-        }
-    )
     return blockers
 
 
@@ -481,12 +473,14 @@ def _forbidden_env_reference(env: Mapping[str, str]) -> str | None:
     return None
 
 
-def unauthorized_stage2_dev_tools_refusal_receipt(
+def stage2_dev_tools_refusal_receipt(
     *,
     env: Mapping[str, str] | None = None,
+    reason: str,
+    live_execution_blockers: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     source = os.environ if env is None else env
-    return {
+    payload: dict[str, Any] = {
         "schema": _SCHEMA,
         "mode": "refused",
         "equipment_class": _EQUIPMENT_CLASS,
@@ -509,8 +503,23 @@ def unauthorized_stage2_dev_tools_refusal_receipt(
                 "exit_nonzero_without_disposable_llama_harness_container_or_production_9b"
             ),
         },
-        "reason": f"refused: set {_LEAD_AUTH_ENV} to authorize Stage 2 development-tool live execution",
+        "reason": reason,
     }
+    if live_execution_blockers is not None:
+        payload["live_execution_blockers"] = list(live_execution_blockers)
+    return payload
+
+
+def unauthorized_stage2_dev_tools_refusal_receipt(
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    return stage2_dev_tools_refusal_receipt(
+        env=env,
+        reason=(
+            f"refused: set {_LEAD_AUTH_ENV} to authorize Stage 2 development-tool live execution"
+        ),
+    )
 
 
 def prepare_stage2_development_tool_runner_dry_run(
@@ -526,11 +535,14 @@ def prepare_stage2_development_tool_runner_dry_run(
     harness_image = _resolve_planned_harness_image(source)
     preflight = _native_llama_preflight_insufficiency_record()
     gate_self_check = disposable_gate_dry_run_self_check()
+    lead_auth = lead_stage2_dev_tools_authorized(source)
     blockers = _live_execution_blockers(
         inspected=inspected,
         snapshot_inspected=snapshot_inspected,
         gate_self_check=gate_self_check,
+        lead_authorized=lead_auth,
     )
+    live_execution_blocked = len(blockers) > 0
     snapshot = _planned_live_source_snapshot_record(snapshot_inspected=snapshot_inspected)
     planned_live_source = str(snapshot["planned_path"])
     llama_argv = _disposable_llama_argv(env=source)
@@ -567,7 +579,7 @@ def prepare_stage2_development_tool_runner_dry_run(
         "host_run_task_invoked": False,
         "harness_container_launched": False,
         "omit_skill_tools": False,
-        "live_execution_blocked": True,
+        "live_execution_blocked": live_execution_blocked,
         "live_execution_blockers": blockers,
         "source_repository_inspected": inspected,
         "snapshot_repository_inspected": snapshot_inspected,
@@ -837,7 +849,7 @@ def orchestrate_live_stage2_development_tool_run(
         "host_port": host_port,
         "cpuset_cpus": _HOST_CPUS_ALLOWED,
         "planned_repo": _CONTAINER_WORKSPACE,
-        "planned_source_host": plan.get("planned_source_host"),
+        "planned_live_mimo_source_host": plan.get("planned_live_mimo_source_host"),
         "ai_core_base_url": base_url,
         "production_ai_mimo9b_touched": False,
         "host_run_task_forbidden": True,
@@ -945,7 +957,7 @@ def orchestrate_live_stage2_development_tool_run(
             "omit_skill_tools": False,
             "planned_tools": list(_PLANNED_TOOLS),
             "planned_repo": _CONTAINER_WORKSPACE,
-            "planned_source_host": plan.get("planned_source_host"),
+            "planned_live_mimo_source_host": plan.get("planned_live_mimo_source_host"),
             "ai_core_base_url": base_url,
             "disposable_gate_started": True,
             "disposable_gate_listen_port": gate_host_port,
@@ -1061,8 +1073,26 @@ def _dry_run_self_check(receipt: Mapping[str, Any]) -> None:
         raise RuntimeError("dry-run self-check failed: llama host port")
     if receipt.get("planned_disposable_gate_host_port") != _PLANNED_GATE_HOST_PORT:
         raise RuntimeError("dry-run self-check failed: gate host port")
-    if receipt.get("live_execution_blocked") is not True:
-        raise RuntimeError("dry-run self-check failed: live_execution_blocked must be true until blockers cleared")
+    blocker_codes = [
+        str(row.get("code") or "")
+        for row in (receipt.get("live_execution_blockers") or [])
+        if isinstance(row, dict)
+    ]
+    if "DISPOSABLE_GATE_NOT_STARTED" in blocker_codes:
+        raise RuntimeError(
+            "dry-run self-check failed: DISPOSABLE_GATE_NOT_STARTED must not be a plan-time blocker"
+        )
+    if receipt.get("lead_authorization_present") is not True:
+        if receipt.get("live_execution_blocked") is not True:
+            raise RuntimeError(
+                "dry-run self-check failed: unauthorized dry-run must keep live_execution_blocked true"
+            )
+    else:
+        expected_blocked = len(blocker_codes) > 0
+        if receipt.get("live_execution_blocked") is not expected_blocked:
+            raise RuntimeError(
+                "dry-run self-check failed: live_execution_blocked must match blocker list"
+            )
     if receipt.get("planned_container_name") != _PLANNED_CONTAINER:
         raise RuntimeError("dry-run self-check failed: container name")
     if receipt.get("planned_image_digest_pin") != _B13409_IMAGE_DIGEST:
@@ -1150,8 +1180,18 @@ def main() -> int:
     if args.execute:
         try:
             receipt = execute_stage2_development_tool_run()
-        except Stage2DevToolsRefusedError:
-            receipt = unauthorized_stage2_dev_tools_refusal_receipt()
+        except Stage2DevToolsRefusedError as exc:
+            blockers: list[Mapping[str, Any]] | None = None
+            if lead_stage2_dev_tools_authorized():
+                try:
+                    plan = prepare_stage2_development_tool_runner_dry_run()
+                    blockers = list(plan.get("live_execution_blockers") or [])
+                except Exception:
+                    blockers = None
+            receipt = stage2_dev_tools_refusal_receipt(
+                reason=str(exc),
+                live_execution_blockers=blockers,
+            )
             print(json.dumps(receipt, ensure_ascii=False, indent=2))
             return 1
         print(json.dumps(receipt, ensure_ascii=False, indent=2))
