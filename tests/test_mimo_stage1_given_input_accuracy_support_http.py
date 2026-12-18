@@ -1,0 +1,136 @@
+import copy
+import unittest
+
+from runtime.mimo_stage1_given_input_accuracy_support import (
+    _VERDICT_NO,
+    build_first_pass_messages,
+)
+from runtime.mimo_stage1_given_input_accuracy_support_http import (
+    _HTTP_TIMEOUT_SECONDS,
+    _LEAD_AUTH_ENV,
+    AccuracySupportRunRefusedError,
+    build_accuracy_support_http_request_body,
+    create_accuracy_support_http_generate,
+    default_endpoint_policy,
+    disposable_endpoint_url,
+    execute_given_input_accuracy_support_http_run,
+    locked_stage1_accuracy_support_sampling,
+    validate_disposable_completions_url,
+)
+from runtime.mimo_stage1_given_input_accuracy_support_runner import (
+    lead_accuracy_support_run_authorized,
+    unauthorized_run_refusal_receipt,
+)
+from runtime.mimo_stage1_gold_lock_given_input import (
+    DEFAULT_GOLD_LOCK_PATH,
+    DEFAULT_S12_RESULTS_DIR,
+)
+
+
+class AccuracySupportHttpAdapterTests(unittest.TestCase):
+    def test_locked_http_body_sample(self):
+        messages = build_first_pass_messages("What is 2+2? Plain text only.")
+        body = build_accuracy_support_http_request_body(messages)
+        self.assertEqual(
+            {k: body[k] for k in ("model", "temperature", "seed", "max_tokens")},
+            {
+                "model": "bench",
+                "temperature": 0.4,
+                "seed": 1,
+                "max_tokens": 1024,
+            },
+        )
+        self.assertTrue(body["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(len(body["messages"]), 2)
+        self.assertIn("Answer the following verbatim question", body["messages"][1]["content"])
+
+    def test_default_endpoint_policy_uses_18420_not_8080(self):
+        policy = default_endpoint_policy()
+        self.assertEqual(_HTTP_TIMEOUT_SECONDS, 7200)
+        self.assertIn(8080, policy["forbidden_host_ports"])
+        self.assertNotIn("8080", policy["fallback_when_env_unset"])
+        self.assertIn("18420", policy["fallback_when_env_unset"])
+        self.assertEqual(
+            disposable_endpoint_url(env={}),
+            "http://127.0.0.1:18420/v1/chat/completions",
+        )
+
+    def test_forbidden_endpoint_urls_refused(self):
+        for bad in (
+            "http://127.0.0.1:8080/v1/chat/completions",
+            "http://127.0.0.1:18080/v1/chat/completions",
+            "http://ai-mimo9b.local:18420/v1/chat/completions",
+        ):
+            with self.assertRaises(AccuracySupportRunRefusedError, msg=bad):
+                validate_disposable_completions_url(bad)
+
+    def test_create_http_generate_refused_without_auth(self):
+        with self.assertRaises(AccuracySupportRunRefusedError):
+            create_accuracy_support_http_generate(env={})
+
+    def test_unauthorized_http_execute_refused(self):
+        refusal = unauthorized_run_refusal_receipt(env={})
+        self.assertEqual(refusal["mode"], "refused")
+        self.assertFalse(lead_accuracy_support_run_authorized({}))
+
+        def transport(_url, _body):
+            raise AssertionError("transport must not run without authorization")
+
+        with self.assertRaises(AccuracySupportRunRefusedError):
+            execute_given_input_accuracy_support_http_run(
+                "arxiv2305.04091v3:A1.T17:e1",
+                env={},
+                transport=transport,
+            )
+
+    def test_authorized_8080_url_refused_before_transport(self):
+        def transport(_url, _body):
+            raise AssertionError("transport must not run for forbidden port 8080")
+
+        with self.assertRaises(AccuracySupportRunRefusedError):
+            execute_given_input_accuracy_support_http_run(
+                "arxiv2305.04091v3:A1.T17:e1",
+                endpoint_url="http://127.0.0.1:8080/v1/chat/completions",
+                env={_LEAD_AUTH_ENV: "1"},
+                transport=transport,
+            )
+
+
+@unittest.skipUnless(
+    DEFAULT_GOLD_LOCK_PATH.is_file() and DEFAULT_S12_RESULTS_DIR.is_dir(),
+    "gold lock / S1-2 artifacts missing",
+)
+class AccuracySupportHttpFakeTransportTests(unittest.TestCase):
+    def test_authorized_fake_transport_records_posts_and_wall_time(self):
+        posted: list[dict] = []
+        scripted = ["Answer (D) $97", _VERDICT_NO]
+        idx = [0]
+
+        def fake_transport(_url: str, body: dict) -> dict:
+            posted.append(copy.deepcopy(body))
+            content = scripted[min(idx[0], len(scripted) - 1)]
+            idx[0] += 1
+            return {"choices": [{"message": {"content": content}}]}
+
+        receipt = execute_given_input_accuracy_support_http_run(
+            "arxiv2305.04091v3:A1.T17:e1",
+            endpoint_url="http://127.0.0.1:18420/v1/chat/completions",
+            env={_LEAD_AUTH_ENV: "1"},
+            transport=fake_transport,
+        )
+        self.assertTrue(receipt["http_generate_used"])
+        self.assertFalse(receipt["live_llama_started"])
+        self.assertEqual(len(posted), 2)
+        self.assertFalse(receipt["accuracy_support"]["self_check_skipped"])
+        self.assertGreater(receipt["wall_time_seconds"], 0.0)
+        self.assertFalse(receipt["prompt_shape_note"]["same_prompt_as_s12_remeasure"])
+        self.assertEqual(
+            posted[0]["model"],
+            locked_stage1_accuracy_support_sampling()["model"],
+        )
+        self.assertIn("answers", receipt)
+        self.assertIn("grading_after_generation", receipt)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,20 @@
+{
+  "schema": "ai-core.stage1-c-accuracy-revision-lead/v1",
+  "tests_lead_rerun": "16/16 PASS",
+  "s12_correct_answers_flagged": [],
+  "t25_constraints": [
+    "last_letter_concatenation"
+  ],
+  "t26_constraints": [
+    "yes_no_response"
+  ],
+  "missing_verdict_fail_closed": true,
+  "remaining_zero_constraint_items": [
+    "T17e1",
+    "T18e2",
+    "T22e1"
+  ],
+  "live_inference": false,
+  "lead": "ACCEPT previous defect fixes as CONNECTED_NOT_MEASURED; 反証/自己修正 remain NOT_EVIDENCED",
+  "stage1_complete": false
+}

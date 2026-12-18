@@ -1,0 +1,21 @@
+{
+  "schema": "ai-core.stage1-b-live-orchestration-lead/v1",
+  "tests_lead_rerun": "40/40 PASS",
+  "auth_env_unset": true,
+  "execute_without_auth_docker_calls": 0,
+  "mock_live_items": 16,
+  "cpuset": "0-7",
+  "docker_run_budgets": {
+    "128": 1,
+    "320": 9,
+    "512": 6
+  },
+  "http_post_url": "http://127.0.0.1:18710/chat/completions",
+  "prior_stage1_base_url_suffix": "/v1",
+  "image_digest_pinned_in_docker_run": false,
+  "local_tag_digest_matches": true,
+  "live_launch_performed": false,
+  "label": "CONNECTED_NOT_MEASURED",
+  "lead": "REJECT live authorization until /v1 chat path and digest pin are fixed",
+  "stage1_complete": false
+}

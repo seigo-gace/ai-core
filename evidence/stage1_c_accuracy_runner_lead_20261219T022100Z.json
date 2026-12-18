@@ -1,0 +1,17 @@
+{
+  "schema": "ai-core.stage1-c-accuracy-runner-lead/v1",
+  "tests_lead_rerun": "29/29 PASS",
+  "auth_env_unset": true,
+  "dry_run_16_generate_called": false,
+  "execute_without_auth": "refused generate_calls 0",
+  "first_pass_gold_leaks": [],
+  "s12_regrade": "16/16",
+  "prompt_vs_s12": "C first-pass uses system+wrapper around verbatim Q; S1-2 was verbatim Q only",
+  "revision_on_t17e1_value_mismatch": true,
+  "live_llama_started": false,
+  "http_generate_wired": false,
+  "falsification_evidenced": false,
+  "self_correction_evidenced": false,
+  "label": "CONNECTED_NOT_MEASURED",
+  "stage1_complete": false
+}

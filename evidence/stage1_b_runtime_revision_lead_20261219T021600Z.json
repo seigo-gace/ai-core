@@ -1,0 +1,22 @@
+{
+  "schema": "ai-core.stage1-b-runtime-revision-lead/v1",
+  "tests_lead_rerun": "24/24 PASS",
+  "histogram": {
+    "low": 1,
+    "medium": 9,
+    "high": 6,
+    "budgets": {
+      "128": 1,
+      "320": 9,
+      "512": 6
+    }
+  },
+  "label": "CONNECTED_NOT_MEASURED",
+  "fixed_32": "NOT_ADOPTED",
+  "argv_recorded_only": true,
+  "harness_still_unwired": true,
+  "cli_budget_is_server_wide": true,
+  "live_inference": false,
+  "lead": "ACCEPT planner revision as CONNECTED_NOT_MEASURED; not effective until given-input path wiring and later measurement",
+  "stage1_complete": false
+}

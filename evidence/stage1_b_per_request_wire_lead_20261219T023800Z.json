@@ -1,0 +1,19 @@
+{
+  "schema": "ai-core.stage1-b-delayed-composer-reconfirm/v1",
+  "composer_claim": "49/49 PASS",
+  "lead_rerun": "49/49 PASS",
+  "suite": [
+    "tests/test_mimo_stage1_b13409_reasoning_budget_wire.py",
+    "tests/test_mimo_stage1_dynamic_budget_measurement_runner.py",
+    "tests/test_mimo_stage1_given_input_disposable_wire.py",
+    "tests/test_mimo_public_inference.py"
+  ],
+  "import_ok": true,
+  "dry_run_unchanged": true,
+  "unauthorized_refused": true,
+  "live_9B": false,
+  "label": "CONNECTED_NOT_MEASURED",
+  "already_lead_accepted_at": "7848406531",
+  "bc_combined_file_present_but_not_yet_lead_verified": true,
+  "stage1_complete": false
+}

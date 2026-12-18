@@ -1,0 +1,36 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "- [quantity_or_aggregate] how many: CONSISTENT (the answer gives a quantity, 40).\n- [visible_operands] question mentions numbers: 42, 7, 9: CONSISTENT (all three operands are used: 42 + 7 = 49, then 49 − 9 = 40).\n\nVERDICT: NO_CONTRADICTION"
+      }
+    }
+  ],
+  "created": 1797617109,
+  "model": "bench",
+  "system_fingerprint": "b13409-e2dd959de",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 91,
+    "prompt_tokens": 369,
+    "total_tokens": 460,
+    "prompt_tokens_details": {
+      "cached_tokens": 113
+    }
+  },
+  "id": "chatcmpl-de6UDnWxjVQFXIOmcCLdLIudBPKKtJRk",
+  "timings": {
+    "cache_n": 113,
+    "prompt_n": 256,
+    "prompt_ms": 6963.089,
+    "prompt_per_token_ms": 27.19956640625,
+    "prompt_per_second": 36.7652919559121,
+    "predicted_n": 91,
+    "predicted_ms": 9496.256,
+    "predicted_per_token_ms": 105.51395555555555,
+    "predicted_per_second": 9.477419311358076
+  }
+}

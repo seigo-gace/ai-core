@@ -1,0 +1,46 @@
+{
+  "schema": "ai-core.stage1-bc-combined-lead/v1",
+  "composer_claim_tests": "7 passed",
+  "lead_rerun_combined": "7/7 PASS",
+  "lead_rerun_related": "55/55 PASS including combined+B wire+runner+C accuracy+C HTTP",
+  "dry_run": {
+    "verbatim_match": true,
+    "reasoning_budget_tokens": 1024,
+    "legacy_reasoning_budget": false,
+    "cli_omitted": true,
+    "host_port": 18421,
+    "cpuset": "0-7",
+    "claimed_applied": false
+  },
+  "unauthorized_refused": true,
+  "injected": {
+    "D97": {
+      "generate_call_count": 1,
+      "self_check_skipped": true
+    },
+    "B97": {
+      "generate_call_count": 3,
+      "self_check_skipped": false,
+      "all_posts_1024": true
+    }
+  },
+  "fake_live_skip": {
+    "posts": 1,
+    "budget": 1024,
+    "claimed_applied": false
+  },
+  "live_authorization": "REJECTED",
+  "reject_reasons": [
+    "live orchestrate writes only posted_bodies.json",
+    "full completion JSON not persisted",
+    "no finish_reason / reasoning_content_chars / completion_tokens",
+    "HTTP 200 and generate_call_count cannot prove budget application",
+    "injected wire_receipt.live_post_performed true while top-level false"
+  ],
+  "c_first_pass_prompt": "system_plus_wrapped_verbatim_user_not_s12_verbatim_only",
+  "live_9B": false,
+  "label": "CONNECTED_NOT_MEASURED",
+  "falsification_evidenced": false,
+  "self_correction_evidenced": false,
+  "stage1_complete": false
+}

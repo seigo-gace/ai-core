@@ -1,0 +1,19 @@
+ M compose.mimo-harness.yml
+ M docs/MIMO_HARNESS_DESIGN.md
+ M runtime/mimo_capabilities.py
+ M runtime/mimo_harness.py
+ M runtime/mimo_repository.py
+ M runtime/requirements-mimo.txt
+ M scripts/run-mimo-development.sh
+ M tests/test_mimo_capabilities.py
+ M tests/test_mimo_harness.py
+ M tests/test_mimo_repository.py
+?? .pre-p0-20261217.patch
+?? .pre-p0-20261217.status
+?? .supervision-wip-20261217.patch
+?? .supervision-wip-20261217.status
+?? runtime/mimo_gate_credential.py
+?? runtime/mimo_supervision.py
+?? tests/test_mimo_gate_credential.py
+?? tests/test_mimo_supervision.py
+?? tests/test_run_mimo_development_resume_env.py

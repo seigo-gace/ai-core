@@ -1,0 +1,52 @@
+{
+  "schema": "ai-core.stage1-b-disposable-wire-lead/v1",
+  "tests_lead_rerun": "30/30 PASS",
+  "histogram_768": {
+    "low": 1,
+    "medium": 9,
+    "high": 6,
+    "budgets": {
+      "128": 1,
+      "320": 9,
+      "512": 6
+    }
+  },
+  "histogram_1024": {
+    "low": 1,
+    "medium": 9,
+    "high": 6,
+    "budgets": {
+      "128": 1,
+      "320": 9,
+      "512": 6
+    }
+  },
+  "single_server_max_budget_locked16": 512,
+  "restart_mode_budgets_1024": {
+    "128": 1,
+    "320": 9,
+    "512": 6
+  },
+  "application_claimed": false,
+  "recorded_only": true,
+  "per_request_reasoning_budget_sent": false,
+  "gold_values_in_receipt": false,
+  "production_harness_still_unwired": true,
+  "checkpoint_policy_mtime_before_wire": true,
+  "disposable_argv": [
+    "/app/llama-server",
+    "-m",
+    "/models/placeholder.gguf",
+    "--reasoning-budget",
+    "512"
+  ],
+  "stage1_locked_flags_in_argv": false,
+  "live_inference": false,
+  "label": "CONNECTED_NOT_MEASURED",
+  "fixed_32": "NOT_ADOPTED",
+  "reasoning_format": "NOT_ADOPTED",
+  "lead": "ACCEPT disposable given-input wiring as CONNECTED_NOT_MEASURED; not effective: mixed-set default collapses to 512; argv missing Stage 1 locked flags; no live measurement",
+  "stage1_complete": false,
+  "rule_plane_16": "readable",
+  "project_1_current": "NOT_VERIFIED_FOR_STAGE1; Issue 41 In Progress but title is Bounded automatic re-fix"
+}

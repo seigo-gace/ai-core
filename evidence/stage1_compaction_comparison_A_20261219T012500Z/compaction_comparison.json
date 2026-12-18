@@ -1,0 +1,53 @@
+{
+  "schema": "mimo-phase-b.stage1-compaction-comparison-A/v1",
+  "utc": "20261219T012500Z",
+  "comparison": {
+    "local_non_generative": {
+      "owner": "mimo_harness._mimocode_local_compaction_projection",
+      "public_primitive": "MiMoCode build_local_compacted_history (mimoagent.compaction.surgery)",
+      "responsibility": "Deterministic history rebuild when generative summary unavailable; bounded recovery projection",
+      "model_inference": false,
+      "tool_execution": false,
+      "input": "Full agent message list (given-input transcript)",
+      "output": "Shortened history + injected fixed recovery summary text (no model)",
+      "meaning_retention": "Preserves leading system, original user issue anchor, recent user turns; drops bulk via token budget",
+      "resource_cost": "CPU-only projection; one input_tokens preflight possible",
+      "connection_points": [
+        "runtime/mimo_stage1_given_input_continuation.prepare_given_input_continuation",
+        "runtime/mimo_harness.py overflow recovery before native _do_compact"
+      ]
+    },
+    "native_generative": {
+      "owner": "MimocodeAgent._do_compact (pinned mimoagent)",
+      "public_primitive": "messages_for_compaction + build_summary_request_message + model.query (stream=false, no tools)",
+      "responsibility": "Model-generated compact summary replacing mid-history",
+      "model_inference": true,
+      "tool_execution": false,
+      "tool_loop_query_required": false,
+      "input": "Compaction slice of messages + summary request user turn",
+      "output": "[system…, compact boundary, anchor, summary message]",
+      "meaning_retention": "Depends on summarizer; may retain intent/files/errors per compact prompt",
+      "resource_cost": "Full summary prefill + generation (generative compact inference cost); wall-time dominant on long prompts",
+      "connection_points": [
+        "runtime/mimo_harness.py agent_ref._do_compact() on admission failure",
+        "Compact tool defers to next query(); not required for direct _do_compact call",
+        "runtime/mimo_stage1_given_input_continuation.run_native_do_compact_on_messages"
+      ]
+    }
+  },
+  "availability_fact": {
+    "native_standalone_without_tool_loop": true,
+    "blocked_code": null,
+    "evidence": "native_compact_availability.json in stage1_native_compact_given_input_effect_20261219T012400Z"
+  },
+  "repair_prompt_disposable_native_run": {
+    "status": "ABORTED",
+    "evidence_dir": "/tmp/ai-core-mimo-harness/evidence/stage1_native_compact_given_input_effect_20261219T012400Z/",
+    "saved": ["native_compact_availability.json", "messages_before_native_compact.json", "docker_inspect.json"],
+    "not_saved": "summary HTTP, continuation turn",
+    "container": "removed",
+    "stage1_success_claim": false
+  },
+  "causation_note": "INFERENCE forbidden: tool_call_only continuation on repair prompt is NOT attributed solely to local vs native compaction method.",
+  "production_untouched": true
+}

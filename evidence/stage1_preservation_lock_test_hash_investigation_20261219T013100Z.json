@@ -1,0 +1,19 @@
+{
+  "schema": "mimo-phase-b.stage1-preservation-lock-hash-investigation/v1",
+  "utc": "20261219T013100Z",
+  "parent_lock": "/tmp/ai-core-mimo-harness/evidence/stage1_preservation_lock_20261219T012500Z.json",
+  "investigation": {
+    "path": "tests/test_mimo_stage1_given_input_continuation.py",
+    "sha256_at_012500Z_lock": "78879377c70ed56489fe0cab3eb0aac96cef23f9cbdf4705a70a3701bc3ab48e",
+    "sha256_current_after_native_test_split": "06946b201d828738bf3eedf623b2382674893ab1f5bb8c64fc37c857091e8576",
+    "mismatch_reason": "Native-compact availability tests moved to tests/test_mimo_stage1_native_compact_availability.py; five original continuation tests unchanged in the primary file.",
+    "five_original_test_names": [
+      "test_prepare_reduces_chars_and_appends_continuation_turn",
+      "test_no_duplicate_continuation_tail_when_input_already_had_it",
+      "test_slice_receipt_recorded",
+      "test_tool_call_only_body_is_not_usable_stage1_continuation",
+      "test_input_tokens_body_includes_enable_thinking"
+    ]
+  },
+  "note": "Do not mutate 012500Z lock file; append investigations only as new files."
+}

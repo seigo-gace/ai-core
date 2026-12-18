@@ -1,0 +1,28 @@
+{
+  "schema": "ai-core.stage1-b-per-request-wire-lead/v1",
+  "composer_claimed_tests": "46 passed",
+  "lead_pytest": "ERROR collecting test_mimo_stage1_b13409_reasoning_budget_wire.py circular import",
+  "other_related_tests": "41/41 PASS",
+  "direct_import_wire_module": "ImportError circular",
+  "dry_run_http": {
+    "1024": {
+      "reasoning_budget_tokens": 1024,
+      "legacy_reasoning_budget": false
+    },
+    "128": {
+      "reasoning_budget_tokens": 128,
+      "legacy_reasoning_budget": false
+    }
+  },
+  "dry_run_argv_cli_budget_omitted": true,
+  "dry_run_argv_missing": [
+    "--host",
+    "--port",
+    "-a bench"
+  ],
+  "live_1_item_execute": false,
+  "claimed_applied": false,
+  "source_citations_match_lead_read": true,
+  "lead": "REJECT 46-pass claim. REJECT live authorization. Send back circular import, collectable tests, gated 1-item live path with digest/cpuset/host/port/alias, no launch.",
+  "stage1_complete": false
+}

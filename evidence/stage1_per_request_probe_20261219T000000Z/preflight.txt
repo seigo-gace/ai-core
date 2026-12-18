@@ -1,0 +1,6 @@
+MemAvailable_kB=29588900
+2026-12-18T16:01:06Z
+               total        used        free      shared  buff/cache   available
+Mem:            47Gi        18Gi       5.9Gi       107Mi        23Gi        28Gi
+Swap:             0B          0B          0B
+stopped

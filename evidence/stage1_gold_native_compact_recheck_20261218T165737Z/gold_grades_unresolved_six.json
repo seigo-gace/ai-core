@@ -1,0 +1,38 @@
+[
+  {
+    "item_id": "arxiv2305.04091v3:A1.T22:e1",
+    "gold_type": "number",
+    "gold_value": "135",
+    "pass": true
+  },
+  {
+    "item_id": "arxiv2305.04091v3:A1.T22:e2",
+    "gold_type": "number",
+    "gold_value": "6",
+    "pass": true
+  },
+  {
+    "item_id": "arxiv2305.04091v3:A1.T25:e1",
+    "gold_type": "string",
+    "gold_value": "olah",
+    "pass": true
+  },
+  {
+    "item_id": "arxiv2305.04091v3:A1.T25:e2",
+    "gold_type": "string",
+    "gold_value": "yoka",
+    "pass": true
+  },
+  {
+    "item_id": "arxiv2305.04091v3:A1.T26:e1",
+    "gold_type": "yes_no",
+    "gold_value": "Yes",
+    "pass": true
+  },
+  {
+    "item_id": "arxiv2305.04091v3:A1.T26:e2",
+    "gold_type": "yes_no",
+    "gold_value": "Yes",
+    "pass": true
+  }
+]

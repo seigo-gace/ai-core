@@ -1,0 +1,36 @@
+{
+  "schema": "ai-core.stage1-b-argv-restart-lead/v1",
+  "tests_lead_rerun": "32/32 PASS",
+  "default_mode": "per_item_server_restart",
+  "locked16_budgets_1024": {
+    "128": 1,
+    "320": 9,
+    "512": 6
+  },
+  "help_verified_b13409": [
+    "--temp",
+    "--seed",
+    "--reasoning-budget",
+    "--cache-ram",
+    "-tb",
+    "-fa",
+    "-ub",
+    "-ctk",
+    "-c",
+    "-np"
+  ],
+  "image_digest": "sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+  "argv_matches_165737Z_plus": [
+    "--temp 0.4",
+    "--seed 1",
+    "--reasoning-budget N"
+  ],
+  "prev_stage1_sampling_was_http": true,
+  "planning_768_vs_per_request_1024_mismatch_if_caller_passes_768": true,
+  "gold_objects_in_receipt": false,
+  "live_inference": false,
+  "production_untouched": true,
+  "label": "CONNECTED_NOT_MEASURED",
+  "lead": "ACCEPT restart default and locked argv assembly as CONNECTED_NOT_MEASURED; live measurement not yet authorized",
+  "stage1_complete": false
+}

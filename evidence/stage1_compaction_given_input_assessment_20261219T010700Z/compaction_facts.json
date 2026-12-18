@@ -1,0 +1,29 @@
+{
+  "schema": "mimo-phase-b.stage1-compaction-given-input-assessment/v1",
+  "existing_compaction_paths": {
+    "pure_helpers": [
+      "_mimoagent_compaction_slice (mimoagent.compaction.surgery)",
+      "_mimocode_local_compaction_projection (non-generative MiMoCode history rebuild)",
+      "_compaction_read_projection (admission + read paging)",
+      "_page_read_observations / bash archive retention"
+    ],
+    "native_generative_compact": "MimocodeAgent._do_compact via pinned mimoagent model-summary pass (stream=false)",
+    "auto_compact_trigger": "BudgetedOpenAIChatModel.query when adaptive_context=true and input_tokens >= _adaptive_compaction_input_threshold",
+    "preflight_retry_triggers": [
+      "LOCAL_CHAT_CONTEXT_INSUFFICIENT",
+      "MIMO_CONTEXT_BUDGET_EXCEEDED"
+    ],
+    "checkpoint_continuation": "_snapshot_candidate_checkpoint git patch checkpoints inside after_step tool loop"
+  },
+  "disposable_llama_without_gate": {
+    "base_url_pattern": "http://127.0.0.1:<port>/v1",
+    "preflight_endpoint": "/chat/completions/input_tokens",
+    "requires_mimocode_agent_loop": "native _do_compact and adaptive_context auto-compaction need agent_ref + tool-turn query()",
+    "gate_18189_not_required_for_preflight_or_chat": true
+  },
+  "stage1_given_input_exercise": {
+    "native_agent_compaction_loop": "BLOCKED_STAGE2_TOOL_LOOP",
+    "ps_step2_two_turn_chat": "exists in s1_5 payload templates as separate HTTP turns; not harness _do_compact",
+    "pure_local_compaction_on_saved_long_input": "EXERCISED"
+  }
+}

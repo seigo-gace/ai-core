@@ -1,0 +1,308 @@
+[
+    {
+        "Id": "d5b6d476fe60ed63d64c5730fd31110b1ce3dd936a4a04a9d882fd4828b90abf",
+        "Created": "2026-12-18T16:12:59.493780504Z",
+        "Path": "/app/llama-server",
+        "Args": [
+            "-m",
+            "/models/base/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+            "-c",
+            "16384",
+            "-t",
+            "6",
+            "-tb",
+            "6",
+            "--cache-ram",
+            "2048",
+            "-ctk",
+            "q8_0",
+            "-ctv",
+            "q8_0",
+            "-np",
+            "1",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8080",
+            "-fa",
+            "on",
+            "-ub",
+            "512"
+        ],
+        "State": {
+            "Status": "running",
+            "Running": true,
+            "Paused": false,
+            "Restarting": false,
+            "OOMKilled": false,
+            "Dead": false,
+            "Pid": 2976622,
+            "ExitCode": 0,
+            "Error": "",
+            "StartedAt": "2026-12-18T16:12:59.558382414Z",
+            "FinishedAt": "0001-01-01T00:00:00Z",
+            "Health": {
+                "Status": "starting",
+                "FailingStreak": 0,
+                "Log": []
+            }
+        },
+        "Image": "sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+        "ResolvConfPath": "/var/lib/docker/containers/d5b6d476fe60ed63d64c5730fd31110b1ce3dd936a4a04a9d882fd4828b90abf/resolv.conf",
+        "HostnamePath": "/var/lib/docker/containers/d5b6d476fe60ed63d64c5730fd31110b1ce3dd936a4a04a9d882fd4828b90abf/hostname",
+        "HostsPath": "/var/lib/docker/containers/d5b6d476fe60ed63d64c5730fd31110b1ce3dd936a4a04a9d882fd4828b90abf/hosts",
+        "LogPath": "/var/lib/docker/containers/d5b6d476fe60ed63d64c5730fd31110b1ce3dd936a4a04a9d882fd4828b90abf/d5b6d476fe60ed63d64c5730fd31110b1ce3dd936a4a04a9d882fd4828b90abf-json.log",
+        "Name": "/mimo-bench-stage1_compaction_preflight",
+        "RestartCount": 0,
+        "Driver": "overlayfs",
+        "Platform": "linux",
+        "MountLabel": "",
+        "ProcessLabel": "",
+        "AppArmorProfile": "docker-default",
+        "ExecIDs": null,
+        "HostConfig": {
+            "Binds": [
+                "/home/admin1/projects/ai-core/models:/models/base:ro",
+                "/home/admin1/mimo-phase-b-20261217/bench/quants:/models/quants:ro",
+                "/home/admin1/mimo-phase-b-20261217/bench/drafts:/models/drafts:ro"
+            ],
+            "ContainerIDFile": "",
+            "LogConfig": {
+                "Type": "json-file",
+                "Config": {}
+            },
+            "NetworkMode": "bridge",
+            "PortBindings": {
+                "8080/tcp": [
+                    {
+                        "HostIp": "127.0.0.1",
+                        "HostPort": "18428"
+                    }
+                ]
+            },
+            "RestartPolicy": {
+                "Name": "no",
+                "MaximumRetryCount": 0
+            },
+            "AutoRemove": false,
+            "VolumeDriver": "",
+            "VolumesFrom": null,
+            "ConsoleSize": [
+                0,
+                0
+            ],
+            "CapAdd": null,
+            "CapDrop": null,
+            "CgroupnsMode": "private",
+            "Dns": null,
+            "DnsOptions": [],
+            "DnsSearch": [],
+            "ExtraHosts": null,
+            "GroupAdd": null,
+            "IpcMode": "private",
+            "Cgroup": "",
+            "Links": null,
+            "OomScoreAdj": 0,
+            "PidMode": "",
+            "Privileged": false,
+            "PublishAllPorts": false,
+            "ReadonlyRootfs": false,
+            "SecurityOpt": null,
+            "UTSMode": "",
+            "UsernsMode": "",
+            "ShmSize": 67108864,
+            "Runtime": "runc",
+            "Isolation": "",
+            "CpuShares": 0,
+            "Memory": 0,
+            "NanoCpus": 0,
+            "CgroupParent": "",
+            "BlkioWeight": 0,
+            "BlkioWeightDevice": [],
+            "BlkioDeviceReadBps": [],
+            "BlkioDeviceWriteBps": [],
+            "BlkioDeviceReadIOps": [],
+            "BlkioDeviceWriteIOps": [],
+            "CpuPeriod": 0,
+            "CpuQuota": 0,
+            "CpuRealtimePeriod": 0,
+            "CpuRealtimeRuntime": 0,
+            "CpusetCpus": "0-7",
+            "CpusetMems": "",
+            "Devices": [],
+            "DeviceCgroupRules": null,
+            "DeviceRequests": null,
+            "MemoryReservation": 0,
+            "MemorySwap": 0,
+            "MemorySwappiness": null,
+            "OomKillDisable": null,
+            "PidsLimit": null,
+            "Ulimits": [],
+            "CpuCount": 0,
+            "CpuPercent": 0,
+            "IOMaximumIOps": 0,
+            "IOMaximumBandwidth": 0,
+            "MaskedPaths": [
+                "/proc/acpi",
+                "/proc/asound",
+                "/proc/interrupts",
+                "/proc/kcore",
+                "/proc/keys",
+                "/proc/latency_stats",
+                "/proc/sched_debug",
+                "/proc/scsi",
+                "/proc/timer_list",
+                "/proc/timer_stats",
+                "/sys/devices/virtual/powercap",
+                "/sys/firmware"
+            ],
+            "ReadonlyPaths": [
+                "/proc/bus",
+                "/proc/fs",
+                "/proc/irq",
+                "/proc/sys",
+                "/proc/sysrq-trigger"
+            ]
+        },
+        "Storage": {
+            "RootFS": {
+                "Snapshot": {
+                    "Name": "overlayfs"
+                }
+            }
+        },
+        "Mounts": [
+            {
+                "Type": "bind",
+                "Source": "/home/admin1/projects/ai-core/models",
+                "Destination": "/models/base",
+                "Mode": "ro",
+                "RW": false,
+                "Propagation": "rprivate"
+            },
+            {
+                "Type": "bind",
+                "Source": "/home/admin1/mimo-phase-b-20261217/bench/quants",
+                "Destination": "/models/quants",
+                "Mode": "ro",
+                "RW": false,
+                "Propagation": "rprivate"
+            },
+            {
+                "Type": "bind",
+                "Source": "/home/admin1/mimo-phase-b-20261217/bench/drafts",
+                "Destination": "/models/drafts",
+                "Mode": "ro",
+                "RW": false,
+                "Propagation": "rprivate"
+            }
+        ],
+        "Config": {
+            "Hostname": "d5b6d476fe60",
+            "Domainname": "",
+            "User": "",
+            "AttachStdin": false,
+            "AttachStdout": false,
+            "AttachStderr": false,
+            "ExposedPorts": {
+                "8080/tcp": {}
+            },
+            "Tty": false,
+            "OpenStdin": false,
+            "StdinOnce": false,
+            "Env": [
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "LLAMA_ARG_HOST=0.0.0.0",
+                "LLAMA_ARG_PORT=8080"
+            ],
+            "Cmd": [
+                "/app/llama-server",
+                "-m",
+                "/models/base/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+                "-c",
+                "16384",
+                "-t",
+                "6",
+                "-tb",
+                "6",
+                "--cache-ram",
+                "2048",
+                "-ctk",
+                "q8_0",
+                "-ctv",
+                "q8_0",
+                "-np",
+                "1",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "8080",
+                "-fa",
+                "on",
+                "-ub",
+                "512"
+            ],
+            "Healthcheck": {
+                "Test": [
+                    "CMD",
+                    "curl",
+                    "-f",
+                    "http://localhost:8080/health"
+                ]
+            },
+            "Image": "ghcr.io/ggml-org/llama.cpp:server-b13409@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+            "Volumes": null,
+            "WorkingDir": "/app",
+            "Entrypoint": null,
+            "Labels": {
+                "org.opencontainers.image.created": "2026-12-17T04:36:21Z",
+                "org.opencontainers.image.description": "LLM inference in C/C++",
+                "org.opencontainers.image.revision": "e2dd959dea2a65f86019e6e99ad0c593d58eded1",
+                "org.opencontainers.image.source": "https://github.com/ggml-org/llama.cpp",
+                "org.opencontainers.image.title": "llama.cpp",
+                "org.opencontainers.image.url": "https://github.com/ggml-org/llama.cpp",
+                "org.opencontainers.image.version": "b13409"
+            }
+        },
+        "NetworkSettings": {
+            "SandboxID": "aa67a4a1db895ad3de9631998e3d37a344f59646be184d1c859b8b426b20ca75",
+            "SandboxKey": "/var/run/docker/netns/aa67a4a1db89",
+            "Ports": {
+                "8080/tcp": [
+                    {
+                        "HostIp": "127.0.0.1",
+                        "HostPort": "18428"
+                    }
+                ]
+            },
+            "Networks": {
+                "bridge": {
+                    "IPAMConfig": null,
+                    "Links": null,
+                    "Aliases": null,
+                    "DriverOpts": null,
+                    "GwPriority": 0,
+                    "NetworkID": "122b11d5270efdbb6a84a0855c50566d078c064063fc19403f81d7607392b9d3",
+                    "EndpointID": "3539c640572731474829c461234ab5b7c667528614cbd61a1763bb8cfbb9658e",
+                    "Gateway": "172.17.0.1",
+                    "IPAddress": "172.17.0.3",
+                    "MacAddress": "22:cd:6b:aa:f1:dd",
+                    "IPPrefixLen": 16,
+                    "IPv6Gateway": "",
+                    "GlobalIPv6Address": "",
+                    "GlobalIPv6PrefixLen": 0,
+                    "DNSNames": null
+                }
+            }
+        },
+        "ImageManifestDescriptor": {
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": "sha256:dbcf1f91916faa03ddc8cba0e8bf2e1fe295079c246a9c90be301bcab28df051",
+            "size": 1934,
+            "platform": {
+                "architecture": "amd64",
+                "os": "linux"
+            }
+        }
+    }
+]

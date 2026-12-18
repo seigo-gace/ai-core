@@ -1,0 +1,18 @@
+{
+  "schema": "ai-core.stage1-c-verification-survey-lead/v1",
+  "tests_lead_rerun": "40/40 PASS",
+  "superpowers_license": "MIT vendor LICENSE Copyright 2025 Jesse Vincent",
+  "self_refine_license": "Apache-2.0 confirmed from madaan/self-refine LICENSE and GitHub API",
+  "cove_paper": "arXiv:2309.11495 Chain-of-Verification Reduces Hallucination in Large Language Models",
+  "langchain_cove_license": "ritun16 and hwchase17 GitHub API license=null",
+  "two_pass_skip_claim": false,
+  "lead_probe": {
+    "first_answer": "Answer (D) $97",
+    "deterministic_issues": [],
+    "generate_calls": 2,
+    "self_check_ran": true,
+    "revised": false
+  },
+  "lead": "ACCEPT survey licenses and REJECT_FRAMEWORK for LangChain CoVe. REJECT skip-extra-inference claim. two-pass ADOPTED is not capability improvement. 反証/自己修正 NOT_EVIDENCED",
+  "stage1_complete": false
+}

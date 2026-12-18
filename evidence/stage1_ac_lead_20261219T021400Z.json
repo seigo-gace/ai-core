@@ -1,0 +1,24 @@
+{
+  "schema": "ai-core.stage1-ac-lead/v1",
+  "A": {
+    "tests": "Lead rerun included in 33 passed",
+    "default_decision": "skip_uncompressed",
+    "estimated_input_tokens_chars_div_4": 1875,
+    "skip_messages_identical_to_013700Z_uncompressed": true,
+    "meaning_retention_pass": true,
+    "unresolved_verbatim": 6,
+    "checkpoint_snapshot_when_path_omitted": null,
+    "lead": "CONNECTED_NOT_MEASURED; skip path reuses verified uncompressed 6/6 baseline; not Stage 1 complete"
+  },
+  "C": {
+    "tests": "13 passed on Lead rerun as part of suite",
+    "s12_correct_answers_flagged": [
+      "T18e1",
+      "T20e1"
+    ],
+    "t25_t26_constraints_extracted": 0,
+    "missing_verdict_fail_open": true,
+    "lead": "CONNECTED_NOT_MEASURED; auditor not ready for live use; 反証/自己修正 remain NOT_EVIDENCED"
+  },
+  "stage1_complete": false
+}

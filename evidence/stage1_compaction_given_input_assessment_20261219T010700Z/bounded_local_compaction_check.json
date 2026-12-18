@@ -1,0 +1,37 @@
+{
+  "saved_input_source": "/home/admin1/mimo-phase-b-20261217/bench/results/20261218T105835Z/payload_candidate_t04.json",
+  "saved_completion_source": "/home/admin1/mimo-phase-b-20261217/bench/results/20261218T105835Z/completion_mimo_t6_0-7_candidate_t04.json",
+  "message_count_before": 6,
+  "message_count_after_local_projection": 4,
+  "content_chars_before": 28919,
+  "content_chars_after_local_projection": 2836,
+  "local_compaction_receipt": {
+    "status": "USED",
+    "asset": "MiMoCode.build_local_compacted_history",
+    "revision": "044040f973cdcfbc0dc56ca89e68e1930e305ddc",
+    "generative": false,
+    "max_user_tokens": 512
+  },
+  "mimoagent_slice_receipt": {
+    "status": "SKIPPED",
+    "asset": "mimoagent.compaction.surgery",
+    "revision": "c3df8469f250b15e7906487a6d52be4c1827a509",
+    "reason": "NO_COMPACT_BOUNDARY"
+  },
+  "disposable_llama_input_tokens": {
+    "ok": true,
+    "error": null,
+    "before": {
+      "input_tokens": 7734,
+      "object": "response.input_tokens"
+    },
+    "after_local_projection": {
+      "input_tokens": 743,
+      "object": "response.input_tokens"
+    },
+    "port": 18428
+  },
+  "code_change_this_task": false,
+  "stage1_complete": false,
+  "production_untouched": true
+}

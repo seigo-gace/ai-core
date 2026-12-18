@@ -1,0 +1,49 @@
+{
+  "schema": "mimo-phase-b.stage1-long-thinking-integration-C/v1",
+  "utc": "20261219T012500Z",
+  "stage1_complete": false,
+  "pillar_status": {
+    "checkpoint": {
+      "native_owner": "MimocodeAgent tool loop git patch checkpoints (_snapshot_candidate_checkpoint)",
+      "given_input_without_tool_loop": "BLOCKED for native checkpoint writer",
+      "stage1_status": "not integrated on gold-lock given-input path"
+    },
+    "compaction": {
+      "local_glue": "IMPLEMENTED prepare_given_input_continuation (preserved)",
+      "native_generative_direct": "AVAILABLE run_native_do_compact_on_messages; repair-prompt disposable run ABORTED",
+      "gold_lock_long_input_builder": "IMPLEMENTED build_stage1_gold_lock_long_given_input_messages"
+    },
+    "continuation": {
+      "strict_judge": "IMPLEMENTED classify_stage1_continuation_usability",
+      "repair_prompt_effect": "011800Z usable=false documented",
+      "gold_lock_continuation_inference": "PENDING bounded disposable run (not repair prompt)"
+    }
+  },
+  "before_after_axes": {
+    "correctness": {
+      "repair_prompt_continuation": "FAIL tool_call_only",
+      "gold_lock": "UNKNOWN until inference"
+    },
+    "constraint_compliance": {
+      "gold_lock_builder": "FACT no tools in system; no repair prompt",
+      "local_compaction_handoff_test": "FACT constraints_plain_text_no_tools true (unit)"
+    },
+    "meaning_retention": {
+      "local_on_gold_lock": "structural handoff partial; full id coverage UNKNOWN after aggressive max_user_tokens=512",
+      "native_generative": "UNKNOWN on gold-lock"
+    },
+    "token_consumption": {
+      "repair_local_011800Z": "FACT 7715→763 input_tokens after glue",
+      "generative_compact_summary_cost": "UNKNOWN (aborted before summary HTTP)"
+    },
+    "wall_time_and_resources": {
+      "repair_continuation_011800Z": "FACT continuation generated 47 completion tokens",
+      "native_summary_prefill": "UNKNOWN"
+    }
+  },
+  "next_bounded_work": [
+    "One disposable gold-lock long-input: local OR native compact + one continuation; same strict judge",
+    "Optional native summary HTTP on gold-lock only (not 105835Z repair)"
+  ],
+  "production_untouched": true
+}

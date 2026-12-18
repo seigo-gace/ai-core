@@ -1,0 +1,15 @@
+{
+  "schema": "ai-core.stage1-013700Z-native-connection-structural-fix-note/v1",
+  "comparison_evidence_dir": "stage1_s12_gold_compaction_comparison_20261219T013700Z",
+  "comparison_evidence_preserved": true,
+  "arms_not_remeasured": ["A", "B", "D", "C"],
+  "arm_c_rerun_blocked_until": "Lead accepts structural native handoff",
+  "fix_summary": {
+    "native_input_shape": "First user = protected purpose + confirmed S1-2 contents + all unresolved verbatim; second user = compressible reasoning vault.",
+    "metadata": "stripped via compaction_ready_openai_messages before native summary HTTP",
+    "unresolved_survival": "original user issue anchor pins first-user protected block; not relying on truncated generative summary alone",
+    "preserved_glue_sha": "fffa347d unchanged",
+    "implementation": "runtime/mimo_stage1_gold_lock_given_input.py",
+    "structural_tests": "tests/test_mimo_stage1_gold_native_compact_handoff.py"
+  }
+}

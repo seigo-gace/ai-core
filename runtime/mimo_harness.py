@@ -46,12 +46,14 @@ except ModuleNotFoundError:
     )
 try:
     from runtime.mimo_public_inference import (
+        build_stage1_inference_support_wire,
         completion_verification_guidance,
         failure_recovery_guidance,
         select_effort_profile,
     )
 except ModuleNotFoundError:
     from mimo_public_inference import (
+        build_stage1_inference_support_wire,
         completion_verification_guidance,
         failure_recovery_guidance,
         select_effort_profile,
@@ -2381,6 +2383,9 @@ def run_task(
     )
     requested_step_limit = step_limit
     requested_max_tokens = max_tokens
+    llama_wire_kwargs, public_inference_support = build_stage1_inference_support_wire(
+        enable_thinking=enable_thinking,
+    )
     if adaptive_effort:
         effort_plan = _adaptive_effort_plan(task, step_limit, max_step_limit, max_tokens, context_window)
         step_limit = effort_plan["initial_step_limit"]
@@ -2396,6 +2401,8 @@ def run_task(
             "initial_max_tokens": max_tokens,
             "context_window": context_window,
         }
+    effort_plan = dict(effort_plan)
+    effort_plan["reasoning_field"] = public_inference_support["reasoning_field"]
     adaptive_context_limit = max(1, min(4, max_step_limit // 8))
     try:
         from mimoagent.agents.mimocode import MimocodeAgent, MimocodeAgentConfig
@@ -2944,6 +2951,7 @@ def run_task(
             "adapter_retry_limit": 1,
         },
         "public_wrap_up": {"enabled": True, "fraction": 0.9},
+        "public_inference_support": public_inference_support,
         "adaptive_inference": {
             "enabled": adaptive_effort or adaptive_steps or adaptive_context,
             "effort_plan": effort_plan,
@@ -3020,13 +3028,8 @@ def run_task(
         "temperature": temperature,
         "max_tokens": max_tokens,
         "stream": stream_enabled,
-        # These are native llama.cpp request controls.  cache_prompt
-        # enables prefix reuse; timings_per_token exposes measured
-        # prefill/decode data.  MiMo's template requires an explicit
-        # thinking choice so the selected capability is reproducible.
-        "cache_prompt": True,
-        "timings_per_token": True,
-        "chat_template_kwargs": {"enable_thinking": enable_thinking},
+        # Native llama.cpp request controls (Stage 1 public inference-support wire).
+        **llama_wire_kwargs,
         "extra_headers": {"X-AI-Core-Client": "mimo-harness"},
         **sampler_request_fields,
     }

@@ -1,0 +1,45 @@
+{
+  "schema": "ai-core.stage1-b-native-budget-source-lead/v1",
+  "stage1_disposable": {
+    "image_tag": "ghcr.io/ggml-org/llama.cpp:server-b13409",
+    "digest": "sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+    "binary_version": "1.2.0-dev (build 13409, commit e2dd959de)",
+    "response_fingerprint_172726": "b13409-e2dd959de"
+  },
+  "production_ai_mimo9b": {
+    "image": "ghcr.io/ggml-org/llama.cpp:server",
+    "digest": "sha256:fffcc1af1105bafc713a47b6680fb7cf5856ed43ea2e9e8bca5a62bbd6365edf",
+    "binary_version": "0.5.0-dev (build 11151, commit bd4f514db)",
+    "untouched": true
+  },
+  "b13409_source_e2dd959de": {
+    "request_canonical": "reasoning_budget_tokens",
+    "request_alias": "thinking_budget_tokens",
+    "fallback_if_minus_one": "opt.reasoning_budget CLI --reasoning-budget",
+    "also_read": [
+      "reasoning_budget_message",
+      "reasoning_control"
+    ],
+    "applied_only_if_thinking_end_tags_nonempty": true,
+    "wrong_field_previously_tested": "reasoning_budget"
+  },
+  "pr_23116": {
+    "exists": true,
+    "merged": "2026-07-12",
+    "merge_commit": "99f3dc32296f825fec94f202da1e9fede1e78cf9",
+    "in_b13409_source": true
+  },
+  "old_mechanism_T17e1": {
+    "per_request_field_sent": "reasoning_budget",
+    "B_ignored_vs_A": true,
+    "CLI_32_changed_thinking": true,
+    "conclusion_must_be_narrowed": "wrong field name; not proof that reasoning_budget_tokens is ignored"
+  },
+  "live_16_item": {
+    "172628Z": "failed ConnectionResetError during health; preserved; remasure banned",
+    "172726Z": "partial abort after T17e1; CLI --reasoning-budget 320; request had no per-request budget field; T17e1 completion_tokens 430 reasoning_chars 514 same as S1-2; usage.reasoning_tokens absent; preserved; remasure banned"
+  },
+  "planner_128_320_512": "pre-fixed allocation, not in-inference dynamic; 128/320 accuracy-risk until unknown-problem proof",
+  "lead": "STOP 16-item live; confirm versions; next wire correct per-request fields then 1-item 1024 vs 128",
+  "stage1_complete": false
+}

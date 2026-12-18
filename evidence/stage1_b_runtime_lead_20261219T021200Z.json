@@ -1,0 +1,31 @@
+{
+  "schema": "ai-core.stage1-b-runtime-lead/v1",
+  "composer_claim_adopted": true,
+  "lead_decision": "CONNECTED_NOT_MEASURED",
+  "tests_lead_rerun": "21/21 PASS",
+  "glue_sha_unchanged": true,
+  "b13409_help_flags_verified": true,
+  "live_inference": false,
+  "facts": {
+    "gold_field_not_copied": true,
+    "fixed_32_not_default": true,
+    "per_request_budget_claimed_applied": false,
+    "harness_wire_passes_given_input_question_text": false,
+    "cli_budget_recorded_only": true,
+    "locked_16_difficulty": {
+      "low": 15,
+      "medium": 1,
+      "high": 0
+    },
+    "locked_16_cli_intent": {
+      "192": 15,
+      "448": 1
+    }
+  },
+  "reject": [
+    "Composer ADOPTED label",
+    "treating receipt-only CLI intent as effective runtime",
+    "treating 15/16 low-tier 192 as proven difficulty adaptation on the locked appendix"
+  ],
+  "stage1_complete": false
+}

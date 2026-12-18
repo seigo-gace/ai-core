@@ -1,0 +1,30 @@
+{
+  "schema": "ai-core.stage1-c-constraint-extract-lead/v1",
+  "tests_lead_rerun": "19/19 PASS",
+  "histogram": {
+    "last_letter_concatenation": 2,
+    "multiple_choice": 2,
+    "no_flip_action": 8,
+    "percentage_or_rate": 1,
+    "quantity_or_aggregate": 10,
+    "term_definition": 2,
+    "visible_operands": 11,
+    "yes_no_response": 2
+  },
+  "zero_constraint_items": [],
+  "s12_flagged": [],
+  "first_pass_gold_marker_leak": [],
+  "self_check_s12_marker_false_positive": [
+    "T17e2 phrase 'The correct answer is'"
+  ],
+  "deterministic_gaps": [
+    "T17e1 missing/wrong choice letter not flagged",
+    "T26 claims_flip with Yes not flagged"
+  ],
+  "runner_wired": false,
+  "live_inference": false,
+  "falsification_evidenced": false,
+  "self_correction_evidenced": false,
+  "lead": "ACCEPT constraint extraction expansion as CONNECTED_NOT_MEASURED; not live-ready",
+  "stage1_complete": false
+}

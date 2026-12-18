@@ -1,0 +1,658 @@
+diff --git a/docs/MIMO_HARNESS_DESIGN.md b/docs/MIMO_HARNESS_DESIGN.md
+index 90877b35e..058c14f1f 100644
+--- a/docs/MIMO_HARNESS_DESIGN.md
++++ b/docs/MIMO_HARNESS_DESIGN.md
+@@ -640,3 +640,72 @@ Model Gate tests without caller-provided HOME/XDG overrides, plus Python
+ compilation and Node 20.19.2, Python 3.12.14, and ripgrep 14.1.1 checks.
+ This verifies the container boundary only; it does not imply live model
+ acceptance or candidate promotion.
++
++## Prefix-cache capacity for maximum CPU prefill reuse (2026-12-17)
++
++The live MiMo process already used the measured 16,384 context, 5 threads, and CPUs 0-4. Its llama.cpp prompt cache did not. Ten runtime warnings recorded eviction of entries from 460 MiB to 1,588 MiB because `--cache-ram 2048` cannot retain the previous tool-schema prefix while storing the next one. That forces the cold prefill path the design measured at roughly 250 seconds for a 6,500-token prompt. The resident model was 6.07 GiB inside the 9 GiB container cap, so two cache entries did not fit there. The parent cgroup remained at 15.5 GiB of its 36 GiB maximum.
++
++The Gate admits a backend only when its memory limit matches the declared 9,216 MiB contract, so raising that limit returns `BACKEND_MEMORY_LIMIT_MISMATCH` and is not available. Inside that contract the resident f16 model already used about 6.6 GiB, leaving too little room for two f16 prompt-cache copies. The active command in `/tmp/ai-core-cpu8-runtime/mimo-transition-compose.full6.yml` keeps 16,384 context, 5 threads, CPUs 0-4, `--cache-ram 2048`, and the 9,216 MiB limit, and sets llama.cpp `--cache-type-k q8_0 --cache-type-v q8_0`. Health is checked on the Unix socket. Other models are unchanged. This is not a 262,144-context claim.
++
++Measured on the recreated container after the Gate accepted it: a 5,054-token prompt took 202.1 seconds with `cache_n` 0 (about 25 tokens/second, the same cold-prefill rate already measured). The identical second request reused 5,050 tokens, processed 4 new tokens in 353 ms, and returned in 0.74 seconds. Resident memory was 3.62 GiB of 9 GiB and the container healthcheck was healthy. No new prompt-cache eviction was recorded for that pair. The first request still pays the full CPU prefill; later turns with the same prefix do not.
++
++## Model Gate credential is not a webhook gateway key (2026-12-17)
++
++The MiMo harness authenticates to the existing per-model OpenAI-compatible Model
++Gate with `AI_CORE_API_KEY` (Bearer, minimum length 16). That variable is
++owned by the ai-core runtime and is distinct from webhook gateway credentials
++such as `INTERNAL_EVENT_API_TOKEN`, `ADMIN_TOKEN`, inbound webhook secrets,
++`WEBHOOK_GATEWAY_INTERNAL_TOKEN`, and `MANAGED_CONFIG_API_TOKEN`. Sending a
++webhook gateway token to the Gate is rejected; it is not a substitute for the
++Model Gate key.
++
++When the shell wrapper runs without `AI_CORE_API_KEY` already exported, the
++harness resolves the key from the environment, optional `MIMO_ENV_FILE`, or the
++existing `/home/admin1/projects/ai-core/.env` source when present. Only
++`AI_CORE_API_KEY` is read from those files; webhook env files are not passed
++implicitly. This loading path does not restart containers, change Gate
++admission, or by itself qualify practical MiMo completion.
++
++## Public Aider reference mapping (2026-12-17)
++
++The pinned Aider RepoMap `get_tags()` reference tags (`kind: ref`) are now
++retained as `aider_references` on the bounded `repo_map` result, alongside the
++existing definition symbols and ranked paths. This is the public Tree-sitter
++identifier reference mapping from the same read-only `RepoMap.__new__` adapter;
++the separate typed `symbol_references` call-candidate contract is unchanged.
++`grep-ast` already maps `.js` and `.ts`, but not `.cjs` or `.cts`; those files
++are parsed by the same public JavaScript/TypeScript parser through that
++existing extension map, without a second grammar.
++This mapping seam does not, by itself, qualify practical MiMo completion or
++candidate acceptance.
++
++## Unchanged-candidate cause and failure selection (2026-12-17)
++
++Receipt file SHA-256
++`7e4896f89a79081a3be2a9887723a7f5243b78efa6726b66a1d1d422e11dada7`
++finished `LimitsExceeded` after 13 steps, 13 model calls, 2 compactions,
++118036 input tokens, 6191 output tokens, and 101926 cache-read tokens.
++All 13 checkpoint patch SHA-256 values are
++`56d74c0f2159af67d11099af814a76a8a5d970af66e99c0b100c6b15f773c18d`
++(4015 bytes). The diff did not change because the surviving tool calls are
++two `bash` calls. `edit`, `write`, `skill_search`, `skill_load`, and
++`repo_map` were available and were not called. The model read
++`/workspace/test/priority.test.cjs` and `/workspace/src/priority-queue.cjs`.
++The only archived bash result is return code 1. `post_edit_validation`
++stayed disabled, so the repository test was not the executed command.
++Output budget moved 1152 → 2304 after a length-ended turn with no dispatched
++tool call, then 2304 → 4096 after the failed tool observation. The following
++complete turns spent that budget on text, including 1016 and 2352 output
++tokens. Prefix reuse worked and is not the cause. Compaction left the
++original failure in the user message.
++
++Raising the step or token cap, adding another completion sentence, or adding
++another recovery path does not create the missing `edit` call. Failure text
++such as "failing assertion" previously ranked
++`verification-before-completion` first, because "failing" did not match the
++public "failure" term and `AssertionError` was one opaque token. Selection
++now stems those failure forms together, splits camel-case identifiers, and
++uses the existing `assertion` alias on `root-cause-analysis`. A failure query
++returns `root-cause-analysis` first and keeps `systematic-debugging` in the
++bounded results. This selection change does not by itself qualify the
++unchanged candidate or practical completion.
+diff --git a/runtime/mimo_capabilities.py b/runtime/mimo_capabilities.py
+index 2f66f11e4..3bde117f8 100644
+--- a/runtime/mimo_capabilities.py
++++ b/runtime/mimo_capabilities.py
+@@ -30,6 +30,14 @@ BM25_SCORE_WEIGHT = 0.55
+ QUERY_COVERAGE_WEIGHT = 0.35
+ SCORE_PRECISION = 4
+ STEM_MIN_LENGTH = 3
++# The public systematic-debugging description says "test failure". Observed
++# failure text says "failing" or "failed". These are the same selection term.
++_FAILURE_STEMS = {
++    "fail": "fail",
++    "failed": "fail",
++    "failing": "fail",
++    "failure": "fail",
++}
+ 
+ 
+ @dataclass(frozen=True)
+@@ -62,7 +70,7 @@ _BUILTIN = (
+     ),
+     Capability(
+         name="root-cause-analysis",
+-        aliases=("causal debugging", "failure diagnosis", "regression analysis", "root cause"),
++        aliases=("causal debugging", "failure diagnosis", "regression analysis", "root cause", "assertion"),
+         description="Separate symptom, trigger, mechanism, and contributing configuration from a real failure.",
+         content=(
+             "Preserve the original failure and its inputs. Compare the observed output with the contract, "
+@@ -100,7 +108,9 @@ _BUILTIN = (
+ 
+ 
+ def _tokens(value: str) -> list[str]:
+-    normalized = value.casefold()
++    spaced = re.sub(r"([a-z\d])([A-Z])", r"\1 \2", value)
++    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", spaced)
++    normalized = spaced.casefold()
+     words = re.findall(r"[^\W_]+", normalized, flags=re.UNICODE)
+     tokens: list[str] = []
+     for word in words:
+@@ -111,6 +121,7 @@ def _tokens(value: str) -> list[str]:
+             continue
+         if len(word) > STEM_MIN_LENGTH and word.endswith("s") and not word.endswith("ss"):
+             word = word[:-1]
++        word = _FAILURE_STEMS.get(word, word)
+         tokens.append(word)
+     return tokens
+ 
+diff --git a/runtime/mimo_harness.py b/runtime/mimo_harness.py
+index 3d49f34f4..ddb657656 100644
+--- a/runtime/mimo_harness.py
++++ b/runtime/mimo_harness.py
+@@ -56,6 +56,7 @@ _MIMOCODE_CORE_TOOL_NAMES = ("bash", "read", "write", "edit", "grep", "glob", "t
+ # from a project file or model output as an execution policy.
+ _POST_EDIT_TEST_SIGNALS = ("test", "tests", "pytest", "regression", "verify", "検証", "テスト")
+ _FOCUSED_TEST_SIGNALS = ("focused", "related", "relevant", "targeted", "specific", "局所", "関連", "対象")
++_REPOSITORY_TEST_SIGNALS = ("repository test", "repo test")
+ _UNSAFE_VALIDATION_CHARS = frozenset(";&|<>`$\n\r")
+ # MiMo Code applies a bounded, reversible projection to completed tool
+ # results before a compaction request. Keep the exact output in the existing
+@@ -237,7 +238,10 @@ def _select_post_edit_validation_command(workspace: Path, task: str) -> str | No
+     explicit = _explicit_validation_command(task)
+     if explicit:
+         return _declared_npm_validation_command(workspace, explicit)
+-    if any(signal in task.casefold() for signal in _FOCUSED_TEST_SIGNALS):
++    task_folded = task.casefold()
++    if any(signal in task_folded for signal in _FOCUSED_TEST_SIGNALS):
++        if any(signal in task_folded for signal in _REPOSITORY_TEST_SIGNALS):
++            return _declared_npm_validation_command(workspace, "npm test")
+         return None
+     return _declared_npm_validation_command(workspace, "npm test")
+ 
+@@ -321,6 +325,75 @@ def _with_post_edit_validation(outcome: Any, validation: Any, command: str) -> A
+     )
+ 
+ 
++def _resume_baseline_validation_needed(resume_binding: Any, command: str | None) -> bool:
++    """Return whether the harness should run one repository test before the first model turn."""
++    return bool(resume_binding and command)
++
++
++def _validation_outcome_fields(validation: Any) -> tuple[str, dict[str, Any]]:
++    if isinstance(validation, dict):
++        metadata = validation.get("metadata", {}) or {}
++        output = str(validation.get("output", "") or "")
++    else:
++        metadata = getattr(validation, "metadata", {}) or {}
++        output = str(getattr(validation, "output", "") or "")
++    if not isinstance(metadata, dict):
++        metadata = {}
++    return output, metadata
++
++
++def _post_edit_validation_event_from_outcome(
++    validation: Any,
++    command: str,
++    *,
++    reason: str | None = None,
++    step: Any = None,
++    edited_tool_calls: int | None = None,
++) -> dict[str, Any]:
++    output, metadata = _validation_outcome_fields(validation)
++    event: dict[str, Any] = {
++        "status": "PASS" if _tool_outcome_succeeded(validation) else "FAIL",
++        "command": command,
++        "returncode": metadata.get("returncode"),
++        "duration": metadata.get("duration"),
++        "output_sha256": hashlib.sha256(output.encode("utf-8")).hexdigest(),
++        "output_bytes": len(output.encode("utf-8")),
++    }
++    if reason is not None:
++        event["reason"] = reason
++    if step is not None:
++        event["step"] = step
++    if edited_tool_calls is not None:
++        event["edited_tool_calls"] = edited_tool_calls
++    return event
++
++
++def _run_post_edit_validation_action(agent: Any, command: str) -> Any:
++    """Execute one declared test through the native BashTool path."""
++    return agent.execute_action({
++        "tool": "bash",
++        "params": {"command": command, "cwd": "/workspace"},
++    })
++
++
++def _resume_baseline_validation_message(validation: Any, command: str) -> str:
++    outcome = _with_post_edit_validation(
++        {
++            "output": (
++                "Resume baseline: the preserved candidate is already applied in /workspace. "
++                "Use this repository test result as current correction evidence."
++            ),
++            "success": True,
++            "metadata": {},
++        },
++        validation,
++        command,
++    )
++    if isinstance(outcome, dict):
++        return str(outcome.get("output", "") or "").strip()
++    return str(getattr(outcome, "output", "") or "").strip()
++
++
+ def _tool_outcome_succeeded(outcome: Any) -> bool:
+     """Return whether a public-tool outcome is safe to count as progress."""
+     if isinstance(outcome, BaseException):
+@@ -1111,8 +1184,15 @@ def _completion_fence_needed(agent: Any, latest: dict[str, Any] | None, used: bo
+     return any(isinstance(row, dict) and row.get("role") == "assistant" and row.get("tool_calls")
+                for row in reversed(messages[:-1]))
+ 
+-def _stable_candidate_nudge_needed(checkpoints: list[dict[str, Any]], latest: dict[str, Any] | None, nudged: bool) -> bool:
++def _stable_candidate_nudge_needed(
++    checkpoints: list[dict[str, Any]],
++    latest: dict[str, Any] | None,
++    nudged: bool,
++    baseline_patch_sha: str | None = None,
++) -> bool:
+     """Return true only for a repeated non-empty candidate after successful tools."""
++    if baseline_patch_sha and len(checkpoints) >= 1 and checkpoints[-1]["patch_sha256"] == baseline_patch_sha:
++        return False
+     return (not nudged and len(checkpoints) >= 2
+             and checkpoints[-1]["patch_sha256"] == checkpoints[-2]["patch_sha256"]
+             and type(latest) is dict and latest.get("successful_tools", 0) > 0
+@@ -1892,6 +1972,26 @@ def run_task(
+ 
+     adaptive_output_budget_events: list[dict[str, Any]] = []
+     agent_ref: Any = None
++    resume_baseline_pending = False
++    post_edit_validation_command_holder: list[str | None] = [None]
++    post_edit_validation_events_holder: list[list[dict[str, Any]]] = []
++
++    def _maybe_inject_resume_baseline_validation() -> None:
++        nonlocal resume_baseline_pending
++        command = post_edit_validation_command_holder[0]
++        events = post_edit_validation_events_holder[0] if post_edit_validation_events_holder else None
++        if not resume_baseline_pending or agent_ref is None or not command or events is None:
++            return
++        resume_baseline_pending = False
++        validation = _run_post_edit_validation_action(agent_ref, command)
++        events.append(_post_edit_validation_event_from_outcome(
++            validation,
++            command,
++            reason="resume_baseline",
++            step=getattr(agent_ref, "_steps_taken", None),
++        ))
++        agent_ref.add_message("user", _resume_baseline_validation_message(validation, command))
++
+     adaptive_context_events: list[dict[str, Any]] = []
+     auto_compaction_history: tuple[int, int] | None = None
+     auto_compactions = 0
+@@ -1907,9 +2007,11 @@ def run_task(
+             self.last_stream_ttft_ms: float | None = None
+ 
+         def _query(self, messages: list[dict[str, Any]], **kwargs: Any) -> tuple[Any, dict[str, Any]]:
++            _maybe_inject_resume_baseline_validation()
+             return _call_unwrapped_query(OpenAIChatModel, self, messages, kwargs)
+ 
+         def _query_streaming(self, messages, call_kwargs):
++            _maybe_inject_resume_baseline_validation()
+             # Keep mimoagent's public indexed-chunk contract, while retaining
+             # llama.cpp's additive ``timings`` extension from the final chunk.
+             # The upstream method intentionally discards unknown provider
+@@ -2313,6 +2415,8 @@ def run_task(
+     revision = _prepare_workspace(source, work)
+     post_edit_validation_command = _select_post_edit_validation_command(work, task)
+     post_edit_validation_events: list[dict[str, Any]] = []
++    post_edit_validation_command_holder[0] = post_edit_validation_command
++    post_edit_validation_events_holder.append(post_edit_validation_events)
+     candidate_dir = Path(os.environ.get("MIMO_CANDIDATE_DIR", "/candidate")).resolve()
+     resume_manifest=os.environ.get("MIMO_RESUME_MANIFEST")
+     resume_digest=os.environ.get("MIMO_RESUME_MANIFEST_SHA256")
+@@ -2323,6 +2427,8 @@ def run_task(
+             raise HarnessError("MIMO_RESUME_BINDING_REQUIRED")
+         prior_context,resume_binding=_restore_native_candidate(work,revision,task,resume_manifest,resume_digest)
+         effective_task=task+prior_context
++    resume_baseline_pending = _resume_baseline_validation_needed(
++        resume_binding, post_edit_validation_command)
+     preflights: list[dict[str, Any]] = []
+     capability_tools = _register_capability_tools()
+     try:
+@@ -2525,28 +2631,13 @@ def run_task(
+                 # test after every individual file operation. The existing
+                 # BashTool and LocalEnvironment remain the only execution
+                 # boundary; this is not a second Agent Loop.
+-                validation = agent.execute_action({
+-                    "tool": "bash",
+-                    "params": {"command": post_edit_validation_command, "cwd": "/workspace"},
+-                })
+-                post_edit_validation_events.append({
+-                    "step": getattr(agent, "_steps_taken", None),
+-                    "edited_tool_calls": len(edit_indexes),
+-                    "status": "PASS" if _tool_outcome_succeeded(validation) else "FAIL",
+-                    "command": post_edit_validation_command,
+-                    "returncode": (validation.get("metadata", {}) or {}).get("returncode")
+-                    if isinstance(validation, dict) else None,
+-                    "duration": (validation.get("metadata", {}) or {}).get("duration")
+-                    if isinstance(validation, dict) else None,
+-                    "output_sha256": hashlib.sha256(
+-                        str(validation.get("output", "") if isinstance(validation, dict) else "")
+-                        .encode("utf-8")
+-                    ).hexdigest(),
+-                    "output_bytes": len(
+-                        str(validation.get("output", "") if isinstance(validation, dict) else "")
+-                        .encode("utf-8")
+-                    ),
+-                })
++                validation = _run_post_edit_validation_action(agent, post_edit_validation_command)
++                post_edit_validation_events.append(_post_edit_validation_event_from_outcome(
++                    validation,
++                    post_edit_validation_command,
++                    step=getattr(agent, "_steps_taken", None),
++                    edited_tool_calls=len(edit_indexes),
++                ))
+                 outcomes[edit_indexes[-1]] = _with_post_edit_validation(
+                     outcomes[edit_indexes[-1]], validation, post_edit_validation_command)
+         tool_turn_progress.append({
+@@ -2596,7 +2687,12 @@ def run_task(
+                     "length": streak["length"],
+                     "signature_sha256": hashlib.sha256(streak["signature"].encode()).hexdigest(),
+                 })
+-        if _stable_candidate_nudge_needed(candidate_checkpoints, latest, candidate_stability_nudged):
++        resume_baseline_patch_sha = (
++            resume_binding.get("patch_sha256") if isinstance(resume_binding, dict) else None
++        )
++        if _stable_candidate_nudge_needed(
++            candidate_checkpoints, latest, candidate_stability_nudged, resume_baseline_patch_sha
++        ):
+             candidate_stability_nudged = True
+             guidance = completion_verification_guidance()
+             agent.add_message("user", guidance["message"])
+diff --git a/runtime/mimo_repository.py b/runtime/mimo_repository.py
+index eb7000d3a..6402cede7 100644
+--- a/runtime/mimo_repository.py
++++ b/runtime/mimo_repository.py
+@@ -249,6 +249,7 @@ def _render(result: dict[str, Any], max_files: int, max_symbols: int, max_edges:
+     value["files"] = result["files"][:max_files]
+     value["symbols"] = result["symbols"][:max_symbols]
+     value["symbol_references"] = result["symbol_references"][:max_edges]
++    value["aider_references"] = result.get("aider_references", [])[:max_edges]
+     value["edges"] = result["edges"][:max_edges]
+     value["impact"] = {
+         "matched": result["impact"]["matched"][:max_files],
+@@ -259,10 +260,13 @@ def _render(result: dict[str, Any], max_files: int, max_symbols: int, max_edges:
+         len(value["files"]) < len(result["files"])
+         or len(value["symbols"]) < len(result["symbols"])
+         or len(value["symbol_references"]) < len(result["symbol_references"])
++        or len(value["aider_references"]) < len(result.get("aider_references", []))
+         or len(value["edges"]) < len(result["edges"])
+     )
+     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+-def _aider_symbols(root: Path, paths: list[str], query: str) -> tuple[dict[str, list[dict[str, Any]]], list[str]] | None:
++def _aider_symbols(
++    root: Path, paths: list[str], query: str,
++) -> tuple[dict[str, list[dict[str, Any]]], list[str], list[dict[str, Any]]] | None:
+     """Use Aider's pinned Tree-sitter RepoMap primitives when available."""
+     try:
+         from aider.repomap import RepoMap
+@@ -271,8 +275,17 @@ def _aider_symbols(root: Path, paths: list[str], query: str) -> tuple[dict[str,
+ 
+     class ReadOnlyRepoMapIO:
+         def read_text(self, filename: str) -> str:
++            path = Path(filename)
++            # grep-ast maps .js/.ts but not the CommonJS/CTS siblings. Reading the
++            # real file through the public extension keeps RepoMap's parser.
++            if not path.is_file():
++                sibling = {".js": ".cjs", ".ts": ".cts"}.get(path.suffix.casefold())
++                if sibling:
++                    alternate = path.with_suffix(sibling)
++                    if alternate.is_file():
++                        path = alternate
+             try:
+-                return Path(filename).read_text(encoding="utf-8", errors="replace")
++                return path.read_text(encoding="utf-8", errors="replace")
+             except OSError:
+                 return ""
+ 
+@@ -344,7 +357,54 @@ def _aider_symbols(root: Path, paths: list[str], query: str) -> tuple[dict[str,
+                 "source": "aider-tree-sitter",
+             })
+         by_file[relative] = definitions
+-    return by_file, ranked_paths
++    try:
++        from grep_ast import filename_to_lang
++    except (ImportError, OSError):
++        filename_to_lang = None
++    alias_suffix = {".cjs": ".js", ".cts": ".ts"}
++    seen_refs: set[tuple[str, str, int]] = set()
++    aider_references: list[dict[str, Any]] = []
++
++    def _collect_refs(relative: str, tags: list[Any]) -> None:
++        for tag in tags:
++            if getattr(tag, "kind", None) != "ref" or len(aider_references) >= MAX_SYMBOL_REFERENCES:
++                continue
++            name = str(getattr(tag, "name", "") or "")
++            if not name:
++                continue
++            line = int(tag.line) + 1
++            identity = (relative, name, line)
++            if identity in seen_refs:
++                continue
++            seen_refs.add(identity)
++            aider_references.append({
++                "file": relative,
++                "name": name,
++                "line": line,
++                "kind": "reference",
++                "source": "aider-tree-sitter",
++            })
++
++    for relative, tags in tag_by_file.items():
++        _collect_refs(relative, tags)
++        if len(aider_references) >= MAX_SYMBOL_REFERENCES:
++            break
++    if filename_to_lang is not None and len(aider_references) < MAX_SYMBOL_REFERENCES:
++        for relative in paths:
++            path = root / relative
++            if not path.is_file() or filename_to_lang(path.name):
++                continue
++            public_suffix = alias_suffix.get(path.suffix.casefold())
++            if not public_suffix:
++                continue
++            try:
++                aliased = list(repo.get_tags_raw(str(path.with_suffix(public_suffix)), relative))
++            except (OSError, RuntimeError, ValueError):
++                continue
++            _collect_refs(relative, aliased)
++            if len(aider_references) >= MAX_SYMBOL_REFERENCES:
++                break
++    return by_file, ranked_paths, aider_references
+ 
+ 
+ def _serialized_size(value: dict[str, Any]) -> int:
+@@ -436,6 +496,7 @@ def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFA
+     aider_result = _aider_symbols(root, paths, query)
+     aider_by_file = aider_result[0] if aider_result else None
+     aider_ranked_paths = aider_result[1] if aider_result else []
++    aider_references = aider_result[2] if aider_result else []
+     aider_rank = {path: index for index, path in enumerate(aider_ranked_paths)}
+     known_paths = set(paths)
+     file_items: list[dict[str, Any]] = []
+@@ -506,12 +567,14 @@ def build_repo_map(workspace: str | Path, query: str = "", max_chars: int = DEFA
+         "symbols": symbol_items,
+         "edges": edge_items,
+         "symbol_references": symbol_references,
++        "aider_references": aider_references,
+         "impact": impact,
+         "analysis": {
+             "mode": "bounded-static",
+             "symbol_reference_semantics": "typed syntax candidates; unresolved binding and non-call references are not callers; verify with existing LSP or source",
+             "semantic_lsp": "unavailable-in-harness",
+             "unresolved_imports": sum(1 for edge in edge_items if not edge.get("resolved")),
++            "aider_reference_count": len(aider_references),
+             "aider_basis": (
+                 f"Aider RepoMap { _AIDER_REPOMAP_REVISION } get_tags/get_tags_raw/get_ranked_tags"
+                 if aider_result is not None
+diff --git a/scripts/run-mimo-development.sh b/scripts/run-mimo-development.sh
+index d789dd627..f80d664a2 100755
+--- a/scripts/run-mimo-development.sh
++++ b/scripts/run-mimo-development.sh
+@@ -25,7 +25,19 @@ mkdir -p "$candidate_path"
+ candidate_path=$(realpath "$candidate_path")
+ 
+ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
++repo_root=$(cd -- "$script_dir/.." && pwd)
+ compose_file="$script_dir/../compose.mimo-harness.yml"
++if [[ -z "${AI_CORE_API_KEY:-}" ]]; then
++  credential_err=$(mktemp)
++  if ! AI_CORE_API_KEY=$(cd -- "$repo_root" && python3 -m runtime.mimo_gate_credential --value 2>"$credential_err"); then
++    err_code=$(<"$credential_err")
++    rm -f "$credential_err"
++    printf '%s\n' "$err_code" >&2
++    exit 1
++  fi
++  rm -f "$credential_err"
++  export AI_CORE_API_KEY
++fi
+ export MIMO_SOURCE_HOST="$repo_path"
+ export MIMO_CANDIDATE_HOST="$candidate_path"
+ compose_env_args=()
+@@ -33,8 +45,20 @@ if [[ -n "${MIMO_ENV_FILE:-}" ]]; then
+   [[ -f "$MIMO_ENV_FILE" ]] || { echo "MIMO_ENV_FILE must be an existing file" >&2; exit 64; }
+   compose_env_args+=(--env-file "$MIMO_ENV_FILE")
+ fi
++compose_resume_env_args=()
++if [[ -n "${MIMO_RESUME_MANIFEST:-}" || -n "${MIMO_RESUME_MANIFEST_SHA256:-}" ]]; then
++  if [[ -z "${MIMO_RESUME_MANIFEST:-}" || -z "${MIMO_RESUME_MANIFEST_SHA256:-}" ]]; then
++    echo "MIMO_RESUME_BINDING_REQUIRED" >&2
++    exit 1
++  fi
++  compose_resume_env_args+=(
++    -e "MIMO_RESUME_MANIFEST=$MIMO_RESUME_MANIFEST"
++    -e "MIMO_RESUME_MANIFEST_SHA256=$MIMO_RESUME_MANIFEST_SHA256"
++  )
++fi
+ exec docker compose "${compose_env_args[@]}" -f "$compose_file" --profile mimo-harness run --rm \
+   -e MIMO_SOURCE_HOST="$repo_path" \
+   -e MIMO_CANDIDATE_HOST="$candidate_path" \
++  "${compose_resume_env_args[@]}" \
+   mimo-harness \
+   --task "$task" --repo /workspace --receipt /candidate/receipt.json "$@"
+diff --git a/tests/test_mimo_capabilities.py b/tests/test_mimo_capabilities.py
+index 6e28cedf3..8b3b3ab6b 100644
+--- a/tests/test_mimo_capabilities.py
++++ b/tests/test_mimo_capabilities.py
+@@ -86,6 +86,12 @@ class CapabilityCatalogTests(unittest.TestCase):
+             catalog = CapabilityCatalog(root, public_roots=(public_root,))
+             result = catalog.search("systematic debugging")
+             self.assertEqual(result[0]["name"], "systematic-debugging")
++            failure = catalog.search("failing assertion")
++            self.assertEqual(failure[0]["name"], "root-cause-analysis")
++            self.assertIn("systematic-debugging", [row["name"] for row in failure])
++            self.assertNotEqual(failure[0]["name"], "verification-before-completion")
++            observed = catalog.search("AssertionError expected p30")
++            self.assertIn(observed[0]["name"], {"root-cause-analysis", "systematic-debugging", "repository-debug"})
+             self.assertIn(SUPERPOWERS_REVISION, result[0]["source"])
+             item = catalog.load("systematic-debugging")
+             self.assertIsNotNone(item)
+diff --git a/tests/test_mimo_harness.py b/tests/test_mimo_harness.py
+index 1e481de17..1008848fe 100644
+--- a/tests/test_mimo_harness.py
++++ b/tests/test_mimo_harness.py
+@@ -23,6 +23,11 @@ from runtime.mimo_harness import _call_unwrapped_query
+ from runtime.mimo_harness import _tool_outcome_succeeded
+ from runtime.mimo_harness import _mimocode_runtime_tool_names
+ from runtime.mimo_harness import _safe_validation_command, _select_post_edit_validation_command, _with_post_edit_validation
++from runtime.mimo_harness import (
++    _post_edit_validation_event_from_outcome,
++    _resume_baseline_validation_message,
++    _resume_baseline_validation_needed,
++)
+ 
+ 
+ class FakeResponse:
+@@ -84,6 +89,20 @@ class MimoHarnessTests(unittest.TestCase):
+             self.assertIsNone(
+                 _select_post_edit_validation_command(workspace, "Implement the fix and run focused tests")
+             )
++            self.assertEqual(
++                _select_post_edit_validation_command(
++                    workspace,
++                    "Implement the fix, add focused regression coverage, and run the repository test",
++                ),
++                "npm test",
++            )
++            self.assertEqual(
++                _select_post_edit_validation_command(
++                    workspace,
++                    "Implement the fix with focused regression and run the repo test",
++                ),
++                "npm test",
++            )
+ 
+     def test_aider_style_validation_preserves_edit_observation_and_returns_failure(self):
+         result = _with_post_edit_validation(
+@@ -98,6 +117,37 @@ class MimoHarnessTests(unittest.TestCase):
+         self.assertEqual(result.metadata["post_edit_validation"]["status"], "FAIL")
+         self.assertEqual(result.metadata["returncode"], 1)
+ 
++    def test_resume_baseline_validation_only_when_resume_and_command_exist(self):
++        self.assertFalse(_resume_baseline_validation_needed(None, "npm test"))
++        self.assertFalse(_resume_baseline_validation_needed({}, None))
++        self.assertFalse(_resume_baseline_validation_needed(None, None))
++        self.assertTrue(
++            _resume_baseline_validation_needed(
++                {"schema": "ai-core.mimo-resume/v1", "patch_sha256": "a" * 64},
++                "npm test",
++            )
++        )
++
++    def test_resume_baseline_validation_message_uses_bounded_post_edit_feedback(self):
++        raw = "AssertionError: expected p30, received p50\n" + ("x" * 20_000)
++        message = _resume_baseline_validation_message(
++            {"output": raw, "success": False,
++             "metadata": {"cwd": "/workspace", "returncode": 1, "duration": 3}},
++            "npm test",
++        )
++        self.assertIn("Resume baseline", message)
++        self.assertIn("[AIDER_AUTO_TEST] npm test: FAIL", message)
++        self.assertIn("AssertionError", message)
++        event = _post_edit_validation_event_from_outcome(
++            {"output": raw, "success": False, "metadata": {"returncode": 1, "duration": 3}},
++            "npm test",
++            reason="resume_baseline",
++            step=0,
++        )
++        self.assertEqual(event["reason"], "resume_baseline")
++        self.assertEqual(event["status"], "FAIL")
++        self.assertEqual(event["returncode"], 1)
++
+     def test_aider_style_validation_bounds_failure_feedback_but_keeps_digest(self):
+         raw = "first failure line\n" + ("x" * 20_000) + "\nlast failure line"
+         result = _with_post_edit_validation(
+@@ -215,6 +265,17 @@ class MimoHarnessTests(unittest.TestCase):
+         self.assertFalse(_stable_candidate_nudge_needed(rows, {"successful_tools": 0, "failed_tools": 0}, False))
+         self.assertFalse(_stable_candidate_nudge_needed([{ "patch_sha256": "a" * 64 }, {"patch_sha256": "b" * 64}], {"successful_tools": 1, "failed_tools": 0}, False))
+         self.assertFalse(_stable_candidate_nudge_needed(rows, {"successful_tools": 1, "failed_tools": 0}, True))
++        baseline = "a" * 64
++        self.assertFalse(
++            _stable_candidate_nudge_needed(
++                rows, {"successful_tools": 1, "failed_tools": 0}, False, baseline_patch_sha=baseline
++            )
++        )
++        self.assertTrue(
++            _stable_candidate_nudge_needed(
++                rows, {"successful_tools": 1, "failed_tools": 0}, False, baseline_patch_sha="b" * 64
++            )
++        )
+ 
+     def test_public_query_uses_unwrapped_once(self):
+         with self.assertRaises(ValueError):
+diff --git a/tests/test_mimo_repository.py b/tests/test_mimo_repository.py
+index 7ad6f8f17..51b5151f5 100644
+--- a/tests/test_mimo_repository.py
++++ b/tests/test_mimo_repository.py
+@@ -40,6 +40,25 @@ class RepositoryMapTests(unittest.TestCase):
+         subprocess.run(["git", "commit", "-qm", "fixture"], cwd=root, check=True)
+         return holder, root
+ 
++    def test_aider_reference_mapping_retains_repomap_ref_tags(self):
++        try:
++            import aider.repomap  # noqa: F401
++        except (ImportError, OSError):
++            self.skipTest("aider.repomap unavailable")
++
++        holder, root = self._repo()
++        self.addCleanup(holder.cleanup)
++        result = build_repo_map(root, query="keyFor")
++        matches = [
++            item
++            for item in result.get("aider_references", [])
++            if item.get("name") == "keyFor"
++            and item.get("source") == "aider-tree-sitter"
++            and isinstance(item.get("line"), int)
++            and item["line"] > 0
++        ]
++        self.assertTrue(matches)
++
+     def test_map_contains_revision_manifest_and_symbols(self):
+         holder, root = self._repo()
+         self.addCleanup(holder.cleanup)

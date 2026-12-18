@@ -1,0 +1,36 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "[arxiv2305.04091v3:A1.T22:e1]\nEach person paid $45. There are 3 people.\nTotal = 3 × 45 = $135.\n\nThe total of the bill was **$135**.\n\n[arxiv2305.04091v3:A1.T22:e2]\nThe recipe wants 8 cups of flour. She already put in 2 cups.\nMore needed = 8 − 2 = 6 cups.\n\nShe needs to add **6 more cups**.\n\n[arxiv2305.04091v3:A1.T25:e1]\nWords: \"Lino\", \"Mariel\", \"Aditya\", \"Elisabeth\"\nLast letters: \"o\", \"l\", \"a\", \"h\"\nConcatenated: \"olah\"\n\nAnswer: **olah**\n\n[arxiv2305.04091v3:A1.T25:e2]\nWords: \"Jacky\", \"Socorro\", \"Mark\", \"Wanda\"\nLast letters: \"y\", \"o\", \"k\", \"a\"\nConcatenated: \"yoka\"\n\nAnswer: **yoka**\n\n[arxiv2305.04091v3:A1.T26:e1]\nThe coin is heads up. None of the four people flip it. Since no one flipped it, the coin's orientation did not change.\n\nThe coin is still **heads up**.\n\n[arxiv2305.04091v3:A1.T26:e2]\nThe coin is heads up. None of the four people flip it. Since no one flipped it, the coin's orientation did not change.\n\nThe coin is still **heads up**."
+      }
+    }
+  ],
+  "created": 1797612629,
+  "model": "/models/base/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+  "system_fingerprint": "b13409-e2dd959de",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 408,
+    "prompt_tokens": 2295,
+    "total_tokens": 2703,
+    "prompt_tokens_details": {
+      "cached_tokens": 32
+    }
+  },
+  "id": "chatcmpl-OiFlEsm87oJZ0OaGe73ExIuRzpGSZ9sb",
+  "timings": {
+    "cache_n": 32,
+    "prompt_n": 2263,
+    "prompt_ms": 59085.785,
+    "prompt_per_token_ms": 26.109494034467524,
+    "prompt_per_second": 38.30024429733818,
+    "predicted_n": 408,
+    "predicted_ms": 40841.797,
+    "predicted_per_token_ms": 100.34839557739558,
+    "predicted_per_second": 9.965281400326239
+  }
+}

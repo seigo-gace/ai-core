@@ -1,0 +1,369 @@
+import unittest
+from collections import Counter
+
+from runtime.mimo_public_inference import SUPERPOWERS_REVISION
+from runtime.mimo_stage1_gold_lock_given_input import (
+    DEFAULT_GOLD_LOCK_PATH,
+    DEFAULT_S12_RESULTS_DIR,
+    load_gold_lock,
+    load_s12_completion,
+)
+from runtime.mimo_stage1_given_input_accuracy_support import (
+    BoundedTwoPassResult,
+    GivenInputAccuracySupportAdapter,
+    build_first_pass_messages,
+    build_revision_messages,
+    build_self_check_messages,
+    deterministic_constraint_audit,
+    extract_explicit_constraints,
+    given_input_verification_cue,
+    histogram_constraint_kinds,
+    parse_self_check_verdict,
+    prompts_contain_no_gold_leak,
+    public_asset_receipt,
+    run_bounded_two_pass,
+    run_given_input_accuracy_support_receipt,
+    _VERDICT_NO,
+    _VERDICT_YES,
+)
+
+
+class PublicAssetReceiptTests(unittest.TestCase):
+    def test_receipt_lists_superpowers_revision(self):
+        receipt = public_asset_receipt()
+        skills = {a["skill"] for a in receipt["assets"] if a.get("skill")}
+        self.assertIn("verification-before-completion", skills)
+        self.assertTrue(
+            all(
+                a.get("revision") == SUPERPOWERS_REVISION or "revision" not in a
+                for a in receipt["assets"]
+            )
+        )
+
+    def test_verification_cue_adapts_public_skill_without_tools(self):
+        cue = given_input_verification_cue()
+        self.assertEqual(cue["public_asset"]["skill"], "verification-before-completion")
+        self.assertIn("verbatim question", cue["message"].casefold())
+        self.assertIn("tools", cue["message"].casefold())
+        self.assertIn("grading keys", cue["message"].casefold())
+
+
+class ConstraintExtractionTests(unittest.TestCase):
+    def test_extracts_prohibitions_and_quantities(self):
+        q = (
+            "Plain text only. Do not use tools. "
+            "Alice has 3 apples and 2 oranges. How many fruits in total?"
+        )
+        kinds = {c.kind for c in extract_explicit_constraints(q)}
+        self.assertIn("prohibition", kinds)
+        self.assertIn("format", kinds)
+        self.assertIn("quantity_or_aggregate", kinds)
+        self.assertIn("visible_operands", kinds)
+
+    def test_prompts_never_include_gold_markers(self):
+        q = "How many items remain if you start with 5 and remove 2? Plain text only."
+        for builder in (
+            lambda: build_first_pass_messages(q),
+            lambda: build_self_check_messages(q, "There are 3 items left."),
+            lambda: build_revision_messages(
+                q,
+                "wrong",
+                [],
+            ),
+        ):
+            texts = [m["content"] for m in builder()]
+            self.assertTrue(prompts_contain_no_gold_leak(texts))
+            joined = "\n".join(texts).casefold()
+            self.assertNotIn("published_appendix_gold", joined)
+
+    def test_grading_gold_marker_still_detected_in_prompts(self):
+        dirty = ["grading gold", "oracle answer"]
+        for text in dirty:
+            self.assertFalse(prompts_contain_no_gold_leak([text]))
+
+    def test_model_phrase_correct_answer_is_not_prompt_leak(self):
+        q = "Pick one. Answer Choices: (A) 1 (B) 2"
+        ans = "The correct answer is **(A)**."
+        msgs = build_self_check_messages(q, ans)
+        self.assertTrue(prompts_contain_no_gold_leak([m["content"] for m in msgs]))
+
+
+class DeterministicAuditTests(unittest.TestCase):
+    def test_flags_missing_numeric_when_question_asks_how_many(self):
+        q = "How many days are left in the week after removing 2 days?"
+        issues = deterministic_constraint_audit(q, "Several days remain.")
+        self.assertIn("missing_numeric_address", {i.code for i in issues})
+
+    def test_t25_extracts_last_letter_concatenation(self):
+        q = 'Take the last letters of each words in "Lino Mariel" and concatenate them'
+        kinds = {c.kind for c in extract_explicit_constraints(q)}
+        self.assertIn("last_letter_concatenation", kinds)
+
+    def test_multiple_choice_negative_checks_without_gold(self):
+        q = (
+            "What was his wage on the 8th day? Answer Choices: (A) $83 (B) $92 "
+            "(C) $90 (D) $97 (E) $104"
+        )
+        missing = deterministic_constraint_audit(q, "His wage was $97.")
+        wrong = deterministic_constraint_audit(
+            q,
+            "His wage was $97, which corresponds to option (B).",
+        )
+        self.assertIn("multiple_choice_letter_missing", {i.code for i in missing})
+        self.assertIn("multiple_choice_value_mismatch", {i.code for i in wrong})
+
+    def test_t26_flip_claim_contradicts_no_flip_prompt(self):
+        q = (
+            "A coin is heads up. Walter does not flip the coin. "
+            "Is the coin still heads up? Note that \"flip\" here means \"reverse\"."
+        )
+        issues = deterministic_constraint_audit(q, "Yes. Walter flipped the coin.")
+        self.assertIn("no_flip_contradiction", {i.code for i in issues})
+
+    def test_t26_yes_no_extracted_and_missing_yes_flagged(self):
+        q = (
+            "A coin is heads up. Walter does not flip the coin. "
+            "Is the coin still heads up? Note that \"flip\" here means \"reverse\"."
+        )
+        kinds = {c.kind for c in extract_explicit_constraints(q)}
+        self.assertIn("yes_no_response", kinds)
+        self.assertIn("no_flip_action", kinds)
+        self.assertIn("term_definition", kinds)
+        issues = deterministic_constraint_audit(q, "The coin remains unchanged.")
+        self.assertIn("yes_no_question_unaddressed", {i.code for i in issues})
+
+
+@unittest.skipUnless(
+    DEFAULT_GOLD_LOCK_PATH.is_file() and DEFAULT_S12_RESULTS_DIR.is_dir(),
+    "gold lock / S1-2 artifacts missing",
+)
+class LockedSixteenS12RegressionTests(unittest.TestCase):
+    def test_t18e1_and_t20e1_saved_answers_not_flagged(self):
+        gold = load_gold_lock()
+        by_id = {item["id"]: item for item in gold["included_items"]}
+        for item_id in (
+            "arxiv2305.04091v3:A1.T18:e1",
+            "arxiv2305.04091v3:A1.T20:e1",
+        ):
+            item = by_id[item_id]
+            msg = load_s12_completion(item_id)
+            issues = deterministic_constraint_audit(
+                item["verbatim_q"],
+                str(msg.get("content") or ""),
+            )
+            self.assertEqual(issues, [], msg=f"{item_id} flagged: {issues}")
+
+    def test_locked_sixteen_audit_histogram_is_empty_on_saved_s12(self):
+        gold = load_gold_lock()
+        histogram: Counter[str] = Counter()
+        flagged: list[str] = []
+        for item in gold["included_items"]:
+            msg = load_s12_completion(item["id"])
+            issues = deterministic_constraint_audit(
+                item["verbatim_q"],
+                str(msg.get("content") or ""),
+            )
+            for issue in issues:
+                histogram[issue.code] += 1
+            if issues:
+                flagged.append(item["id"])
+        self.assertEqual(dict(histogram), {}, f"flagged items: {flagged}")
+
+    def test_locked_sixteen_constraint_kinds_cover_t17_t18_t22_t26(self):
+        gold = load_gold_lock()
+        by_id = {item["id"]: item for item in gold["included_items"]}
+        t17 = {c.kind for c in extract_explicit_constraints(by_id["arxiv2305.04091v3:A1.T17:e1"]["verbatim_q"])}
+        t18 = {c.kind for c in extract_explicit_constraints(by_id["arxiv2305.04091v3:A1.T18:e2"]["verbatim_q"])}
+        t22 = {c.kind for c in extract_explicit_constraints(by_id["arxiv2305.04091v3:A1.T22:e1"]["verbatim_q"])}
+        t26 = {c.kind for c in extract_explicit_constraints(by_id["arxiv2305.04091v3:A1.T26:e1"]["verbatim_q"])}
+        self.assertIn("multiple_choice", t17)
+        self.assertIn("percentage_or_rate", t18)
+        self.assertIn("quantity_or_aggregate", t22)
+        self.assertIn("no_flip_action", t26)
+        self.assertGreaterEqual(
+            sum(1 for c in extract_explicit_constraints(
+                by_id["arxiv2305.04091v3:A1.T26:e1"]["verbatim_q"]
+            ) if c.kind == "no_flip_action"),
+            4,
+        )
+
+    def test_locked_sixteen_constraint_kind_histogram_has_mass(self):
+        gold = load_gold_lock()
+        questions = [item["verbatim_q"] for item in gold["included_items"]]
+        hist = histogram_constraint_kinds(questions)
+        self.assertGreater(hist.get("quantity_or_aggregate", 0), 0)
+        self.assertGreater(hist.get("multiple_choice", 0), 0)
+        self.assertGreater(hist.get("no_flip_action", 0), 0)
+
+
+class SelfCheckParsingTests(unittest.TestCase):
+    def test_parse_no_contradiction(self):
+        found, issues = parse_self_check_verdict(
+            "All consistent.\n" + _VERDICT_NO,
+        )
+        self.assertFalse(found)
+        self.assertEqual(issues, [])
+
+    def test_parse_contradiction_with_bullets(self):
+        found, issues = parse_self_check_verdict(
+            "Checklist done.\n"
+            f"{_VERDICT_YES}\n"
+            "- CONTRADICTS: missing total",
+        )
+        self.assertTrue(found)
+        self.assertEqual(len(issues), 1)
+
+    def test_missing_verdict_is_not_clean(self):
+        found, issues = parse_self_check_verdict("Checklist complete but forgot the verdict.")
+        self.assertTrue(found)
+        self.assertEqual(issues[0].code, "self_check_verdict_missing")
+
+
+class BoundedTwoPassFakeTests(unittest.TestCase):
+    def test_sufficient_first_answer_skips_self_check_one_generate(self):
+        q = (
+            "What was his wage on the 8th day? Answer Choices: (A) $83 (B) $92 "
+            "(C) $90 (D) $97 (E) $104"
+        )
+        calls: list[str] = []
+
+        def fake_generate(messages: list[dict[str, str]]) -> str:
+            calls.append(messages[-1]["content"][:50])
+            if "Self-check pass" in messages[-1]["content"]:
+                return _VERDICT_NO
+            return "His wage was $97, option (D)."
+
+        result = run_bounded_two_pass(q, generate=fake_generate)
+        self.assertFalse(result.revised)
+        self.assertEqual(result.final_answer, "His wage was $97, option (D).")
+        receipt = result.to_receipt()
+        self.assertFalse(receipt["self_check_skipped"])
+        self.assertEqual(receipt["generate_call_count"], 2)
+        self.assertEqual(len(calls), 2)
+
+    def test_contradictory_first_answer_runs_self_check_and_may_revise(self):
+        q = (
+            "What was his wage on the 8th day? Answer Choices: (A) $83 (B) $92 "
+            "(C) $90 (D) $97 (E) $104"
+        )
+        calls = {"n": 0}
+        scripted = ["Wage $97, corresponds to option (B).", _VERDICT_NO, "Wage $97, option (D)."]
+
+        def fake_generate(_messages: list[dict[str, str]]) -> str:
+            i = calls["n"]
+            calls["n"] += 1
+            return scripted[i]
+
+        result = run_bounded_two_pass(q, generate=fake_generate)
+        self.assertTrue(result.revised)
+        self.assertFalse(result.to_receipt()["self_check_skipped"])
+        self.assertEqual(result.to_receipt()["generate_call_count"], 3)
+        self.assertEqual(calls["n"], 3)
+
+    def test_revision_once_when_self_check_verdict_missing(self):
+        q = (
+            "What was his wage on the 8th day? Answer Choices: (A) $83 (B) $92 "
+            "(C) $90 (D) $97 (E) $104"
+        )
+        responses = [
+            "Wage $97, corresponds to option (B).",
+            "I checked everything looks fine.",
+            "Wage $97, option (D).",
+        ]
+
+        def fake_generate(_messages: list[dict[str, str]]) -> str:
+            return responses.pop(0)
+
+        result = run_bounded_two_pass(q, generate=fake_generate)
+        self.assertTrue(result.revised)
+        self.assertEqual(result.final_answer, "Wage $97, option (D).")
+        self.assertTrue(
+            any(i.code == "self_check_verdict_missing" for i in result.self_check_issues)
+        )
+        receipt = result.to_receipt()
+        self.assertEqual(receipt["pass_count"], 3)
+        self.assertTrue(receipt["no_gold_in_prompts"])
+
+    def test_model_self_check_contradiction_triggers_revision(self):
+        q = "Plain text only. How many legs on one dog?"
+        idx = {"n": 0}
+        scripted = ["Four.", _VERDICT_YES + "\n- CONTRADICTS: should be four legs", "Four legs."]
+
+        def fake_generate(_messages: list[dict[str, str]]) -> str:
+            i = idx["n"]
+            idx["n"] += 1
+            return scripted[i]
+
+        result = run_bounded_two_pass(q, generate=fake_generate)
+        self.assertTrue(result.revised)
+        self.assertEqual(len(result.self_check_issues), 1)
+
+    def test_max_revision_zero_skips_revision_despite_issues(self):
+        q = "How many fruits in total? Plain text only."
+        seen_revision = False
+
+        def fake_generate(messages: list[dict[str, str]]) -> str:
+            nonlocal seen_revision
+            if "Revision pass" in messages[-1]["content"]:
+                seen_revision = True
+            if "Self-check" in messages[-1]["content"]:
+                return "no verdict line"
+            return "Many fruits."
+
+        result = run_bounded_two_pass(q, generate=fake_generate, max_revision_passes=0)
+        self.assertFalse(result.revised)
+        self.assertFalse(seen_revision)
+        self.assertTrue(result.self_check_issues)
+
+    @unittest.skipUnless(
+        DEFAULT_GOLD_LOCK_PATH.is_file() and DEFAULT_S12_RESULTS_DIR.is_dir(),
+        "gold lock / S1-2 artifacts missing",
+    )
+    def test_t17e2_saved_answer_two_pass_not_aborted_by_leak_guard(self):
+        gold = load_gold_lock()
+        item = next(x for x in gold["included_items"] if x["id"] == "arxiv2305.04091v3:A1.T17:e2")
+        ans = str(load_s12_completion(item["id"]).get("content") or "")
+
+        def fake_generate(messages: list[dict[str, str]]) -> str:
+            if "Self-check" in messages[-1]["content"]:
+                return _VERDICT_NO
+            return ans
+
+        result = run_bounded_two_pass(item["verbatim_q"], generate=fake_generate)
+        self.assertTrue(result.to_receipt()["no_gold_in_prompts"])
+
+    def test_given_input_receipt_wrapper_uses_fake_only(self):
+        q = "How many legs on one dog? Plain text only."
+
+        def fake_generate(messages: list[dict[str, str]]) -> str:
+            if "Self-check" in messages[-1]["content"]:
+                return _VERDICT_NO
+            return "Four."
+
+        receipt = run_given_input_accuracy_support_receipt(
+            q,
+            generate=fake_generate,
+            runner_label="unit_test_fake",
+        )
+        self.assertEqual(receipt["schema"], "ai-core.mimo-stage1-given-input-accuracy-support/v1.given-input-run/v1")
+        self.assertFalse(receipt["runner_wired_into_stage1_given_input"])
+        self.assertFalse(receipt["self_correction_evidenced"])
+        self.assertTrue(receipt["no_gold_in_prompts"])
+        self.assertIn("quantity_or_aggregate", receipt["extracted_constraint_kinds"])
+
+    def test_given_input_adapter_injects_generate_without_live_model(self):
+        q = "Is 1+1 equal to 2? Plain text only."
+
+        def fake_generate(messages: list[dict[str, str]]) -> str:
+            if "Self-check" in messages[-1]["content"]:
+                return _VERDICT_NO
+            return "Yes."
+
+        adapter = GivenInputAccuracySupportAdapter(generate=fake_generate)
+        receipt = adapter.run(q)
+        self.assertTrue(receipt["generate_injected"])
+        self.assertFalse(receipt["runner_wired_into_stage1_given_input"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,25 @@
+{
+  "schema": "ai-core.stage1-b-live-preflight-lead/v1",
+  "tests_lead_rerun": "40/40 PASS",
+  "http_url": "http://127.0.0.1:18710/v1/chat/completions",
+  "health_url": "http://127.0.0.1:18710/health",
+  "image": "ghcr.io/ggml-org/llama.cpp:server-b13409@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+  "cpuset": "0-7",
+  "host_port_args": [
+    "--host",
+    "0.0.0.0",
+    "--port",
+    "8080"
+  ],
+  "publish": "127.0.0.1:18710:8080",
+  "budgets": {
+    "128": 1,
+    "320": 9,
+    "512": 6
+  },
+  "port_18710_free": true,
+  "auth_env_unset": true,
+  "mem_available_kb": 29624384,
+  "lead": "AUTHORIZE one bounded live dynamic-budget measurement; Composer runs; Lead regrades after",
+  "stage1_complete": false
+}

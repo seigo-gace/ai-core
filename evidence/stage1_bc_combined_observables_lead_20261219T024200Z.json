@@ -1,0 +1,34 @@
+{
+  "schema": "ai-core.stage1-bc-combined-observables-lead/v1",
+  "lead_rerun_tests": "9/9 PASS",
+  "unauthorized_refused": true,
+  "fake_live_skip": {
+    "files": [
+      "posted_bodies.json",
+      "response_generate_1.json",
+      "two_pass_artifacts.json"
+    ],
+    "generate_call_count": 1,
+    "self_check_skipped": true,
+    "observables": {
+      "finish_reason": "stop",
+      "reasoning_content_chars": 7,
+      "completion_tokens": 21
+    },
+    "invented_reasoning_tokens": false,
+    "claimed_applied": false
+  },
+  "fake_live_revise": {
+    "files": [
+      "response_generate_1.json",
+      "response_generate_2.json",
+      "response_generate_3.json"
+    ],
+    "generate_call_count": 3,
+    "all_posts_1024": true
+  },
+  "injected_live_post_performed_both_false": true,
+  "live_authorization": "ONE combined T17e1 live authorized after this Lead acceptance",
+  "label": "CONNECTED_NOT_MEASURED",
+  "stage1_complete": false
+}

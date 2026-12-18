@@ -1,0 +1,36 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Total over 15 days = 15 × 90 = 1350.\nFirst 7 days = 7 × 87 = 609.\nLast 7 days = 7 × 92 = 644.\nSum of first 7 + last 7 = 1253.\n8th day = 1350 − 1253 = 97.\n\nAnswer: (D) $97"
+      }
+    }
+  ],
+  "created": 1797615754,
+  "model": "bench",
+  "system_fingerprint": "b13409-e2dd959de",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 107,
+    "prompt_tokens": 235,
+    "total_tokens": 342,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "id": "chatcmpl-k263FDPt89JXudKPbwMFy9bLUS11ynAI",
+  "timings": {
+    "cache_n": 0,
+    "prompt_n": 235,
+    "prompt_ms": 6578.162,
+    "prompt_per_token_ms": 27.992178723404255,
+    "prompt_per_second": 35.724264619813255,
+    "predicted_n": 107,
+    "predicted_ms": 7926.085,
+    "predicted_per_token_ms": 74.77438679245283,
+    "predicted_per_second": 13.373563367034293
+  }
+}

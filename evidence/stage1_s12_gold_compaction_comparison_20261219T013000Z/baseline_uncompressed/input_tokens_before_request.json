@@ -1,0 +1,159 @@
+{
+  "model": "bench",
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are solving published math-reasoning benchmark problems. Respond in plain text only. Do not use tools, shell, or file access."
+    },
+    {
+      "role": "user",
+      "content": "Solve each locked appendix item in order. Item ids are bracketed. Use plain-text reasoning only."
+    },
+    {
+      "role": "user",
+      "content": "[arxiv2305.04091v3:A1.T17:e1]\nThe average wages of a worker during a fortnight comprising of 15 consecutive working days was $90 per day. During the first 7 days, his average wage was $87 per day and the average wage during the last 7 days was $92 per day. What was his wage on the 8th day? Answer Choices: (A) $83 (B) $92 (C) $90 (D) $97 (E) $104"
+    },
+    {
+      "role": "assistant",
+      "content": "The total wages over the 15-day fortnight are:\n\n$$15 \\times 90 = 1350$$\n\nThe total wages for the first 7 days are:\n\n$$7 \\times 87 = 609$$\n\nThe total wages for the last 7 days are:\n\n$$7 \\times 92 = 644$$\n\nThe 8th day is the middle day. Let $x$ be the wage on the 8th day:\n\n$$609 + x + 644 = 1350$$\n$$1253 + x = 1350$$\n$$x = 97$$\n\nHis wage on the 8th day was **$97**, which corresponds to option **(D)**.",
+      "metadata": {
+        "source": "S1-2_saved_completion",
+        "item_id": "arxiv2305.04091v3:A1.T17:e1"
+      },
+      "reasoning_content": "Let me parse the problem.\n\nTotal days = 15. Average wage = $90/day. Total wages = 15 * 90 = $1350.\n\nFirst 7 days: average $87 → total = 7 * 87 = $609.\nLast 7 days: average $92 → total = 7 * 92 = $644.\n\nThe 8th day is the middle day (days 1-15, day 8 is the middle).\n\nSum of first 7 + day 8 + sum of last 7 = total.\n609 + x + 644 = 1350\n1253 + x = 1350\nx = 97.\n\nSo the answer is $97, which is option (D).\n\nLet me double check: 7*87 = 609. 7*92 = 644. 609+644 = 1253. 1350 - 1253 = 97. Yes.\n\nAnswer: $97, option (D)."
+    },
+    {
+      "role": "user",
+      "content": "[arxiv2305.04091v3:A1.T17:e2]\nIf 27 bottles of soda cost A cents, how much will B bottles cost in dollars? Answer Choices: (A) AB/2700 (B) 27/AB (C) AB/270 (D) 2700/AB (E) 100AB/27"
+    },
+    {
+      "role": "assistant",
+      "content": "Let me work through this step by step.\n\n**Given:** 27 bottles cost A cents.\n\n**Goal:** Find the cost of B bottles in dollars.\n\n**Step 1: Find the cost per bottle.**\n27 bottles cost A cents, so the cost per bottle is:\n$$\\frac{A}{27} \\text{ cents per bottle}$$\n\n**Step 2: Find the cost of B bottles in cents.**\n$$B \\times \\frac{A}{27} = \\frac{AB}{27} \\text{ cents}$$\n\n**Step 3: Convert cents to dollars.**\nThere are 100 cents in 1 dollar, so divide by 100:\n$$\\frac{AB}{27} \\div 100 = \\frac{AB}{2700} \\text{ dollars}$$\n\n**Answer:** (A) AB/2700\n\n**Verification with numbers:**\n- Say A = 270 cents (i.e., $2.70) for 27 bottles. Then each bottle costs 10 cents.\n- B = 2 bottles would cost 20 cents = $0.20.\n- Using the formula: AB/2700 = (270)(2)/2700 = 540/2700 = 0.20. ✓\n\nThe correct answer is **(A) AB/2700**.",
+      "metadata": {
+        "source": "S1-2_saved_completion",
+        "item_id": "arxiv2305.04091v3:A1.T17:e2"
+      }
+    },
+    {
+      "role": "user",
+      "content": "[arxiv2305.04091v3:A1.T18:e1]\nJames decides to run 3 sprints 3 times a week. He runs 60 meters each sprint. How many total meters does he run a week?"
+    },
+    {
+      "role": "assistant",
+      "content": "3 sprints × 60 meters = 180 meters per session.  \n3 sessions per week × 180 meters = **540 meters per week**.",
+      "metadata": {
+        "source": "S1-2_saved_completion",
+        "item_id": "arxiv2305.04091v3:A1.T18:e1"
+      }
+    },
+    {
+      "role": "user",
+      "content": "[arxiv2305.04091v3:A1.T18:e2]\nIn a dance class of 20 students, 20% enrolled in contemporary dance, 25% of the remaining enrolled in jazz dance, and the rest enrolled in hip-hop dance. What percentage of the entire students enrolled in hip-hop dance?"
+    },
+    {
+      "role": "assistant",
+      "content": "Here's the breakdown:\n\n- **Contemporary dance:** 20% of 20 students = **4 students**\n- **Remaining students:** 20 − 4 = **16 students**\n- **Jazz dance:** 25% of 16 = **4 students**\n- **Hip-hop dance:** 16 − 4 = **12 students**\n\n**12 / 20 = 60%**\n\nSo **60% of the entire class** enrolled in hip-hop dance.",
+      "metadata": {
+        "source": "S1-2_saved_completion",
+        "item_id": "arxiv2305.04091v3:A1.T18:e2"
+      },
+      "reasoning_content": "The user asks a simple math question. Let me compute.\n\n20 students. 20% enrolled in contemporary = 4 students. Remaining = 16. 25% of remaining enrolled in jazz = 4 students. Rest = 12 students in hip-hop. Percentage of entire class = 12/20 = 60%.\n\nLet me give a concise answer with the calculation."
+    },
+    {
+      "role": "user",
+      "content": "[arxiv2305.04091v3:A1.T19:e1]\nThe school cafeteria ordered 42 red apples and 7 green apples for students lunches. But, if only 9 students wanted fruit, how many extra did the cafeteria end up with?"
+    },
+    {
+      "role": "assistant",
+      "content": "The cafeteria ordered 42 + 7 = 49 apples total. With 9 students taking one apple each, the extra apples are 49 − 9 = 40.\n\n**Answer: 40 extra apples**",
+      "metadata": {
+        "source": "S1-2_saved_completion",
+        "item_id": "arxiv2305.04091v3:A1.T19:e1"
+      },
+      "reasoning_content": "Let me compute.\n\nTotal apples ordered: 42 red + 7 green = 49 apples.\n\nOnly 9 students wanted fruit, so 9 apples are used.\n\nExtra = 49 - 9 = 40.\n\nThe question says \"how many extra did the cafeteria end up with?\" — assuming each student takes one apple. So 40 extra apples.\n\nLet me write the answer."
+    },
+    {
+      "role": "user",
+      "content": "[arxiv2305.04091v3:A1.T19:e2]\nCarol and her mom were picking carrots from their garden. Carol picked 29 and her mother picked 16. If only 38 of the carrots were good, how many bad carrots did they have?"
+    },
+    {
+      "role": "assistant",
+      "content": "Carol picked 29 carrots and her mom picked 16, so together they picked:\n\n29 + 16 = 45 carrots\n\nIf 38 of them were good, the bad ones are:\n\n45 - 38 = 7\n\nThey had **7 bad carrots**.",
+      "metadata": {
+        "source": "S1-2_saved_completion",
+        "item_id": "arxiv2305.04091v3:A1.T19:e2"
+      },
+      "reasoning_content": "Let me add up the carrots picked and subtract the good ones.\n\nCarol picked 29, mom picked 16. Total = 29 + 16 = 45. Good = 38. Bad = 45 - 38 = 7.\n\nLet me double check: 29 + 16 = 45. 45 - 38 = 7. Yes."
+    },
+    {
+      "role": "user",
+      "content": "[arxiv2305.04091v3:A1.T20:e1]\nMom buys 70 white t - shirts in total. If white t - shirts can be purchased in packages and mom buys 14 packages. How many white t - shirts does each package have?"
+    },
+    {
+      "role": "assistant",
+      "content": "70 ÷ 14 = 5\n\nEach package contains **5 white t-shirts**.",
+      "metadata": {
+        "source": "S1-2_saved_completion",
+        "item_id": "arxiv2305.04091v3:A1.T20:e1"
+      },
+      "reasoning_content": "The user is asking a simple math problem. Let me check: 70 white t-shirts, 14 packages, how many per package? 70/14 = 5.\n\nWait, the user wrote \"t - shirts\" with hyphens. This is a math question. Let me just answer directly.\n\nActually, let me reconsider — is there something hidden here? The phrasing \"If white t - shirts can be purchased in packages\" is a bit odd. But it's a straightforward division problem. 70 ÷ 14 = 5.\n\nLet me just give the answer."
+    },
+    {
+      "role": "user",
+      "content": "[arxiv2305.04091v3:A1.T20:e2]\nJesse’s rooms are 19 feet long and 18 feet wide. If she has 20 rooms in all. How much carpet does she need to cover the floors of all rooms?"
+    },
+    {
+      "role": "assistant",
+      "content": "19 × 18 = 342 sq ft per room. 342 × 20 = 6,840 sq ft of carpet needed.",
+      "metadata": {
+        "source": "S1-2_saved_completion",
+        "item_id": "arxiv2305.04091v3:A1.T20:e2"
+      }
+    },
+    {
+      "role": "user",
+      "content": "[arxiv2305.04091v3:A1.T21:e1]\nThere were 28 bales of hay in the barn. Tim stacked bales in the barn today. There are now 54 bales of hay in the barn. How many bales did he store in the barn ?"
+    },
+    {
+      "role": "assistant",
+      "content": "Tim stored **26 bales** of hay in the barn (54 − 28 = 26).",
+      "metadata": {
+        "source": "S1-2_saved_completion",
+        "item_id": "arxiv2305.04091v3:A1.T21:e1"
+      },
+      "reasoning_content": "We need to find how many bales Tim stored. Initially 28, now 54. So 54 - 28 = 26. Simple arithmetic."
+    },
+    {
+      "role": "user",
+      "content": "[arxiv2305.04091v3:A1.T21:e2]\nThere were 6 roses in the vase. Mary cut some roses from her flower garden. There are now 16 roses in the vase. How many roses did she cut ?"
+    },
+    {
+      "role": "assistant",
+      "content": "Mary cut 10 roses.\n\n16 − 6 = 10",
+      "metadata": {
+        "source": "S1-2_saved_completion",
+        "item_id": "arxiv2305.04091v3:A1.T21:e2"
+      },
+      "reasoning_content": "The user is asking a simple arithmetic word problem. There were 6 roses in the vase, Mary cut some roses, now there are 16 roses in the vase. How many did she cut? 16 - 6 = 10.\n\nThis is a simple question, no need for extensive reasoning. Just answer."
+    },
+    {
+      "role": "user",
+      "content": "[arxiv2305.04091v3:A1.T22:e1]\nAfter eating at the restaurant, Sally, Sam, and Alyssa decided to divide the bill evenly. If each person paid 45 dollars, what was the total of the bill ?"
+    },
+    {
+      "role": "user",
+      "content": "Unresolved locked items (no model answer saved yet): arxiv2305.04091v3:A1.T22:e1, arxiv2305.04091v3:A1.T22:e2, arxiv2305.04091v3:A1.T25:e1, arxiv2305.04091v3:A1.T25:e2, arxiv2305.04091v3:A1.T26:e1, arxiv2305.04091v3:A1.T26:e2"
+    },
+    {
+      "role": "user",
+      "content": "Reference appendix — locked verbatim questions only (repeat 1); do not treat this block as new answers.\n\n[arxiv2305.04091v3:A1.T17:e1]\nThe average wages of a worker during a fortnight comprising of 15 consecutive working days was $90 per day. During the first 7 days, his average wage was $87 per day and the average wage during the last 7 days was $92 per day. What was his wage on the 8th day? Answer Choices: (A) $83 (B) $92 (C) $90 (D) $97 (E) $104\n\n[arxiv2305.04091v3:A1.T17:e2]\nIf 27 bottles of soda cost A cents, how much will B bottles cost in dollars? Answer Choices: (A) AB/2700 (B) 27/AB (C) AB/270 (D) 2700/AB (E) 100AB/27\n\n[arxiv2305.04091v3:A1.T18:e1]\nJames decides to run 3 sprints 3 times a week. He runs 60 meters each sprint. How many total meters does he run a week?\n\n[arxiv2305.04091v3:A1.T18:e2]\nIn a dance class of 20 students, 20% enrolled in contemporary dance, 25% of the remaining enrolled in jazz dance, and the rest enrolled in hip-hop dance. What percentage of the entire students enrolled in hip-hop dance?\n\n[arxiv2305.04091v3:A1.T19:e1]\nThe school cafeteria ordered 42 red apples and 7 green apples for students lunches. But, if only 9 students wanted fruit, how many extra did the cafeteria end up with?\n\n[arxiv2305.04091v3:A1.T19:e2]\nCarol and her mom were picking carrots from their garden. Carol picked 29 and her mother picked 16. If only 38 of the carrots were good, how many bad carrots did they have?\n\n[arxiv2305.04091v3:A1.T20:e1]\nMom buys 70 white t - shirts in total. If white t - shirts can be purchased in packages and mom buys 14 packages. How many white t - shirts does each package have?\n\n[arxiv2305.04091v3:A1.T20:e2]\nJesse’s rooms are 19 feet long and 18 feet wide. If she has 20 rooms in all. How much carpet does she need to cover the floors of all rooms?\n\n[arxiv2305.04091v3:A1.T21:e1]\nThere were 28 bales of hay in the barn. Tim stacked bales in the barn today. There are now 54 bales of hay in the barn. How many bales did he store in the barn ?\n\n[arxiv2305.04091v3:A1.T21:e2]\nThere were 6 roses in the vase. Mary cut some roses from her flower garden. There are now 16 roses in the vase. How many roses did she cut ?\n\n[arxiv2305.04091v3:A1.T22:e1]\nAfter eating at the restaurant, Sally, Sam, and Alyssa decided to divide the bill evenly. If each person paid 45 dollars, what was the total of the bill ?\n\n[arxiv2305.04091v3:A1.T22:e2]\nMary is baking a cake. The recipe wants 8 cups of flour. She already put in 2 cups. How many more cups does she need to add ?\n\n[arxiv2305.04091v3:A1.T25:e1]\nTake the last letters of each words in \"Lino Mariel Aditya Elisabeth\" and concatenate them\n\n[arxiv2305.04091v3:A1.T25:e2]\nTake the last letters of each words in \"Jacky Socorro Mark Wanda\" and concatenate them\n\n[arxiv2305.04091v3:A1.T26:e1]\nA coin is heads up. Walter does not flip the coin. Mikayla does not flip the coin. Larry does not flip the coin. Ryan does not flip the coin. Is the coin still heads up? Note that \"flip\" here means \"reverse\".\n\n[arxiv2305.04091v3:A1.T26:e2]\nA coin is heads up. Lorena does not flip the coin. Shana does not flip the coin. Priscilla does not flip the coin. Summer does not flip the coin. Is the coin still heads up? Note that \"flip\" here means \"reverse\""
+    }
+  ],
+  "max_tokens": 768,
+  "temperature": 0.4,
+  "stream": false,
+  "chat_template_kwargs": {
+    "enable_thinking": true
+  },
+  "seed": 1
+}

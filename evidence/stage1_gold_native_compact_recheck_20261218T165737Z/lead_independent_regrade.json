@@ -1,0 +1,48 @@
+{
+  "schema": "ai-core.stage1-gold-native-compact-recheck-lead/v1",
+  "evidence_dir": "/tmp/ai-core-mimo-harness/evidence/stage1_gold_native_compact_recheck_20261218T165737Z",
+  "lead_independent_regrade": true,
+  "conditions": {
+    "image_digest": "sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+    "cpuset": "0-7",
+    "threads": 6,
+    "ctx": 16384,
+    "temperature": 0.4,
+    "seed": 1,
+    "container_removed": true,
+    "production_ai_mimo9b": "healthy cpuset 0-4"
+  },
+  "facts": {
+    "preflight_pass": true,
+    "metadata_stripped": true,
+    "anchor_kept_unresolved_verbatim_6": true,
+    "confirmed_s12_facts_10": true,
+    "native_summary_output_tokens": 2048,
+    "native_summary_truncated": true,
+    "native_summary_said_14_resolved_but_answered_count_was_10": true,
+    "continuation_finish": "stop",
+    "continuation_content_nonempty": true,
+    "tool_call_only": false,
+    "independent_gold": "6/6",
+    "input_tokens_before": 3128,
+    "input_tokens_after": 3223,
+    "tokens_increased": true,
+    "content_chars_before": 7538,
+    "content_chars_after": 7742,
+    "recheck_total_s": 519.95,
+    "native_glue_seconds": 402.93,
+    "uncompressed_013700Z_gold": "6/6",
+    "uncompressed_013700Z_prompt_tokens": 3125,
+    "uncompressed_013700Z_arm_total_s": 248.448
+  },
+  "lead_decision": {
+    "structural_connection": "PASS",
+    "meaning_retention": "PASS_via_original_issue_anchor_not_via_truncated_summary",
+    "correctness_vs_uncompressed_6_6": "MATCH",
+    "constraint_plain_text_no_tools": "PASS",
+    "efficiency": "FAIL_tokens_up_and_total_time_includes_compact_cost",
+    "adopt_as_stage1_complete_long_thinking_support": false,
+    "remeasure_this_recheck": false,
+    "stage1_complete": false
+  }
+}

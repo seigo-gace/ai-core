@@ -1,0 +1,31 @@
+{
+  "schema": "ai-core.stage1-dynamic-budget-measurement-live/v1",
+  "image": "ghcr.io/ggml-org/llama.cpp:server-b13409",
+  "image_pinned": "ghcr.io/ggml-org/llama.cpp:server-b13409@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+  "image_digest": "sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+  "cpuset": "0-7",
+  "cpus_forbidden": "never bind CPUs 8-11",
+  "per_item_server_restart": true,
+  "http_model": "bench",
+  "http_alignment": {
+    "core_fields_match_155330Z": [
+      "model=bench",
+      "messages[user]=verbatim_q",
+      "temperature=0.4",
+      "seed=1",
+      "max_tokens=1024",
+      "stream=false"
+    ],
+    "recorded_extras_for_dynamic_budget_measurement": [
+      "cache_prompt",
+      "timings_per_token",
+      "chat_template_kwargs.enable_thinking"
+    ],
+    "prompt_policy": "direct_verbatim_q_only"
+  },
+  "dynamic_thinking_budget_policy": "CONNECTED_NOT_MEASURED",
+  "stage1_complete": false,
+  "production_untouched": true,
+  "forbidden_per_request_reasoning_budget": true,
+  "forbidden_fixed_budget_32": true
+}

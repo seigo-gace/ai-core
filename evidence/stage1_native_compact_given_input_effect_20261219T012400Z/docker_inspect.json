@@ -1,0 +1,340 @@
+[
+    {
+        "Id": "cdc18a2efc4521f93facc45dbd649822250de370559cd188b04e147c1980246c",
+        "Created": "2026-12-18T16:20:16.895189556Z",
+        "Path": "/app/llama-server",
+        "Args": [
+            "-m",
+            "/models/base/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+            "-c",
+            "16384",
+            "-t",
+            "6",
+            "-tb",
+            "6",
+            "--cache-ram",
+            "2048",
+            "-ctk",
+            "q8_0",
+            "-ctv",
+            "q8_0",
+            "-np",
+            "1",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8080",
+            "-fa",
+            "on",
+            "-ub",
+            "512"
+        ],
+        "State": {
+            "Status": "running",
+            "Running": true,
+            "Paused": false,
+            "Restarting": false,
+            "OOMKilled": false,
+            "Dead": false,
+            "Pid": 2999863,
+            "ExitCode": 0,
+            "Error": "",
+            "StartedAt": "2026-12-18T16:20:16.968529411Z",
+            "FinishedAt": "0001-01-01T00:00:00Z",
+            "Health": {
+                "Status": "healthy",
+                "FailingStreak": 0,
+                "Log": [
+                    {
+                        "Start": "2026-12-18T17:23:47.714378538+01:00",
+                        "End": "2026-12-18T17:23:47.830780463+01:00",
+                        "ExitCode": 0,
+                        "Output": "  % Total    % Received % Xferd  Average Speed  Time    Time    Time   Current\n                                 Dload  Upload  Total   Spent   Left   Speed\n\r  0      0   0      0   0      0      0      0                              0\r100     15 100     15   0      0   4975      0                              0\r100     15 100     15   0      0   2668      0                              0\r100     15 100     15   0      0   2627      0                              0\n{\"status\":\"ok\"}"
+                    },
+                    {
+                        "Start": "2026-12-18T17:24:17.833547452+01:00",
+                        "End": "2026-12-18T17:24:17.929960063+01:00",
+                        "ExitCode": 0,
+                        "Output": "  % Total    % Received % Xferd  Average Speed  Time    Time    Time   Current\n                                 Dload  Upload  Total   Spent   Left   Speed\n\r  0      0   0      0   0      0      0      0                              0\r100     15 100     15   0      0   3507      0                              0\r100     15{\"status\":\"ok\"} 100     15   0      0   2592      0                              0\r100     15 100     15   0      0   2461      0                              0\n"
+                    },
+                    {
+                        "Start": "2026-12-18T17:24:47.930938219+01:00",
+                        "End": "2026-12-18T17:24:48.02964688+01:00",
+                        "ExitCode": 0,
+                        "Output": "  % Total    % Received % Xferd  Average Speed  Time    Time    Time   Current\n                                 Dload  Upload  Total   Spent   Left   Speed\n\r  0      0   0      0   0      0      0      0                              0{\"status\":\"ok\"}\r100     15 100     15   0      0   3626      0                              0\r100     15 100     15   0      0   3568      0                              0\r100     15 100     15   0      0   3521      0                              0\n"
+                    },
+                    {
+                        "Start": "2026-12-18T17:25:18.030400563+01:00",
+                        "End": "2026-12-18T17:25:18.130611431+01:00",
+                        "ExitCode": 0,
+                        "Output": "  % Total    % Received % Xferd  Average Speed  Time    Time    Time   Current\n                                 Dload  Upload  Total   Spent   Left   Speed\n\r  0      0   0      0   0      0      0      0                              0\r100     15 100     15   0      {\"status\":\"ok\"}0   9973      0                              0\r100     15 100     15   0      0   6082      0                              0\r100     15 100     15   0      0   5898      0                              0\n"
+                    },
+                    {
+                        "Start": "2026-12-18T17:25:48.132087645+01:00",
+                        "End": "2026-12-18T17:25:48.208303918+01:00",
+                        "ExitCode": 0,
+                        "Output": "  % Total    % Received % Xferd  Average Speed  Time    Time    Time   Current\n                                 Dload  Upload  Total   Spent   Left   Speed\n\r  0      0   0      0   0      0      0      0                              0\r100     15 100     15   0      0  11682      0                              0\r100     15 100     15   0      0  10956      0                              0\r100     15 100     15   0      0   9727      0{\"status\":\"ok\"}                              0\n"
+                    }
+                ]
+            }
+        },
+        "Image": "sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+        "ResolvConfPath": "/var/lib/docker/containers/cdc18a2efc4521f93facc45dbd649822250de370559cd188b04e147c1980246c/resolv.conf",
+        "HostnamePath": "/var/lib/docker/containers/cdc18a2efc4521f93facc45dbd649822250de370559cd188b04e147c1980246c/hostname",
+        "HostsPath": "/var/lib/docker/containers/cdc18a2efc4521f93facc45dbd649822250de370559cd188b04e147c1980246c/hosts",
+        "LogPath": "/var/lib/docker/containers/cdc18a2efc4521f93facc45dbd649822250de370559cd188b04e147c1980246c/cdc18a2efc4521f93facc45dbd649822250de370559cd188b04e147c1980246c-json.log",
+        "Name": "/mimo-bench-stage1_native_compact_given_input",
+        "RestartCount": 0,
+        "Driver": "overlayfs",
+        "Platform": "linux",
+        "MountLabel": "",
+        "ProcessLabel": "",
+        "AppArmorProfile": "docker-default",
+        "ExecIDs": null,
+        "HostConfig": {
+            "Binds": [
+                "/home/admin1/projects/ai-core/models:/models/base:ro",
+                "/home/admin1/mimo-phase-b-20261217/bench/quants:/models/quants:ro",
+                "/home/admin1/mimo-phase-b-20261217/bench/drafts:/models/drafts:ro"
+            ],
+            "ContainerIDFile": "",
+            "LogConfig": {
+                "Type": "json-file",
+                "Config": {}
+            },
+            "NetworkMode": "bridge",
+            "PortBindings": {
+                "8080/tcp": [
+                    {
+                        "HostIp": "127.0.0.1",
+                        "HostPort": "18431"
+                    }
+                ]
+            },
+            "RestartPolicy": {
+                "Name": "no",
+                "MaximumRetryCount": 0
+            },
+            "AutoRemove": false,
+            "VolumeDriver": "",
+            "VolumesFrom": null,
+            "ConsoleSize": [
+                0,
+                0
+            ],
+            "CapAdd": null,
+            "CapDrop": null,
+            "CgroupnsMode": "private",
+            "Dns": null,
+            "DnsOptions": [],
+            "DnsSearch": [],
+            "ExtraHosts": null,
+            "GroupAdd": null,
+            "IpcMode": "private",
+            "Cgroup": "",
+            "Links": null,
+            "OomScoreAdj": 0,
+            "PidMode": "",
+            "Privileged": false,
+            "PublishAllPorts": false,
+            "ReadonlyRootfs": false,
+            "SecurityOpt": null,
+            "UTSMode": "",
+            "UsernsMode": "",
+            "ShmSize": 67108864,
+            "Runtime": "runc",
+            "Isolation": "",
+            "CpuShares": 0,
+            "Memory": 0,
+            "NanoCpus": 0,
+            "CgroupParent": "",
+            "BlkioWeight": 0,
+            "BlkioWeightDevice": [],
+            "BlkioDeviceReadBps": [],
+            "BlkioDeviceWriteBps": [],
+            "BlkioDeviceReadIOps": [],
+            "BlkioDeviceWriteIOps": [],
+            "CpuPeriod": 0,
+            "CpuQuota": 0,
+            "CpuRealtimePeriod": 0,
+            "CpuRealtimeRuntime": 0,
+            "CpusetCpus": "0-7",
+            "CpusetMems": "",
+            "Devices": [],
+            "DeviceCgroupRules": null,
+            "DeviceRequests": null,
+            "MemoryReservation": 0,
+            "MemorySwap": 0,
+            "MemorySwappiness": null,
+            "OomKillDisable": null,
+            "PidsLimit": null,
+            "Ulimits": [],
+            "CpuCount": 0,
+            "CpuPercent": 0,
+            "IOMaximumIOps": 0,
+            "IOMaximumBandwidth": 0,
+            "MaskedPaths": [
+                "/proc/acpi",
+                "/proc/asound",
+                "/proc/interrupts",
+                "/proc/kcore",
+                "/proc/keys",
+                "/proc/latency_stats",
+                "/proc/sched_debug",
+                "/proc/scsi",
+                "/proc/timer_list",
+                "/proc/timer_stats",
+                "/sys/devices/virtual/powercap",
+                "/sys/firmware"
+            ],
+            "ReadonlyPaths": [
+                "/proc/bus",
+                "/proc/fs",
+                "/proc/irq",
+                "/proc/sys",
+                "/proc/sysrq-trigger"
+            ]
+        },
+        "Storage": {
+            "RootFS": {
+                "Snapshot": {
+                    "Name": "overlayfs"
+                }
+            }
+        },
+        "Mounts": [
+            {
+                "Type": "bind",
+                "Source": "/home/admin1/mimo-phase-b-20261217/bench/drafts",
+                "Destination": "/models/drafts",
+                "Mode": "ro",
+                "RW": false,
+                "Propagation": "rprivate"
+            },
+            {
+                "Type": "bind",
+                "Source": "/home/admin1/projects/ai-core/models",
+                "Destination": "/models/base",
+                "Mode": "ro",
+                "RW": false,
+                "Propagation": "rprivate"
+            },
+            {
+                "Type": "bind",
+                "Source": "/home/admin1/mimo-phase-b-20261217/bench/quants",
+                "Destination": "/models/quants",
+                "Mode": "ro",
+                "RW": false,
+                "Propagation": "rprivate"
+            }
+        ],
+        "Config": {
+            "Hostname": "cdc18a2efc45",
+            "Domainname": "",
+            "User": "",
+            "AttachStdin": false,
+            "AttachStdout": false,
+            "AttachStderr": false,
+            "ExposedPorts": {
+                "8080/tcp": {}
+            },
+            "Tty": false,
+            "OpenStdin": false,
+            "StdinOnce": false,
+            "Env": [
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "LLAMA_ARG_HOST=0.0.0.0",
+                "LLAMA_ARG_PORT=8080"
+            ],
+            "Cmd": [
+                "-m",
+                "/models/base/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+                "-c",
+                "16384",
+                "-t",
+                "6",
+                "-tb",
+                "6",
+                "--cache-ram",
+                "2048",
+                "-ctk",
+                "q8_0",
+                "-ctv",
+                "q8_0",
+                "-np",
+                "1",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "8080",
+                "-fa",
+                "on",
+                "-ub",
+                "512"
+            ],
+            "Healthcheck": {
+                "Test": [
+                    "CMD",
+                    "curl",
+                    "-f",
+                    "http://localhost:8080/health"
+                ]
+            },
+            "Image": "ghcr.io/ggml-org/llama.cpp:server-b13409",
+            "Volumes": null,
+            "WorkingDir": "/app",
+            "Entrypoint": [
+                "/app/llama-server"
+            ],
+            "Labels": {
+                "org.opencontainers.image.created": "2026-12-17T04:36:21Z",
+                "org.opencontainers.image.description": "LLM inference in C/C++",
+                "org.opencontainers.image.revision": "e2dd959dea2a65f86019e6e99ad0c593d58eded1",
+                "org.opencontainers.image.source": "https://github.com/ggml-org/llama.cpp",
+                "org.opencontainers.image.title": "llama.cpp",
+                "org.opencontainers.image.url": "https://github.com/ggml-org/llama.cpp",
+                "org.opencontainers.image.version": "b13409"
+            }
+        },
+        "NetworkSettings": {
+            "SandboxID": "a4050f0ed5b6d0fac77837fee732d5d5b1927d699f80f3f84db83b1bbb58a9c3",
+            "SandboxKey": "/var/run/docker/netns/a4050f0ed5b6",
+            "Ports": {
+                "8080/tcp": [
+                    {
+                        "HostIp": "127.0.0.1",
+                        "HostPort": "18431"
+                    }
+                ]
+            },
+            "Networks": {
+                "bridge": {
+                    "IPAMConfig": null,
+                    "Links": null,
+                    "Aliases": null,
+                    "DriverOpts": null,
+                    "GwPriority": 0,
+                    "NetworkID": "122b11d5270efdbb6a84a0855c50566d078c064063fc19403f81d7607392b9d3",
+                    "EndpointID": "c00dff456284b803b50e2d485d0a232ef3f9bb08fa1fa84d3c54d82bbf76e54c",
+                    "Gateway": "172.17.0.1",
+                    "IPAddress": "172.17.0.3",
+                    "MacAddress": "de:f2:a2:5c:bb:1f",
+                    "IPPrefixLen": 16,
+                    "IPv6Gateway": "",
+                    "GlobalIPv6Address": "",
+                    "GlobalIPv6PrefixLen": 0,
+                    "DNSNames": null
+                }
+            }
+        },
+        "ImageManifestDescriptor": {
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": "sha256:dbcf1f91916faa03ddc8cba0e8bf2e1fe295079c246a9c90be301bcab28df051",
+            "size": 1934,
+            "platform": {
+                "architecture": "amd64",
+                "os": "linux"
+            }
+        }
+    }
+]

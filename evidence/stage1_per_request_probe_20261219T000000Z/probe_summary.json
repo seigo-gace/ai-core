@@ -1,0 +1,28 @@
+{
+  "schema": "mimo-phase-b.stage1-per-request-probe/v1",
+  "port": 18425,
+  "semantics": "http_not_rejected only; no thinking in one-word prompt — cannot prove format extraction or budget enforcement",
+  "probes": {
+    "baseline_chat": {
+      "http_status": 200,
+      "http_not_rejected": true,
+      "error": null,
+      "finish_reason": "stop"
+    },
+    "reasoning_format_deepseek": {
+      "http_status": 200,
+      "http_not_rejected": true,
+      "error": null,
+      "finish_reason": "stop"
+    },
+    "reasoning_budget_32": {
+      "http_status": 200,
+      "http_not_rejected": true,
+      "error": null,
+      "finish_reason": "stop"
+    }
+  },
+  "reasoning_format_per_request_http_not_rejected": true,
+  "reasoning_budget_per_request_http_not_rejected": true,
+  "reasoning_budget_per_request_applied": "unknown_requires_thinking_item_mechanism_check"
+}

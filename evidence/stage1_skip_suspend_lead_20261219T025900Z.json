@@ -1,0 +1,25 @@
+{
+  "schema": "ai-core.stage1-lead-skip-suspend/v1",
+  "recorded_at_jst": "2026-12-19T02:59:00+09:00",
+  "stage1": "INCOMPLETE",
+  "composer_claim_53_pass": "LEAD_RERUN_53_OK",
+  "run_bounded_two_pass": "always self-check after first answer",
+  "lead_probe": {
+    "T17e1_correct_D97": {"det": 0, "self_check_skipped": false, "generate_call_count": 2, "revised": false},
+    "T17e2_wrong_B_27_AB": {"det": 0, "self_check_skipped": false, "generate_call_count": 2, "revised": false, "note": "fake self-check returned NO_CONTRADICTION; skip stopped, capability not proven"},
+    "T25e2_yo_ka": {"det": 0, "self_check_skipped": false, "generate_call_count": 2, "revised": false, "note": "fake self-check returned NO_CONTRADICTION; skip stopped, capability not proven"}
+  },
+  "survey_notes_stale": true,
+  "combined_live_path": "T17e1_HARDCODED",
+  "live_9b": "NOT_AUTHORIZED",
+  "reason_live_hold": "T17e1 remasure forbidden; T19e1 combined path not yet wired/accepted",
+  "hashes_174213Z": {
+    "receipt.json": "a54d55e3",
+    "response_generate_1.json": "8d727d8f",
+    "posted_bodies.json": "8c4aa16c",
+    "two_pass_artifacts.json": "9465db53"
+  },
+  "auth_env": "UNSET",
+  "production_ai_mimo9b": "healthy cpuset 0-4",
+  "falsification_self_correction": "NOT_EVIDENCED"
+}

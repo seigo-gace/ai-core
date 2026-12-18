@@ -1,0 +1,18 @@
+{
+  "schema": "mimo-phase-b.stage1-native-compact-abort/v1",
+  "utc_aborted": "20261219T012500Z",
+  "reason": "Master 2026-12-19 01:25 JST: stop repair-prompt native-compact continuation; same failure condition as 011800Z tool_call_only path.",
+  "completed_artifacts": [
+    "native_compact_availability.json",
+    "messages_before_native_compact.json",
+    "docker_inspect.json"
+  ],
+  "not_completed": [
+    "native_compact_summary_http",
+    "continuation_turn",
+    "effect_record.json"
+  ],
+  "role": "A_evidence_partial_only",
+  "stage1_success": false,
+  "production_untouched": true
+}

@@ -1,0 +1,13 @@
+{
+  "schema": "ai-core.stage1-a-checkpoint-persist-lead/v1",
+  "tests_lead_rerun": "22/22 PASS",
+  "glue_sha_unchanged": true,
+  "checkpoint_written_when_path_omitted": true,
+  "protected_unresolved_blocks": 6,
+  "confirmed_s12": 10,
+  "grading_gold_included": false,
+  "skip_messages_byte_equal_013700Z_uncompressed": true,
+  "live_remeasure": false,
+  "lead": "ACCEPT persist fix; skip path remains the practical default reusing uncompressed 6/6; Stage 1 incomplete",
+  "stage1_complete": false
+}

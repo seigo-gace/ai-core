@@ -1,0 +1,1 @@
+{"model": "bench", "messages": [{"role": "user", "content": "Reply with one word: OK"}], "max_tokens": 32, "temperature": 0, "stream": false, "chat_template_kwargs": {"enable_thinking": true}, "reasoning_budget": 32}

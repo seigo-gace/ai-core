@@ -1,0 +1,13 @@
+{
+  "schema": "ai-core.mimo-stage1-native-compact-availability/v1",
+  "standalone_do_compact_without_query_loop": true,
+  "compact_tool_defers_to_next_query": true,
+  "tool_execution_required_for_do_compact": false,
+  "mimocode_agent_instance_required": true,
+  "model_endpoint_required": true,
+  "full_harness_tool_turn_loop_required": false,
+  "stage2_tool_loop_required_for_direct_do_compact": false,
+  "blocked": false,
+  "blocked_code": null,
+  "evidence": "mimoagent MimocodeAgent._do_compact issues a plain model.query (no tools); mimo_harness calls agent_ref._do_compact() directly on overflow recovery."
+}

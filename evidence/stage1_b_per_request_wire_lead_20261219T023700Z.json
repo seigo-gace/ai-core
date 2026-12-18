@@ -1,0 +1,35 @@
+{
+  "schema": "ai-core.stage1-b-per-request-wire-lead/v2",
+  "utc_note": "Lead re-verify after circular-import reject 7848314220",
+  "import_ok": true,
+  "tests_lead_rerun": "B-related files collected; combined B+C suite 66/66 PASS including C 42",
+  "circular_import": false,
+  "dry_run": {
+    "cli_reasoning_budget_omitted": true,
+    "http_probes": [
+      1024,
+      128
+    ],
+    "legacy_reasoning_budget_present": false,
+    "claimed_applied": false,
+    "launch_performed": false,
+    "docker_preview": "docker run -d --cpuset-cpus 0-7 --name mimo-bench-stage1-per-request-budget-check -p 127.0.0.1:18710:8080 -v /home/admin1/projects/ai-core/models:/models:ro ghcr.io/ggml-org/llama.cpp:server-b13409@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1 ... -a bench --host 0.0.0.0 --port 8080",
+    "t17e1_verbatim_exact_match": true
+  },
+  "unauthorized_execute": "refused; docker not required",
+  "fake_orchestrate": {
+    "posts": [
+      1024,
+      128
+    ],
+    "url": "http://127.0.0.1:18710/v1/chat/completions",
+    "claimed_applied": false
+  },
+  "live_9B": false,
+  "leftover_bench": false,
+  "production_ai_mimo9b": "healthy cpuset 0-4 ports {}",
+  "label": "CONNECTED_NOT_MEASURED",
+  "b_c_connected": false,
+  "c_http_sends_reasoning_budget_tokens": false,
+  "stage1_complete": false
+}

@@ -1,0 +1,59 @@
+{
+  "schema": "mimo-phase-b.stage1-continuation-cause-split-B/v1",
+  "utc": "20261219T012500Z",
+  "observed_outcome_011800Z": {
+    "FACT": "Continuation body was tool_call_only (Read paths); usable_stage1_given_input_continuation=false; tools not executed."
+  },
+  "candidate_inducers_not_single_proven_cause": [
+    {
+      "id": "local_recovery_summary_reread",
+      "kind": "FACT present after local compaction",
+      "text_excerpt": "Re-read only exact archived observation ranges needed for the next action",
+      "source": "mimo_harness._mimocode_local_compaction_projection fixed summary string",
+      "induces_tools": "UNKNOWN"
+    },
+    {
+      "id": "repair_system_prompt",
+      "kind": "FACT in 105835Z / 011800Z transcript",
+      "text_excerpt": "You are a careful software repair agent. Use tools when needed.",
+      "induces_tools": "UNKNOWN"
+    },
+    {
+      "id": "continuation_cue_workspace_action",
+      "kind": "FACT glue default tail",
+      "text_excerpt": "Continue from the workspace and summarize the next smallest action only.",
+      "induces_tools": "UNKNOWN"
+    },
+    {
+      "id": "assistant_prior_tool_call_pattern",
+      "kind": "FACT in saved transcript before continuation",
+      "text_excerpt": "assistant message contained bash tool_call markup",
+      "induces_tools": "UNKNOWN"
+    },
+    {
+      "id": "compaction_method_local_vs_native",
+      "kind": "INFERENCE NOT PROVEN",
+      "statement": "Do not conclude tool calls were caused by compaction method alone.",
+      "induces_tools": false
+    }
+  ],
+  "stage_distinction": {
+    "stage1_given_input_continuation": {
+      "intent": "Continue preregistered task in plain text from given transcript; no tool execution in probe",
+      "success_requires": "Non-empty content that continues task; tool_call_only=false"
+    },
+    "stage2_tool_using_development": {
+      "intent": "MiMo harness agent loop with tool catalog, workspace, checkpoints",
+      "not_started": true
+    }
+  },
+  "gold_lock_given_input_track": {
+    "asset": "/home/admin1/mimo-phase-b-20261217/bench/stage1_published_appendix_gold_lock.json",
+    "builder": "runtime/mimo_stage1_gold_lock_given_input.py",
+    "rules": "16 locked verbatim_q only; repeat_blocks=9 for long context; no tools; no repair prompt",
+    "continuation_user": "STAGE1_GOLD_CONTINUATION_USER (plain text continue + item id)",
+    "structural_handoff_check": "verify_gold_lock_handoff() after local compaction glue",
+    "model_continuation_run": "UNKNOWN (not run on disposable server in this turn; avoid repair-prompt remeasure)"
+  },
+  "production_untouched": true
+}

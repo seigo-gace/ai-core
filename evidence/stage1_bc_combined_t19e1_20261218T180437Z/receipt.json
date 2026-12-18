@@ -1,0 +1,304 @@
+{
+  "schema": "ai-core.mimo-stage1-bc-combined-t19e1/v1",
+  "mode": "live",
+  "item_id": "arxiv2305.04091v3:A1.T19:e1",
+  "launch_performed": true,
+  "live_post_performed": true,
+  "docker_invoked": true,
+  "claimed_applied": false,
+  "application_claimed": false,
+  "field_sent": "reasoning_budget_tokens",
+  "field_value": 1024,
+  "cli_reasoning_budget_omitted": true,
+  "legacy_field_reasoning_budget": "not_sent",
+  "wire_receipt": {
+    "schema": "ai-core.mimo-per-request-reasoning-budget-wire/v1",
+    "field_sent": "reasoning_budget_tokens",
+    "field_value": 1024,
+    "legacy_field_reasoning_budget": "not_sent",
+    "claimed_applied": false,
+    "application_status": "awaiting_lead_authorized_1_item_live_check",
+    "source_basis": {
+      "commit": "e2dd959de",
+      "paths": {
+        "server_common": "tools/server/server-common.cpp",
+        "server_schema": "tools/server/server-schema.cpp",
+        "common_h": "common/common.h",
+        "arg_cpp": "common/arg.cpp"
+      },
+      "request_fields": {
+        "canonical": "reasoning_budget_tokens",
+        "alias": "thinking_budget_tokens",
+        "rejected_legacy_name": "reasoning_budget",
+        "optional_related": [
+          "reasoning_budget_message",
+          "reasoning_control",
+          "reasoning_budget_start_tag",
+          "reasoning_budget_end_tags"
+        ]
+      },
+      "precedence": "reasoning_budget_tokens from body, else thinking_budget_tokens alias; if still -1, fallback to server CLI --reasoning-budget (opt.reasoning_budget); forward to sampling only when thinking_end_tags are nonempty (server-common.cpp e2dd959de L1737-L1751)",
+      "source_line_refs": {
+        "server_common_budget_parse": "e2dd959de tools/server/server-common.cpp:1739-1751",
+        "server_schema_fields": "e2dd959de tools/server/server-schema.cpp:355+",
+        "common_h_sampling": "e2dd959de common/common.h:302-306",
+        "arg_cpp_cli": "e2dd959de common/arg.cpp:3847"
+      },
+      "cli_flag": "--reasoning-budget N maps to params.sampling.reasoning_budget_tokens",
+      "t17e1_mechanism_narrowing": "Prior T17e1 probe used wrong JSON field reasoning_budget; not proof that reasoning_budget_tokens is ignored",
+      "pr_23116": "merged 2026-07-12; per-request path present in b13409 source"
+    },
+    "cli_reasoning_budget_omitted": true,
+    "live_post_performed": true,
+    "combined_b_c_path": true,
+    "live_post_performed_authority": "top_level_and_wire_receipt_must_match"
+  },
+  "first_answer": "The cafeteria ordered 42 red apples + 7 green apples = 49 apples total.\n\nOnly 9 students wanted fruit, so they used 9 apples.\n\nExtra apples = 49 - 9 = 40.\n\nThe cafeteria ended up with 40 extra apples.",
+  "self_check_raw": "- [quantity_or_aggregate] how many: CONSISTENT (the answer gives a quantity, 40).\n- [visible_operands] question mentions numbers: 42, 7, 9: CONSISTENT (all three operands are used: 42 + 7 = 49, then 49 − 9 = 40).\n\nVERDICT: NO_CONTRADICTION",
+  "final_answer": "The cafeteria ordered 42 red apples + 7 green apples = 49 apples total.\n\nOnly 9 students wanted fruit, so they used 9 apples.\n\nExtra apples = 49 - 9 = 40.\n\nThe cafeteria ended up with 40 extra apples.",
+  "self_check_skipped": false,
+  "generate_call_count": 2,
+  "first_pass_thinking_happened": false,
+  "reasoning_content_present": false,
+  "reasoning_content_chars": 0,
+  "posted_generate_call_count": 2,
+  "per_post_observables": [
+    {
+      "generate_index": 1,
+      "response_generate_json": "response_generate_1.json",
+      "completion_original": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "The cafeteria ordered 42 red apples + 7 green apples = 49 apples total.\n\nOnly 9 students wanted fruit, so they used 9 apples.\n\nExtra apples = 49 - 9 = 40.\n\nThe cafeteria ended up with 40 extra apples."
+            }
+          }
+        ],
+        "created": 1797617092,
+        "model": "bench",
+        "system_fingerprint": "b13409-e2dd959de",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 65,
+          "prompt_tokens": 170,
+          "total_tokens": 235,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        },
+        "id": "chatcmpl-YlOY5rsPHKfiBQkuioQDvbJJcgMVnNjG",
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 170,
+          "prompt_ms": 4560.969,
+          "prompt_per_token_ms": 26.829229411764707,
+          "prompt_per_second": 37.27278128836219,
+          "predicted_n": 65,
+          "predicted_ms": 5458.247,
+          "predicted_per_token_ms": 85.285109375,
+          "predicted_per_second": 11.725376297554874
+        }
+      },
+      "observables": {
+        "finish_reason": "stop",
+        "reasoning_content_present": false,
+        "reasoning_content_chars": 0,
+        "completion_tokens": 65,
+        "reasoning_budget_tokens_sent": 1024,
+        "thinking_tokens": null,
+        "usage_keys_present": [
+          "completion_tokens",
+          "prompt_tokens",
+          "prompt_tokens_details",
+          "total_tokens"
+        ],
+        "thinking_tokens_status": "ABSENT_NOT_INVENTED"
+      }
+    },
+    {
+      "generate_index": 2,
+      "response_generate_json": "response_generate_2.json",
+      "completion_original": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "- [quantity_or_aggregate] how many: CONSISTENT (the answer gives a quantity, 40).\n- [visible_operands] question mentions numbers: 42, 7, 9: CONSISTENT (all three operands are used: 42 + 7 = 49, then 49 − 9 = 40).\n\nVERDICT: NO_CONTRADICTION"
+            }
+          }
+        ],
+        "created": 1797617109,
+        "model": "bench",
+        "system_fingerprint": "b13409-e2dd959de",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 91,
+          "prompt_tokens": 369,
+          "total_tokens": 460,
+          "prompt_tokens_details": {
+            "cached_tokens": 113
+          }
+        },
+        "id": "chatcmpl-de6UDnWxjVQFXIOmcCLdLIudBPKKtJRk",
+        "timings": {
+          "cache_n": 113,
+          "prompt_n": 256,
+          "prompt_ms": 6963.089,
+          "prompt_per_token_ms": 27.19956640625,
+          "prompt_per_second": 36.7652919559121,
+          "predicted_n": 91,
+          "predicted_ms": 9496.256,
+          "predicted_per_token_ms": 105.51395555555555,
+          "predicted_per_second": 9.477419311358076
+        }
+      },
+      "observables": {
+        "finish_reason": "stop",
+        "reasoning_content_present": false,
+        "reasoning_content_chars": 0,
+        "completion_tokens": 91,
+        "reasoning_budget_tokens_sent": 1024,
+        "thinking_tokens": null,
+        "usage_keys_present": [
+          "completion_tokens",
+          "prompt_tokens",
+          "prompt_tokens_details",
+          "total_tokens"
+        ],
+        "thinking_tokens_status": "ABSENT_NOT_INVENTED"
+      }
+    }
+  ],
+  "wall_time_seconds": 26.541249,
+  "grading_after_generation": {
+    "item_id": "arxiv2305.04091v3:A1.T19:e1",
+    "gold_type": "number",
+    "gold_value": "40",
+    "pass": true
+  },
+  "accuracy_support": {
+    "schema": "ai-core.mimo-stage1-given-input-accuracy-support/v1.given-input-run/v1",
+    "verbatim_question_chars": 167,
+    "revised": false,
+    "deterministic_issue_count": 0,
+    "self_check_issue_count": 0,
+    "self_check_skipped": false,
+    "generate_call_count": 2,
+    "pass_count": 2,
+    "first_pass_thinking_happened": false,
+    "reasoning_content_present": false,
+    "reasoning_content_chars": 0,
+    "first_pass_thinking_probe_available": true,
+    "public_asset_receipt": {
+      "schema": "ai-core.mimo-stage1-given-input-accuracy-support/v1.public-assets/v1",
+      "assets": [
+        {
+          "name": "Superpowers",
+          "skill": "verification-before-completion",
+          "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+          "adaptation": "plain_text_given_input_systematic_checklist_no_tools",
+          "tool_loop_source_message_excerpt": "A stable candidate is not proof of completion. Use the existing verification-before-completion Skill on demand if needed"
+        },
+        {
+          "name": "Superpowers",
+          "skill": "systematic-debugging",
+          "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+          "adaptation": "contradiction_as_evidence_not_completion_given_input"
+        },
+        {
+          "name": "runtime.mimo_public_inference",
+          "component": "completion_verification_guidance",
+          "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+          "role": "wording_and_public_asset_pointer_only"
+        }
+      ]
+    },
+    "no_gold_in_prompts": true,
+    "runner_label": "ai-core.mimo-stage1-bc-combined-t19e1/v1",
+    "runner_wired_into_stage1_given_input": false,
+    "stage1_complete": false,
+    "falsification_evidenced": false,
+    "self_correction_evidenced": false,
+    "extracted_constraint_kinds": [
+      "quantity_or_aggregate",
+      "visible_operands"
+    ],
+    "extracted_constraint_count": 2,
+    "deterministic_issue_codes": [],
+    "self_check_issue_codes": [],
+    "first_answer_chars": 200,
+    "final_answer_chars": 200,
+    "first_answer_preview": "The cafeteria ordered 42 red apples + 7 green apples = 49 apples total.\n\nOnly 9 students wanted fruit, so they used 9 apples.\n\nExtra apples = 49 - 9 = 40.\n\nThe cafeteria ended up with 40 extra apples.",
+    "final_answer_preview": "The cafeteria ordered 42 red apples + 7 green apples = 49 apples total.\n\nOnly 9 students wanted fruit, so they used 9 apples.\n\nExtra apples = 49 - 9 = 40.\n\nThe cafeteria ended up with 40 extra apples.",
+    "extra": {
+      "item_id": "arxiv2305.04091v3:A1.T19:e1"
+    }
+  },
+  "evidence_dir": "/tmp/ai-core-mimo-harness/evidence/stage1_bc_combined_t19e1_20261218T180437Z",
+  "docker_run": {
+    "argv": [
+      "docker",
+      "run",
+      "-d",
+      "--cpuset-cpus",
+      "0-7",
+      "--name",
+      "mimo-bench-stage1-bc-combined-t19e1",
+      "-p",
+      "127.0.0.1:18422:8080",
+      "-v",
+      "/home/admin1/projects/ai-core/models:/models:ro",
+      "ghcr.io/ggml-org/llama.cpp:server-b13409@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+      "-m",
+      "/models/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+      "-c",
+      "16384",
+      "-t",
+      "6",
+      "-tb",
+      "6",
+      "--cache-ram",
+      "2048",
+      "-ctk",
+      "q8_0",
+      "-ctv",
+      "q8_0",
+      "-np",
+      "1",
+      "-fa",
+      "on",
+      "-ub",
+      "512",
+      "--temp",
+      "0.4",
+      "--seed",
+      "1",
+      "-a",
+      "bench",
+      "--host",
+      "0.0.0.0",
+      "--port",
+      "8080"
+    ],
+    "returncode": 0,
+    "stdout": "5d2464d23ee994ba0243614933c4b51cf201ae39d2a71092f3f6a92cb6a41ed0",
+    "stderr": "",
+    "host_port": 18422,
+    "image_pinned": "ghcr.io/ggml-org/llama.cpp:server-b13409@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+    "cpuset_cpus": "0-7",
+    "cpus_forbidden": "never bind CPUs 8-11",
+    "container_server_bind": {
+      "host": "0.0.0.0",
+      "port": 8080
+    }
+  },
+  "b_c_connected": true,
+  "stage1_complete": false,
+  "falsification_evidenced": false,
+  "self_correction_evidenced": false
+}

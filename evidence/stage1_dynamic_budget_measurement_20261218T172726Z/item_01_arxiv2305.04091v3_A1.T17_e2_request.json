@@ -1,0 +1,18 @@
+{
+  "model": "bench",
+  "messages": [
+    {
+      "role": "user",
+      "content": "If 27 bottles of soda cost A cents, how much will B bottles cost in dollars? Answer Choices: (A) AB/2700 (B) 27/AB (C) AB/270 (D) 2700/AB (E) 100AB/27"
+    }
+  ],
+  "temperature": 0.4,
+  "seed": 1,
+  "max_tokens": 1024,
+  "stream": false,
+  "chat_template_kwargs": {
+    "enable_thinking": true
+  },
+  "cache_prompt": true,
+  "timings_per_token": true
+}

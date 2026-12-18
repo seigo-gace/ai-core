@@ -1,0 +1,28 @@
+{
+  "max_user_tokens": 4096,
+  "content_chars_before": 7369,
+  "content_chars_after": 8246,
+  "content_chars_reduced": false,
+  "handoff": {
+    "purpose_retained": true,
+    "constraints_plain_text_no_tools": true,
+    "confirmed_s12_facts_retained": true,
+    "confirmed_s12_fact_count": 10,
+    "confirmed_s12_fact_expected": 10,
+    "unresolved_items_marked": true,
+    "unresolved_verbatim_questions_present": 6,
+    "unresolved_verbatim_questions_expected": 6,
+    "unresolved_verbatim_missing_item_ids": [],
+    "unresolved_verbatim_questions_retained": true,
+    "compressible_vault_dropped": false,
+    "content_chars_before": 7369,
+    "content_chars_after": 8246,
+    "content_chars_reduced": false,
+    "locked_item_ids_present_after": 16,
+    "locked_item_id_expected": 16,
+    "locked_item_retention_pass": true,
+    "local_recovery_reread_snippet_present": true,
+    "meaning_retention_pass": true
+  },
+  "meaning_retention_pass": true
+}

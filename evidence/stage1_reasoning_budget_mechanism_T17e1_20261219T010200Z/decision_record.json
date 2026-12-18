@@ -1,0 +1,44 @@
+{
+  "schema": "mimo-phase-b.stage1-reasoning-budget-mechanism/v1",
+  "item_id": "arxiv2305.04091v3:A1.T17:e1",
+  "evidence_dir": "/tmp/ai-core-mimo-harness/evidence/stage1_reasoning_budget_mechanism_T17e1_20261219T010200Z",
+  "A_baseline_no_budget_no_format": {
+    "finish_reason": "stop",
+    "reasoning_content_present": true,
+    "reasoning_content_chars": 514,
+    "content_chars": 402,
+    "completion_tokens": 430,
+    "prompt_tokens": 110
+  },
+  "B_per_request_reasoning_budget_32": {
+    "finish_reason": "stop",
+    "reasoning_content_present": true,
+    "reasoning_content_chars": 514,
+    "content_chars": 402,
+    "completion_tokens": 430,
+    "prompt_tokens": 110
+  },
+  "C_cli_server_reasoning_budget_32": {
+    "finish_reason": "stop",
+    "reasoning_content_present": true,
+    "reasoning_content_chars": 89,
+    "content_chars": 799,
+    "completion_tokens": 346,
+    "prompt_tokens": 110
+  },
+  "s1_2_T17_e1_reference": {
+    "finish_reason": "stop",
+    "reasoning_content_present": true,
+    "reasoning_content_chars": 514,
+    "content_chars": 402,
+    "completion_tokens": 430,
+    "prompt_tokens": 110
+  },
+  "A_matches_s1_2_T17e1": true,
+  "B_changes_thinking_vs_A": false,
+  "C_changes_thinking_vs_A": true,
+  "decision": "CLI_ONLY_per_request_ignored",
+  "per_request_budget_applied": false,
+  "cli_budget_applied": true,
+  "per_request_budget_wire": "stop_send_use_cli_MIMO_SERVER_REASONING_BUDGET"
+}

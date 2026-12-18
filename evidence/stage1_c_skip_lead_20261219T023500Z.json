@@ -1,0 +1,50 @@
+{
+  "schema": "ai-core.stage1-c-skip-lead/v1",
+  "tests_lead_rerun": "42/42 PASS",
+  "lead_probe_D97": {
+    "generate_calls": 1,
+    "self_check_skipped": true,
+    "revised": false
+  },
+  "lead_probe_B97": {
+    "generate_calls": 3,
+    "self_check_skipped": false,
+    "revised": true,
+    "det": [
+      "multiple_choice_value_mismatch"
+    ]
+  },
+  "skip_condition_actual": "deterministic_constraint_audit zero issues only; NO_CONTRADICTION is not evaluated because self-check is skipped",
+  "s12_saved_answers_would_skip": "16/16",
+  "s12_gold_fail_but_skip": [],
+  "wrong_answer_skip_risk": {
+    "T17e2_The_answer_is_(B)_27/AB": {
+      "det": [],
+      "gold_pass": false,
+      "skipped": true,
+      "generate_calls": 1
+    },
+    "T25e2_yo_ka": {
+      "det": [],
+      "gold_pass": false
+    },
+    "T25e2_xxxx": {
+      "det": [],
+      "gold_pass": false
+    }
+  },
+  "det0_only_sufficient": false,
+  "simple_answer_limit_also_insufficient": "T25e2 yo ka / xxxx are short and would still skip",
+  "confidence_not_sole_gate": true,
+  "licenses": {
+    "Superpowers": "MIT",
+    "Self-Refine": "Apache-2.0",
+    "CoVe_paper": "arXiv:2309.11495 exists",
+    "LangChain_CoVe": "REJECT_FRAMEWORK license null"
+  },
+  "live_9B": "not authorized yet; Track B circular import still failing",
+  "c_only_structural_tests_added": false,
+  "falsification_evidenced": false,
+  "self_correction_evidenced": false,
+  "stage1_complete": false
+}

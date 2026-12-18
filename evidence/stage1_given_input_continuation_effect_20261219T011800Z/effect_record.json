@@ -1,0 +1,26 @@
+{
+  "schema": "mimo-phase-b.stage1-given-input-continuation-effect/v2",
+  "input_tokens_before": 7715,
+  "input_tokens_after": 763,
+  "glue_receipt": {
+    "continuation_tail_count": 1,
+    "message_count_after": 4
+  },
+  "continuation": {
+    "http_status": 200,
+    "finish_reason": "stop",
+    "content": "<tool_call><function=Read><parameter=file_path>/workspace/src/prepare.cjs</parameter></function></tool_call><tool_call><function=Read><parameter=file_path>/workspace/test/boundary.cjs</parameter></function></tool_call>",
+    "content_class": "tool_call_only",
+    "judgment": {
+      "content_nonempty": true,
+      "tool_call_only": true,
+      "usable_stage1_given_input_continuation": false
+    },
+    "completion_tokens": 47,
+    "prompt_tokens": 763
+  },
+  "usable_stage1_given_input_continuation": false,
+  "stage1_complete": false,
+  "production_untouched": true,
+  "strict_rejudged_from_saved_completion_only": true
+}

@@ -1,0 +1,23 @@
+{
+  "schema": "mimo-phase-b.stage1-given-input-continuation-effect/v1",
+  "input_tokens_before": 7735,
+  "input_tokens_after": 760,
+  "continuation": {
+    "http_status": 200,
+    "finish_reason": "stop",
+    "content_chars": 190,
+    "reasoning_content_present": false,
+    "reasoning_content_chars": 0,
+    "completion_tokens": 57,
+    "usable_answer": true,
+    "content_head": "<tool_call><function=exec>const r = await tools.exec_command({cmd:\"pwd && git status --short 2>/dev/null | head -20 && ls -la\",workdir:\"/workspace\"});\ntext(r.output);\n</function></tool_call>"
+  },
+  "glue_receipt_summary": {
+    "content_chars_before": 28923,
+    "content_chars_after": 2908,
+    "message_count_after": 5
+  },
+  "success_requires_usable_continuation_not_tokens_only": true,
+  "stage1_complete": false,
+  "production_untouched": true
+}

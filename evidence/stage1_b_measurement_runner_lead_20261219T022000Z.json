@@ -1,0 +1,26 @@
+{
+  "schema": "ai-core.stage1-b-measurement-runner-lead/v1",
+  "tests_lead_rerun": "38/38 PASS",
+  "planning_default": 1024,
+  "histogram": {
+    "128": 1,
+    "320": 9,
+    "512": 6
+  },
+  "dry_run_launch": false,
+  "auth_env_unset": true,
+  "execute_without_auth": "refused",
+  "execute_with_fake_auth": "authorized_not_implemented_in_dry_path launch False",
+  "gold_leaks": [],
+  "s12_regrade_via_runner": "16/16",
+  "prompt": "verbatim_q_only matches S1-2 measurement_note and 155330Z payload",
+  "http_delta_vs_155330Z": [
+    "cache_prompt",
+    "timings_per_token",
+    "chat_template_kwargs.enable_thinking",
+    "model path vs bench"
+  ],
+  "live_launch_implemented": false,
+  "label": "CONNECTED_NOT_MEASURED",
+  "stage1_complete": false
+}

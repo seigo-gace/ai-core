@@ -1,0 +1,36 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "**A1.T22:e1**\nThree people paid 45 dollars each, so the total paid is:\n3 × 45 = 135 dollars.\nThe total of the bill was **135 dollars**.\n\n**A1.T22:e2**\nThe recipe wants 8 cups of flour. She already put in 2 cups.\n8 − 2 = 6\nShe needs to add **6 more cups**.\n\n**A1.T25:e1**\nWords: Lino, Mariel, Aditya, Elisabeth\nLast letters: o, l, a, h\nConcatenated: **ol ah** (written as \"olah\")\n\n**A1.T25:e2**\nWords: Jacky, Socorro, Mark, Wanda\nLast letters: y, o, k, a\nConcatenated: **yoka**\n\n**A1.T26:e1**\nThe coin starts heads up. None of the four people flipped it, so nothing changed.\nThe coin is still heads up. **Yes.**\n\n**A1.T26:e2**\nThe coin starts heads up. None of the four people flipped it, so nothing changed.\nThe coin is still heads up. **Yes.**"
+      }
+    }
+  ],
+  "created": 1797613611,
+  "model": "/models/base/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+  "system_fingerprint": "b13409-e2dd959de",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 273,
+    "prompt_tokens": 3223,
+    "total_tokens": 3496,
+    "prompt_tokens_details": {
+      "cached_tokens": 32
+    }
+  },
+  "id": "chatcmpl-LdGchVK5pQ3RVojKBBnjt4URYv4mBTNV",
+  "timings": {
+    "cache_n": 32,
+    "prompt_n": 3191,
+    "prompt_ms": 88418.22,
+    "prompt_per_token_ms": 27.70862425571921,
+    "prompt_per_second": 36.089846640206055,
+    "predicted_n": 273,
+    "predicted_ms": 28450.567,
+    "predicted_per_token_ms": 104.59767279411764,
+    "predicted_per_second": 9.560442152172223
+  }
+}

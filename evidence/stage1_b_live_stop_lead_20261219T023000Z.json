@@ -1,0 +1,19 @@
+{
+  "schema": "ai-core.stage1-b-live-stop-lead/v1",
+  "leftover_bench_containers": false,
+  "measurement_python": false,
+  "port_18710": "no_response",
+  "auth_env_unset": true,
+  "production_ai_mimo9b": {
+    "health": "healthy",
+    "cpuset": "0-4",
+    "untouched": true
+  },
+  "preserved": [
+    "stage1_dynamic_budget_measurement_20261218T172628Z",
+    "stage1_dynamic_budget_measurement_20261218T172726Z"
+  ],
+  "remeasure_banned": true,
+  "lead": "ACCEPT stop/cleanup; 16-item live remains aborted; next is native per-request wire, no live yet",
+  "stage1_complete": false
+}

@@ -1,0 +1,2 @@
+MemAvailable:   29543972 kB
+container_removed=true

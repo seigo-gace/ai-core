@@ -1,0 +1,133 @@
+{
+  "schema": "mimo-phase-b.stage1-gold-local-handoff-structural/v1",
+  "max_user_tokens": 4096,
+  "protected_compressible_split": {
+    "schema": "ai-core.mimo-stage1-gold-protected-compressible-split/v1",
+    "protected": {
+      "purpose": "Solve each locked appendix item in order",
+      "no_tools_constraint": "Do not use tools",
+      "confirmed_s12_answer_count": 10,
+      "unresolved_item_ids": [
+        "arxiv2305.04091v3:A1.T22:e1",
+        "arxiv2305.04091v3:A1.T22:e2",
+        "arxiv2305.04091v3:A1.T25:e1",
+        "arxiv2305.04091v3:A1.T25:e2",
+        "arxiv2305.04091v3:A1.T26:e1",
+        "arxiv2305.04091v3:A1.T26:e2"
+      ],
+      "next_continuation_item_id": "arxiv2305.04091v3:A1.T22:e1",
+      "locked_item_id_count": 16,
+      "verbatim_reference_repeats": 0
+    },
+    "compressible": {
+      "reasoning_vault_chars": 2571,
+      "assistant_turns_omitted_by_design": true
+    },
+    "local_compaction_primitive": "mimoagent.compaction.surgery.build_local_compacted_history",
+    "checkpoint_receipt": {
+      "schema": "ai-core.mimo-stage1-given-input-transcript-checkpoint/v1",
+      "checkpoint_kind": "s12_saved_completions_plus_locked_verbatim_q",
+      "not_stage2_git_checkpoint": true,
+      "answered_item_count": 10,
+      "confirmed_item_ids": [
+        "arxiv2305.04091v3:A1.T17:e1",
+        "arxiv2305.04091v3:A1.T17:e2",
+        "arxiv2305.04091v3:A1.T18:e1",
+        "arxiv2305.04091v3:A1.T18:e2",
+        "arxiv2305.04091v3:A1.T19:e1",
+        "arxiv2305.04091v3:A1.T19:e2",
+        "arxiv2305.04091v3:A1.T20:e1",
+        "arxiv2305.04091v3:A1.T20:e2",
+        "arxiv2305.04091v3:A1.T21:e1",
+        "arxiv2305.04091v3:A1.T21:e2"
+      ],
+      "unresolved_item_ids": [
+        "arxiv2305.04091v3:A1.T22:e1",
+        "arxiv2305.04091v3:A1.T22:e2",
+        "arxiv2305.04091v3:A1.T25:e1",
+        "arxiv2305.04091v3:A1.T25:e2",
+        "arxiv2305.04091v3:A1.T26:e1",
+        "arxiv2305.04091v3:A1.T26:e2"
+      ],
+      "next_continuation_item_id": "arxiv2305.04091v3:A1.T22:e1",
+      "confirmed_fingerprints": [
+        {
+          "item_id": "arxiv2305.04091v3:A1.T17:e1",
+          "fingerprint": "The total wages over the 15-day fortnight are:\n\n$$15 \\times 90 = 1350$$\n\nThe total wages for the first 7 days are:\n\n$$7 "
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T17:e2",
+          "fingerprint": "Let me work through this step by step.\n\n**Given:** 27 bottles cost A cents.\n\n**Goal:** Find the cost of B bottles in dol"
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T18:e1",
+          "fingerprint": "3 sprints × 60 meters = 180 meters per session.  \n3 sessions per week × 180 meters = **540 meters per week**."
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T18:e2",
+          "fingerprint": "Here's the breakdown:\n\n- **Contemporary dance:** 20% of 20 students = **4 students**\n- **Remaining students:** 20 − 4 = "
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T19:e1",
+          "fingerprint": "The cafeteria ordered 42 + 7 = 49 apples total. With 9 students taking one apple each, the extra apples are 49 − 9 = 40."
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T19:e2",
+          "fingerprint": "Carol picked 29 carrots and her mom picked 16, so together they picked:\n\n29 + 16 = 45 carrots\n\nIf 38 of them were good, "
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T20:e1",
+          "fingerprint": "70 ÷ 14 = 5\n\nEach package contains **5 white t-shirts**."
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T20:e2",
+          "fingerprint": "19 × 18 = 342 sq ft per room. 342 × 20 = 6,840 sq ft of carpet needed."
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T21:e1",
+          "fingerprint": "Tim stored **26 bales** of hay in the barn (54 − 28 = 26)."
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T21:e2",
+          "fingerprint": "Mary cut 10 roses.\n\n16 − 6 = 10"
+        }
+      ],
+      "item_ids": [
+        "arxiv2305.04091v3:A1.T17:e1",
+        "arxiv2305.04091v3:A1.T17:e2",
+        "arxiv2305.04091v3:A1.T18:e1",
+        "arxiv2305.04091v3:A1.T18:e2",
+        "arxiv2305.04091v3:A1.T19:e1",
+        "arxiv2305.04091v3:A1.T19:e2",
+        "arxiv2305.04091v3:A1.T20:e1",
+        "arxiv2305.04091v3:A1.T20:e2",
+        "arxiv2305.04091v3:A1.T21:e1",
+        "arxiv2305.04091v3:A1.T21:e2",
+        "arxiv2305.04091v3:A1.T22:e1",
+        "arxiv2305.04091v3:A1.T22:e2",
+        "arxiv2305.04091v3:A1.T25:e1",
+        "arxiv2305.04091v3:A1.T25:e2",
+        "arxiv2305.04091v3:A1.T26:e1",
+        "arxiv2305.04091v3:A1.T26:e2"
+      ]
+    }
+  },
+  "handoff": {
+    "purpose_retained": true,
+    "constraints_plain_text_no_tools": true,
+    "confirmed_s12_facts_retained": true,
+    "confirmed_s12_fact_count": 10,
+    "confirmed_s12_fact_expected": 10,
+    "unresolved_items_marked": true,
+    "next_verbatim_question_marked": true,
+    "locked_item_ids_present_after": 16,
+    "locked_item_id_expected": 16,
+    "locked_item_retention_pass": true,
+    "local_recovery_reread_snippet_present": true,
+    "meaning_retention_pass": true
+  },
+  "meaning_retention_pass": true,
+  "comparison_run": false,
+  "model_inference": false,
+  "production_untouched": true
+}

@@ -1,0 +1,48 @@
+{
+  "schema": "ai-core.stage1-gold-native-compact-structural-lead/v1",
+  "utc_written": "20261218T165500Z",
+  "jst": "2026-12-19 01:55 JST",
+  "live_inference": false,
+  "remeasured_013700Z": false,
+  "glue_sha256": "fffa347df217bc99fc91a2999c66467e4fc006a3a4415dc7f7b3248e588a5efc",
+  "gold_builder_sha256": "0d7b61f9ee40307969fb6081efe26156321becc8cfacb15f2dbdfe573d613af4",
+  "tests": "Lead re-ran native handoff + gold-lock + continuation tests: 13/13 PASS",
+  "old_013700Z_arm_c_input": {
+    "first_user_was_compressible_vault": true,
+    "metadata_present": true,
+    "unresolved_header_in_first_user": false
+  },
+  "fixed_native_input": {
+    "roles": [
+      "system",
+      "user",
+      "user"
+    ],
+    "metadata_stripped": true,
+    "first_user_purpose": true,
+    "first_user_confirmed_s12_markers": 10,
+    "first_user_unresolved_verbatim": 6,
+    "second_user_is_compressible_vault": true,
+    "remaining_s12_answers_copied": false,
+    "unresolved_distinctive_gold_olah_yoka_absent": true
+  },
+  "fake_native_do_compact": {
+    "anchor_present": true,
+    "unresolved_verbatim_after": 6,
+    "confirmed_s12_facts": 10,
+    "locked_ids": 16,
+    "vault_dropped": true,
+    "meaning_retention_pass": true,
+    "native_structural_handoff_pass": true
+  },
+  "lead_decision": "ACCEPT_STRUCTURAL_NATIVE_HANDOFF",
+  "live_native_meaning_retention": "UNKNOWN_UNTIL_BOUNDED_NATIVE_ONLY_RECHECK",
+  "do_not_remeasure": [
+    "013700Z A",
+    "013700Z B",
+    "013700Z D",
+    "013700Z C failed connection",
+    "repair prompt"
+  ],
+  "stage1_complete": false
+}

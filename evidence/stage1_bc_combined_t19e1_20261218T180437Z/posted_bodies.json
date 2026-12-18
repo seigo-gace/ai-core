@@ -1,0 +1,46 @@
+{
+  "bodies": [
+    {
+      "model": "bench",
+      "temperature": 0.4,
+      "seed": 1,
+      "max_tokens": 1024,
+      "stream": false,
+      "chat_template_kwargs": {
+        "enable_thinking": true
+      },
+      "messages": [
+        {
+          "role": "system",
+          "content": "You solve the supplied question using plain text only. No tools or file access. A first-pass answer is not proof it satisfies the verbatim question. Re-read only the supplied question text. Build a short checklist from its explicit constraints (counts, do/don't rules, remaining quantities, required format). Check whether the answer contradicts any listed item using question-visible facts only. If a check cannot be decided from the question and answer alone, mark it UNKNOWN rather than inventing facts. Do not use tools, files, or grading keys."
+        },
+        {
+          "role": "user",
+          "content": "Answer the following verbatim question. Plain text only.\n\nThe school cafeteria ordered 42 red apples and 7 green apples for students lunches. But, if only 9 students wanted fruit, how many extra did the cafeteria end up with?"
+        }
+      ],
+      "reasoning_budget_tokens": 1024
+    },
+    {
+      "model": "bench",
+      "temperature": 0.4,
+      "seed": 1,
+      "max_tokens": 1024,
+      "stream": false,
+      "chat_template_kwargs": {
+        "enable_thinking": true
+      },
+      "messages": [
+        {
+          "role": "system",
+          "content": "You solve the supplied question using plain text only. No tools or file access. A first-pass answer is not proof it satisfies the verbatim question. Re-read only the supplied question text. Build a short checklist from its explicit constraints (counts, do/don't rules, remaining quantities, required format). Check whether the answer contradicts any listed item using question-visible facts only. If a check cannot be decided from the question and answer alone, mark it UNKNOWN rather than inventing facts. Do not use tools, files, or grading keys."
+        },
+        {
+          "role": "user",
+          "content": "Self-check pass only. Do not rewrite the full answer yet.\n\nVERBATIM QUESTION:\nThe school cafeteria ordered 42 red apples and 7 green apples for students lunches. But, if only 9 students wanted fruit, how many extra did the cafeteria end up with?\n\nFIRST-PASS ANSWER:\nThe cafeteria ordered 42 red apples + 7 green apples = 49 apples total.\n\nOnly 9 students wanted fruit, so they used 9 apples.\n\nExtra apples = 49 - 9 = 40.\n\nThe cafeteria ended up with 40 extra apples.\n\nEXPLICIT CONSTRAINT CHECKLIST (from the question text only):\n- [quantity_or_aggregate] how many\n- [visible_operands] question mentions numbers: 42, 7, 9\n\nFor each checklist item, state whether the first-pass answer contradicts it (CONTRADICTS), supports it (CONSISTENT), or is undecidable (UNKNOWN). Then end with exactly one line:\nVERDICT: NO_CONTRADICTION\nor\nVERDICT: CONTRADICTION_FOUND\nfollowed by bullets listing only CONTRADICTS items."
+        }
+      ],
+      "reasoning_budget_tokens": 1024
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "schema": "ai-core.mimo-stage1-given-input-continuation/v1",
+  "stage1_path": "given_input_local_compaction_plus_single_continuation_turn",
+  "generative_native_do_compact": false,
+  "tool_loop_required": false,
+  "mimoagent_slice": {
+    "status": "SKIPPED",
+    "asset": "mimoagent.compaction.surgery",
+    "revision": "c3df8469f250b15e7906487a6d52be4c1827a509",
+    "reason": "NO_COMPACT_BOUNDARY"
+  },
+  "local_compaction": {
+    "status": "USED",
+    "asset": "MiMoCode.build_local_compacted_history",
+    "revision": "044040f973cdcfbc0dc56ca89e68e1930e305ddc",
+    "generative": false,
+    "max_user_tokens": 512
+  },
+  "message_count_before": 6,
+  "message_count_after": 5,
+  "content_chars_before": 28923,
+  "content_chars_after": 2908,
+  "continuation_user_chars": 72,
+  "max_user_tokens": 512
+}

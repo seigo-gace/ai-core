@@ -1,0 +1,25 @@
+[
+  {
+    "role": "system",
+    "content": "You are solving published math-reasoning benchmark problems. Respond in plain text only. Do not use tools, shell, or file access."
+  },
+  {
+    "role": "user",
+    "content": "Solve each locked appendix item in order. Plain text only. Do not use tools.\n\nLocked item ids: arxiv2305.04091v3:A1.T17:e1, arxiv2305.04091v3:A1.T17:e2, arxiv2305.04091v3:A1.T18:e1, arxiv2305.04091v3:A1.T18:e2, arxiv2305.04091v3:A1.T19:e1, arxiv2305.04091v3:A1.T19:e2, arxiv2305.04091v3:A1.T20:e1, arxiv2305.04091v3:A1.T20:e2, arxiv2305.04091v3:A1.T21:e1, arxiv2305.04091v3:A1.T21:e2, arxiv2305.04091v3:A1.T22:e1, arxiv2305.04091v3:A1.T22:e2, arxiv2305.04091v3:A1.T25:e1, arxiv2305.04091v3:A1.T25:e2, arxiv2305.04091v3:A1.T26:e1, arxiv2305.04091v3:A1.T26:e2\n\nConfirmed model answers from saved S1-2 completions (grading gold not included):\n[arxiv2305.04091v3:A1.T17:e1] confirmed S1-2 answer:\nThe total wages over the 15-day fortnight are:\n\n$$15 \\times 90 = 1350$$\n\nThe total wages for the first 7 days are:\n\n$$7 \\times 87 = 609$$\n\nThe total wages for the last 7 days are:\n\n$$7 \\times 92 = 644$$\n\nThe 8th day is the middle day. Let "
+  },
+  {
+    "role": "user",
+    "content": "Unresolved locked verbatim questions (full text):\n\n[arxiv2305.04091v3:A1.T22:e1]\nAfter eating at the restaurant, Sally, Sam, and Alyssa decided to divide the bill evenly. If each person paid 45 dollars, what was the total of the bill ?\n\n[arxiv2305.04091v3:A1.T22:e2]\nMary is baking a cake. The recipe wants 8 cups of flour. She already put in 2 cups. How many more cups does she need to add ?\n\n[arxiv2305.04091v3:A1.T25:e1]\nTake the last letters of each words in \"Lino Mariel Aditya Elisabeth\" and concatenate them\n\n[arxiv2305.04091v3:A1.T25:e2]\nTake the last letters of each words in \"Jacky Socorro Mark Wanda\" and concatenate them\n\n[arxiv2305.04091v3:A1.T26:e1]\nA coin is heads up. Walter does not flip the coin. Mikayla does not flip the coin. Larry does not flip the coin. Ryan does not flip the coin. Is the coin still heads up? Note that \"flip\" here means \"reverse\".\n\n[arxiv2305.04091v3:A1.T26:e2]\nA coin is heads up. Lorena does not flip the coin. Shana does not flip the coin. Priscilla does not flip the coin. Summer does not flip the coin. Is the coin still heads up? Note that \"flip\" here means \"reverse\"",
+    "metadata": {
+      "tier": "protected_unresolved_verbatim"
+    }
+  },
+  {
+    "role": "user",
+    "content": "Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:\nNo model-generated compaction summary is available because the summary request was not admitted or the upstream inference transport failed. Continue from the current workspace and candidate checkpoints. Re-read only exact archived observation ranges needed for the next action; do not assume an omitted tool result succeeded."
+  },
+  {
+    "role": "user",
+    "content": "Continue the same problem set from where you stopped. State the next item id you are working on and your reasoning in plain text only. Do not use tools."
+  }
+]

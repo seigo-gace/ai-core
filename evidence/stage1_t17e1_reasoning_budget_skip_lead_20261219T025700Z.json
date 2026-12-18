@@ -1,0 +1,59 @@
+{
+  "schema": "ai-core.stage1-lead-t17e1-reasoning-budget-skip/v1",
+  "recorded_at_jst": "2026-12-19T02:57:00+09:00",
+  "stage1": "INCOMPLETE",
+  "live_9b": "NOT_AUTHORIZED",
+  "remeasure_174213Z": "FORBIDDEN",
+  "t17e1_reasoning_content": {
+    "classification": "FIELD_ABSENT",
+    "not_empty_string": true,
+    "original": "/tmp/ai-core-mimo-harness/evidence/stage1_bc_combined_t17e1_20261218T174213Z/response_generate_1.json",
+    "message_keys": ["role", "content"],
+    "reasoning_content_key_present": false,
+    "reasoning_key_present": false,
+    "source_definition": "_reasoning_content_observables returns present=False, chars=0 only when both reasoning_content and reasoning are None",
+    "s12_same_item": {
+      "dir": "/home/admin1/mimo-phase-b-20261217/bench/results/20261218T150628Z/",
+      "reasoning_content_key_present": true,
+      "chars": 514,
+      "completion_tokens": 430
+    },
+    "s12_locked16_reasoning_content": {
+      "present": 11,
+      "absent": 5,
+      "empty_string": 0
+    },
+    "signal_514_to_0": "STRONG_BUDGET_OR_PATH_SIGNAL",
+    "cause": "UNKNOWN"
+  },
+  "in_use_llama_cpp": {
+    "stage1_disposable": "b13409 / e2dd959de",
+    "production": "b11151 / bd4f514db unchanged",
+    "reasoning_budget_tokens_semantics": "MAX_TOKEN_BUDGET_WITH_FORCED_END_WHEN_EXHAUSTED",
+    "not": "forced_thinking_zero_for_value_1024",
+    "cli_help": "token budget for thinking: -1 for unrestricted, 0 for immediate end, N>0 for token budget (default: -1)",
+    "common_h": "-1 = disabled, >= 0 = token budget",
+    "sampler": "counts thinking tokens after start tag; remaining<=0 forces end sequence; apply() is passthrough unless FORCING",
+    "t17e1_thinking_field_absent_at_budget_1024": "UNEXPECTED",
+    "budget_value_review": "Do not lower 1024 on this evidence. 1024 is not a suppress-to-zero setting. Record on Issue 41."
+  },
+  "skip_redesign": {
+    "decision": "SUSPEND_SKIP",
+    "reason": "det-0 insufficient; thinking-happened insufficient for T25e2 yo ka; answer simplicity insufficient; confidence must not be stop basis",
+    "new_path": "always self-check after first answer; det audit remains gold-free issue source; at most one revision; missing VERDICT fail-closed",
+    "confidence_only_stop": false
+  },
+  "additional_live": {
+    "same_question_remeasure": "FORBIDDEN",
+    "authorize_now": false,
+    "reason": "skip redesign not yet Lead-accepted; 174213Z reasoning field absent so budget application unproven",
+    "after_skip_accept_candidate": "one new question, not T17e1; prefer S1-2 item that previously had reasoning_content, e.g. T19e1"
+  },
+  "project1_issue41": {
+    "status": "In Progress",
+    "gate": "SOURCE_COMPLETE",
+    "change_unit": "Causal projection8627d1d SourcePASS; CI/reflection and changed-input same-run resume pending",
+    "mutation_owner": "Codex — sole DebugAI product developer (Master 2026-10-11)",
+    "mismatch_with_stage1": true
+  }
+}

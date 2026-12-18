@@ -1,0 +1,18 @@
+{
+  "schema": "ai-core.stage1-c-http-adapter-lead/v1",
+  "tests_lead_rerun": "33/33 PASS",
+  "auth_env_unset": true,
+  "unauthorized_transport_calls": 0,
+  "fake_authorized_revised": true,
+  "default_endpoint": "http://127.0.0.1:8080/v1/chat/completions",
+  "host_8080_listening": true,
+  "host_8080_owner": "UNKNOWN",
+  "http_timeout_seconds": 120,
+  "t21e2_gold_10_was_substring_of_1024": true,
+  "live_post": false,
+  "label": "CONNECTED_NOT_MEASURED",
+  "lead": "ACCEPT HTTP adapter skeleton; REJECT live authorization until default endpoint is not 8080 and timeout is Stage 1 safe",
+  "falsification_evidenced": false,
+  "self_correction_evidenced": false,
+  "stage1_complete": false
+}

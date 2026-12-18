@@ -1,0 +1,31 @@
+{
+  "schema": "ai-core.stage1-bc-combined-receipt-lead/v1",
+  "lead_rerun_tests": "11/11 PASS",
+  "live_dir_174213Z_unchanged": true,
+  "fake_live_receipt": {
+    "completion_original_embedded": true,
+    "finish_reason": "stop",
+    "reasoning_content_present": false,
+    "reasoning_content_chars": 0,
+    "completion_tokens": 107,
+    "reasoning_budget_tokens_sent": 1024,
+    "thinking_tokens": null,
+    "thinking_tokens_status": "ABSENT_NOT_INVENTED",
+    "live_post_performed_top_and_wire": [
+      true,
+      true
+    ],
+    "claimed_applied": false
+  },
+  "fake_when_usage_has_reasoning_tokens": {
+    "thinking_tokens": 33,
+    "status_omitted": true
+  },
+  "injected_live_post_performed_both_false": true,
+  "dry_run_live_post_performed_both_false": true,
+  "receipt_fix_accepted": true,
+  "further_combined_t17e1_live_authorized": false,
+  "reason_no_remeasure": "174213Z already Lead-regraded; remasure banned; receipt gaps can be read from preserved response/posted_bodies",
+  "budget_application_proven": false,
+  "stage1_complete": false
+}

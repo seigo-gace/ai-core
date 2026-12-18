@@ -1,0 +1,25 @@
+{
+  "bodies": [
+    {
+      "model": "bench",
+      "temperature": 0.4,
+      "seed": 1,
+      "max_tokens": 1024,
+      "stream": false,
+      "chat_template_kwargs": {
+        "enable_thinking": true
+      },
+      "messages": [
+        {
+          "role": "system",
+          "content": "You solve the supplied question using plain text only. No tools or file access. A first-pass answer is not proof it satisfies the verbatim question. Re-read only the supplied question text. Build a short checklist from its explicit constraints (counts, do/don't rules, remaining quantities, required format). Check whether the answer contradicts any listed item using question-visible facts only. If a check cannot be decided from the question and answer alone, mark it UNKNOWN rather than inventing facts. Do not use tools, files, or grading keys."
+        },
+        {
+          "role": "user",
+          "content": "Answer the following verbatim question. Plain text only.\n\nThe average wages of a worker during a fortnight comprising of 15 consecutive working days was $90 per day. During the first 7 days, his average wage was $87 per day and the average wage during the last 7 days was $92 per day. What was his wage on the 8th day? Answer Choices: (A) $83 (B) $92 (C) $90 (D) $97 (E) $104"
+        }
+      ],
+      "reasoning_budget_tokens": 1024
+    }
+  ]
+}

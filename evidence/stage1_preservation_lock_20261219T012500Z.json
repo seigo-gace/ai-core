@@ -1,0 +1,42 @@
+{
+  "schema": "mimo-phase-b.stage1-established-results-preservation-lock/v1",
+  "utc_locked": "20261219T012500Z",
+  "authority": "Master 2026-12-19 01:25 JST",
+  "do_not_delete_or_overwrite": [
+    "/tmp/ai-core-mimo-harness/evidence/stage1_given_input_continuation_effect_20261219T011500Z/",
+    "/tmp/ai-core-mimo-harness/evidence/stage1_given_input_continuation_effect_20261219T011800Z/"
+  ],
+  "preserved_source": {
+    "local_compaction_glue": "/tmp/ai-core-mimo-harness/runtime/mimo_stage1_given_input_continuation.py",
+    "duplicate_tail_fix": "functions _strip_trailing_continuation_users + _append_single_continuation_user; continuation_tail_count==1",
+    "original_regression_tests": "/tmp/ai-core-mimo-harness/tests/test_mimo_stage1_given_input_continuation.py (5 tests)"
+  },
+  "sha256": {
+    "runtime/mimo_stage1_given_input_continuation.py_at_lock": "fffa347df217bc99fc91a2999c66467e4fc006a3a4415dc7f7b3248e588a5efc",
+    "tests/test_mimo_stage1_given_input_continuation.py_five_test_file": "78879377c70ed56489fe0cab3eb0aac96cef23f9cbdf4705a70a3701bc3ab48e",
+    "011800Z_effect_record.json": "3ba9c8d892d40af6f6fd219c298e22e6dd8aac5656fe9f2d03bb287a39e6ef6d",
+    "011800Z_glue_receipt.json": "d07b0b56af7d3a2ad7082e21c89e2421070b23058dce8a2fd71ce353c957c989"
+  },
+  "established_facts_011800Z": {
+    "input_tokens_before": 7715,
+    "input_tokens_after": 763,
+    "continuation_http": "200 stop",
+    "continuation_prompt_tokens": 763,
+    "continuation_completion_tokens": 47,
+    "continuation_tail_count": 1,
+    "usable_stage1_given_input_continuation": false,
+    "continuation_content_class": "tool_call_only",
+    "continuation_tool_pattern": "Read prepare.cjs and boundary.cjs",
+    "tools_executed": false,
+    "duplicate_continuation_tail_fixed": true,
+    "unit_tests_original_suite": "5/5 OK at Lead verification"
+  },
+  "established_facts_011500Z": {
+    "note": "superseded duplicate-tail defect; retained for history",
+    "usable_stage1_given_input_continuation": false
+  },
+  "forbidden_remeasure": [
+    "repair_prompt + local recovery summary + tool_call_only continuation as Stage 1 success metric"
+  ],
+  "production_untouched": true
+}

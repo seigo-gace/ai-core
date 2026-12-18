@@ -1,0 +1,36 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "arxiv2305.04091v3:A1.T22:e1\nThree people each paid $45. Total paid = 3 × 45 = $135. Assuming the bill was split evenly with no tip mentioned, the total bill was $135.\n\narxiv2305.04091v3:A1.T22:e2\nThe recipe needs 8 cups of flour. She already put in 2 cups. More needed = 8 − 2 = 6 cups.\n\narxiv2305.04091v3:A1.T25:e1\nWords: Lino, Mariel, Aditya, Elisabeth. Last letters: o, l, a, h. Concatenated: \"olah\".\n\narxiv2305.04091v3:A1.T25:e2\nWords: Jacky, Socorro, Mark, Wanda. Last letters: y, o, k, a. Concatenated: \"yoka\".\n\narxiv2305.04091v3:A1.T26:e1\nThe coin starts heads up. Nobody flips it, so it remains heads up. Answer: Yes.\n\narxiv2305.04091v3:A1.T26:e2\nThe coin starts heads up. Nobody flips it, so it remains heads up. Answer: Yes."
+      }
+    }
+  ],
+  "created": 1797612021,
+  "model": "/models/base/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+  "system_fingerprint": "b13409-e2dd959de",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 317,
+    "prompt_tokens": 3125,
+    "total_tokens": 3442,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "id": "chatcmpl-hAIp27pcIy0XxMtti2QGISngtiOBQk2y",
+  "timings": {
+    "cache_n": 0,
+    "prompt_n": 3125,
+    "prompt_ms": 86132.037,
+    "prompt_per_token_ms": 27.56225184,
+    "prompt_per_second": 36.28150580021694,
+    "predicted_n": 317,
+    "predicted_ms": 38046.06,
+    "predicted_per_token_ms": 120.3989240506329,
+    "predicted_per_second": 8.3057220642558
+  }
+}

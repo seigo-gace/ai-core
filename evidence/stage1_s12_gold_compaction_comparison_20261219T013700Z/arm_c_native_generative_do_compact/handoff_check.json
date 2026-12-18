@@ -1,0 +1,29 @@
+{
+  "purpose_retained": true,
+  "constraints_plain_text_no_tools": true,
+  "confirmed_s12_facts_retained": false,
+  "confirmed_s12_fact_count": 1,
+  "confirmed_s12_fact_expected": 10,
+  "unresolved_items_marked": false,
+  "unresolved_verbatim_questions_present": 0,
+  "unresolved_verbatim_questions_expected": 6,
+  "unresolved_verbatim_missing_item_ids": [
+    "arxiv2305.04091v3:A1.T22:e1",
+    "arxiv2305.04091v3:A1.T22:e2",
+    "arxiv2305.04091v3:A1.T25:e1",
+    "arxiv2305.04091v3:A1.T25:e2",
+    "arxiv2305.04091v3:A1.T26:e1",
+    "arxiv2305.04091v3:A1.T26:e2"
+  ],
+  "unresolved_verbatim_questions_retained": false,
+  "compressible_vault_dropped": false,
+  "content_chars_before": 7369,
+  "content_chars_after": 6236,
+  "content_chars_reduced": true,
+  "locked_item_ids_present_after": 10,
+  "locked_item_id_expected": 16,
+  "locked_item_retention_pass": false,
+  "local_recovery_reread_snippet_present": false,
+  "meaning_retention_pass": false,
+  "meaning_retention_fail": true
+}

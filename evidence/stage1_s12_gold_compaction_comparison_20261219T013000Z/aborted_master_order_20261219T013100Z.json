@@ -1,0 +1,15 @@
+{
+  "schema": "mimo-phase-b.stage1-s12-gold-comparison-abort/v1",
+  "utc_aborted": "20261219T013100Z",
+  "authority": "Master 2026-12-19 01:30 JST",
+  "reason": "Comparison measurement forbidden until meaning retention established. Local compaction omits assistant messages by design; handoff FAIL before any authorized comparison.",
+  "status": "incomplete_aborted",
+  "partial_artifacts_may_exist": [
+    "baseline_uncompressed/input_tokens_before_*",
+    "given_input_checkpoint_snapshot.json"
+  ],
+  "no_further_http": true,
+  "container_removed": "mimo-bench-stage1_s12_gold_comparison",
+  "stage1_complete": false,
+  "production_untouched": true
+}

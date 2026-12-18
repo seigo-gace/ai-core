@@ -1,0 +1,36 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "- [quantity_or_aggregate] how much: UNKNOWN\n- [multiple_choice] Answer must select one listed choice (A, B, C, D, E): CONTRADICTS\n- [visible_operands] question mentions numbers: 27, 2700, 27, 270, 2700, 27: CONSISTENT\n\nVERDICT: CONTRADICTION_FOUND\n- [multiple_choice] Answer must select one listed choice (A, B, C, D, E): CONTRADICTS"
+      }
+    }
+  ],
+  "created": 1797617336,
+  "model": "bench",
+  "system_fingerprint": "b13409-e2dd959de",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 120,
+    "prompt_tokens": 425,
+    "total_tokens": 545,
+    "prompt_tokens_details": {
+      "cached_tokens": 113
+    }
+  },
+  "id": "chatcmpl-3tupwUcxysjkMcyaMHWvWqqmHRBj3lk6",
+  "timings": {
+    "cache_n": 113,
+    "prompt_n": 312,
+    "prompt_ms": 8482.28,
+    "prompt_per_token_ms": 27.186794871794874,
+    "prompt_per_second": 36.78256317876797,
+    "predicted_n": 120,
+    "predicted_ms": 9820.124,
+    "predicted_per_token_ms": 82.52205042016807,
+    "predicted_per_second": 12.117973255734857
+  }
+}

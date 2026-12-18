@@ -1,0 +1,23 @@
+{
+  "first_answer": "Total over 15 days = 15 × 90 = 1350.\nFirst 7 days = 7 × 87 = 609.\nLast 7 days = 7 × 92 = 644.\nSum of first 7 + last 7 = 1253.\n8th day = 1350 − 1253 = 97.\n\nAnswer: (D) $97",
+  "self_check_raw": "",
+  "final_answer": "Total over 15 days = 15 × 90 = 1350.\nFirst 7 days = 7 × 87 = 609.\nLast 7 days = 7 × 92 = 644.\nSum of first 7 + last 7 = 1253.\n8th day = 1350 − 1253 = 97.\n\nAnswer: (D) $97",
+  "self_check_skipped": true,
+  "generate_call_count": 1,
+  "per_post_observables": [
+    {
+      "generate_index": 1,
+      "observables": {
+        "finish_reason": "stop",
+        "reasoning_content_chars": 0,
+        "completion_tokens": 107,
+        "usage_keys_present": [
+          "completion_tokens",
+          "prompt_tokens",
+          "prompt_tokens_details",
+          "total_tokens"
+        ]
+      }
+    }
+  ]
+}

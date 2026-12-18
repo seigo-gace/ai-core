@@ -1,0 +1,76 @@
+{
+  "schema": "ai-core.mimo-stage1-gold-lock-given-input/v2",
+  "gold_lock_path": "/home/admin1/mimo-phase-b-20261217/bench/stage1_published_appendix_gold_lock.json",
+  "s12_results_dir": "/home/admin1/mimo-phase-b-20261217/bench/results/20261218T150628Z",
+  "included_item_count": 16,
+  "answered_item_count": 10,
+  "confirmed_item_ids": [
+    "arxiv2305.04091v3:A1.T17:e1",
+    "arxiv2305.04091v3:A1.T17:e2",
+    "arxiv2305.04091v3:A1.T18:e1",
+    "arxiv2305.04091v3:A1.T18:e2",
+    "arxiv2305.04091v3:A1.T19:e1",
+    "arxiv2305.04091v3:A1.T19:e2",
+    "arxiv2305.04091v3:A1.T20:e1",
+    "arxiv2305.04091v3:A1.T20:e2",
+    "arxiv2305.04091v3:A1.T21:e1",
+    "arxiv2305.04091v3:A1.T21:e2"
+  ],
+  "unresolved_item_ids": [
+    "arxiv2305.04091v3:A1.T22:e1",
+    "arxiv2305.04091v3:A1.T22:e2",
+    "arxiv2305.04091v3:A1.T25:e1",
+    "arxiv2305.04091v3:A1.T25:e2",
+    "arxiv2305.04091v3:A1.T26:e1",
+    "arxiv2305.04091v3:A1.T26:e2"
+  ],
+  "next_continuation_item_id": "arxiv2305.04091v3:A1.T22:e1",
+  "verbatim_reference_repeats": 1,
+  "transcript_chars": 8083,
+  "confirmed_fingerprints": [
+    {
+      "item_id": "arxiv2305.04091v3:A1.T17:e1",
+      "fingerprint": "The total wages over the 15-day fortnight are:\n\n$$15 \\times 90 = 1350$$\n\nThe total wages for the first 7 days are:\n\n$$7"
+    },
+    {
+      "item_id": "arxiv2305.04091v3:A1.T17:e2",
+      "fingerprint": "Let me work through this step by step.\n\n**Given:** 27 bottles cost A cents.\n\n**Goal:** Find the cost of B bottles in dol"
+    },
+    {
+      "item_id": "arxiv2305.04091v3:A1.T18:e1",
+      "fingerprint": "3 sprints × 60 meters = 180 meters per session.  \n3 sessions per week × 180 meters = **540 meters per week**."
+    },
+    {
+      "item_id": "arxiv2305.04091v3:A1.T18:e2",
+      "fingerprint": "Here's the breakdown:\n\n- **Contemporary dance:** 20% of 20 students = **4 students**\n- **Remaining students:** 20 − 4 ="
+    },
+    {
+      "item_id": "arxiv2305.04091v3:A1.T19:e1",
+      "fingerprint": "The cafeteria ordered 42 + 7 = 49 apples total. With 9 students taking one apple each, the extra apples are 49 − 9 = 40."
+    },
+    {
+      "item_id": "arxiv2305.04091v3:A1.T19:e2",
+      "fingerprint": "Carol picked 29 carrots and her mom picked 16, so together they picked:\n\n29 + 16 = 45 carrots\n\nIf 38 of them were good,"
+    },
+    {
+      "item_id": "arxiv2305.04091v3:A1.T20:e1",
+      "fingerprint": "70 ÷ 14 = 5\n\nEach package contains **5 white t-shirts**."
+    },
+    {
+      "item_id": "arxiv2305.04091v3:A1.T20:e2",
+      "fingerprint": "19 × 18 = 342 sq ft per room. 342 × 20 = 6,840 sq ft of carpet needed."
+    },
+    {
+      "item_id": "arxiv2305.04091v3:A1.T21:e1",
+      "fingerprint": "Tim stored **26 bales** of hay in the barn (54 − 28 = 26)."
+    },
+    {
+      "item_id": "arxiv2305.04091v3:A1.T21:e2",
+      "fingerprint": "Mary cut 10 roses.\n\n16 − 6 = 10"
+    }
+  ],
+  "stage1_checkpoint_kind": "saved_given_input_transcript_snapshot",
+  "tools_in_system_prompt": false,
+  "repair_prompt": false,
+  "synthetic_progress_claims": false
+}

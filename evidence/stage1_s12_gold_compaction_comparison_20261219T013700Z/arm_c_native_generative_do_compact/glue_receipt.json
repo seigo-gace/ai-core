@@ -1,0 +1,22 @@
+{
+  "schema": "ai-core.mimo-stage1-given-input-continuation/v1",
+  "stage1_path": "given_input_native_do_compact_plus_single_continuation_turn",
+  "generative_native_do_compact": true,
+  "tool_loop_required": false,
+  "native_compaction": {
+    "generative_native_do_compact": true,
+    "tool_loop_required": false,
+    "native_compact_applied": true,
+    "compact_count_before": 0,
+    "compact_count_after": 1,
+    "message_count_before": 4,
+    "message_count_after": 4,
+    "content_chars_before": 7369,
+    "content_chars_after": 6105,
+    "http_capture_count": 2
+  },
+  "message_count_before": 4,
+  "message_count_working": 4,
+  "message_count_after": 5,
+  "continuation_tail_count": 1
+}

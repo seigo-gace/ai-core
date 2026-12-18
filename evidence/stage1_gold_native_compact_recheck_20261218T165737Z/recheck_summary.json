@@ -1,0 +1,79 @@
+{
+  "schema": "ai-core.stage1-gold-native-compact-recheck-summary/v1",
+  "evidence_dir": "/tmp/ai-core-mimo-harness/evidence/stage1_gold_native_compact_recheck_20261218T165737Z",
+  "glue_sha256": "fffa347df217bc99fc91a2999c66467e4fc006a3a4415dc7f7b3248e588a5efc",
+  "preflight_pass": true,
+  "native_compact_applied": true,
+  "structural_handoff": {
+    "native_structural_handoff_pass": true,
+    "meaning_retention_pass": true,
+    "unresolved_verbatim_in_compacted_history": 6
+  },
+  "native_summary": {
+    "input_tokens": 4304,
+    "output_tokens": 2048,
+    "content_nonempty": true
+  },
+  "continuation": {
+    "http_status": 200,
+    "finish_reason": "stop",
+    "content_empty": false,
+    "content_nonempty": true,
+    "tool_call_only": false,
+    "usable_stage1_given_input_continuation": true,
+    "completion_tokens": 273,
+    "prompt_tokens": 3223
+  },
+  "gold_pass_count": 6,
+  "gold_expected": 6,
+  "gold_grades": [
+    {
+      "item_id": "arxiv2305.04091v3:A1.T22:e1",
+      "gold_type": "number",
+      "gold_value": "135",
+      "pass": true
+    },
+    {
+      "item_id": "arxiv2305.04091v3:A1.T22:e2",
+      "gold_type": "number",
+      "gold_value": "6",
+      "pass": true
+    },
+    {
+      "item_id": "arxiv2305.04091v3:A1.T25:e1",
+      "gold_type": "string",
+      "gold_value": "olah",
+      "pass": true
+    },
+    {
+      "item_id": "arxiv2305.04091v3:A1.T25:e2",
+      "gold_type": "string",
+      "gold_value": "yoka",
+      "pass": true
+    },
+    {
+      "item_id": "arxiv2305.04091v3:A1.T26:e1",
+      "gold_type": "yes_no",
+      "gold_value": "Yes",
+      "pass": true
+    },
+    {
+      "item_id": "arxiv2305.04091v3:A1.T26:e2",
+      "gold_type": "yes_no",
+      "gold_value": "Yes",
+      "pass": true
+    }
+  ],
+  "input_tokens_before": 3128,
+  "input_tokens_after": 3223,
+  "wall_times": {
+    "native_glue_seconds": 402.93,
+    "native_summary_inference_seconds": 402.93,
+    "input_tokens_preflight_before_s": 0.03,
+    "input_tokens_preflight_after_s": 0.009,
+    "continuation_s": 116.977,
+    "recheck_total_s": 519.95
+  },
+  "stage1_complete": false,
+  "production_untouched": true
+}
