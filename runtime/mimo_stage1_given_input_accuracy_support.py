@@ -15,6 +15,7 @@ from runtime.mimo_public_inference import (
     SUPERPOWERS_REVISION,
     completion_verification_guidance,
 )
+from runtime.mimo_given_input_difficulty import extract_given_input_difficulty_features
 
 _SCHEMA = "ai-core.mimo-stage1-given-input-accuracy-support/v1"
 _MAX_REVISION_PASSES = 1
@@ -62,6 +63,7 @@ class BoundedTwoPassResult:
     reasoning_content_present: bool = False
     reasoning_content_chars: int = 0
     first_pass_thinking_probe_available: bool = False
+    self_check_policy: dict[str, Any] = field(default_factory=dict)
 
     def to_receipt(self) -> dict[str, Any]:
         self_check_skipped = not self.self_check_raw
@@ -84,6 +86,7 @@ class BoundedTwoPassResult:
             "reasoning_content_present": self.reasoning_content_present,
             "reasoning_content_chars": self.reasoning_content_chars,
             "first_pass_thinking_probe_available": self.first_pass_thinking_probe_available,
+            "self_check_policy": dict(self.self_check_policy),
             "public_asset_receipt": self.public_asset_receipt,
             "no_gold_in_prompts": prompts_contain_no_gold_leak(
                 [str(m.get("content", "")) for m in self.messages_trace]
@@ -125,6 +128,29 @@ def prompts_contain_no_gold_leak(texts: Sequence[str]) -> bool:
     return not any(marker.casefold() in joined for marker in _GOLD_LEAK_MARKERS)
 
 
+def model_self_correction_evidenced(
+    result: BoundedTwoPassResult,
+    first_grade: dict[str, Any],
+    final_grade: dict[str, Any],
+) -> bool:
+    """Apply the strict evidence rule for one bounded model correction.
+
+    Independent grading is required: a deterministic audit or a final answer
+    alone cannot promote this flag. The model self-check must have identified a
+    contradiction, and the final independent grade must improve from FAIL to
+    PASS without gold text entering the prompts.
+    """
+    return bool(
+        not first_grade.get("pass")
+        and final_grade.get("pass")
+        and result.revised
+        and result.self_check_issues
+        and prompts_contain_no_gold_leak(
+            [str(m.get("content", "")) for m in result.messages_trace]
+        )
+    )
+
+
 def given_input_verification_cue() -> dict[str, Any]:
     """Bounded plain-text cue derived from verification-before-completion."""
     base = completion_verification_guidance()
@@ -138,6 +164,50 @@ def given_input_verification_cue() -> dict[str, Any]:
             "If a check cannot be decided from the question and answer alone, mark it UNKNOWN "
             "rather than inventing facts. Do not use tools, files, or grading keys."
         ),
+    }
+
+
+def select_self_check_policy(
+    verbatim_question: str,
+    *,
+    thinking_happened: bool,
+    deterministic_issue_count: int,
+) -> dict[str, Any]:
+    """Select the existing bounded self-check for non-trivial questions."""
+    features = extract_given_input_difficulty_features(verbatim_question)
+    signals = features["signals"]
+    complex_question = bool(
+        features["tier"] >= 1
+        or signals.get("multi_clause_score", 0) >= 2
+        or signals.get("named_actor_count", 0) >= 2
+        or signals.get("answer_choices_present")
+    )
+    if deterministic_issue_count:
+        return {
+            "decision": "self_check_required",
+            "reason": "deterministic_constraint_issue",
+            "difficulty_tier": features["tier"],
+            "difficulty_score": features["score"],
+        }
+    if complex_question:
+        return {
+            "decision": "self_check_required",
+            "reason": "difficulty_or_multi_condition",
+            "difficulty_tier": features["tier"],
+            "difficulty_score": features["score"],
+        }
+    if thinking_happened:
+        return {
+            "decision": "self_check_skipped",
+            "reason": "easy_question_with_thinking_and_no_detected_issue",
+            "difficulty_tier": features["tier"],
+            "difficulty_score": features["score"],
+        }
+    return {
+        "decision": "self_check_required",
+        "reason": "thinking_not_observed",
+        "difficulty_tier": features["tier"],
+        "difficulty_score": features["score"],
     }
 
 
@@ -687,7 +757,12 @@ def run_bounded_two_pass(
         explicit_probe=first_pass_thinking_probe,
     )
     thinking_happened = probe_available and reasoning_present and reasoning_chars > 0
-    may_skip_self_check = len(det_issues) == 0 and thinking_happened
+    self_check_policy = select_self_check_policy(
+        verbatim_question,
+        thinking_happened=thinking_happened,
+        deterministic_issue_count=len(det_issues),
+    )
+    may_skip_self_check = self_check_policy["decision"] == "self_check_skipped"
 
     self_check_raw = ""
     model_issues: list[ContradictionIssue] = []
@@ -728,6 +803,7 @@ def run_bounded_two_pass(
         reasoning_content_present=reasoning_present if probe_available else False,
         reasoning_content_chars=reasoning_chars if probe_available else 0,
         first_pass_thinking_probe_available=probe_available,
+        self_check_policy=self_check_policy,
     )
 
 

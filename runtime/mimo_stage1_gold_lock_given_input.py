@@ -597,9 +597,19 @@ def grade_continuation_against_gold(
     text = continuation_text or ""
     passed = False
     if gtype == "multiple_choice_letter":
-        if re.search(r"\(\s*" + re.escape(val) + r"\s*\)", text, re.I):
-            passed = True
-        elif re.search(r"\b" + re.escape(val) + r"\b", text):
+        # A bare letter is not an answer marker: symbolic variables such as
+        # ``A cents`` occur in the question and in model explanations.  Accept
+        # only an explicit option/answer marker or the independent display
+        # value, otherwise a wrong "none of the choices" response can pass.
+        explicit_letter = re.search(
+            r"(?:\(\s*" + re.escape(val) + r"\s*\)|"
+            r"\b(?:answer|option|choice|select|selecting)\s*(?:is|:|=)?\s*"
+            + re.escape(val)
+            + r"\b)",
+            text,
+            re.I,
+        )
+        if explicit_letter:
             passed = True
         elif display and re.search(re.escape(str(display)).replace("$", r"\$"), text):
             passed = True

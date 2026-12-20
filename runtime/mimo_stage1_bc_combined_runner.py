@@ -27,6 +27,7 @@ try:
         _MODELS_BIND,
         _build_per_request_budget_check_llama_argv,
         _docker_rm,
+        _docker_logs,
         _docker_run_disposable,
         _docker_server_args,
         _per_request_budget_runtime_metadata,
@@ -37,13 +38,16 @@ try:
         BoundedTwoPassResult,
         build_first_pass_messages,
         build_given_input_accuracy_support_receipt_from_result,
+        model_self_correction_evidenced,
         run_bounded_two_pass,
     )
+    from runtime.mimo_given_input_difficulty import plan_given_input_thinking_budget
     from runtime.mimo_stage1_given_input_accuracy_support_http import (
         build_accuracy_support_http_request_body,
         parse_chat_completion_content,
         validate_disposable_completions_url,
     )
+    from runtime.mimo_stage1_reasoning_observer import build_reasoning_observation
     from runtime.mimo_stage1_gold_lock_given_input import (
         DEFAULT_GOLD_LOCK_PATH,
         grade_continuation_against_gold,
@@ -64,6 +68,7 @@ except ModuleNotFoundError:
         _MODELS_BIND,
         _build_per_request_budget_check_llama_argv,
         _docker_rm,
+        _docker_logs,
         _docker_run_disposable,
         _docker_server_args,
         _per_request_budget_runtime_metadata,
@@ -74,13 +79,16 @@ except ModuleNotFoundError:
         BoundedTwoPassResult,
         build_first_pass_messages,
         build_given_input_accuracy_support_receipt_from_result,
+        model_self_correction_evidenced,
         run_bounded_two_pass,
     )
+    from mimo_given_input_difficulty import plan_given_input_thinking_budget  # type: ignore[no-redef]
     from mimo_stage1_given_input_accuracy_support_http import (  # type: ignore[no-redef]
         build_accuracy_support_http_request_body,
         parse_chat_completion_content,
         validate_disposable_completions_url,
     )
+    from mimo_stage1_reasoning_observer import build_reasoning_observation  # type: ignore[no-redef]
     from mimo_stage1_gold_lock_given_input import (  # type: ignore[no-redef]
         DEFAULT_GOLD_LOCK_PATH,
         grade_continuation_against_gold,
@@ -173,8 +181,12 @@ def build_bc_combined_accuracy_http_request_body(
     return body
 
 
-def _combined_wire_receipt(*, live_post_performed: bool = False) -> dict[str, Any]:
-    base = per_request_budget_wire_receipt(reasoning_budget_tokens=_COMBINED_REASONING_BUDGET_TOKENS)
+def _combined_wire_receipt(
+    *,
+    live_post_performed: bool = False,
+    reasoning_budget_tokens: int = _COMBINED_REASONING_BUDGET_TOKENS,
+) -> dict[str, Any]:
+    base = per_request_budget_wire_receipt(reasoning_budget_tokens=reasoning_budget_tokens)
     base.update(
         {
             "cli_reasoning_budget_omitted": True,
@@ -441,20 +453,33 @@ def prepare_bc_combined_t17e2_dry_run(
     enable_thinking: bool = True,
     env: Mapping[str, str] | None = None,
     host_port: int = _COMBINED_T17E2_DISPOSABLE_HOST_PORT,
+    adaptive_budget: bool = False,
 ) -> dict[str, Any]:
-    """1-item T17e2 B+C dry-run plan only (no docker/POST); same pin/budget wire as T19e1."""
+    """1-item T17e2 plan; adaptive mode only changes per-request reasoning budget."""
     source = os.environ if env is None else env
     verbatim_q = _t17e2_gold_verbatim(gold_lock_path)
     llama_argv = _build_per_request_budget_check_llama_argv(env=source, enable_thinking=enable_thinking)
     argv_bundle = assemble_disposable_server_argv_per_request_budget_check(llama_server_argv=llama_argv)
     first_messages = build_first_pass_messages(verbatim_q)
-    c_http_preview = build_bc_combined_accuracy_http_request_body(first_messages)
+    budget_plan = plan_given_input_thinking_budget(
+        question_text=verbatim_q,
+        completion_max_tokens=_COMBINED_REASONING_BUDGET_TOKENS,
+        wire_enabled=True,
+    )
+    reasoning_budget_tokens = (
+        int(budget_plan["server_cli_reasoning_budget_intent"])
+        if adaptive_budget
+        else _COMBINED_REASONING_BUDGET_TOKENS
+    )
+    c_http_preview = build_bc_combined_accuracy_http_request_body(
+        first_messages, reasoning_budget_tokens=reasoning_budget_tokens
+    )
     docker_run_argv = _preview_docker_run_argv(
         container_name=_COMBINED_T17E2_CONTAINER,
         host_port=host_port,
         llama_server_argv=llama_argv,
     )
-    wire = _combined_wire_receipt()
+    wire = _combined_wire_receipt(reasoning_budget_tokens=reasoning_budget_tokens)
     return {
         "schema": _SCHEMA_T17E2,
         "mode": "dry_run",
@@ -472,7 +497,10 @@ def prepare_bc_combined_t17e2_dry_run(
         "claimed_applied": False,
         "application_claimed": False,
         "b_c_connected": True,
-        "reasoning_budget_tokens": _COMBINED_REASONING_BUDGET_TOKENS,
+        "reasoning_budget_tokens": reasoning_budget_tokens,
+        "adaptive_budget_enabled": adaptive_budget,
+        "adaptive_budget_plan": budget_plan,
+        "trace_logging": adaptive_budget,
         "field_sent": wire["field_sent"],
         "field_value": wire["field_value"],
         "legacy_field_reasoning_budget": wire["legacy_field_reasoning_budget"],
@@ -703,9 +731,15 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
 class _BcCombinedGenerateEvidenceRecorder:
     """Persists per-POST completions and two-pass artifacts under an evidence directory."""
 
-    def __init__(self, out_dir: Path) -> None:
+    def __init__(
+        self,
+        out_dir: Path,
+        *,
+        expected_reasoning_budget_tokens: int = _COMBINED_REASONING_BUDGET_TOKENS,
+    ) -> None:
         self.out_dir = out_dir
         self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.expected_reasoning_budget_tokens = expected_reasoning_budget_tokens
         self._call_index = 0
         self.posted_bodies: list[dict[str, Any]] = []
         self.per_post_observables: list[dict[str, Any]] = []
@@ -713,8 +747,10 @@ class _BcCombinedGenerateEvidenceRecorder:
     def record_post(self, body: Mapping[str, Any], completion: Mapping[str, Any]) -> dict[str, Any]:
         if "reasoning_budget" in body:
             raise RuntimeError("legacy reasoning_budget must not be sent")
-        if body.get("reasoning_budget_tokens") != _COMBINED_REASONING_BUDGET_TOKENS:
-            raise RuntimeError("combined path requires reasoning_budget_tokens=1024 on every POST")
+        if body.get("reasoning_budget_tokens") != self.expected_reasoning_budget_tokens:
+            raise RuntimeError(
+                "combined path budget differs from the selected per-run reasoning budget"
+            )
         self._call_index += 1
         index = self._call_index
         body_copy = dict(body)
@@ -819,7 +855,12 @@ def orchestrate_bc_combined_live_two_pass(
     two_pass_summary = two_pass.to_receipt()
     gold_lock = load_gold_lock()
     item_row = next(i for i in gold_lock["included_items"] if i["id"] == _T17E1_ITEM_ID)
+    first_grading = grade_continuation_against_gold(item_row, two_pass.first_answer)
     grading = grade_continuation_against_gold(item_row, two_pass.final_answer)
+    self_correction_evidence = model_self_correction_evidenced(
+        two_pass, first_grading, grading
+    )
+    support_receipt["self_correction_evidenced"] = self_correction_evidence
     recorder.write_two_pass_artifacts(two_pass, two_pass_summary)
     wire = _combined_wire_receipt(live_post_performed=True)
 
@@ -847,13 +888,14 @@ def orchestrate_bc_combined_live_two_pass(
         "per_post_observables": recorder.per_post_observables,
         "wall_time_seconds": wall_time_seconds,
         "grading_after_generation": grading,
+        "grading_by_pass": {"first_pass": first_grading, "final": grading},
         "accuracy_support": support_receipt,
         "evidence_dir": str(out_dir),
         "docker_run": docker_meta,
         "b_c_connected": True,
         "stage1_complete": False,
         "falsification_evidenced": False,
-        "self_correction_evidenced": False,
+        "self_correction_evidenced": self_correction_evidence,
     }
     _write_json(out_dir / "receipt.json", receipt)
     return receipt
@@ -928,7 +970,12 @@ def orchestrate_bc_combined_t19e1_live_two_pass(
     two_pass_summary = two_pass.to_receipt()
     gold_lock = load_gold_lock()
     item_row = next(i for i in gold_lock["included_items"] if i["id"] == _T19E1_ITEM_ID)
+    first_grading = grade_continuation_against_gold(item_row, two_pass.first_answer)
     grading = grade_continuation_against_gold(item_row, two_pass.final_answer)
+    self_correction_evidence = model_self_correction_evidenced(
+        two_pass, first_grading, grading
+    )
+    support_receipt["self_correction_evidenced"] = self_correction_evidence
     recorder.write_two_pass_artifacts(two_pass, two_pass_summary)
     wire = _combined_wire_receipt(live_post_performed=True)
 
@@ -956,13 +1003,14 @@ def orchestrate_bc_combined_t19e1_live_two_pass(
         "per_post_observables": recorder.per_post_observables,
         "wall_time_seconds": wall_time_seconds,
         "grading_after_generation": grading,
+        "grading_by_pass": {"first_pass": first_grading, "final": grading},
         "accuracy_support": support_receipt,
         "evidence_dir": str(out_dir),
         "docker_run": docker_meta,
         "b_c_connected": True,
         "stage1_complete": False,
         "falsification_evidenced": False,
-        "self_correction_evidenced": False,
+        "self_correction_evidenced": self_correction_evidence,
     }
     _write_json(out_dir / "receipt.json", receipt)
     return receipt
@@ -977,7 +1025,7 @@ def orchestrate_bc_combined_t17e2_live_two_pass(
     http_post_fn: HttpPostFn | None = None,
     http_get_fn: Callable[[str, float], tuple[int, str]] | None = None,
 ) -> dict[str, Any]:
-    """Authorized combined T17e2 live: disposable server on 18423, bounded two-pass at 1024 per POST."""
+    """Authorized combined T17e2 live with fixed or explicitly planned per-request budget."""
     if plan.get("schema") != _SCHEMA_T17E2:
         raise ValueError("invalid combined T17e2 plan schema")
     verbatim_q = str(plan["verbatim_question"])
@@ -989,10 +1037,17 @@ def orchestrate_bc_combined_t17e2_live_two_pass(
     out_dir.mkdir(parents=True, exist_ok=True)
     post_fn = http_post_fn or _default_http_post
     llama_argv = list(plan["disposable_server_argv"])
-    recorder = _BcCombinedGenerateEvidenceRecorder(out_dir)
+    reasoning_budget_tokens = int(
+        plan.get("reasoning_budget_tokens", _COMBINED_REASONING_BUDGET_TOKENS)
+    )
+    trace_logging = bool(plan.get("trace_logging", False))
+    recorder = _BcCombinedGenerateEvidenceRecorder(
+        out_dir, expected_reasoning_budget_tokens=reasoning_budget_tokens
+    )
 
     container_name = _COMBINED_T17E2_CONTAINER
     docker_meta: dict[str, Any] | None = None
+    reasoning_observation: dict[str, Any] | None = None
     try:
         _docker_rm(container_name, docker_cmd_runner)
         docker_meta = _docker_run_disposable(
@@ -1000,6 +1055,7 @@ def orchestrate_bc_combined_t17e2_live_two_pass(
             host_port=host_port,
             server_argv=llama_argv,
             docker_cmd_runner=docker_cmd_runner,
+            trace_logging=trace_logging,
         )
         if docker_meta["returncode"] != 0:
             raise RuntimeError(f"docker run failed: {docker_meta['stderr']}")
@@ -1011,7 +1067,9 @@ def orchestrate_bc_combined_t17e2_live_two_pass(
         first_post_observables: list[dict[str, Any]] = []
 
         def generate(messages: list[dict[str, str]]) -> str:
-            body = build_bc_combined_accuracy_http_request_body(messages)
+            body = build_bc_combined_accuracy_http_request_body(
+                messages, reasoning_budget_tokens=reasoning_budget_tokens
+            )
             status, completion, _wall = post_fn(chat_url, body, 7200.0)
             if status >= 400:
                 raise RuntimeError(f"http generate failed: {status}")
@@ -1025,6 +1083,17 @@ def orchestrate_bc_combined_t17e2_live_two_pass(
         started = time.monotonic()
         two_pass = run_bounded_two_pass(verbatim_q, generate=generate)
         wall_time_seconds = round(time.monotonic() - started, 6)
+        if trace_logging:
+            trace = _docker_logs(container_name, docker_cmd_runner)
+            reasoning_observation = build_reasoning_observation(
+                trace.splitlines(),
+                request_identity={
+                    "container_name": container_name,
+                    "generate_call_count": len(recorder.posted_bodies),
+                },
+                single_request_container=True,
+                requested_budget_tokens=reasoning_budget_tokens,
+            )
     finally:
         _docker_rm(container_name, docker_cmd_runner)
 
@@ -1037,9 +1106,16 @@ def orchestrate_bc_combined_t17e2_live_two_pass(
     two_pass_summary = two_pass.to_receipt()
     gold_lock = load_gold_lock()
     item_row = next(i for i in gold_lock["included_items"] if i["id"] == _T17E2_ITEM_ID)
+    first_grading = grade_continuation_against_gold(item_row, two_pass.first_answer)
     grading = grade_continuation_against_gold(item_row, two_pass.final_answer)
+    self_correction_evidence = model_self_correction_evidenced(
+        two_pass, first_grading, grading
+    )
+    support_receipt["self_correction_evidenced"] = self_correction_evidence
     recorder.write_two_pass_artifacts(two_pass, two_pass_summary)
-    wire = _combined_wire_receipt(live_post_performed=True)
+    wire = _combined_wire_receipt(
+        live_post_performed=True, reasoning_budget_tokens=reasoning_budget_tokens
+    )
 
     receipt = {
         "schema": _SCHEMA_T17E2,
@@ -1052,6 +1128,10 @@ def orchestrate_bc_combined_t17e2_live_two_pass(
         "application_claimed": False,
         "field_sent": wire["field_sent"],
         "field_value": wire["field_value"],
+        "reasoning_budget_tokens": reasoning_budget_tokens,
+        "adaptive_budget_enabled": bool(plan.get("adaptive_budget_enabled", False)),
+        "adaptive_budget_plan": plan.get("adaptive_budget_plan"),
+        "reasoning_observation": reasoning_observation,
         "cli_reasoning_budget_omitted": True,
         "legacy_field_reasoning_budget": wire["legacy_field_reasoning_budget"],
         "wire_receipt": wire,
@@ -1065,13 +1145,14 @@ def orchestrate_bc_combined_t17e2_live_two_pass(
         "per_post_observables": recorder.per_post_observables,
         "wall_time_seconds": wall_time_seconds,
         "grading_after_generation": grading,
+        "grading_by_pass": {"first_pass": first_grading, "final": grading},
         "accuracy_support": support_receipt,
         "evidence_dir": str(out_dir),
         "docker_run": docker_meta,
         "b_c_connected": True,
         "stage1_complete": False,
         "falsification_evidenced": False,
-        "self_correction_evidenced": False,
+        "self_correction_evidenced": self_correction_evidence,
     }
     _write_json(out_dir / "receipt.json", receipt)
     return receipt
@@ -1297,6 +1378,7 @@ def execute_bc_combined_t17e2(
     *,
     gold_lock_path: Path | None = None,
     enable_thinking: bool = True,
+    adaptive_budget: bool = False,
     env: Mapping[str, str] | None = None,
     evidence_dir: Path | None = None,
     host_port: int = _COMBINED_T17E2_DISPOSABLE_HOST_PORT,
@@ -1316,6 +1398,7 @@ def execute_bc_combined_t17e2(
     plan = prepare_bc_combined_t17e2_dry_run(
         gold_lock_path=gold_lock_path,
         enable_thinking=enable_thinking,
+        adaptive_budget=adaptive_budget,
         env=source,
         host_port=host_port,
     )

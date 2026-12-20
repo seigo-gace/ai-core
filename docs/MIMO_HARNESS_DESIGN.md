@@ -854,3 +854,34 @@ provider `prompt_ms` values and is a prefill-time proxy, not TTFT.
 defaults and are sent explicitly. Thinking token counts go only to
 `MIMO_PHASE_A_DEBUG_LOG` when that variable is set, at
 `/candidate/phase-a-debug.jsonl` for a harness run. They are not receipt fields.
+## Stage 1 difficulty-aware self-check gate (2026-12-20)
+
+The existing bounded two-pass, no-tool accuracy support now reuses
+`runtime/mimo_given_input_difficulty.py::extract_given_input_difficulty_features`
+when deciding whether its already-authorized self-check may be skipped. Easy
+questions can retain the prior fast path after observed thinking; medium/high or
+multi-condition questions always enter the existing single self-check pass, even
+when deterministic checks found no issue. This is an A-group reasoning decision,
+not a new loop, tool, skill, database, or Stage 2 execution path. The receipt
+records the selected policy and difficulty tier for independent comparison.
+
+The focused AI Core support suite is 61/61 PASS after this change. Real-model
+quality, wall-time, and resource effects remain unverified until the planned
+isolated existing-T17e1 comparison; no promotion is claimed from the unit suite.
+Combined Stage 1 receipts now preserve both independent `first_pass` and `final`
+grades while retaining the existing final-grade field for compatibility. This
+prevents a corrected medium-task answer from being reported without its initial
+failure evidence.
+
+The saved T17e2 fixed-1024 receipt and one new adaptive-512 receipt are the
+matched medium/high-task comparison. Both finish in three calls and both end
+with an independently correct final answer; adaptive-512 took 45.042 seconds
+versus 43.518 seconds for the saved fixed-1024 run. This single observation
+does not promote adaptive budgeting and shows no speed gain. The backend does
+not expose thinking-token usage, so `claimed_applied` remains false: this is
+request-wiring evidence, not proof of internal budget application.
+
+The independent multiple-choice grader now rejects bare symbolic variables
+such as `A cents`; it accepts explicit option markers or the independent
+display value. The pre-fix adaptive receipt is preserved as raw evidence and
+must be regraded with the strict evaluator; it is not mutated in place.

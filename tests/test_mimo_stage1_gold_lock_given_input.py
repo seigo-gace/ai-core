@@ -10,6 +10,7 @@ from runtime.mimo_stage1_gold_lock_given_input import (
     build_s12_checkpoint_transcript,
     build_stage1_gold_lock_long_given_input_messages,
     compaction_ready_openai_messages,
+    grade_continuation_against_gold,
     prepare_stage1_gold_local_compaction_with_continuation,
     strip_messages_for_openai_chat,
 )
@@ -20,6 +21,16 @@ from runtime.mimo_stage1_gold_lock_given_input import (
     "gold lock / S1-2 artifacts missing",
 )
 class Stage1GoldLockGivenInputTests(unittest.TestCase):
+    def test_multiple_choice_grader_does_not_accept_symbolic_variable_as_answer(self):
+        item = {
+            "id": "synthetic-t17e2",
+            "gold": {"type": "multiple_choice_letter", "value": "A", "display": "AB/2700"},
+        }
+        wrong = "The cost is A cents per bottle. None of the choices match."
+        right = "Answer: (A) AB/2700."
+        self.assertFalse(grade_continuation_against_gold(item, wrong)["pass"])
+        self.assertTrue(grade_continuation_against_gold(item, right)["pass"])
+
     def test_builds_from_saved_s12_completions_not_synthetic_progress(self):
         messages, receipt = build_stage1_gold_lock_long_given_input_messages(answered_item_count=10)
         self.assertFalse(receipt["synthetic_progress_claims"])

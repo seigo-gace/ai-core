@@ -194,6 +194,15 @@ class BcCombinedDryRunTests(unittest.TestCase):
         self.assertIn(f"127.0.0.1:{_COMBINED_T17E2_DISPOSABLE_HOST_PORT}:8080", preview)
         self.assertIn("mimo-bench-stage1-bc-combined-t17e2", preview)
 
+    @unittest.skipUnless(DEFAULT_GOLD_LOCK_PATH.is_file(), "gold lock fixture unavailable")
+    def test_t17e2_adaptive_plan_uses_existing_difficulty_planner(self):
+        plan = prepare_bc_combined_t17e2_dry_run(env={}, adaptive_budget=True)
+        self.assertTrue(plan["adaptive_budget_enabled"])
+        self.assertEqual(plan["adaptive_budget_plan"]["budget_source"], "difficulty_dependent_dynamic")
+        self.assertEqual(plan["reasoning_budget_tokens"], 512)
+        self.assertEqual(plan["c_generate_http_body_preview"]["reasoning_budget_tokens"], 512)
+        self.assertFalse(plan["claimed_applied"])
+
     def test_t17e2_unauthorized_refusal_receipt(self):
         refusal = unauthorized_bc_combined_t17e2_refusal_receipt(env={})
         self.assertEqual(refusal["mode"], "refused")
@@ -461,11 +470,11 @@ class BcCombinedInjectedEvidenceTests(unittest.TestCase):
             self.assertEqual(saved_receipt["per_post_observables"][0]["completion_original"], row["completion_original"])
             artifacts = json.loads((evidence / "two_pass_artifacts.json").read_text(encoding="utf-8"))
             self.assertEqual(artifacts["first_answer"], "Answer (D) $97")
-            self.assertEqual(artifacts["generate_call_count"], 1)
-            self.assertTrue(artifacts["self_check_skipped"])
+            self.assertEqual(artifacts["generate_call_count"], 2)
+            self.assertFalse(artifacts["self_check_skipped"])
             self.assertTrue(artifacts["first_pass_thinking_happened"])
             bodies = json.loads((evidence / "posted_bodies.json").read_text(encoding="utf-8"))["bodies"]
-            self.assertEqual(len(bodies), 1)
+            self.assertEqual(len(bodies), 2)
             self.assertEqual(bodies[0]["reasoning_budget_tokens"], 1024)
 
     def test_orchestrate_fake_docker_http_writes_generate_evidence(self):
@@ -498,8 +507,8 @@ class BcCombinedInjectedEvidenceTests(unittest.TestCase):
             self.assertFalse(receipt["claimed_applied"])
             self.assertTrue(receipt["live_post_performed"])
             self.assertTrue(receipt["wire_receipt"]["live_post_performed"])
-            self.assertEqual(receipt["posted_generate_call_count"], 1)
-            self.assertTrue(receipt["self_check_skipped"])
+            self.assertEqual(receipt["posted_generate_call_count"], 2)
+            self.assertFalse(receipt["self_check_skipped"])
             self.assertTrue(receipt["first_pass_thinking_happened"])
             self.assertTrue((evidence / "response_generate_1.json").is_file())
             obs = receipt["per_post_observables"][0]["observables"]

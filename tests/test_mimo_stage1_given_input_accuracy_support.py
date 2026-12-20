@@ -22,6 +22,8 @@ from runtime.mimo_stage1_given_input_accuracy_support import (
     prompts_contain_no_gold_leak,
     public_asset_receipt,
     run_bounded_two_pass,
+    model_self_correction_evidenced,
+    select_self_check_policy,
     run_given_input_accuracy_support_receipt,
     _VERDICT_NO,
     _VERDICT_YES,
@@ -46,6 +48,25 @@ class PublicAssetReceiptTests(unittest.TestCase):
         self.assertIn("verbatim question", cue["message"].casefold())
         self.assertIn("tools", cue["message"].casefold())
         self.assertIn("grading keys", cue["message"].casefold())
+
+    def test_medium_question_does_not_skip_existing_self_check_after_thinking(self):
+        q = (
+            "The average wages of a worker during a fortnight comprising of 15 consecutive "
+            "working days was $90 per day. During the first 7 days, his average wage was $87 "
+            "per day and the average wage during the last 7 days was $92 per day. What was "
+            "his wage on the 8th day? Answer Choices: (A) $83 (B) $92 (C) $90 (D) $97 (E) $104"
+        )
+        policy = select_self_check_policy(q, thinking_happened=True, deterministic_issue_count=0)
+        self.assertEqual(policy["decision"], "self_check_required")
+        self.assertEqual(policy["reason"], "difficulty_or_multi_condition")
+
+    def test_easy_question_keeps_fast_path_after_thinking(self):
+        policy = select_self_check_policy(
+            "What is 2+2? Answer briefly.",
+            thinking_happened=True,
+            deterministic_issue_count=0,
+        )
+        self.assertEqual(policy["decision"], "self_check_skipped")
 
 
 class ConstraintExtractionTests(unittest.TestCase):
@@ -220,6 +241,32 @@ class SelfCheckParsingTests(unittest.TestCase):
 
 
 class BoundedTwoPassFakeTests(unittest.TestCase):
+    def test_strict_model_self_correction_evidence_requires_grade_improvement(self):
+        q = (
+            "If 27 bottles of soda cost A cents, how much will B bottles cost in dollars? "
+            "Answer Choices: (A) AB/2700 (B) 27/AB (C) AB/270 (D) 2700/AB (E) 100AB/27"
+        )
+        answers = iter([
+            "None of the choices are correct.",
+            "VERDICT: CONTRADICTION_FOUND\n- missing choice",
+            "Answer: (A) AB/2700",
+        ])
+        result = run_bounded_two_pass(q, generate=lambda _messages: next(answers))
+        self.assertTrue(
+            model_self_correction_evidenced(
+                result,
+                {"pass": False},
+                {"pass": True},
+            )
+        )
+        self.assertFalse(
+            model_self_correction_evidenced(
+                result,
+                {"pass": True},
+                {"pass": True},
+            )
+        )
+
     def test_sufficient_first_answer_skips_self_check_one_generate(self):
         q = (
             "What was his wage on the 8th day? Answer Choices: (A) $83 (B) $92 "
