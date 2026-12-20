@@ -1,0 +1,143 @@
+{
+  "schema": "ai-core.stage1-t17e2-kv-analysis/v1",
+  "item_id": "arxiv2305.04091v3:A1.T17:e2",
+  "single_axis": "cache_prompt",
+  "conditions": {
+    "temperature": 0.4,
+    "seed": 1,
+    "reasoning_budget_tokens": 1024,
+    "cpuset": "0-7",
+    "threads": 6,
+    "context": 16384,
+    "image_digest": "sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+    "model_quantization": "Q4_K_M",
+    "thinking": true
+  },
+  "arms": {
+    "off": {
+      "cache_prompt_requested_by_experiment_wrapper": false,
+      "receipt_cache_prompt_field": "MISSING_IN_RECEIPT_RECORDER",
+      "wall_seconds": 51.796717,
+      "independent_grade": {
+        "item_id": "arxiv2305.04091v3:A1.T17:e2",
+        "gold_type": "multiple_choice_letter",
+        "gold_value": "A",
+        "pass": true
+      },
+      "total_prompt_ms": 28172.916,
+      "total_decode_ms": 23520.467,
+      "output_tokens_per_post": [
+        48,
+        120,
+        95
+      ],
+      "output_tokens_total": 263,
+      "cache_n_per_post": [
+        0,
+        0,
+        0
+      ],
+      "prompt_n_per_post": [
+        201,
+        425,
+        388
+      ],
+      "peak_memory_bytes": 4072702738.432,
+      "peak_memory_gib": 3.793,
+      "timings": [
+        {
+          "generate_index": 1,
+          "prompt_ms": 5956.574,
+          "decode_ms": 4066.641,
+          "prompt_n": 201,
+          "cache_n": 0,
+          "output_tokens": 48,
+          "finish_reason": "stop"
+        },
+        {
+          "generate_index": 2,
+          "prompt_ms": 11655.091,
+          "decode_ms": 11604.602,
+          "prompt_n": 425,
+          "cache_n": 0,
+          "output_tokens": 120,
+          "finish_reason": "stop"
+        },
+        {
+          "generate_index": 3,
+          "prompt_ms": 10561.251,
+          "decode_ms": 7849.224,
+          "prompt_n": 388,
+          "cache_n": 0,
+          "output_tokens": 95,
+          "finish_reason": "stop"
+        }
+      ]
+    },
+    "on": {
+      "cache_prompt_requested_by_experiment_wrapper": true,
+      "receipt_cache_prompt_field": "MISSING_IN_RECEIPT_RECORDER",
+      "wall_seconds": 43.97557,
+      "independent_grade": {
+        "item_id": "arxiv2305.04091v3:A1.T17:e2",
+        "gold_type": "multiple_choice_letter",
+        "gold_value": "A",
+        "pass": true
+      },
+      "total_prompt_ms": 22424.517,
+      "total_decode_ms": 21460.398,
+      "output_tokens_per_post": [
+        48,
+        120,
+        95
+      ],
+      "output_tokens_total": 263,
+      "cache_n_per_post": [
+        0,
+        113,
+        113
+      ],
+      "prompt_n_per_post": [
+        201,
+        312,
+        275
+      ],
+      "peak_memory_bytes": 4072702738.432,
+      "peak_memory_gib": 3.793,
+      "timings": [
+        {
+          "generate_index": 1,
+          "prompt_ms": 5697.753,
+          "decode_ms": 3973.989,
+          "prompt_n": 201,
+          "cache_n": 0,
+          "output_tokens": 48,
+          "finish_reason": "stop"
+        },
+        {
+          "generate_index": 2,
+          "prompt_ms": 9445.745,
+          "decode_ms": 10041.991,
+          "prompt_n": 312,
+          "cache_n": 113,
+          "output_tokens": 120,
+          "finish_reason": "stop"
+        },
+        {
+          "generate_index": 3,
+          "prompt_ms": 7281.019,
+          "decode_ms": 7444.418,
+          "prompt_n": 275,
+          "cache_n": 113,
+          "output_tokens": 95,
+          "finish_reason": "stop"
+        }
+      ]
+    }
+  },
+  "limitations": [
+    "one task and one seed per arm",
+    "receipt recorder omitted the outer wrapper cache_prompt field; actual request setting is recorded from the controlled wrapper",
+    "peak memory is docker stats sampling, not cgroup memory.peak"
+  ]
+}

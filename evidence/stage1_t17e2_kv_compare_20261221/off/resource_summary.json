@@ -1,0 +1,161 @@
+{
+  "schema": "ai-core.stage1-t17e2-kv-resource/v1",
+  "arm": "off",
+  "cache_prompt": false,
+  "container": "mimo-bench-stage1-bc-combined-t17e2",
+  "sample_interval_seconds": 0.5,
+  "samples": [
+    {
+      "ts": 1797809262.7837632,
+      "raw": "92.32MiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809264.7861366,
+      "raw": "1.551GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809266.7969615,
+      "raw": "3.322GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809268.8027256,
+      "raw": "3.34GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809270.8102965,
+      "raw": "3.389GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809272.8211088,
+      "raw": "3.441GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809274.832458,
+      "raw": "3.441GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809276.8386984,
+      "raw": "3.464GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809278.8443387,
+      "raw": "3.495GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809280.8667922,
+      "raw": "3.584GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809282.8681614,
+      "raw": "3.584GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809284.8772607,
+      "raw": "3.584GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809286.8865526,
+      "raw": "3.584GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809288.8957827,
+      "raw": "3.636GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809290.906986,
+      "raw": "3.636GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809292.9233885,
+      "raw": "3.636GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809294.9310057,
+      "raw": "3.636GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809296.943473,
+      "raw": "3.636GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809298.9548225,
+      "raw": "3.636GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809300.963245,
+      "raw": "3.694GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809302.972491,
+      "raw": "3.694GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809304.9839785,
+      "raw": "3.743GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809306.9949481,
+      "raw": "3.743GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809309.001588,
+      "raw": "3.743GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809311.0161672,
+      "raw": "3.793GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809313.021661,
+      "raw": "3.792GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809315.0369673,
+      "raw": "3.792GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809317.042465,
+      "raw": "3.792GiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809319.0491343,
+      "raw": "21.59MiB / 47.05GiB",
+      "bytes": null
+    },
+    {
+      "ts": 1797809319.5738964,
+      "raw": "0B / 0B",
+      "bytes": 0.0
+    }
+  ],
+  "peak_memory_bytes": 0.0,
+  "peak_memory_status": "MEASURED_DOCKER_STATS"
+}

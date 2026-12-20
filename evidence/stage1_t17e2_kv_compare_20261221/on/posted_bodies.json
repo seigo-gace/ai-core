@@ -1,0 +1,67 @@
+{
+  "bodies": [
+    {
+      "model": "bench",
+      "temperature": 0.4,
+      "seed": 1,
+      "max_tokens": 1024,
+      "stream": false,
+      "chat_template_kwargs": {
+        "enable_thinking": true
+      },
+      "messages": [
+        {
+          "role": "system",
+          "content": "You solve the supplied question using plain text only. No tools or file access. A first-pass answer is not proof it satisfies the verbatim question. Re-read only the supplied question text. Build a short checklist from its explicit constraints (counts, do/don't rules, remaining quantities, required format). Check whether the answer contradicts any listed item using question-visible facts only. If a check cannot be decided from the question and answer alone, mark it UNKNOWN rather than inventing facts. Do not use tools, files, or grading keys."
+        },
+        {
+          "role": "user",
+          "content": "Answer the following verbatim question. Plain text only.\n\nIf 27 bottles of soda cost A cents, how much will B bottles cost in dollars? Answer Choices: (A) AB/2700 (B) 27/AB (C) AB/270 (D) 2700/AB (E) 100AB/27"
+        }
+      ],
+      "reasoning_budget_tokens": 1024
+    },
+    {
+      "model": "bench",
+      "temperature": 0.4,
+      "seed": 1,
+      "max_tokens": 1024,
+      "stream": false,
+      "chat_template_kwargs": {
+        "enable_thinking": true
+      },
+      "messages": [
+        {
+          "role": "system",
+          "content": "You solve the supplied question using plain text only. No tools or file access. A first-pass answer is not proof it satisfies the verbatim question. Re-read only the supplied question text. Build a short checklist from its explicit constraints (counts, do/don't rules, remaining quantities, required format). Check whether the answer contradicts any listed item using question-visible facts only. If a check cannot be decided from the question and answer alone, mark it UNKNOWN rather than inventing facts. Do not use tools, files, or grading keys."
+        },
+        {
+          "role": "user",
+          "content": "Self-check pass only. Do not rewrite the full answer yet.\n\nVERBATIM QUESTION:\nIf 27 bottles of soda cost A cents, how much will B bottles cost in dollars? Answer Choices: (A) AB/2700 (B) 27/AB (C) AB/270 (D) 2700/AB (E) 100AB/27\n\nFIRST-PASS ANSWER:\nThe unit price is A cents per bottle, so B bottles cost AB cents. In dollars, that is AB/100 dollars. None of the answer choices match.\n\nAnswer: none of the choices are correct.\n\nEXPLICIT CONSTRAINT CHECKLIST (from the question text only):\n- [quantity_or_aggregate] how much\n- [multiple_choice] Answer must select one listed choice (A, B, C, D, E)\n- [visible_operands] question mentions numbers: 27, 2700, 27, 270, 2700, 27\n\nFor each checklist item, state whether the first-pass answer contradicts it (CONTRADICTS), supports it (CONSISTENT), or is undecidable (UNKNOWN). Then end with exactly one line:\nVERDICT: NO_CONTRADICTION\nor\nVERDICT: CONTRADICTION_FOUND\nfollowed by bullets listing only CONTRADICTS items."
+        }
+      ],
+      "reasoning_budget_tokens": 1024
+    },
+    {
+      "model": "bench",
+      "temperature": 0.4,
+      "seed": 1,
+      "max_tokens": 1024,
+      "stream": false,
+      "chat_template_kwargs": {
+        "enable_thinking": true
+      },
+      "messages": [
+        {
+          "role": "system",
+          "content": "You solve the supplied question using plain text only. No tools or file access. A first-pass answer is not proof it satisfies the verbatim question. Re-read only the supplied question text. Build a short checklist from its explicit constraints (counts, do/don't rules, remaining quantities, required format). Check whether the answer contradicts any listed item using question-visible facts only. If a check cannot be decided from the question and answer alone, mark it UNKNOWN rather than inventing facts. Do not use tools, files, or grading keys."
+        },
+        {
+          "role": "user",
+          "content": "Revision pass. The first-pass answer contradicted explicit question constraints.\n\nVERBATIM QUESTION:\nIf 27 bottles of soda cost A cents, how much will B bottles cost in dollars? Answer Choices: (A) AB/2700 (B) 27/AB (C) AB/270 (D) 2700/AB (E) 100AB/27\n\nFIRST-PASS ANSWER:\nThe unit price is A cents per bottle, so B bottles cost AB cents. In dollars, that is AB/100 dollars. None of the answer choices match.\n\nAnswer: none of the choices are correct.\n\nCONTRADICTIONS TO RESOLVE:\n- [multiple_choice_letter_missing] Multiple-choice question but answer cites no listed option letter.\n- [self_check_contradiction] [multiple_choice] Answer must select one listed choice (A, B, C, D, E): CONTRADICTS\n- [self_check_contradiction] [multiple_choice] Answer must select one listed choice (A, B, C, D, E): CONTRADICTS\n\nProduce a revised plain-text answer that resolves every contradiction without introducing new claims unsupported by the question. If something remains UNKNOWN, say so explicitly."
+        }
+      ],
+      "reasoning_budget_tokens": 1024
+    }
+  ]
+}

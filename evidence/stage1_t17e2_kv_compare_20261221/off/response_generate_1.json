@@ -1,0 +1,36 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "The unit price is A cents per bottle, so B bottles cost AB cents. In dollars, that is AB/100 dollars. None of the answer choices match.\n\nAnswer: none of the choices are correct."
+      }
+    }
+  ],
+  "created": 1797809276,
+  "model": "bench",
+  "system_fingerprint": "b13409-e2dd959de",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 48,
+    "prompt_tokens": 201,
+    "total_tokens": 249,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "id": "chatcmpl-jsmb4T1Q9paw9jrQcLKrJaHrTzM4KkrR",
+  "timings": {
+    "cache_n": 0,
+    "prompt_n": 201,
+    "prompt_ms": 5956.574,
+    "prompt_per_token_ms": 29.634696517412934,
+    "prompt_per_second": 33.744229484935474,
+    "predicted_n": 48,
+    "predicted_ms": 4066.641,
+    "predicted_per_token_ms": 86.52427659574468,
+    "predicted_per_second": 11.557449993741763
+  }
+}
