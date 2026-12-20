@@ -1,0 +1,875 @@
+{
+  "schema": "mimo-phase-b.stage1-s12-gold-compaction-comparison/v2",
+  "evidence_dir": "/home/admin1/projects/ai-core/.worktrees/mimo-stage2-standalone-20261219/evidence/stage1_s12_gold_compaction_live_20261221_r2",
+  "build_receipt": {
+    "schema": "ai-core.mimo-stage1-gold-lock-given-input/v3",
+    "gold_lock_path": "/home/admin1/mimo-phase-b-20261217/bench/stage1_published_appendix_gold_lock.json",
+    "s12_results_dir": "/home/admin1/mimo-phase-b-20261217/bench/results/20261218T150628Z",
+    "included_item_count": 16,
+    "answered_item_count": 10,
+    "confirmed_item_ids": [
+      "arxiv2305.04091v3:A1.T17:e1",
+      "arxiv2305.04091v3:A1.T17:e2",
+      "arxiv2305.04091v3:A1.T18:e1",
+      "arxiv2305.04091v3:A1.T18:e2",
+      "arxiv2305.04091v3:A1.T19:e1",
+      "arxiv2305.04091v3:A1.T19:e2",
+      "arxiv2305.04091v3:A1.T20:e1",
+      "arxiv2305.04091v3:A1.T20:e2",
+      "arxiv2305.04091v3:A1.T21:e1",
+      "arxiv2305.04091v3:A1.T21:e2"
+    ],
+    "unresolved_item_ids": [
+      "arxiv2305.04091v3:A1.T22:e1",
+      "arxiv2305.04091v3:A1.T22:e2",
+      "arxiv2305.04091v3:A1.T25:e1",
+      "arxiv2305.04091v3:A1.T25:e2",
+      "arxiv2305.04091v3:A1.T26:e1",
+      "arxiv2305.04091v3:A1.T26:e2"
+    ],
+    "next_continuation_item_id": "arxiv2305.04091v3:A1.T22:e1",
+    "confirmed_fingerprints": [
+      {
+        "item_id": "arxiv2305.04091v3:A1.T17:e1",
+        "fingerprint": "The total wages over the 15-day fortnight are:\n\n$$15 \\times 90 = 1350$$\n\nThe total wages for the first 7 days are:\n\n$$7 "
+      },
+      {
+        "item_id": "arxiv2305.04091v3:A1.T17:e2",
+        "fingerprint": "Let me work through this step by step.\n\n**Given:** 27 bottles cost A cents.\n\n**Goal:** Find the cost of B bottles in dol"
+      },
+      {
+        "item_id": "arxiv2305.04091v3:A1.T18:e1",
+        "fingerprint": "3 sprints × 60 meters = 180 meters per session.  \n3 sessions per week × 180 meters = **540 meters per week**."
+      },
+      {
+        "item_id": "arxiv2305.04091v3:A1.T18:e2",
+        "fingerprint": "Here's the breakdown:\n\n- **Contemporary dance:** 20% of 20 students = **4 students**\n- **Remaining students:** 20 − 4 = "
+      },
+      {
+        "item_id": "arxiv2305.04091v3:A1.T19:e1",
+        "fingerprint": "The cafeteria ordered 42 + 7 = 49 apples total. With 9 students taking one apple each, the extra apples are 49 − 9 = 40."
+      },
+      {
+        "item_id": "arxiv2305.04091v3:A1.T19:e2",
+        "fingerprint": "Carol picked 29 carrots and her mom picked 16, so together they picked:\n\n29 + 16 = 45 carrots\n\nIf 38 of them were good, "
+      },
+      {
+        "item_id": "arxiv2305.04091v3:A1.T20:e1",
+        "fingerprint": "70 ÷ 14 = 5\n\nEach package contains **5 white t-shirts**."
+      },
+      {
+        "item_id": "arxiv2305.04091v3:A1.T20:e2",
+        "fingerprint": "19 × 18 = 342 sq ft per room. 342 × 20 = 6,840 sq ft of carpet needed."
+      },
+      {
+        "item_id": "arxiv2305.04091v3:A1.T21:e1",
+        "fingerprint": "Tim stored **26 bales** of hay in the barn (54 − 28 = 26)."
+      },
+      {
+        "item_id": "arxiv2305.04091v3:A1.T21:e2",
+        "fingerprint": "Mary cut 10 roses.\n\n16 − 6 = 10"
+      }
+    ],
+    "item_ids": [
+      "arxiv2305.04091v3:A1.T17:e1",
+      "arxiv2305.04091v3:A1.T17:e2",
+      "arxiv2305.04091v3:A1.T18:e1",
+      "arxiv2305.04091v3:A1.T18:e2",
+      "arxiv2305.04091v3:A1.T19:e1",
+      "arxiv2305.04091v3:A1.T19:e2",
+      "arxiv2305.04091v3:A1.T20:e1",
+      "arxiv2305.04091v3:A1.T20:e2",
+      "arxiv2305.04091v3:A1.T21:e1",
+      "arxiv2305.04091v3:A1.T21:e2",
+      "arxiv2305.04091v3:A1.T22:e1",
+      "arxiv2305.04091v3:A1.T22:e2",
+      "arxiv2305.04091v3:A1.T25:e1",
+      "arxiv2305.04091v3:A1.T25:e2",
+      "arxiv2305.04091v3:A1.T26:e1",
+      "arxiv2305.04091v3:A1.T26:e2"
+    ],
+    "protected_compressible_split": {
+      "schema": "ai-core.mimo-stage1-gold-protected-compressible-split/v1",
+      "protected": {
+        "purpose": "Solve each locked appendix item in order",
+        "no_tools_constraint": "Do not use tools",
+        "confirmed_s12_answer_count": 10,
+        "unresolved_item_ids": [
+          "arxiv2305.04091v3:A1.T22:e1",
+          "arxiv2305.04091v3:A1.T22:e2",
+          "arxiv2305.04091v3:A1.T25:e1",
+          "arxiv2305.04091v3:A1.T25:e2",
+          "arxiv2305.04091v3:A1.T26:e1",
+          "arxiv2305.04091v3:A1.T26:e2"
+        ],
+        "next_continuation_item_id": "arxiv2305.04091v3:A1.T22:e1",
+        "locked_item_id_count": 16,
+        "verbatim_reference_repeats": 0
+      },
+      "compressible": {
+        "reasoning_vault_chars": 2571,
+        "assistant_turns_omitted_by_design": true
+      },
+      "local_compaction_primitive": "mimoagent.compaction.surgery.build_local_compacted_history",
+      "checkpoint_receipt": {
+        "schema": "ai-core.mimo-stage1-given-input-transcript-checkpoint/v1",
+        "checkpoint_kind": "s12_saved_completions_plus_locked_verbatim_q",
+        "not_stage2_git_checkpoint": true,
+        "answered_item_count": 10,
+        "confirmed_item_ids": [
+          "arxiv2305.04091v3:A1.T17:e1",
+          "arxiv2305.04091v3:A1.T17:e2",
+          "arxiv2305.04091v3:A1.T18:e1",
+          "arxiv2305.04091v3:A1.T18:e2",
+          "arxiv2305.04091v3:A1.T19:e1",
+          "arxiv2305.04091v3:A1.T19:e2",
+          "arxiv2305.04091v3:A1.T20:e1",
+          "arxiv2305.04091v3:A1.T20:e2",
+          "arxiv2305.04091v3:A1.T21:e1",
+          "arxiv2305.04091v3:A1.T21:e2"
+        ],
+        "unresolved_item_ids": [
+          "arxiv2305.04091v3:A1.T22:e1",
+          "arxiv2305.04091v3:A1.T22:e2",
+          "arxiv2305.04091v3:A1.T25:e1",
+          "arxiv2305.04091v3:A1.T25:e2",
+          "arxiv2305.04091v3:A1.T26:e1",
+          "arxiv2305.04091v3:A1.T26:e2"
+        ],
+        "next_continuation_item_id": "arxiv2305.04091v3:A1.T22:e1",
+        "confirmed_fingerprints": [
+          {
+            "item_id": "arxiv2305.04091v3:A1.T17:e1",
+            "fingerprint": "The total wages over the 15-day fortnight are:\n\n$$15 \\times 90 = 1350$$\n\nThe total wages for the first 7 days are:\n\n$$7 "
+          },
+          {
+            "item_id": "arxiv2305.04091v3:A1.T17:e2",
+            "fingerprint": "Let me work through this step by step.\n\n**Given:** 27 bottles cost A cents.\n\n**Goal:** Find the cost of B bottles in dol"
+          },
+          {
+            "item_id": "arxiv2305.04091v3:A1.T18:e1",
+            "fingerprint": "3 sprints × 60 meters = 180 meters per session.  \n3 sessions per week × 180 meters = **540 meters per week**."
+          },
+          {
+            "item_id": "arxiv2305.04091v3:A1.T18:e2",
+            "fingerprint": "Here's the breakdown:\n\n- **Contemporary dance:** 20% of 20 students = **4 students**\n- **Remaining students:** 20 − 4 = "
+          },
+          {
+            "item_id": "arxiv2305.04091v3:A1.T19:e1",
+            "fingerprint": "The cafeteria ordered 42 + 7 = 49 apples total. With 9 students taking one apple each, the extra apples are 49 − 9 = 40."
+          },
+          {
+            "item_id": "arxiv2305.04091v3:A1.T19:e2",
+            "fingerprint": "Carol picked 29 carrots and her mom picked 16, so together they picked:\n\n29 + 16 = 45 carrots\n\nIf 38 of them were good, "
+          },
+          {
+            "item_id": "arxiv2305.04091v3:A1.T20:e1",
+            "fingerprint": "70 ÷ 14 = 5\n\nEach package contains **5 white t-shirts**."
+          },
+          {
+            "item_id": "arxiv2305.04091v3:A1.T20:e2",
+            "fingerprint": "19 × 18 = 342 sq ft per room. 342 × 20 = 6,840 sq ft of carpet needed."
+          },
+          {
+            "item_id": "arxiv2305.04091v3:A1.T21:e1",
+            "fingerprint": "Tim stored **26 bales** of hay in the barn (54 − 28 = 26)."
+          },
+          {
+            "item_id": "arxiv2305.04091v3:A1.T21:e2",
+            "fingerprint": "Mary cut 10 roses.\n\n16 − 6 = 10"
+          }
+        ],
+        "item_ids": [
+          "arxiv2305.04091v3:A1.T17:e1",
+          "arxiv2305.04091v3:A1.T17:e2",
+          "arxiv2305.04091v3:A1.T18:e1",
+          "arxiv2305.04091v3:A1.T18:e2",
+          "arxiv2305.04091v3:A1.T19:e1",
+          "arxiv2305.04091v3:A1.T19:e2",
+          "arxiv2305.04091v3:A1.T20:e1",
+          "arxiv2305.04091v3:A1.T20:e2",
+          "arxiv2305.04091v3:A1.T21:e1",
+          "arxiv2305.04091v3:A1.T21:e2",
+          "arxiv2305.04091v3:A1.T22:e1",
+          "arxiv2305.04091v3:A1.T22:e2",
+          "arxiv2305.04091v3:A1.T25:e1",
+          "arxiv2305.04091v3:A1.T25:e2",
+          "arxiv2305.04091v3:A1.T26:e1",
+          "arxiv2305.04091v3:A1.T26:e2"
+        ]
+      }
+    },
+    "stage1_checkpoint_kind": "s12_saved_completions_plus_locked_verbatim_q",
+    "tools_in_system_prompt": false,
+    "repair_prompt": false,
+    "synthetic_progress_claims": false,
+    "verbatim_reference_repeats": 0
+  },
+  "arms": {
+    "arm_a_uncompressed_baseline": {
+      "arm_label": null,
+      "input_tokens_before": 3094,
+      "input_tokens_after": 3125,
+      "input_tokens_delta": 31,
+      "glue_receipt": {
+        "stage1_path": "gold_lock_uncompressed_plus_continuation",
+        "continuation_tail_count": 1
+      },
+      "continuation": {
+        "http_status": 200,
+        "finish_reason": "stop",
+        "content": "arxiv2305.04091v3:A1.T22:e1\nThree people each paid $45. Total paid = 3 × 45 = $135. Assuming the bill was split evenly with no tip mentioned, the total bill was $135.\n\narxiv2305.04091v3:A1.T22:e2\nThe recipe needs 8 cups of flour. She already put in 2 cups. More needed = 8 − 2 = 6 cups.\n\narxiv2305.04091v3:A1.T25:e1\nWords: Lino, Mariel, Aditya, Elisabeth. Last letters: o, l, a, h. Concatenated: \"olah\".\n\narxiv2305.04091v3:A1.T25:e2\nWords: Jacky, Socorro, Mark, Wanda. Last letters: y, o, k, a. Concatenated: \"yoka\".\n\narxiv2305.04091v3:A1.T26:e1\nThe coin starts heads up. Nobody flips it, so it remains heads up. Answer: Yes.\n\narxiv2305.04091v3:A1.T26:e2\nThe coin starts heads up. Nobody flips it, so it remains heads up. Answer: Yes.",
+        "judgment": {
+          "content_nonempty": true,
+          "tool_call_only": false,
+          "usable_stage1_given_input_continuation": true
+        },
+        "prompt_tokens": 3125,
+        "completion_tokens": 317
+      },
+      "usable_stage1_given_input_continuation": true,
+      "tool_call_only": false,
+      "wall_seconds": {
+        "glue_seconds": 0.0,
+        "input_tokens_preflight_before_s": 0.025,
+        "input_tokens_preflight_after_s": 0.006,
+        "continuation_s": 113.237,
+        "arm_total_s": 226.54
+      },
+      "native_summary_inference": {
+        "prompt_tokens": null,
+        "completion_tokens": null,
+        "wall_seconds": 0.0
+      },
+      "resources_before": {
+        "MemTotal": 49330596,
+        "MemAvailable": 17896088,
+        "SwapTotal": 0,
+        "SwapFree": 0,
+        "psi_memory": "some avg10=0.00 avg60=0.00 avg300=0.00 total=32628451\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=30353783"
+      },
+      "resources_after": {
+        "MemTotal": 49330596,
+        "MemAvailable": 18121600,
+        "SwapTotal": 0,
+        "SwapFree": 0,
+        "psi_memory": "some avg10=0.00 avg60=0.00 avg300=0.00 total=32649206\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=30374405"
+      },
+      "handoff": {
+        "purpose_retained": true,
+        "constraints_plain_text_no_tools": true,
+        "confirmed_s12_facts_retained": true,
+        "confirmed_s12_fact_count": 10,
+        "confirmed_s12_fact_expected": 10,
+        "unresolved_items_marked": true,
+        "unresolved_verbatim_questions_present": 6,
+        "unresolved_verbatim_questions_expected": 6,
+        "unresolved_verbatim_missing_item_ids": [],
+        "unresolved_verbatim_questions_retained": true,
+        "compressible_vault_dropped": false,
+        "content_chars_before": 7369,
+        "content_chars_after": 7500,
+        "content_chars_reduced": false,
+        "locked_item_ids_present_after": 16,
+        "locked_item_id_expected": 16,
+        "locked_item_retention_pass": true,
+        "local_recovery_reread_snippet_present": false,
+        "meaning_retention_pass": true
+      },
+      "meaning_retention_pass": true,
+      "gold_grades_unresolved_six": [
+        {
+          "item_id": "arxiv2305.04091v3:A1.T22:e1",
+          "gold_type": "number",
+          "gold_value": "135",
+          "pass": true
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T22:e2",
+          "gold_type": "number",
+          "gold_value": "6",
+          "pass": true
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T25:e1",
+          "gold_type": "string",
+          "gold_value": "olah",
+          "pass": true
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T25:e2",
+          "gold_type": "string",
+          "gold_value": "yoka",
+          "pass": true
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T26:e1",
+          "gold_type": "yes_no",
+          "gold_value": "Yes",
+          "pass": true
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T26:e2",
+          "gold_type": "yes_no",
+          "gold_value": "Yes",
+          "pass": true
+        }
+      ],
+      "gold_pass_count": 6
+    },
+    "arm_b_local_compact_max_user_tokens_4096": {
+      "arm_label": "harness_default_user_token_budget",
+      "input_tokens_before": 3094,
+      "input_tokens_after": 3260,
+      "input_tokens_delta": 166,
+      "glue_receipt": {
+        "schema": "ai-core.mimo-stage1-given-input-continuation/v1",
+        "stage1_path": "given_input_local_compaction_plus_single_continuation_turn",
+        "generative_native_do_compact": false,
+        "tool_loop_required": false,
+        "mimoagent_slice": {
+          "status": "SKIPPED",
+          "asset": "mimoagent.compaction.surgery",
+          "revision": "c3df8469f250b15e7906487a6d52be4c1827a509",
+          "reason": "NO_COMPACT_BOUNDARY"
+        },
+        "local_compaction": {
+          "status": "USED",
+          "asset": "MiMoCode.build_local_compacted_history",
+          "revision": "044040f973cdcfbc0dc56ca89e68e1930e305ddc",
+          "generative": false,
+          "max_user_tokens": 4096
+        },
+        "message_count_before": 5,
+        "message_count_working": 4,
+        "message_count_after": 6,
+        "content_chars_before": 7500,
+        "content_chars_after": 8225,
+        "continuation_user_chars": 131,
+        "continuation_tail_count": 1,
+        "max_user_tokens": 4096
+      },
+      "continuation": {
+        "http_status": 200,
+        "finish_reason": "stop",
+        "content": "arxiv2305.04091v3:A1.T22:e1\n\nThree people each paid $45. Total = 3 × 45 = $135.\n\nThe total of the bill was **$135**.\n\narxiv2305.04091v3:A1.T22:e2\n\nThe recipe wants 8 cups of flour. She already put in 2 cups. More needed = 8 − 2 = 6 cups.\n\nShe needs to add **6 more cups**.\n\narxiv2305.04091v3:A1.T25:e1\n\nWords: \"Lino Mariel Aditya Elisabeth\"\nLast letters: Lino → o, Mariel → l, Aditya → a, Elisabeth → h\nConcatenated: **ohl a** → \"ohla\"\n\nThe answer is **ohla**.\n\narxiv2305.04091v3:A1.T25:e2\n\nWords: \"Jacky Socorro Mark Wanda\"\nLast letters: Jacky → y, Socorro → o, Mark → k, Wanda → a\nConcatenated: **yok a** → \"yoka\"\n\nThe answer is **yoka**.\n\narxiv2305.04091v3:A1.T26:e1\n\nThe coin is heads up. None of the four people flip it, so it stays heads up.\n\nThe coin is **still heads up**.\n\narxiv2305.04091v3:A1.T26:e2\n\nThe coin is heads up. None of the four people flip it, so it stays heads up.\n\nThe coin is **still heads up**.",
+        "judgment": {
+          "content_nonempty": true,
+          "tool_call_only": false,
+          "usable_stage1_given_input_continuation": true
+        },
+        "prompt_tokens": 3260,
+        "completion_tokens": 386
+      },
+      "usable_stage1_given_input_continuation": true,
+      "tool_call_only": false,
+      "wall_seconds": {
+        "glue_seconds": 0.059,
+        "input_tokens_preflight_before_s": 0.007,
+        "input_tokens_preflight_after_s": 0.006,
+        "continuation_s": 43.884,
+        "arm_total_s": 87.798
+      },
+      "native_summary_inference": {
+        "prompt_tokens": null,
+        "completion_tokens": null,
+        "wall_seconds": 0.0
+      },
+      "resources_before": {
+        "MemTotal": 49330596,
+        "MemAvailable": 18121600,
+        "SwapTotal": 0,
+        "SwapFree": 0,
+        "psi_memory": "some avg10=0.00 avg60=0.00 avg300=0.00 total=32649206\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=30374405"
+      },
+      "resources_after": {
+        "MemTotal": 49330596,
+        "MemAvailable": 17453492,
+        "SwapTotal": 0,
+        "SwapFree": 0,
+        "psi_memory": "some avg10=0.00 avg60=0.00 avg300=0.00 total=32650074\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=30375243"
+      },
+      "handoff": {
+        "purpose_retained": true,
+        "constraints_plain_text_no_tools": true,
+        "confirmed_s12_facts_retained": true,
+        "confirmed_s12_fact_count": 10,
+        "confirmed_s12_fact_expected": 10,
+        "unresolved_items_marked": true,
+        "unresolved_verbatim_questions_present": 6,
+        "unresolved_verbatim_questions_expected": 6,
+        "unresolved_verbatim_missing_item_ids": [],
+        "unresolved_verbatim_questions_retained": true,
+        "compressible_vault_dropped": false,
+        "content_chars_before": 7369,
+        "content_chars_after": 8225,
+        "content_chars_reduced": false,
+        "locked_item_ids_present_after": 16,
+        "locked_item_id_expected": 16,
+        "locked_item_retention_pass": true,
+        "local_recovery_reread_snippet_present": true,
+        "meaning_retention_pass": true
+      },
+      "meaning_retention_pass": true,
+      "gold_grades_unresolved_six": [
+        {
+          "item_id": "arxiv2305.04091v3:A1.T22:e1",
+          "gold_type": "number",
+          "gold_value": "135",
+          "pass": true
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T22:e2",
+          "gold_type": "number",
+          "gold_value": "6",
+          "pass": true
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T25:e1",
+          "gold_type": "string",
+          "gold_value": "olah",
+          "pass": false
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T25:e2",
+          "gold_type": "string",
+          "gold_value": "yoka",
+          "pass": true
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T26:e1",
+          "gold_type": "yes_no",
+          "gold_value": "Yes",
+          "pass": false
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T26:e2",
+          "gold_type": "yes_no",
+          "gold_value": "Yes",
+          "pass": false
+        }
+      ],
+      "gold_pass_count": 3
+    },
+    "arm_c_native_generative_do_compact": {
+      "arm_label": null,
+      "input_tokens_before": 3094,
+      "input_tokens_after": 3360,
+      "input_tokens_delta": 266,
+      "glue_receipt": {
+        "schema": "ai-core.mimo-stage1-given-input-continuation/v1",
+        "stage1_path": "given_input_native_do_compact_plus_single_continuation_turn",
+        "generative_native_do_compact": true,
+        "tool_loop_required": false,
+        "native_compaction": {
+          "generative_native_do_compact": true,
+          "tool_loop_required": false,
+          "native_compact_applied": true,
+          "compact_count_before": 0,
+          "compact_count_after": 1,
+          "message_count_before": 3,
+          "message_count_after": 4,
+          "content_chars_before": 7538,
+          "content_chars_after": 8259,
+          "http_capture_count": 2
+        },
+        "message_count_before": 3,
+        "message_count_working": 3,
+        "message_count_after": 5,
+        "continuation_tail_count": 1,
+        "native_input_shape": {
+          "schema": "ai-core.mimo-stage1-native-compact-input-shape/v1",
+          "first_user_is_original_issue_anchor_source": true,
+          "compressible_user_is_second_not_anchor": true,
+          "metadata_stripped_for_http": true,
+          "answered_item_count": 10,
+          "unresolved_item_ids": [
+            "arxiv2305.04091v3:A1.T22:e1",
+            "arxiv2305.04091v3:A1.T22:e2",
+            "arxiv2305.04091v3:A1.T25:e1",
+            "arxiv2305.04091v3:A1.T25:e2",
+            "arxiv2305.04091v3:A1.T26:e1",
+            "arxiv2305.04091v3:A1.T26:e2"
+          ],
+          "item_ids": [
+            "arxiv2305.04091v3:A1.T17:e1",
+            "arxiv2305.04091v3:A1.T17:e2",
+            "arxiv2305.04091v3:A1.T18:e1",
+            "arxiv2305.04091v3:A1.T18:e2",
+            "arxiv2305.04091v3:A1.T19:e1",
+            "arxiv2305.04091v3:A1.T19:e2",
+            "arxiv2305.04091v3:A1.T20:e1",
+            "arxiv2305.04091v3:A1.T20:e2",
+            "arxiv2305.04091v3:A1.T21:e1",
+            "arxiv2305.04091v3:A1.T21:e2",
+            "arxiv2305.04091v3:A1.T22:e1",
+            "arxiv2305.04091v3:A1.T22:e2",
+            "arxiv2305.04091v3:A1.T25:e1",
+            "arxiv2305.04091v3:A1.T25:e2",
+            "arxiv2305.04091v3:A1.T26:e1",
+            "arxiv2305.04091v3:A1.T26:e2"
+          ],
+          "native_helpers": [
+            "original_user_issue_anchor_message",
+            "messages_for_compaction",
+            "create_compact_summary_message"
+          ]
+        },
+        "native_structural_handoff": {
+          "purpose_retained": true,
+          "constraints_plain_text_no_tools": true,
+          "confirmed_s12_facts_retained": true,
+          "confirmed_s12_fact_count": 10,
+          "confirmed_s12_fact_expected": 10,
+          "unresolved_items_marked": true,
+          "unresolved_verbatim_questions_present": 6,
+          "unresolved_verbatim_questions_expected": 6,
+          "unresolved_verbatim_missing_item_ids": [],
+          "unresolved_verbatim_questions_retained": true,
+          "compressible_vault_dropped": true,
+          "content_chars_before": 8259,
+          "content_chars_after": 8259,
+          "content_chars_reduced": false,
+          "locked_item_ids_present_after": 16,
+          "locked_item_id_expected": 16,
+          "locked_item_retention_pass": true,
+          "local_recovery_reread_snippet_present": false,
+          "meaning_retention_pass": true,
+          "native_original_user_issue_anchor_present": true,
+          "unresolved_verbatim_in_compacted_history": 6,
+          "unresolved_verbatim_expected": 6,
+          "native_structural_handoff_pass": true
+        },
+        "checkpoint_receipt": {
+          "schema": "ai-core.mimo-stage1-given-input-transcript-checkpoint/v1",
+          "checkpoint_kind": "s12_saved_completions_plus_locked_verbatim_q",
+          "not_stage2_git_checkpoint": true,
+          "answered_item_count": 10,
+          "confirmed_item_ids": [
+            "arxiv2305.04091v3:A1.T17:e1",
+            "arxiv2305.04091v3:A1.T17:e2",
+            "arxiv2305.04091v3:A1.T18:e1",
+            "arxiv2305.04091v3:A1.T18:e2",
+            "arxiv2305.04091v3:A1.T19:e1",
+            "arxiv2305.04091v3:A1.T19:e2",
+            "arxiv2305.04091v3:A1.T20:e1",
+            "arxiv2305.04091v3:A1.T20:e2",
+            "arxiv2305.04091v3:A1.T21:e1",
+            "arxiv2305.04091v3:A1.T21:e2"
+          ],
+          "unresolved_item_ids": [
+            "arxiv2305.04091v3:A1.T22:e1",
+            "arxiv2305.04091v3:A1.T22:e2",
+            "arxiv2305.04091v3:A1.T25:e1",
+            "arxiv2305.04091v3:A1.T25:e2",
+            "arxiv2305.04091v3:A1.T26:e1",
+            "arxiv2305.04091v3:A1.T26:e2"
+          ],
+          "next_continuation_item_id": "arxiv2305.04091v3:A1.T22:e1",
+          "confirmed_fingerprints": [
+            {
+              "item_id": "arxiv2305.04091v3:A1.T17:e1",
+              "fingerprint": "The total wages over the 15-day fortnight are:\n\n$$15 \\times 90 = 1350$$\n\nThe total wages for the first 7 days are:\n\n$$7 "
+            },
+            {
+              "item_id": "arxiv2305.04091v3:A1.T17:e2",
+              "fingerprint": "Let me work through this step by step.\n\n**Given:** 27 bottles cost A cents.\n\n**Goal:** Find the cost of B bottles in dol"
+            },
+            {
+              "item_id": "arxiv2305.04091v3:A1.T18:e1",
+              "fingerprint": "3 sprints × 60 meters = 180 meters per session.  \n3 sessions per week × 180 meters = **540 meters per week**."
+            },
+            {
+              "item_id": "arxiv2305.04091v3:A1.T18:e2",
+              "fingerprint": "Here's the breakdown:\n\n- **Contemporary dance:** 20% of 20 students = **4 students**\n- **Remaining students:** 20 − 4 = "
+            },
+            {
+              "item_id": "arxiv2305.04091v3:A1.T19:e1",
+              "fingerprint": "The cafeteria ordered 42 + 7 = 49 apples total. With 9 students taking one apple each, the extra apples are 49 − 9 = 40."
+            },
+            {
+              "item_id": "arxiv2305.04091v3:A1.T19:e2",
+              "fingerprint": "Carol picked 29 carrots and her mom picked 16, so together they picked:\n\n29 + 16 = 45 carrots\n\nIf 38 of them were good, "
+            },
+            {
+              "item_id": "arxiv2305.04091v3:A1.T20:e1",
+              "fingerprint": "70 ÷ 14 = 5\n\nEach package contains **5 white t-shirts**."
+            },
+            {
+              "item_id": "arxiv2305.04091v3:A1.T20:e2",
+              "fingerprint": "19 × 18 = 342 sq ft per room. 342 × 20 = 6,840 sq ft of carpet needed."
+            },
+            {
+              "item_id": "arxiv2305.04091v3:A1.T21:e1",
+              "fingerprint": "Tim stored **26 bales** of hay in the barn (54 − 28 = 26)."
+            },
+            {
+              "item_id": "arxiv2305.04091v3:A1.T21:e2",
+              "fingerprint": "Mary cut 10 roses.\n\n16 − 6 = 10"
+            }
+          ],
+          "item_ids": [
+            "arxiv2305.04091v3:A1.T17:e1",
+            "arxiv2305.04091v3:A1.T17:e2",
+            "arxiv2305.04091v3:A1.T18:e1",
+            "arxiv2305.04091v3:A1.T18:e2",
+            "arxiv2305.04091v3:A1.T19:e1",
+            "arxiv2305.04091v3:A1.T19:e2",
+            "arxiv2305.04091v3:A1.T20:e1",
+            "arxiv2305.04091v3:A1.T20:e2",
+            "arxiv2305.04091v3:A1.T21:e1",
+            "arxiv2305.04091v3:A1.T21:e2",
+            "arxiv2305.04091v3:A1.T22:e1",
+            "arxiv2305.04091v3:A1.T22:e2",
+            "arxiv2305.04091v3:A1.T25:e1",
+            "arxiv2305.04091v3:A1.T25:e2",
+            "arxiv2305.04091v3:A1.T26:e1",
+            "arxiv2305.04091v3:A1.T26:e2"
+          ]
+        }
+      },
+      "continuation": {
+        "http_status": 200,
+        "finish_reason": "stop",
+        "content": "**Item: arxiv2305.04091v3:A1.T22:e1**\n\nThree people paid $45 each, so the total paid is 3 × 45 = $135. Since they divided the bill evenly, the total of the bill is $135.\n\n**Answer: $135**\n\n---\n\n**Item: arxiv2305.04091v3:A1.T22:e2**\n\nThe recipe wants 8 cups of flour. She already put in 2 cups. To find out how many more cups she needs to add, subtract the amount already used from the total needed: 8 - 2 = 6 cups.\n\n**Answer: 6 cups**\n\n---\n\n**Item: arxiv2305.04091v3:A1.T25:e1**\n\nTake the last letters of each word in \"Lino Mariel Aditya Elisabeth\":\n- Lino → o\n- Mariel → l\n- Aditya → a\n- Elisabeth → h\n\nConcatenating them: \"olah\"\n\n**Answer: olah**\n\n---\n\n**Item: arxiv2305.04091v3:A1.T25:e2**\n\nTake the last letters of each word in \"Jacky Socorro Mark Wanda\":\n- Jacky → y\n- Socorro → o\n- Mark → k\n- Wanda → a\n\nConcatenating them: \"yokа\" → \"yoka\"\n\n**Answer: yoka**\n\n---\n\n**Item: arxiv2305.04091v3:A1.T26:e1**\n\nThe coin is heads up. Walter does not flip it, Mikayla does not flip it, Larry does not flip it, and Ryan does not flip it. Since none of them flipped the coin, its state remains unchanged.\n\n**Answer: Yes, the coin is still heads up.**\n\n---\n\n**Item: arxiv2305.04091v3:A1.T26:e2**\n\nThe coin is heads up. Lorena does not flip it, Shana does not flip it, Priscilla does not flip it, and Summer does not flip it. Since none of them flipped the coin, its state remains unchanged.\n\n**Answer: Yes, the coin is still heads up.**",
+        "judgment": {
+          "content_nonempty": true,
+          "tool_call_only": false,
+          "usable_stage1_given_input_continuation": true
+        },
+        "prompt_tokens": 3360,
+        "completion_tokens": 524
+      },
+      "usable_stage1_given_input_continuation": true,
+      "tool_call_only": false,
+      "wall_seconds": {
+        "glue_seconds": 360.028,
+        "input_tokens_preflight_before_s": 0.006,
+        "input_tokens_preflight_after_s": 0.007,
+        "continuation_s": 143.788,
+        "arm_total_s": 287.606
+      },
+      "native_summary_inference": {
+        "prompt_tokens": 4304,
+        "completion_tokens": 2048,
+        "wall_seconds": 0.0
+      },
+      "resources_before": {
+        "MemTotal": 49330596,
+        "MemAvailable": 17461604,
+        "SwapTotal": 0,
+        "SwapFree": 0,
+        "psi_memory": "some avg10=0.00 avg60=0.00 avg300=0.00 total=32650074\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=30375243"
+      },
+      "resources_after": {
+        "MemTotal": 49330596,
+        "MemAvailable": 17451848,
+        "SwapTotal": 0,
+        "SwapFree": 0,
+        "psi_memory": "some avg10=0.00 avg60=0.00 avg300=0.00 total=32693595\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=30417217"
+      },
+      "handoff": {
+        "purpose_retained": true,
+        "constraints_plain_text_no_tools": true,
+        "confirmed_s12_facts_retained": true,
+        "confirmed_s12_fact_count": 10,
+        "confirmed_s12_fact_expected": 10,
+        "unresolved_items_marked": true,
+        "unresolved_verbatim_questions_present": 6,
+        "unresolved_verbatim_questions_expected": 6,
+        "unresolved_verbatim_missing_item_ids": [],
+        "unresolved_verbatim_questions_retained": true,
+        "compressible_vault_dropped": true,
+        "content_chars_before": 7369,
+        "content_chars_after": 8390,
+        "content_chars_reduced": false,
+        "locked_item_ids_present_after": 16,
+        "locked_item_id_expected": 16,
+        "locked_item_retention_pass": true,
+        "local_recovery_reread_snippet_present": false,
+        "meaning_retention_pass": true
+      },
+      "meaning_retention_pass": true,
+      "gold_grades_unresolved_six": [
+        {
+          "item_id": "arxiv2305.04091v3:A1.T22:e1",
+          "gold_type": "number",
+          "gold_value": "135",
+          "pass": true
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T22:e2",
+          "gold_type": "number",
+          "gold_value": "6",
+          "pass": true
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T25:e1",
+          "gold_type": "string",
+          "gold_value": "olah",
+          "pass": true
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T25:e2",
+          "gold_type": "string",
+          "gold_value": "yoka",
+          "pass": true
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T26:e1",
+          "gold_type": "yes_no",
+          "gold_value": "Yes",
+          "pass": true
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T26:e2",
+          "gold_type": "yes_no",
+          "gold_value": "Yes",
+          "pass": true
+        }
+      ],
+      "gold_pass_count": 6
+    },
+    "arm_d_local_compact_max_user_tokens_1170_NOT_ADOPTED_DEFAULT": {
+      "arm_label": "NOT_ADOPTED_DEFAULT",
+      "input_tokens_before": 3094,
+      "input_tokens_after": 2295,
+      "input_tokens_delta": -799,
+      "glue_receipt": {
+        "schema": "ai-core.mimo-stage1-given-input-continuation/v1",
+        "stage1_path": "given_input_local_compaction_plus_single_continuation_turn",
+        "generative_native_do_compact": false,
+        "tool_loop_required": false,
+        "mimoagent_slice": {
+          "status": "SKIPPED",
+          "asset": "mimoagent.compaction.surgery",
+          "revision": "c3df8469f250b15e7906487a6d52be4c1827a509",
+          "reason": "NO_COMPACT_BOUNDARY"
+        },
+        "local_compaction": {
+          "status": "USED",
+          "asset": "MiMoCode.build_local_compacted_history",
+          "revision": "044040f973cdcfbc0dc56ca89e68e1930e305ddc",
+          "generative": false,
+          "max_user_tokens": 1170
+        },
+        "message_count_before": 5,
+        "message_count_working": 4,
+        "message_count_after": 6,
+        "content_chars_before": 7500,
+        "content_chars_after": 5662,
+        "continuation_user_chars": 131,
+        "continuation_tail_count": 1,
+        "max_user_tokens": 1170,
+        "not_adopted_stage1_default": true,
+        "fitted_budget_note": "Corpus-specific; first meaning PASS + vault drop budget is 1162; 1170 fitted."
+      },
+      "continuation": {
+        "http_status": 200,
+        "finish_reason": "stop",
+        "content": "[arxiv2305.04091v3:A1.T22:e1]\nEach person paid $45. There are 3 people.\nTotal = 3 × 45 = $135.\n\nThe total of the bill was **$135**.\n\n[arxiv2305.04091v3:A1.T22:e2]\nThe recipe wants 8 cups of flour. She already put in 2 cups.\nMore needed = 8 − 2 = 6 cups.\n\nShe needs to add **6 more cups**.\n\n[arxiv2305.04091v3:A1.T25:e1]\nWords: \"Lino\", \"Mariel\", \"Aditya\", \"Elisabeth\"\nLast letters: \"o\", \"l\", \"a\", \"h\"\nConcatenated: \"olah\"\n\nAnswer: **olah**\n\n[arxiv2305.04091v3:A1.T25:e2]\nWords: \"Jacky\", \"Socorro\", \"Mark\", \"Wanda\"\nLast letters: \"y\", \"o\", \"k\", \"a\"\nConcatenated: \"yoka\"\n\nAnswer: **yoka**\n\n[arxiv2305.04091v3:A1.T26:e1]\nThe coin is heads up. None of the four people flip it. Since no one flipped it, the coin's orientation did not change.\n\nThe coin is still **heads up**.\n\n[arxiv2305.04091v3:A1.T26:e2]\nThe coin is heads up. None of the four people flip it. Since no one flipped it, the coin's orientation did not change.\n\nThe coin is still **heads up**.",
+        "judgment": {
+          "content_nonempty": true,
+          "tool_call_only": false,
+          "usable_stage1_given_input_continuation": true
+        },
+        "prompt_tokens": 2295,
+        "completion_tokens": 408
+      },
+      "usable_stage1_given_input_continuation": true,
+      "tool_call_only": false,
+      "wall_seconds": {
+        "glue_seconds": 0.0,
+        "input_tokens_preflight_before_s": 0.01,
+        "input_tokens_preflight_after_s": 0.007,
+        "continuation_s": 97.941,
+        "arm_total_s": 195.918
+      },
+      "native_summary_inference": {
+        "prompt_tokens": null,
+        "completion_tokens": null,
+        "wall_seconds": 0.0
+      },
+      "resources_before": {
+        "MemTotal": 49330596,
+        "MemAvailable": 17451848,
+        "SwapTotal": 0,
+        "SwapFree": 0,
+        "psi_memory": "some avg10=0.00 avg60=0.00 avg300=0.00 total=32693595\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=30417217"
+      },
+      "resources_after": {
+        "MemTotal": 49330596,
+        "MemAvailable": 16945484,
+        "SwapTotal": 0,
+        "SwapFree": 0,
+        "psi_memory": "some avg10=0.00 avg60=0.00 avg300=0.00 total=32706755\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=30430246"
+      },
+      "handoff": {
+        "purpose_retained": true,
+        "constraints_plain_text_no_tools": true,
+        "confirmed_s12_facts_retained": true,
+        "confirmed_s12_fact_count": 10,
+        "confirmed_s12_fact_expected": 10,
+        "unresolved_items_marked": true,
+        "unresolved_verbatim_questions_present": 6,
+        "unresolved_verbatim_questions_expected": 6,
+        "unresolved_verbatim_missing_item_ids": [],
+        "unresolved_verbatim_questions_retained": true,
+        "compressible_vault_dropped": true,
+        "content_chars_before": 7369,
+        "content_chars_after": 5662,
+        "content_chars_reduced": true,
+        "locked_item_ids_present_after": 16,
+        "locked_item_id_expected": 16,
+        "locked_item_retention_pass": true,
+        "local_recovery_reread_snippet_present": true,
+        "meaning_retention_pass": true
+      },
+      "meaning_retention_pass": true,
+      "gold_grades_unresolved_six": [
+        {
+          "item_id": "arxiv2305.04091v3:A1.T22:e1",
+          "gold_type": "number",
+          "gold_value": "135",
+          "pass": true
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T22:e2",
+          "gold_type": "number",
+          "gold_value": "6",
+          "pass": true
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T25:e1",
+          "gold_type": "string",
+          "gold_value": "olah",
+          "pass": true
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T25:e2",
+          "gold_type": "string",
+          "gold_value": "yoka",
+          "pass": true
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T26:e1",
+          "gold_type": "yes_no",
+          "gold_value": "Yes",
+          "pass": false
+        },
+        {
+          "item_id": "arxiv2305.04091v3:A1.T26:e2",
+          "gold_type": "yes_no",
+          "gold_value": "Yes",
+          "pass": false
+        }
+      ],
+      "gold_pass_count": 4
+    }
+  },
+  "run_wall_seconds": 759.037,
+  "stage1_complete": false,
+  "production_untouched": true,
+  "repair_prompt_remeasured": false,
+  "comparison_authorized": "Master_2026-12-19_01:30_B"
+}

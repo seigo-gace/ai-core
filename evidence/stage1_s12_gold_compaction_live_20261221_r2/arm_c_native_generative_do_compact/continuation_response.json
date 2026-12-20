@@ -1,0 +1,36 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "**Item: arxiv2305.04091v3:A1.T22:e1**\n\nThree people paid $45 each, so the total paid is 3 × 45 = $135. Since they divided the bill evenly, the total of the bill is $135.\n\n**Answer: $135**\n\n---\n\n**Item: arxiv2305.04091v3:A1.T22:e2**\n\nThe recipe wants 8 cups of flour. She already put in 2 cups. To find out how many more cups she needs to add, subtract the amount already used from the total needed: 8 - 2 = 6 cups.\n\n**Answer: 6 cups**\n\n---\n\n**Item: arxiv2305.04091v3:A1.T25:e1**\n\nTake the last letters of each word in \"Lino Mariel Aditya Elisabeth\":\n- Lino → o\n- Mariel → l\n- Aditya → a\n- Elisabeth → h\n\nConcatenating them: \"olah\"\n\n**Answer: olah**\n\n---\n\n**Item: arxiv2305.04091v3:A1.T25:e2**\n\nTake the last letters of each word in \"Jacky Socorro Mark Wanda\":\n- Jacky → y\n- Socorro → o\n- Mark → k\n- Wanda → a\n\nConcatenating them: \"yokа\" → \"yoka\"\n\n**Answer: yoka**\n\n---\n\n**Item: arxiv2305.04091v3:A1.T26:e1**\n\nThe coin is heads up. Walter does not flip it, Mikayla does not flip it, Larry does not flip it, and Ryan does not flip it. Since none of them flipped the coin, its state remains unchanged.\n\n**Answer: Yes, the coin is still heads up.**\n\n---\n\n**Item: arxiv2305.04091v3:A1.T26:e2**\n\nThe coin is heads up. Lorena does not flip it, Shana does not flip it, Priscilla does not flip it, and Summer does not flip it. Since none of them flipped the coin, its state remains unchanged.\n\n**Answer: Yes, the coin is still heads up.**"
+      }
+    }
+  ],
+  "created": 1797811025,
+  "model": "/models/base/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+  "system_fingerprint": "b13409-e2dd959de",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 524,
+    "prompt_tokens": 3360,
+    "total_tokens": 3884,
+    "prompt_tokens_details": {
+      "cached_tokens": 32
+    }
+  },
+  "id": "chatcmpl-v8HHRvwYSpGxyKOH0caUnDRfAFXeKD8M",
+  "timings": {
+    "cache_n": 32,
+    "prompt_n": 3328,
+    "prompt_ms": 91659.744,
+    "prompt_per_token_ms": 27.541990384615385,
+    "prompt_per_second": 36.308196540457274,
+    "predicted_n": 524,
+    "predicted_ms": 52014.13,
+    "predicted_per_token_ms": 99.4534034416826,
+    "predicted_per_second": 10.054960065659083
+  }
+}

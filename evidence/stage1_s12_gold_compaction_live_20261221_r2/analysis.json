@@ -1,0 +1,69 @@
+{
+  "schema": "ai-core.stage1-s12-gold-compaction-live-analysis/v1",
+  "run": {
+    "evidence_dir": "evidence/stage1_s12_gold_compaction_live_20261221_r2",
+    "model": "MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+    "image_digest": "sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+    "llama_cpp_revision": "b13409",
+    "cpuset": "0-7",
+    "threads": 6,
+    "context": 16384,
+    "temperature": 0.4,
+    "seed": 1,
+    "continuation_max_tokens": 1024,
+    "enable_thinking": true,
+    "tool_skill": "none",
+    "production_untouched": true,
+    "stage1_complete": false,
+    "run_wall_seconds": 759.037
+  },
+  "arms": {
+    "arm_a_uncompressed_baseline": {
+      "meaning_retention_pass": true,
+      "gold_pass_count": 6,
+      "wall_seconds": 226.540,
+      "continuation_seconds": 113.237,
+      "prompt_tokens": 3125,
+      "completion_tokens": 317,
+      "input_tokens_delta": 31,
+      "finish_reason": "stop"
+    },
+    "arm_b_local_compact_max_user_tokens_4096": {
+      "meaning_retention_pass": true,
+      "gold_pass_count": 3,
+      "wall_seconds": 87.798,
+      "continuation_seconds": 43.884,
+      "prompt_tokens": 3260,
+      "completion_tokens": 386,
+      "input_tokens_delta": 166,
+      "finish_reason": "stop"
+    },
+    "arm_c_native_generative_do_compact": {
+      "meaning_retention_pass": true,
+      "gold_pass_count": 6,
+      "wall_seconds": 287.606,
+      "continuation_seconds": 143.788,
+      "prompt_tokens": 3360,
+      "completion_tokens": 524,
+      "input_tokens_delta": 266,
+      "finish_reason": "stop"
+    },
+    "arm_d_local_compact_max_user_tokens_1170_NOT_ADOPTED_DEFAULT": {
+      "meaning_retention_pass": true,
+      "gold_pass_count": 4,
+      "wall_seconds": 195.918,
+      "continuation_seconds": 97.941,
+      "prompt_tokens": 2295,
+      "completion_tokens": 408,
+      "input_tokens_delta": -799,
+      "finish_reason": "stop"
+    }
+  },
+  "interpretation": {
+    "meaning_preservation": "All four arms retained the locked facts and unresolved verbatim questions; the handoff checker passed meaning retention in every arm.",
+    "quality": "Gold completion grades were 6/6, 3/6, 6/6 and 4/6 respectively. Compaction is therefore not a quality-neutral default on this one corpus, despite the structural handoff checks passing.",
+    "adoption": "No compaction arm is promoted to the Stage 1 default by this run. The existing native and fitted local arms remain evidence, not product completion.",
+    "first_attempt": "The first live attempt is preserved separately at stage1_s12_gold_compaction_live_20261221. It completed arm A but the existing runner raised KeyError on the input-token fallback before writing the summary. It is not included in this comparison; the corrected runner was used for this complete run.",
+    "next": "Do not repeat this corpus immediately. Use the result to select the next Stage 1 axis: context/KV is evidenced on two one-task comparisons, while long continuation/compaction remains not fully accepted because quality and efficiency trade-offs are unresolved."
+  }
+}

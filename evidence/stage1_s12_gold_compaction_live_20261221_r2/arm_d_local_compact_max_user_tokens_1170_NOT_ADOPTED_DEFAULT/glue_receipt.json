@@ -1,0 +1,29 @@
+{
+  "schema": "ai-core.mimo-stage1-given-input-continuation/v1",
+  "stage1_path": "given_input_local_compaction_plus_single_continuation_turn",
+  "generative_native_do_compact": false,
+  "tool_loop_required": false,
+  "mimoagent_slice": {
+    "status": "SKIPPED",
+    "asset": "mimoagent.compaction.surgery",
+    "revision": "c3df8469f250b15e7906487a6d52be4c1827a509",
+    "reason": "NO_COMPACT_BOUNDARY"
+  },
+  "local_compaction": {
+    "status": "USED",
+    "asset": "MiMoCode.build_local_compacted_history",
+    "revision": "044040f973cdcfbc0dc56ca89e68e1930e305ddc",
+    "generative": false,
+    "max_user_tokens": 1170
+  },
+  "message_count_before": 5,
+  "message_count_working": 4,
+  "message_count_after": 6,
+  "content_chars_before": 7500,
+  "content_chars_after": 5662,
+  "continuation_user_chars": 131,
+  "continuation_tail_count": 1,
+  "max_user_tokens": 1170,
+  "not_adopted_stage1_default": true,
+  "fitted_budget_note": "Corpus-specific; first meaning PASS + vault drop budget is 1162; 1170 fitted."
+}

@@ -1,0 +1,36 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "arxiv2305.04091v3:A1.T22:e1\n\nThree people each paid $45. Total = 3 × 45 = $135.\n\nThe total of the bill was **$135**.\n\narxiv2305.04091v3:A1.T22:e2\n\nThe recipe wants 8 cups of flour. She already put in 2 cups. More needed = 8 − 2 = 6 cups.\n\nShe needs to add **6 more cups**.\n\narxiv2305.04091v3:A1.T25:e1\n\nWords: \"Lino Mariel Aditya Elisabeth\"\nLast letters: Lino → o, Mariel → l, Aditya → a, Elisabeth → h\nConcatenated: **ohl a** → \"ohla\"\n\nThe answer is **ohla**.\n\narxiv2305.04091v3:A1.T25:e2\n\nWords: \"Jacky Socorro Mark Wanda\"\nLast letters: Jacky → y, Socorro → o, Mark → k, Wanda → a\nConcatenated: **yok a** → \"yoka\"\n\nThe answer is **yoka**.\n\narxiv2305.04091v3:A1.T26:e1\n\nThe coin is heads up. None of the four people flip it, so it stays heads up.\n\nThe coin is **still heads up**.\n\narxiv2305.04091v3:A1.T26:e2\n\nThe coin is heads up. None of the four people flip it, so it stays heads up.\n\nThe coin is **still heads up**."
+      }
+    }
+  ],
+  "created": 1797810521,
+  "model": "/models/base/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+  "system_fingerprint": "b13409-e2dd959de",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 386,
+    "prompt_tokens": 3260,
+    "total_tokens": 3646,
+    "prompt_tokens_details": {
+      "cached_tokens": 3091
+    }
+  },
+  "id": "chatcmpl-RItNhpNUJs4c0oByQIjgQyRkdeH4Dffv",
+  "timings": {
+    "cache_n": 3091,
+    "prompt_n": 169,
+    "prompt_ms": 5592.946,
+    "prompt_per_token_ms": 33.0943550295858,
+    "prompt_per_second": 30.216633595246584,
+    "predicted_n": 386,
+    "predicted_ms": 38284.141,
+    "predicted_per_token_ms": 99.43932727272728,
+    "predicted_per_second": 10.056383399068558
+  }
+}

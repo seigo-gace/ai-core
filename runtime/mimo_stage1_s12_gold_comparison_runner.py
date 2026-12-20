@@ -77,6 +77,13 @@ def _write(path: Path, name: str, content) -> None:
         target.write_text(str(content), encoding="utf-8")
 
 
+def _input_token_count(payload: dict[str, Any]) -> Any:
+    """Read either backend input-token response shape without eager fallback evaluation."""
+    if "input_tokens" in payload:
+        return payload["input_tokens"]
+    return payload.get("tokens")
+
+
 def _chat_body(model: str, messages: list[dict]) -> dict:
     wire = compaction_ready_openai_messages(messages)
     return chat_completions_input_tokens_body(
@@ -158,14 +165,13 @@ def _run_arm(
 
     return {
         "arm_label": arm_label,
-        "input_tokens_before": resp_b.get("input_tokens", resp_b.get("tokens")),
-        "input_tokens_after": resp_a.get("input_tokens", resp_a.get("tokens")),
+        "input_tokens_before": _input_token_count(resp_b),
+        "input_tokens_after": _input_token_count(resp_a),
         "input_tokens_delta": (
             None
-            if resp_a.get("input_tokens", resp_a.get("tokens")) is None
-            or resp_b.get("input_tokens", resp_b.get("tokens")) is None
-            else int(resp_a.get("input_tokens", resp_a["tokens"]))
-            - int(resp_b.get("input_tokens", resp_b["tokens"]))
+            if _input_token_count(resp_a) is None
+            or _input_token_count(resp_b) is None
+            else int(_input_token_count(resp_a)) - int(_input_token_count(resp_b))
         ),
         "glue_receipt": glue_receipt,
         "continuation": {

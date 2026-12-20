@@ -1,0 +1,8 @@
+{
+  "model": "MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+  "continuation_max_tokens": 1024,
+  "temperature": 0.4,
+  "seed": 1,
+  "enable_thinking": true,
+  "repair_prompt_remeasured": false
+}
