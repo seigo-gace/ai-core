@@ -1,0 +1,48 @@
+{
+  "bodies": [
+    {
+      "model": "bench",
+      "temperature": 0.4,
+      "seed": 1,
+      "max_tokens": 1024,
+      "stream": false,
+      "chat_template_kwargs": {
+        "enable_thinking": true
+      },
+      "messages": [
+        {
+          "role": "system",
+          "content": "You solve the supplied question using plain text only. No tools or file access. A first-pass answer is not proof it satisfies the verbatim question. Re-read only the supplied question text. Build a short checklist from its explicit constraints (counts, do/don't rules, remaining quantities, required format). Check whether the answer contradicts any listed item using question-visible facts only. If a check cannot be decided from the question and answer alone, mark it UNKNOWN rather than inventing facts. Do not use tools, files, or grading keys."
+        },
+        {
+          "role": "user",
+          "content": "Answer the following verbatim question. Plain text only.\n\nThe average wages of a worker during a fortnight comprising of 15 consecutive working days was $90 per day. During the first 7 days, his average wage was $87 per day and the average wage during the last 7 days was $92 per day. What was his wage on the 8th day? Answer Choices: (A) $83 (B) $92 (C) $90 (D) $97 (E) $104"
+        }
+      ],
+      "reasoning_budget_tokens": 1024,
+      "cache_prompt": false
+    },
+    {
+      "model": "bench",
+      "temperature": 0.4,
+      "seed": 1,
+      "max_tokens": 1024,
+      "stream": false,
+      "chat_template_kwargs": {
+        "enable_thinking": true
+      },
+      "messages": [
+        {
+          "role": "system",
+          "content": "You solve the supplied question using plain text only. No tools or file access. A first-pass answer is not proof it satisfies the verbatim question. Re-read only the supplied question text. Build a short checklist from its explicit constraints (counts, do/don't rules, remaining quantities, required format). Check whether the answer contradicts any listed item using question-visible facts only. If a check cannot be decided from the question and answer alone, mark it UNKNOWN rather than inventing facts. Do not use tools, files, or grading keys."
+        },
+        {
+          "role": "user",
+          "content": "Self-check pass only. Do not rewrite the full answer yet.\n\nVERBATIM QUESTION:\nThe average wages of a worker during a fortnight comprising of 15 consecutive working days was $90 per day. During the first 7 days, his average wage was $87 per day and the average wage during the last 7 days was $92 per day. What was his wage on the 8th day? Answer Choices: (A) $83 (B) $92 (C) $90 (D) $97 (E) $104\n\nFIRST-PASS ANSWER:\nTotal over 15 days = 15 × 90 = 1350.\nFirst 7 days = 7 × 87 = 609.\nLast 7 days = 7 × 92 = 644.\nSum of first 7 + last 7 = 1253.\n8th day = 1350 − 1253 = 97.\n\nAnswer: (D) $97\n\nEXPLICIT CONSTRAINT CHECKLIST (from the question text only):\n- [multiple_choice] Answer must select one listed choice (A, B, C, D, E)\n\nFor each checklist item, state whether the first-pass answer contradicts it (CONTRADICTS), supports it (CONSISTENT), or is undecidable (UNKNOWN). Then end with exactly one line:\nVERDICT: NO_CONTRADICTION\nor\nVERDICT: CONTRADICTION_FOUND\nfollowed by bullets listing only CONTRADICTS items."
+        }
+      ],
+      "reasoning_budget_tokens": 1024,
+      "cache_prompt": false
+    }
+  ]
+}

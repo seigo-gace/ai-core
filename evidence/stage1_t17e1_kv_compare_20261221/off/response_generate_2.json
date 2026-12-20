@@ -1,0 +1,36 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Checklist item: [multiple_choice] Answer must select one listed choice (A, B, C, D, E)\n- The first-pass answer selects exactly one listed choice: (D) $97.\n- The arithmetic is internally consistent: 1350 − 1253 = 97, and $97 corresponds to choice (D).\n\nVERDICT: NO_CONTRADICTION"
+      }
+    }
+  ],
+  "created": 1797809850,
+  "model": "bench",
+  "system_fingerprint": "b13409-e2dd959de",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 91,
+    "prompt_tokens": 469,
+    "total_tokens": 560,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "id": "chatcmpl-dYxSfCGnxa90OtWu6bFNAQCU0as2JTyW",
+  "timings": {
+    "cache_n": 0,
+    "prompt_n": 469,
+    "prompt_ms": 12203.428,
+    "prompt_per_token_ms": 26.02010234541578,
+    "prompt_per_second": 38.43182423823863,
+    "predicted_n": 91,
+    "predicted_ms": 6615.678,
+    "predicted_per_token_ms": 73.50753333333333,
+    "predicted_per_second": 13.604047839087695
+  }
+}

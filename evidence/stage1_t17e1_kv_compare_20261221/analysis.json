@@ -1,0 +1,122 @@
+{
+  "schema": "ai-core.stage1-t17e1-kv-analysis/v1",
+  "item_id": "arxiv2305.04091v3:A1.T17:e1",
+  "single_axis": "cache_prompt",
+  "conditions": {
+    "temperature": 0.4,
+    "seed": 1,
+    "reasoning_budget_tokens": 1024,
+    "cpuset": "0-7",
+    "threads": 6,
+    "context": 16384,
+    "image_digest": "sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+    "model_quantization": "Q4_K_M",
+    "thinking": true
+  },
+  "arms": {
+    "off": {
+      "cache_prompt": false,
+      "receipt_cache_prompt": false,
+      "wall_seconds": 33.809473,
+      "independent_grade": {
+        "item_id": "arxiv2305.04091v3:A1.T17:e1",
+        "gold_type": "multiple_choice_letter",
+        "gold_value": "D",
+        "pass": true
+      },
+      "total_prompt_ms": 19114.251,
+      "total_decode_ms": 14644.766,
+      "output_tokens_per_post": [
+        107,
+        91
+      ],
+      "output_tokens_total": 198,
+      "cache_n_per_post": [
+        0,
+        0
+      ],
+      "prompt_n_per_post": [
+        235,
+        469
+      ],
+      "peak_memory_bytes": 3913788948.48,
+      "peak_memory_gib": 3.645,
+      "timings": [
+        {
+          "generate_index": 1,
+          "cache_prompt_requested": false,
+          "cache_n": 0,
+          "prompt_n": 235,
+          "prompt_ms": 6910.823,
+          "decode_ms": 8029.088,
+          "output_tokens": 107,
+          "finish_reason": "stop"
+        },
+        {
+          "generate_index": 2,
+          "cache_prompt_requested": false,
+          "cache_n": 0,
+          "prompt_n": 469,
+          "prompt_ms": 12203.428,
+          "decode_ms": 6615.678,
+          "output_tokens": 91,
+          "finish_reason": "stop"
+        }
+      ]
+    },
+    "on": {
+      "cache_prompt": true,
+      "receipt_cache_prompt": true,
+      "wall_seconds": 30.989714,
+      "independent_grade": {
+        "item_id": "arxiv2305.04091v3:A1.T17:e1",
+        "gold_type": "multiple_choice_letter",
+        "gold_value": "D",
+        "pass": true
+      },
+      "total_prompt_ms": 15959.887,
+      "total_decode_ms": 14975.328,
+      "output_tokens_per_post": [
+        107,
+        91
+      ],
+      "output_tokens_total": 198,
+      "cache_n_per_post": [
+        0,
+        113
+      ],
+      "prompt_n_per_post": [
+        235,
+        356
+      ],
+      "peak_memory_bytes": 3913788948.48,
+      "peak_memory_gib": 3.645,
+      "timings": [
+        {
+          "generate_index": 1,
+          "cache_prompt_requested": true,
+          "cache_n": 0,
+          "prompt_n": 235,
+          "prompt_ms": 6410.701,
+          "decode_ms": 7920.226,
+          "output_tokens": 107,
+          "finish_reason": "stop"
+        },
+        {
+          "generate_index": 2,
+          "cache_prompt_requested": true,
+          "cache_n": 113,
+          "prompt_n": 356,
+          "prompt_ms": 9549.186,
+          "decode_ms": 7055.102,
+          "output_tokens": 91,
+          "finish_reason": "stop"
+        }
+      ]
+    }
+  },
+  "limitations": [
+    "one task and one seed per arm",
+    "peak memory is docker stats sampling, not cgroup memory.peak"
+  ]
+}

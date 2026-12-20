@@ -1,0 +1,42 @@
+{
+  "schema": "ai-core.stage1-t17e1-kv-compare/v1",
+  "item_id": "arxiv2305.04091v3:A1.T17:e1",
+  "single_axis": "cache_prompt",
+  "arms": {
+    "off": {
+      "evidence_dir": "/tmp/stage1_t17e1_kv_compare_20261221/off",
+      "cache_prompt": false,
+      "wall_seconds": 33.809473,
+      "grade": {
+        "item_id": "arxiv2305.04091v3:A1.T17:e1",
+        "gold_type": "multiple_choice_letter",
+        "gold_value": "D",
+        "pass": true
+      },
+      "peak_memory_bytes": 3913788948.48
+    },
+    "on": {
+      "evidence_dir": "/tmp/stage1_t17e1_kv_compare_20261221/on",
+      "cache_prompt": true,
+      "wall_seconds": 30.989714,
+      "grade": {
+        "item_id": "arxiv2305.04091v3:A1.T17:e1",
+        "gold_type": "multiple_choice_letter",
+        "gold_value": "D",
+        "pass": true
+      },
+      "peak_memory_bytes": 3913788948.48
+    }
+  },
+  "conditions": {
+    "temperature": 0.4,
+    "seed": 1,
+    "reasoning_budget_tokens": 1024,
+    "cpuset": "0-7",
+    "threads": 6,
+    "context": 16384,
+    "image_digest": "sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+    "model_quantization": "Q4_K_M",
+    "thinking": true
+  }
+}

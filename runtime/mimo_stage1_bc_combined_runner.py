@@ -170,14 +170,18 @@ def build_bc_combined_accuracy_http_request_body(
     messages: list[dict[str, str]],
     *,
     reasoning_budget_tokens: int = _COMBINED_REASONING_BUDGET_TOKENS,
+    cache_prompt: bool = True,
 ) -> dict[str, Any]:
     """C-track generate body with canonical per-request reasoning_budget_tokens (B wire)."""
     if type(reasoning_budget_tokens) is not int:
         raise ValueError("reasoning_budget_tokens must be int")
+    if type(cache_prompt) is not bool:
+        raise ValueError("cache_prompt must be bool")
     body = build_accuracy_support_http_request_body(messages)
     if "reasoning_budget" in body:
         raise RuntimeError("legacy reasoning_budget must not be present")
     body["reasoning_budget_tokens"] = reasoning_budget_tokens
+    body["cache_prompt"] = cache_prompt
     return body
 
 
@@ -236,6 +240,7 @@ def _bc_combined_per_post_observables(
     thinking_tokens, thinking_status = _thinking_tokens_from_usage(usage)
     sent_budget = body.get("reasoning_budget_tokens")
     observables: dict[str, Any] = {
+        "cache_prompt_requested": body.get("cache_prompt"),
         "finish_reason": choice.get("finish_reason"),
         "reasoning_content_present": reasoning_present,
         "reasoning_content_chars": reasoning_chars,
@@ -255,6 +260,7 @@ def prepare_bc_combined_t17e1_dry_run(
     enable_thinking: bool = True,
     env: Mapping[str, str] | None = None,
     host_port: int = _COMBINED_DISPOSABLE_HOST_PORT,
+    cache_prompt: bool = True,
 ) -> dict[str, Any]:
     """1-item T17e1 B+C plan: disposable argv (CLI budget omitted) + C HTTP body preview at 1024."""
     source = os.environ if env is None else env
@@ -262,7 +268,9 @@ def prepare_bc_combined_t17e1_dry_run(
     llama_argv = _build_per_request_budget_check_llama_argv(env=source, enable_thinking=enable_thinking)
     argv_bundle = assemble_disposable_server_argv_per_request_budget_check(llama_server_argv=llama_argv)
     first_messages = build_first_pass_messages(verbatim_q)
-    c_http_preview = build_bc_combined_accuracy_http_request_body(first_messages)
+    c_http_preview = build_bc_combined_accuracy_http_request_body(
+        first_messages, cache_prompt=cache_prompt
+    )
     docker_run_argv = _preview_docker_run_argv(
         container_name=_COMBINED_CONTAINER,
         host_port=host_port,
@@ -287,6 +295,7 @@ def prepare_bc_combined_t17e1_dry_run(
         "application_claimed": False,
         "b_c_connected": True,
         "reasoning_budget_tokens": _COMBINED_REASONING_BUDGET_TOKENS,
+        "cache_prompt": cache_prompt,
         "field_sent": wire["field_sent"],
         "field_value": wire["field_value"],
         "legacy_field_reasoning_budget": wire["legacy_field_reasoning_budget"],
@@ -454,6 +463,7 @@ def prepare_bc_combined_t17e2_dry_run(
     env: Mapping[str, str] | None = None,
     host_port: int = _COMBINED_T17E2_DISPOSABLE_HOST_PORT,
     adaptive_budget: bool = False,
+    cache_prompt: bool = True,
 ) -> dict[str, Any]:
     """1-item T17e2 plan; adaptive mode only changes per-request reasoning budget."""
     source = os.environ if env is None else env
@@ -472,7 +482,9 @@ def prepare_bc_combined_t17e2_dry_run(
         else _COMBINED_REASONING_BUDGET_TOKENS
     )
     c_http_preview = build_bc_combined_accuracy_http_request_body(
-        first_messages, reasoning_budget_tokens=reasoning_budget_tokens
+        first_messages,
+        reasoning_budget_tokens=reasoning_budget_tokens,
+        cache_prompt=cache_prompt,
     )
     docker_run_argv = _preview_docker_run_argv(
         container_name=_COMBINED_T17E2_CONTAINER,
@@ -498,6 +510,7 @@ def prepare_bc_combined_t17e2_dry_run(
         "application_claimed": False,
         "b_c_connected": True,
         "reasoning_budget_tokens": reasoning_budget_tokens,
+        "cache_prompt": cache_prompt,
         "adaptive_budget_enabled": adaptive_budget,
         "adaptive_budget_plan": budget_plan,
         "trace_logging": adaptive_budget,
@@ -807,6 +820,7 @@ def orchestrate_bc_combined_live_two_pass(
     out_dir.mkdir(parents=True, exist_ok=True)
     post_fn = http_post_fn or _default_http_post
     llama_argv = list(plan["disposable_server_argv"])
+    cache_prompt = bool(plan.get("cache_prompt", True))
     recorder = _BcCombinedGenerateEvidenceRecorder(out_dir)
 
     container_name = _COMBINED_CONTAINER
@@ -829,7 +843,9 @@ def orchestrate_bc_combined_live_two_pass(
         first_post_observables: list[dict[str, Any]] = []
 
         def generate(messages: list[dict[str, str]]) -> str:
-            body = build_bc_combined_accuracy_http_request_body(messages)
+            body = build_bc_combined_accuracy_http_request_body(
+                messages, cache_prompt=cache_prompt
+            )
             status, completion, _wall = post_fn(chat_url, body, 7200.0)
             if status >= 400:
                 raise RuntimeError(f"http generate failed: {status}")
@@ -875,6 +891,7 @@ def orchestrate_bc_combined_live_two_pass(
         "application_claimed": False,
         "field_sent": wire["field_sent"],
         "field_value": wire["field_value"],
+        "cache_prompt": cache_prompt,
         "cli_reasoning_budget_omitted": True,
         "legacy_field_reasoning_budget": wire["legacy_field_reasoning_budget"],
         "wire_receipt": wire,
@@ -1040,6 +1057,7 @@ def orchestrate_bc_combined_t17e2_live_two_pass(
     reasoning_budget_tokens = int(
         plan.get("reasoning_budget_tokens", _COMBINED_REASONING_BUDGET_TOKENS)
     )
+    cache_prompt = bool(plan.get("cache_prompt", True))
     trace_logging = bool(plan.get("trace_logging", False))
     recorder = _BcCombinedGenerateEvidenceRecorder(
         out_dir, expected_reasoning_budget_tokens=reasoning_budget_tokens
@@ -1068,7 +1086,9 @@ def orchestrate_bc_combined_t17e2_live_two_pass(
 
         def generate(messages: list[dict[str, str]]) -> str:
             body = build_bc_combined_accuracy_http_request_body(
-                messages, reasoning_budget_tokens=reasoning_budget_tokens
+                messages,
+                reasoning_budget_tokens=reasoning_budget_tokens,
+                cache_prompt=cache_prompt,
             )
             status, completion, _wall = post_fn(chat_url, body, 7200.0)
             if status >= 400:
@@ -1129,6 +1149,7 @@ def orchestrate_bc_combined_t17e2_live_two_pass(
         "field_sent": wire["field_sent"],
         "field_value": wire["field_value"],
         "reasoning_budget_tokens": reasoning_budget_tokens,
+        "cache_prompt": cache_prompt,
         "adaptive_budget_enabled": bool(plan.get("adaptive_budget_enabled", False)),
         "adaptive_budget_plan": plan.get("adaptive_budget_plan"),
         "reasoning_observation": reasoning_observation,
@@ -1379,6 +1400,7 @@ def execute_bc_combined_t17e2(
     gold_lock_path: Path | None = None,
     enable_thinking: bool = True,
     adaptive_budget: bool = False,
+    cache_prompt: bool = True,
     env: Mapping[str, str] | None = None,
     evidence_dir: Path | None = None,
     host_port: int = _COMBINED_T17E2_DISPOSABLE_HOST_PORT,
@@ -1399,6 +1421,7 @@ def execute_bc_combined_t17e2(
         gold_lock_path=gold_lock_path,
         enable_thinking=enable_thinking,
         adaptive_budget=adaptive_budget,
+        cache_prompt=cache_prompt,
         env=source,
         host_port=host_port,
     )
@@ -1416,6 +1439,7 @@ def execute_bc_combined_t17e1(
     *,
     gold_lock_path: Path | None = None,
     enable_thinking: bool = True,
+    cache_prompt: bool = True,
     env: Mapping[str, str] | None = None,
     evidence_dir: Path | None = None,
     host_port: int = _COMBINED_DISPOSABLE_HOST_PORT,
@@ -1435,6 +1459,7 @@ def execute_bc_combined_t17e1(
     plan = prepare_bc_combined_t17e1_dry_run(
         gold_lock_path=gold_lock_path,
         enable_thinking=enable_thinking,
+        cache_prompt=cache_prompt,
         env=source,
         host_port=host_port,
     )

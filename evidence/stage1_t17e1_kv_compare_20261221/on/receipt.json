@@ -1,0 +1,326 @@
+{
+  "schema": "ai-core.mimo-stage1-bc-combined-t17e1/v1",
+  "mode": "live",
+  "item_id": "arxiv2305.04091v3:A1.T17:e1",
+  "launch_performed": true,
+  "live_post_performed": true,
+  "docker_invoked": true,
+  "claimed_applied": false,
+  "application_claimed": false,
+  "field_sent": "reasoning_budget_tokens",
+  "field_value": 1024,
+  "cache_prompt": true,
+  "cli_reasoning_budget_omitted": true,
+  "legacy_field_reasoning_budget": "not_sent",
+  "wire_receipt": {
+    "schema": "ai-core.mimo-per-request-reasoning-budget-wire/v1",
+    "field_sent": "reasoning_budget_tokens",
+    "field_value": 1024,
+    "legacy_field_reasoning_budget": "not_sent",
+    "claimed_applied": false,
+    "application_status": "request_field_reached_backend_application_unverified",
+    "source_basis": {
+      "commit": "e2dd959de",
+      "paths": {
+        "server_common": "tools/server/server-common.cpp",
+        "server_schema": "tools/server/server-schema.cpp",
+        "common_h": "common/common.h",
+        "arg_cpp": "common/arg.cpp"
+      },
+      "request_fields": {
+        "canonical": "reasoning_budget_tokens",
+        "alias": "thinking_budget_tokens",
+        "rejected_legacy_name": "reasoning_budget",
+        "optional_related": [
+          "reasoning_budget_message",
+          "reasoning_control",
+          "reasoning_budget_start_tag",
+          "reasoning_budget_end_tags"
+        ]
+      },
+      "precedence": "reasoning_budget_tokens from body, else thinking_budget_tokens alias; if still -1, fallback to server CLI --reasoning-budget (opt.reasoning_budget); forward to sampling only when thinking_end_tags are nonempty (server-common.cpp e2dd959de L1737-L1751)",
+      "source_line_refs": {
+        "server_common_budget_parse": "e2dd959de tools/server/server-common.cpp:1739-1751",
+        "server_schema_fields": "e2dd959de tools/server/server-schema.cpp:355+",
+        "common_h_sampling": "e2dd959de common/common.h:302-306",
+        "arg_cpp_cli": "e2dd959de common/arg.cpp:3847"
+      },
+      "cli_flag": "--reasoning-budget N maps to params.sampling.reasoning_budget_tokens",
+      "t17e1_mechanism_narrowing": "Prior T17e1 probe used wrong JSON field reasoning_budget; not proof that reasoning_budget_tokens is ignored",
+      "pr_23116": "merged 2026-07-12; per-request path present in b13409 source"
+    },
+    "cli_reasoning_budget_omitted": true,
+    "live_post_performed": true,
+    "combined_b_c_path": true,
+    "live_post_performed_authority": "top_level_and_wire_receipt_must_match"
+  },
+  "first_answer": "Total over 15 days = 15 × 90 = 1350.\nFirst 7 days = 7 × 87 = 609.\nLast 7 days = 7 × 92 = 644.\nSum of first 7 + last 7 = 1253.\n8th day = 1350 − 1253 = 97.\n\nAnswer: (D) $97",
+  "self_check_raw": "Checklist item: [multiple_choice] Answer must select one listed choice (A, B, C, D, E)\n- The first-pass answer selects exactly one listed choice: (D) $97.\n- The arithmetic is internally consistent: 1350 − 1253 = 97, and $97 corresponds to choice (D).\n\nVERDICT: NO_CONTRADICTION",
+  "final_answer": "Total over 15 days = 15 × 90 = 1350.\nFirst 7 days = 7 × 87 = 609.\nLast 7 days = 7 × 92 = 644.\nSum of first 7 + last 7 = 1253.\n8th day = 1350 − 1253 = 97.\n\nAnswer: (D) $97",
+  "self_check_skipped": false,
+  "generate_call_count": 2,
+  "first_pass_thinking_happened": false,
+  "reasoning_content_present": false,
+  "reasoning_content_chars": 0,
+  "posted_generate_call_count": 2,
+  "per_post_observables": [
+    {
+      "generate_index": 1,
+      "response_generate_json": "response_generate_1.json",
+      "completion_original": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "Total over 15 days = 15 × 90 = 1350.\nFirst 7 days = 7 × 87 = 609.\nLast 7 days = 7 × 92 = 644.\nSum of first 7 + last 7 = 1253.\n8th day = 1350 − 1253 = 97.\n\nAnswer: (D) $97"
+            }
+          }
+        ],
+        "created": 1797809872,
+        "model": "bench",
+        "system_fingerprint": "b13409-e2dd959de",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 107,
+          "prompt_tokens": 235,
+          "total_tokens": 342,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        },
+        "id": "chatcmpl-XNs3A2b9kSamB1gcZgrI201RPAMXXQGC",
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 235,
+          "prompt_ms": 6410.701,
+          "prompt_per_token_ms": 27.279578723404256,
+          "prompt_per_second": 36.65745758537171,
+          "predicted_n": 107,
+          "predicted_ms": 7920.226,
+          "predicted_per_token_ms": 74.71911320754717,
+          "predicted_per_second": 13.383456482176141
+        }
+      },
+      "observables": {
+        "cache_prompt_requested": true,
+        "finish_reason": "stop",
+        "reasoning_content_present": false,
+        "reasoning_content_chars": 0,
+        "completion_tokens": 107,
+        "reasoning_budget_tokens_sent": 1024,
+        "thinking_tokens": null,
+        "usage_keys_present": [
+          "completion_tokens",
+          "prompt_tokens",
+          "prompt_tokens_details",
+          "total_tokens"
+        ],
+        "thinking_tokens_status": "ABSENT_NOT_INVENTED"
+      }
+    },
+    {
+      "generate_index": 2,
+      "response_generate_json": "response_generate_2.json",
+      "completion_original": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "Checklist item: [multiple_choice] Answer must select one listed choice (A, B, C, D, E)\n- The first-pass answer selects exactly one listed choice: (D) $97.\n- The arithmetic is internally consistent: 1350 − 1253 = 97, and $97 corresponds to choice (D).\n\nVERDICT: NO_CONTRADICTION"
+            }
+          }
+        ],
+        "created": 1797809888,
+        "model": "bench",
+        "system_fingerprint": "b13409-e2dd959de",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 91,
+          "prompt_tokens": 469,
+          "total_tokens": 560,
+          "prompt_tokens_details": {
+            "cached_tokens": 113
+          }
+        },
+        "id": "chatcmpl-TCIEiFIV4JvQQcmgI32wHAo3Z6ZzUgmk",
+        "timings": {
+          "cache_n": 113,
+          "prompt_n": 356,
+          "prompt_ms": 9549.186,
+          "prompt_per_token_ms": 26.82355617977528,
+          "prompt_per_second": 37.28066455088423,
+          "predicted_n": 91,
+          "predicted_ms": 7055.102,
+          "predicted_per_token_ms": 78.39002222222221,
+          "predicted_per_second": 12.756725558326444
+        }
+      },
+      "observables": {
+        "cache_prompt_requested": true,
+        "finish_reason": "stop",
+        "reasoning_content_present": false,
+        "reasoning_content_chars": 0,
+        "completion_tokens": 91,
+        "reasoning_budget_tokens_sent": 1024,
+        "thinking_tokens": null,
+        "usage_keys_present": [
+          "completion_tokens",
+          "prompt_tokens",
+          "prompt_tokens_details",
+          "total_tokens"
+        ],
+        "thinking_tokens_status": "ABSENT_NOT_INVENTED"
+      }
+    }
+  ],
+  "wall_time_seconds": 30.989714,
+  "grading_after_generation": {
+    "item_id": "arxiv2305.04091v3:A1.T17:e1",
+    "gold_type": "multiple_choice_letter",
+    "gold_value": "D",
+    "pass": true
+  },
+  "grading_by_pass": {
+    "first_pass": {
+      "item_id": "arxiv2305.04091v3:A1.T17:e1",
+      "gold_type": "multiple_choice_letter",
+      "gold_value": "D",
+      "pass": true
+    },
+    "final": {
+      "item_id": "arxiv2305.04091v3:A1.T17:e1",
+      "gold_type": "multiple_choice_letter",
+      "gold_value": "D",
+      "pass": true
+    }
+  },
+  "accuracy_support": {
+    "schema": "ai-core.mimo-stage1-given-input-accuracy-support/v1.given-input-run/v1",
+    "verbatim_question_chars": 317,
+    "revised": false,
+    "deterministic_issue_count": 0,
+    "self_check_issue_count": 0,
+    "self_check_skipped": false,
+    "generate_call_count": 2,
+    "pass_count": 2,
+    "first_pass_thinking_happened": false,
+    "reasoning_content_present": false,
+    "reasoning_content_chars": 0,
+    "first_pass_thinking_probe_available": true,
+    "self_check_policy": {
+      "decision": "self_check_required",
+      "reason": "difficulty_or_multi_condition",
+      "difficulty_tier": 1,
+      "difficulty_score": 5
+    },
+    "public_asset_receipt": {
+      "schema": "ai-core.mimo-stage1-given-input-accuracy-support/v1.public-assets/v1",
+      "assets": [
+        {
+          "name": "Superpowers",
+          "skill": "verification-before-completion",
+          "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+          "adaptation": "plain_text_given_input_systematic_checklist_no_tools",
+          "tool_loop_source_message_excerpt": "A stable candidate is not proof of completion. Use the existing verification-before-completion Skill on demand if needed"
+        },
+        {
+          "name": "Superpowers",
+          "skill": "systematic-debugging",
+          "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+          "adaptation": "contradiction_as_evidence_not_completion_given_input"
+        },
+        {
+          "name": "runtime.mimo_public_inference",
+          "component": "completion_verification_guidance",
+          "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+          "role": "wording_and_public_asset_pointer_only"
+        }
+      ]
+    },
+    "no_gold_in_prompts": true,
+    "runner_label": "ai-core.mimo-stage1-bc-combined-t17e1/v1",
+    "runner_wired_into_stage1_given_input": false,
+    "stage1_complete": false,
+    "falsification_evidenced": false,
+    "self_correction_evidenced": false,
+    "extracted_constraint_kinds": [
+      "multiple_choice"
+    ],
+    "extracted_constraint_count": 1,
+    "deterministic_issue_codes": [],
+    "self_check_issue_codes": [],
+    "first_answer_chars": 170,
+    "final_answer_chars": 170,
+    "first_answer_preview": "Total over 15 days = 15 × 90 = 1350.\nFirst 7 days = 7 × 87 = 609.\nLast 7 days = 7 × 92 = 644.\nSum of first 7 + last 7 = 1253.\n8th day = 1350 − 1253 = 97.\n\nAnswer: (D) $97",
+    "final_answer_preview": "Total over 15 days = 15 × 90 = 1350.\nFirst 7 days = 7 × 87 = 609.\nLast 7 days = 7 × 92 = 644.\nSum of first 7 + last 7 = 1253.\n8th day = 1350 − 1253 = 97.\n\nAnswer: (D) $97",
+    "extra": {
+      "item_id": "arxiv2305.04091v3:A1.T17:e1"
+    }
+  },
+  "evidence_dir": "/tmp/stage1_t17e1_kv_compare_20261221/on",
+  "docker_run": {
+    "argv": [
+      "docker",
+      "run",
+      "-d",
+      "--cpuset-cpus",
+      "0-7",
+      "--name",
+      "mimo-bench-stage1-bc-combined-t17e1",
+      "-p",
+      "127.0.0.1:18421:8080",
+      "-v",
+      "/home/admin1/projects/ai-core/models:/models:ro",
+      "ghcr.io/ggml-org/llama.cpp:server-b13409@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+      "-m",
+      "/models/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+      "-c",
+      "16384",
+      "-t",
+      "6",
+      "-tb",
+      "6",
+      "--cache-ram",
+      "2048",
+      "-ctk",
+      "q8_0",
+      "-ctv",
+      "q8_0",
+      "-np",
+      "1",
+      "-fa",
+      "on",
+      "-ub",
+      "512",
+      "--temp",
+      "0.4",
+      "--seed",
+      "1",
+      "-a",
+      "bench",
+      "--host",
+      "0.0.0.0",
+      "--port",
+      "8080"
+    ],
+    "returncode": 0,
+    "stdout": "03e878c13f90690fb38a9e01a60eaabbac4187b107e1b0615c0058abcbfcf529",
+    "stderr": "",
+    "host_port": 18421,
+    "image_pinned": "ghcr.io/ggml-org/llama.cpp:server-b13409@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+    "cpuset_cpus": "0-7",
+    "cpus_forbidden": "never bind CPUs 8-11",
+    "container_server_bind": {
+      "host": "0.0.0.0",
+      "port": 8080
+    }
+  },
+  "b_c_connected": true,
+  "stage1_complete": false,
+  "falsification_evidenced": false,
+  "self_correction_evidenced": false
+}
