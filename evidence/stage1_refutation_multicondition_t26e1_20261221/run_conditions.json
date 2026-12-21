@@ -1,0 +1,12 @@
+{
+  "axis": "existing bounded self-check/refutation support OFF vs ON",
+  "model": "MiMo-V2.6-Distill-Qwen-9B-Q4_K_M",
+  "temperature": 0.4,
+  "seed": 1,
+  "max_tokens": 1024,
+  "tools": false,
+  "skills": false,
+  "thinking": true,
+  "endpoint": "isolated:18435",
+  "production_untouched": true
+}

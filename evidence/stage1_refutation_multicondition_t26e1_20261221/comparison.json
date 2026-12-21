@@ -1,0 +1,320 @@
+{
+  "schema": "ai-core.mimo-stage1-refutation-multicondition-comparison/v1",
+  "task": {
+    "item_id": "arxiv2305.04091v3:A1.T26:e1",
+    "question": "A coin is heads up. Walter does not flip the coin. Mikayla does not flip the coin. Larry does not flip the coin. Ryan does not flip the coin. Is the coin still heads up? Note that \"flip\" here means \"reverse\".",
+    "gold_not_sent": true,
+    "existing_gold_lock_reused": true
+  },
+  "conditions": {
+    "axis": "existing bounded self-check/refutation support OFF vs ON",
+    "model": "MiMo-V2.6-Distill-Qwen-9B-Q4_K_M",
+    "temperature": 0.4,
+    "seed": 1,
+    "max_tokens": 1024,
+    "tools": false,
+    "skills": false,
+    "thinking": true,
+    "endpoint": "isolated:18435",
+    "production_untouched": true
+  },
+  "off": {
+    "self_check_enabled": false,
+    "generate_calls": 1,
+    "wall_seconds": 4.64053,
+    "answer": "Yes.\n\nThe coin starts heads up. Nobody flipped it, so it stayed heads up.",
+    "grade": {
+      "item_id": "arxiv2305.04091v3:A1.T26:e1",
+      "gold_type": "yes_no",
+      "gold_value": "Yes",
+      "pass": true
+    },
+    "response_meta": {
+      "usage": {
+        "completion_tokens": 22,
+        "prompt_tokens": 185,
+        "total_tokens": 207,
+        "prompt_tokens_details": {
+          "cached_tokens": 113
+        }
+      },
+      "finish_reason": "stop"
+    }
+  },
+  "on": {
+    "self_check_enabled": true,
+    "wall_seconds": 13.089838,
+    "first_answer": "Yes.\n\nThe coin starts heads up. Nobody flipped it, so it stayed heads up.",
+    "final_answer": "Yes.\n\nThe coin starts heads up. Nobody flipped it, so it stayed heads up.",
+    "revised": false,
+    "generate_calls": 2,
+    "self_check_issue_count": 0,
+    "self_check_raw": null,
+    "first_grade": {
+      "item_id": "arxiv2305.04091v3:A1.T26:e1",
+      "gold_type": "yes_no",
+      "gold_value": "Yes",
+      "pass": true
+    },
+    "final_grade": {
+      "item_id": "arxiv2305.04091v3:A1.T26:e1",
+      "gold_type": "yes_no",
+      "gold_value": "Yes",
+      "pass": true
+    },
+    "support_receipt": {
+      "schema": "ai-core.mimo-stage1-given-input-accuracy-support/v1.given-input-run/v1",
+      "verbatim_question_chars": 208,
+      "revised": false,
+      "deterministic_issue_count": 0,
+      "self_check_issue_count": 0,
+      "self_check_skipped": false,
+      "generate_call_count": 2,
+      "pass_count": 2,
+      "first_pass_thinking_happened": false,
+      "reasoning_content_present": false,
+      "reasoning_content_chars": 0,
+      "first_pass_thinking_probe_available": false,
+      "self_check_policy": {
+        "decision": "self_check_required",
+        "reason": "difficulty_or_multi_condition",
+        "difficulty_tier": 2,
+        "difficulty_score": 6
+      },
+      "public_asset_receipt": {
+        "schema": "ai-core.mimo-stage1-given-input-accuracy-support/v1.public-assets/v1",
+        "assets": [
+          {
+            "name": "Superpowers",
+            "skill": "verification-before-completion",
+            "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+            "adaptation": "plain_text_given_input_systematic_checklist_no_tools",
+            "tool_loop_source_message_excerpt": "A stable candidate is not proof of completion. Use the existing verification-before-completion Skill on demand if needed"
+          },
+          {
+            "name": "Superpowers",
+            "skill": "systematic-debugging",
+            "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+            "adaptation": "contradiction_as_evidence_not_completion_given_input"
+          },
+          {
+            "name": "runtime.mimo_public_inference",
+            "component": "completion_verification_guidance",
+            "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+            "role": "wording_and_public_asset_pointer_only"
+          }
+        ]
+      },
+      "no_gold_in_prompts": true,
+      "runner_label": "ai-core.mimo-stage1-given-input-accuracy-support-runner/v1",
+      "runner_wired_into_stage1_given_input": false,
+      "stage1_complete": false,
+      "falsification_evidenced": false,
+      "self_correction_evidenced": false,
+      "extracted_constraint_kinds": [
+        "yes_no_response",
+        "no_flip_action",
+        "no_flip_action",
+        "no_flip_action",
+        "no_flip_action",
+        "term_definition"
+      ],
+      "extracted_constraint_count": 6,
+      "deterministic_issue_codes": [],
+      "self_check_issue_codes": [],
+      "first_answer_chars": 73,
+      "final_answer_chars": 73,
+      "first_answer_preview": "Yes.\n\nThe coin starts heads up. Nobody flipped it, so it stayed heads up.",
+      "final_answer_preview": "Yes.\n\nThe coin starts heads up. Nobody flipped it, so it stayed heads up.",
+      "extra": {
+        "item_id": "arxiv2305.04091v3:A1.T26:e1"
+      }
+    }
+  },
+  "independent_evaluation": {
+    "grader": "grade_continuation_against_gold",
+    "strict_rule": "initial FAIL + model contradiction detection + revision + independent PASS",
+    "natural_initial_error_observed": false,
+    "self_correction_evidenced": false
+  },
+  "posted_requests": [
+    {
+      "request": {
+        "model": "bench",
+        "temperature": 0.4,
+        "seed": 1,
+        "max_tokens": 1024,
+        "stream": false,
+        "chat_template_kwargs": {
+          "enable_thinking": true
+        },
+        "messages": [
+          {
+            "role": "system",
+            "content": "You solve the supplied question using plain text only. No tools or file access. A first-pass answer is not proof it satisfies the verbatim question. Re-read only the supplied question text. Build a short checklist from its explicit constraints (counts, do/don't rules, remaining quantities, required format). Check whether the answer contradicts any listed item using question-visible facts only. If a check cannot be decided from the question and answer alone, mark it UNKNOWN rather than inventing facts. Do not use tools, files, or grading keys."
+          },
+          {
+            "role": "user",
+            "content": "Answer the following verbatim question. Plain text only.\n\nA coin is heads up. Walter does not flip the coin. Mikayla does not flip the coin. Larry does not flip the coin. Ryan does not flip the coin. Is the coin still heads up? Note that \"flip\" here means \"reverse\"."
+          }
+        ]
+      },
+      "response": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "Yes.\n\nThe coin starts heads up. Nobody flipped it, so it stayed heads up."
+            }
+          }
+        ],
+        "created": 1797811822,
+        "model": "/models/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+        "system_fingerprint": "b13409-e2dd959de",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 22,
+          "prompt_tokens": 185,
+          "total_tokens": 207,
+          "prompt_tokens_details": {
+            "cached_tokens": 113
+          }
+        },
+        "id": "chatcmpl-UB2q9ct3NcMpLlFe45VtHv9po8SPFnMB",
+        "timings": {
+          "cache_n": 113,
+          "prompt_n": 72,
+          "prompt_ms": 2413.784,
+          "prompt_per_token_ms": 33.52477777777778,
+          "prompt_per_second": 29.82868392532223,
+          "predicted_n": 22,
+          "predicted_ms": 2096.523,
+          "predicted_per_token_ms": 99.83442857142857,
+          "predicted_per_second": 10.016584602219961
+        }
+      },
+      "wall_seconds": 4.640486
+    },
+    {
+      "request": {
+        "model": "bench",
+        "temperature": 0.4,
+        "seed": 1,
+        "max_tokens": 1024,
+        "stream": false,
+        "chat_template_kwargs": {
+          "enable_thinking": true
+        },
+        "messages": [
+          {
+            "role": "system",
+            "content": "You solve the supplied question using plain text only. No tools or file access. A first-pass answer is not proof it satisfies the verbatim question. Re-read only the supplied question text. Build a short checklist from its explicit constraints (counts, do/don't rules, remaining quantities, required format). Check whether the answer contradicts any listed item using question-visible facts only. If a check cannot be decided from the question and answer alone, mark it UNKNOWN rather than inventing facts. Do not use tools, files, or grading keys."
+          },
+          {
+            "role": "user",
+            "content": "Answer the following verbatim question. Plain text only.\n\nA coin is heads up. Walter does not flip the coin. Mikayla does not flip the coin. Larry does not flip the coin. Ryan does not flip the coin. Is the coin still heads up? Note that \"flip\" here means \"reverse\"."
+          }
+        ]
+      },
+      "response": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "Yes.\n\nThe coin starts heads up. Nobody flipped it, so it stayed heads up."
+            }
+          }
+        ],
+        "created": 1797811824,
+        "model": "/models/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+        "system_fingerprint": "b13409-e2dd959de",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 22,
+          "prompt_tokens": 185,
+          "total_tokens": 207,
+          "prompt_tokens_details": {
+            "cached_tokens": 181
+          }
+        },
+        "id": "chatcmpl-3CIRrBUgXAv0jXxk2UuhnJqPDN4zjlNr",
+        "timings": {
+          "cache_n": 181,
+          "prompt_n": 4,
+          "prompt_ms": 261.46,
+          "prompt_per_token_ms": 65.365,
+          "prompt_per_second": 15.298707259236595,
+          "predicted_n": 22,
+          "predicted_ms": 1803.365,
+          "predicted_per_token_ms": 85.87452380952381,
+          "predicted_per_second": 11.644897178330512
+        }
+      },
+      "wall_seconds": 2.069579
+    },
+    {
+      "request": {
+        "model": "bench",
+        "temperature": 0.4,
+        "seed": 1,
+        "max_tokens": 1024,
+        "stream": false,
+        "chat_template_kwargs": {
+          "enable_thinking": true
+        },
+        "messages": [
+          {
+            "role": "system",
+            "content": "You solve the supplied question using plain text only. No tools or file access. A first-pass answer is not proof it satisfies the verbatim question. Re-read only the supplied question text. Build a short checklist from its explicit constraints (counts, do/don't rules, remaining quantities, required format). Check whether the answer contradicts any listed item using question-visible facts only. If a check cannot be decided from the question and answer alone, mark it UNKNOWN rather than inventing facts. Do not use tools, files, or grading keys."
+          },
+          {
+            "role": "user",
+            "content": "Self-check pass only. Do not rewrite the full answer yet.\n\nVERBATIM QUESTION:\nA coin is heads up. Walter does not flip the coin. Mikayla does not flip the coin. Larry does not flip the coin. Ryan does not flip the coin. Is the coin still heads up? Note that \"flip\" here means \"reverse\".\n\nFIRST-PASS ANSWER:\nYes.\n\nThe coin starts heads up. Nobody flipped it, so it stayed heads up.\n\nEXPLICIT CONSTRAINT CHECKLIST (from the question text only):\n- [yes_no_response] Question requires an explicit yes or no answer\n- [no_flip_action] Walter does not flip the coin\n- [no_flip_action] Mikayla does not flip the coin\n- [no_flip_action] Larry does not flip the coin\n- [no_flip_action] Ryan does not flip the coin\n- [term_definition] In this prompt, \"flip\" means \"reverse\"\n\nFor each checklist item, state whether the first-pass answer contradicts it (CONTRADICTS), supports it (CONSISTENT), or is undecidable (UNKNOWN). Then end with exactly one line:\nVERDICT: NO_CONTRADICTION\nor\nVERDICT: CONTRADICTION_FOUND\nfollowed by bullets listing only CONTRADICTS items."
+          }
+        ]
+      },
+      "response": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "- [yes_no_response] Question requires an explicit yes or no answer — CONSISTENT\n- [no_flip_action] Walter does not flip the coin — CONSISTENT\n- [no_flip_action] Mikayla does not flip the coin — CONSISTENT\n- [no_flip_action] Larry does not flip the coin — CONSISTENT\n- [no_flip_action] Ryan does not flip the coin — CONSISTENT\n- [term_definition] In this prompt, \"flip\" means \"reverse\" — CONSISTENT\n\nVERDICT: NO_CONTRADICTION"
+            }
+          }
+        ],
+        "created": 1797811835,
+        "model": "/models/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+        "system_fingerprint": "b13409-e2dd959de",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 122,
+          "prompt_tokens": 397,
+          "total_tokens": 519,
+          "prompt_tokens_details": {
+            "cached_tokens": 393
+          }
+        },
+        "id": "chatcmpl-aMb4SglxWDV7dqPPIygwx9x3oVmTG7W6",
+        "timings": {
+          "cache_n": 393,
+          "prompt_n": 4,
+          "prompt_ms": 238.337,
+          "prompt_per_token_ms": 59.58425,
+          "prompt_per_second": 16.782958583853954,
+          "predicted_n": 122,
+          "predicted_ms": 10717.288,
+          "predicted_per_token_ms": 88.57262809917356,
+          "predicted_per_second": 11.29016967725417
+        }
+      },
+      "wall_seconds": 11.016814
+    }
+  ],
+  "interpretation": "One existing multi-condition task, one axis, no new fixture or loop. A PASS on the first pass is not self-correction evidence."
+}
