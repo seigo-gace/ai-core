@@ -1,0 +1,54 @@
+{
+  "schema": "ai-core.mimo-stage1-b5w2w3-compound/v1",
+  "status": "completed_failure_preserved",
+  "item_id": "arxiv2305.04091v3:A1.T18:e2",
+  "run": {
+    "endpoint": "http://127.0.0.1:18434/v1/chat/completions",
+    "image": "ghcr.io/ggml-org/llama.cpp:server-b13409@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+    "model": "MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+    "cpuset": "0-7",
+    "temperature": 0.4,
+    "seed": 1,
+    "max_tokens": 1024,
+    "thinking": true,
+    "wall_time_seconds": 64.478451,
+    "generate_calls": 3
+  },
+  "independent_grading": {
+    "first_answer": "25%",
+    "first_pass": "FAIL",
+    "final_answer": "56.25%",
+    "final_pass": "FAIL",
+    "gold_value": "60",
+    "revised": true
+  },
+  "compound_support_observation": {
+    "difficulty_tier": 2,
+    "difficulty_score": 8,
+    "active_components": [
+      "difficulty_planner",
+      "question_visible_deterministic_audit",
+      "condition_dependency_integrity",
+      "self_refine_critique",
+      "cove_bounded_verification",
+      "self_debug_local_repair"
+    ],
+    "condition_relation_count": 1,
+    "condition_integrity_check_enabled": true,
+    "critique_records": 1,
+    "verification_records": 1,
+    "verification_failures": 0,
+    "local_repair_requested": true,
+    "context_action": "verbatim_question_plus_existing_kv_reuse",
+    "backend_budget_application_claimed": false,
+    "strict_self_correction_evidenced": false,
+    "interpretation": "All selected supports were connected and emitted observable critique/verification/repair records, but the single bounded repair did not reach the independent gold answer. This is a compound-capability failure, not a PASS or completion claim."
+  },
+  "production_safety": {
+    "production_model_touched": false,
+    "gate_touched": false,
+    "gold_in_prompt": false,
+    "disposable_container_removed": true
+  },
+  "next_step": "Use this saved failure to identify the smallest missing reasoning support or deterministic check; do not repeat the same model run unchanged."
+}

@@ -701,6 +701,30 @@ def _answer_claims_coin_flip_contradiction(question: str, answer: str) -> str | 
     return None
 
 
+def _percentage_chain_expected_remaining(question: str) -> float | None:
+    """Return the question-visible remainder for a two-stage percentage chain."""
+    text = question or ""
+    if not re.search(r"(?i)\bof\s+the\s+remaining\b", text):
+        return None
+    if not re.search(r"(?i)\b(?:the\s+)?rest\b|\bremaining\b", text):
+        return None
+    percentages = [
+        float(match.group(1))
+        for match in re.finditer(r"(?i)\b(\d+(?:\.\d+)?)\s*%", text)
+    ]
+    if len(percentages) < 2 or not all(0 <= value <= 100 for value in percentages[:2]):
+        return None
+    first, second = percentages[:2]
+    return (100.0 - first) * (100.0 - second) / 100.0
+
+
+def _answer_last_percentage(answer: str) -> float | None:
+    matches = list(re.finditer(r"(?i)(-?\d+(?:\.\d+)?)\s*%", answer or ""))
+    if not matches:
+        return None
+    return float(matches[-1].group(1))
+
+
 def _yes_no_question(text: str) -> bool:
     stripped = (text or "").strip()
     if not stripped:
@@ -762,6 +786,22 @@ def deterministic_constraint_audit(
                     code="missing_numeric_address",
                     detail="Question asks for a quantity, total, or percentage but the answer has no numerals.",
                     constraint_kind="quantity_or_aggregate",
+                )
+            )
+
+    expected_chain_percentage = _percentage_chain_expected_remaining(q)
+    answer_chain_percentage = _answer_last_percentage(a)
+    if expected_chain_percentage is not None and answer_chain_percentage is not None:
+        if abs(expected_chain_percentage - answer_chain_percentage) > 1e-6:
+            issues.append(
+                ContradictionIssue(
+                    code="percentage_chain_value_mismatch",
+                    detail=(
+                        "Question-visible percentage chain leaves "
+                        f"{expected_chain_percentage:g}% for the rest, but the answer's final "
+                        f"visible percentage is {answer_chain_percentage:g}%."
+                    ),
+                    constraint_kind="percentage_or_rate",
                 )
             )
 

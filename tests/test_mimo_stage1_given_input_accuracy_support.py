@@ -220,6 +220,17 @@ class DeterministicAuditTests(unittest.TestCase):
         self.assertIn("multiple_choice_letter_missing", {i.code for i in missing})
         self.assertIn("multiple_choice_value_mismatch", {i.code for i in wrong})
 
+    def test_percentage_chain_audit_catches_wrong_remainder_without_gold(self):
+        q = (
+            "In a dance class of 20 students, 20% enrolled in contemporary dance, "
+            "25% of the remaining enrolled in jazz dance, and the rest enrolled in hip-hop dance. "
+            "What percentage of the entire class is in hip-hop dance?"
+        )
+        wrong = deterministic_constraint_audit(q, "56.25%")
+        correct = deterministic_constraint_audit(q, "60%")
+        self.assertIn("percentage_chain_value_mismatch", {i.code for i in wrong})
+        self.assertNotIn("percentage_chain_value_mismatch", {i.code for i in correct})
+
     def test_t26_flip_claim_contradicts_no_flip_prompt(self):
         q = (
             "A coin is heads up. Walter does not flip the coin. "
