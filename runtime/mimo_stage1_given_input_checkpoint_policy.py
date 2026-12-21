@@ -291,6 +291,48 @@ def _append_continuation_tail(messages: list[dict[str, Any]], tail: str) -> list
     return projected
 
 
+def _record_post_compaction_capacity(
+    projected: list[dict[str, Any]],
+    *,
+    policy_receipt: dict[str, Any],
+    native_input_token_measure: Callable[[list[dict[str, Any]]], int] | None,
+    max_input_tokens: int,
+    context_window: int,
+) -> None:
+    """Remeasure a compacted projection through the existing native callback.
+
+    A structural handoff is not a capacity proof. When the real tokenizer is
+    available, refuse a projection that still cannot leave the configured
+    continuation reserve. No estimate is promoted to a native measurement.
+    """
+    if native_input_token_measure is None:
+        policy_receipt["post_compaction_input_tokens"] = None
+        policy_receipt["post_compaction_measurement_source"] = None
+        policy_receipt["post_compaction_capacity_judgement"] = {
+            "measured": False,
+            "status": "UNKNOWN_NATIVE_REMEASUREMENT_UNAVAILABLE",
+        }
+        return
+    measured_after = native_input_token_measure(projected)
+    if type(measured_after) is not int or measured_after < 1:
+        raise RuntimeError("native tokenizer returned invalid post-compaction input token count")
+    capacity = {
+        "input_tokens": measured_after,
+        "context_window": context_window,
+        "max_input_tokens": max_input_tokens,
+        "answer_reserve_satisfied": measured_after <= max_input_tokens,
+        "remaining_context_tokens": max(0, context_window - measured_after),
+        "measured": True,
+    }
+    policy_receipt["post_compaction_input_tokens"] = measured_after
+    policy_receipt["post_compaction_measurement_source"] = "native_tokenizer_endpoint"
+    policy_receipt["post_compaction_capacity_judgement"] = capacity
+    if measured_after > max_input_tokens:
+        raise RuntimeError(
+            "compaction did not restore input within context and answer reserve"
+        )
+
+
 def apply_stage1_given_input_checkpoint_policy(
     *,
     continuation_user: str | None = None,
@@ -458,6 +500,13 @@ def apply_stage1_given_input_checkpoint_policy(
             "grading_gold_check": gold_check,
             "local_max_user_tokens": local_max_user_tokens,
         })
+        _record_post_compaction_capacity(
+            projected,
+            policy_receipt=policy_receipt,
+            native_input_token_measure=native_input_token_measure,
+            max_input_tokens=max_input,
+            context_window=context_window,
+        )
         return projected, policy_receipt
 
     native_messages, shape_receipt = build_native_generative_compact_input_messages(
@@ -497,6 +546,13 @@ def apply_stage1_given_input_checkpoint_policy(
         "native_structural_handoff": native_handoff,
         "grading_gold_check": gold_check,
     })
+    _record_post_compaction_capacity(
+        projected,
+        policy_receipt=policy_receipt,
+        native_input_token_measure=native_input_token_measure,
+        max_input_tokens=max_input,
+        context_window=context_window,
+    )
     return projected, policy_receipt
 
 

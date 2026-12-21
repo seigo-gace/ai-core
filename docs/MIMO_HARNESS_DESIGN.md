@@ -1320,3 +1320,16 @@ and at least two completion tokens, otherwise generation is refused. This
 closes the checkpoint → delegate → remeasure boundary without adding a loop,
 database, or new state owner. It does not claim native compaction quality or
 adoption.
+
+## Stage 1 post-compaction native remeasurement (2026-12-21)
+
+The existing checkpoint policy now reuses the supplied native tokenizer
+callback after local or native compaction, not only before the compaction
+decision. The post-compaction value is recorded separately from the estimate
+and the pre-compaction measurement. If the projection still exceeds the
+context-plus-answer-reserve limit, the policy fails closed instead of treating
+a structural handoff as a capacity proof. When no native callback is supplied,
+the post-compaction capacity remains ``UNKNOWN``; no character estimate is
+promoted. This completes the existing measure → compact → remeasure boundary
+without changing the selected backend, enabling a later matched overflow
+evaluation while keeping native compaction unadopted.

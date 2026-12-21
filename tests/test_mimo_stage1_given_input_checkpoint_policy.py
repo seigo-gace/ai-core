@@ -82,11 +82,12 @@ class Stage1CheckpointPolicyUnitTests(unittest.TestCase):
 
     def test_native_measurement_overrides_estimate_for_capacity_decision(self):
         with tempfile.TemporaryDirectory() as tmp:
+            measured = iter([15_000, 10_000])
             _projected, receipt = apply_stage1_given_input_checkpoint_policy(
                 answered_item_count=10,
                 checkpoint_path=Path(tmp) / "checkpoint.json",
                 estimate_input_tokens=lambda _messages: 10,
-                native_input_token_measure=lambda _messages: 15_000,
+                native_input_token_measure=lambda _messages: next(measured),
                 context_window=16_384,
                 continuation_max_tokens=1024,
                 compaction_buffer=1024,
@@ -224,16 +225,39 @@ class Stage1CheckpointPolicyGoldTests(unittest.TestCase):
             return max_input_tokens_for_context() + 1
 
         with tempfile.TemporaryDirectory() as tmp:
+            measured = iter([15_000, 10_000])
             _projected, receipt = apply_stage1_given_input_checkpoint_policy(
                 answered_item_count=10,
                 estimate_input_tokens=huge_estimate,
                 native_compact_runner=fake_native,
-                    compact_backend="native",
+                native_input_token_measure=lambda _messages: next(measured),
+                compact_backend="native",
                 checkpoint_path=Path(tmp) / "checkpoint.json",
             )
         self.assertEqual(receipt["compact_backend"], "native")
         self.assertEqual(receipt["decision"], "compact_native")
         self.assertEqual(len(calls), 1)
+        self.assertEqual(receipt["post_compaction_input_tokens"], 10_000)
+        self.assertTrue(receipt["post_compaction_capacity_judgement"]["answer_reserve_satisfied"])
+
+    def test_native_compact_fails_closed_when_post_measurement_lacks_reserve(self):
+        def fake_native(msgs, **kwargs):
+            tail = kwargs.get("continuation_user") or STAGE1_GOLD_COMPARISON_CONTINUATION_USER
+            compacted = [dict(m) for m in msgs]
+            compacted.append({"role": "assistant", "content": "[native summary]"})
+            compacted.append({"role": "user", "content": tail})
+            return compacted, {"stage1_path": "native", "native_compaction": {"native_compact_applied": True}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "did not restore input"):
+                apply_stage1_given_input_checkpoint_policy(
+                    answered_item_count=10,
+                    estimate_input_tokens=lambda _msgs: max_input_tokens_for_context() + 1,
+                    native_input_token_measure=lambda _msgs: max_input_tokens_for_context() + 1,
+                    compact_backend="native",
+                    native_compact_runner=fake_native,
+                    checkpoint_path=Path(tmp) / "checkpoint.json",
+                )
 
     def test_overflow_without_selected_backend_fails_closed(self):
         def huge_estimate(_msgs):
