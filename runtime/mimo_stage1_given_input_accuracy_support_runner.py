@@ -130,6 +130,7 @@ def execute_given_input_accuracy_support_run(
     gold_lock_path: Path | None = None,
     s12_results_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
+    completion_max_tokens: int = 1024,
 ) -> dict[str, Any]:
     """Run bounded two-pass support with injected ``generate``; refuse unless Lead authorization env is set."""
     source = os.environ if env is None else env
@@ -145,7 +146,11 @@ def execute_given_input_accuracy_support_run(
 
     adapter = GivenInputAccuracySupportAdapter(generate=generate)
     started = time.monotonic()
-    result = run_bounded_two_pass(verbatim_q, generate=adapter.generate)
+    result = run_bounded_two_pass(
+        verbatim_q,
+        generate=adapter.generate,
+        completion_max_tokens=completion_max_tokens,
+    )
     wall_time_seconds = round(time.monotonic() - started, 6)
     support_receipt = build_given_input_accuracy_support_receipt_from_result(
         verbatim_q,

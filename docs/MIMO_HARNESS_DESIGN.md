@@ -975,3 +975,30 @@ the corrected receipt/65K execution path and bounded-anchor handoff, but it does
 not by itself prove a >32K pre-compaction input was resolved because the bounded
 input was already below 32K. Context-overflow resolution, native default
 adoption, and generic production applicability remain UNKNOWN/unadopted.
+
+## Stage 1 compound A-group selection (2026-12-21)
+
+The bounded no-tool path now composes the existing A-group supports through a
+single deterministic plan receipt rather than treating each support as an
+independent model-run milestone. `build_compound_reasoning_support_plan()`
+reuses the existing difficulty planner, question-visible deterministic audit,
+condition-dependency extraction, bounded Self-Refine/CoVe/Self-Debug transition,
+observed-budget follow-up policy, and context-retention contract. The selected
+components, difficulty features, budget plan, context fit, and cache/compaction
+policy are recorded together so the integrated run can be evaluated as one
+configuration.
+
+The plan does not claim backend reasoning-budget application or KV reuse: those
+remain measured observations from the existing adapters. Within the observed
+context limit it retains the verbatim question and reuses the existing KV path;
+when an explicit overflow is observed it marks native compaction as a candidate
+after bounded restore, never as an automatic default. The existing one-revision
+bound, single owner, no new loop, and no new storage remain unchanged. This is
+an A-group composition policy, not a B-group tool/skill implementation.
+
+The pre-integration B5-W2/W3 isolated run was recovered and preserved at
+`evidence/stage1_b5w2w3_compound_preintegration_20261221.json`: 3 calls,
+144.116 seconds, independent FAIL→PASS, one deterministic empty-answer issue,
+one critique and local repair, but zero condition relations and zero structured
+verification records for that item. It therefore remains partial evidence and
+does not promote self-correction or Stage 1 completion.

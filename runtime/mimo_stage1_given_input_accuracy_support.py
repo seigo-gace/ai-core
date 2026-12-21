@@ -15,7 +15,10 @@ from runtime.mimo_public_inference import (
     SUPERPOWERS_REVISION,
     completion_verification_guidance,
 )
-from runtime.mimo_given_input_difficulty import extract_given_input_difficulty_features
+from runtime.mimo_given_input_difficulty import (
+    extract_given_input_difficulty_features,
+    plan_given_input_thinking_budget,
+)
 
 _SCHEMA = "ai-core.mimo-stage1-given-input-accuracy-support/v1"
 _MAX_REVISION_PASSES = 1
@@ -71,6 +74,9 @@ class BoundedTwoPassResult:
     verification_unknown_count: int = 0
     verification_malformed_count: int = 0
     local_repair_requested: bool = False
+    condition_relation_count: int = 0
+    condition_integrity_check_enabled: bool = False
+    compound_reasoning_support_plan: dict[str, Any] = field(default_factory=dict)
 
     def to_receipt(self) -> dict[str, Any]:
         self_check_skipped = not self.self_check_raw
@@ -119,6 +125,11 @@ class BoundedTwoPassResult:
                 "unresolved_issues_forwarded_to_revision": True,
                 "new_storage_or_loop": False,
             },
+            "condition_integration_observation": {
+                "relation_count": self.condition_relation_count,
+                "integrity_check_enabled": self.condition_integrity_check_enabled,
+            },
+            "compound_reasoning_support_plan": dict(self.compound_reasoning_support_plan),
             "public_asset_receipt": self.public_asset_receipt,
             "no_gold_in_prompts": prompts_contain_no_gold_leak(
                 [str(m.get("content", "")) for m in self.messages_trace]
@@ -526,11 +537,16 @@ def build_self_check_messages(
     *,
     system: str | None = None,
     deterministic_issues: Sequence[ContradictionIssue] | None = None,
+    condition_relations: Sequence[dict[str, Any]] | None = None,
 ) -> list[dict[str, str]]:
     constraints = extract_explicit_constraints(verbatim_question)
     checklist = "\n".join(f"- [{c.kind}] {c.text}" for c in constraints) or "- (none extracted)"
     audit = deterministic_issues or []
     audit_text = "\n".join(f"- [{item.code}] {item.detail}" for item in audit) or "- (none)"
+    relation_text = "\n".join(
+        f"- {relation['label']}"
+        for relation in (condition_relations or [])
+    ) or "- (none extracted)"
     return [
         {"role": "system", "content": system or _default_system()},
         {
@@ -545,6 +561,10 @@ def build_self_check_messages(
                 f"{checklist}\n\n"
                 "QUESTION-VISIBLE AUDIT OBSERVATIONS (not an answer key):\n"
                 f"{audit_text}\n\n"
+                "CONDITION DEPENDENCY CHECKLIST (question-visible structure):\n"
+                f"{relation_text}\n"
+                "Verify that each dependent condition is applied in order and that the final "
+                "answer uses the terminal state rather than an earlier intermediate.\n\n"
                 "ADVERSARIAL CRITIQUE (Self-Refine adaptation):\n"
                 "If any step or claim is wrong, write one concise line per issue as "
                 "CRITIQUE[n] STEP=<step or claim>; WHY=<question-visible reason>; "
@@ -910,6 +930,139 @@ def parse_self_check_diagnostics(self_check_text: str) -> dict[str, Any]:
     }
 
 
+def extract_condition_relations(verbatim_question: str) -> list[dict[str, Any]]:
+    """Build question-visible dependency edges without solving or inferring gold."""
+    constraints = extract_explicit_constraints(verbatim_question)
+    ordered = next(
+        (constraint for constraint in constraints if constraint.kind == "ordered_state_transitions"),
+        None,
+    )
+    relations: list[dict[str, Any]] = []
+    if ordered is not None:
+        if "ordinal" in ordered.text:
+            sequence = ["first", "second", "third"]
+            if "fourth" in ordered.text:
+                sequence.append("fourth")
+        else:
+            sequence = ["initial", "next", "terminal"]
+        for left, right in zip(sequence, sequence[1:]):
+            relations.append(
+                {
+                    "kind": "ordered_dependency",
+                    "from": left,
+                    "to": right,
+                    "label": f"DEPENDENCY: {left} state precedes and feeds {right} state",
+                    "source_span": ordered.source_span,
+                }
+            )
+        relations.append(
+            {
+                "kind": "terminal_state_integrity",
+                "from": sequence[-1],
+                "to": "final_answer",
+                "label": f"INTEGRITY: final answer must use the {sequence[-1]} state",
+                "source_span": ordered.source_span,
+            }
+        )
+    elif len(constraints) >= 2:
+        kinds = [constraint.kind for constraint in constraints]
+        relations.append(
+            {
+                "kind": "joint_constraint_consistency",
+                "from": kinds[0],
+                "to": kinds[1:],
+                "label": "INTEGRITY: satisfy all extracted constraints jointly",
+                "source_span": " | ".join(c.source_span for c in constraints[:3]),
+            }
+        )
+    return relations
+
+
+def build_compound_reasoning_support_plan(
+    verbatim_question: str,
+    *,
+    completion_max_tokens: int = 1024,
+    thinking_happened: bool = False,
+    deterministic_issue_count: int = 0,
+    context_tokens: int | None = None,
+    context_limit: int | None = None,
+    cache_prompt: bool = True,
+) -> dict[str, Any]:
+    """Select the existing A-group supports as one bounded execution plan.
+
+    This is a deterministic composition policy, not another agent loop. It reuses
+    the existing difficulty planner, condition extractor, bounded self-check and
+    retention contract. Backend budget application and cache telemetry remain
+    explicitly unclaimed until observed by the existing adapters.
+    """
+    features = extract_given_input_difficulty_features(verbatim_question)
+    relations = extract_condition_relations(verbatim_question)
+    self_check_policy = select_self_check_policy(
+        verbatim_question,
+        thinking_happened=thinking_happened,
+        deterministic_issue_count=deterministic_issue_count,
+    )
+    budget_plan = plan_given_input_thinking_budget(
+        question_text=verbatim_question,
+        completion_max_tokens=completion_max_tokens,
+        wire_enabled=False,
+    )
+    active_components = ["difficulty_planner", "question_visible_deterministic_audit"]
+    if relations:
+        active_components.append("condition_dependency_integrity")
+    if self_check_policy["decision"] == "self_check_required":
+        active_components.extend(("self_refine_critique", "cove_bounded_verification"))
+    if deterministic_issue_count or relations:
+        active_components.append("self_debug_local_repair")
+
+    context_fit = "unknown"
+    if context_tokens is not None and context_limit is not None:
+        if type(context_tokens) is not int or type(context_limit) is not int:
+            raise ValueError("context_tokens and context_limit must be integers or None")
+        context_fit = "within_limit" if context_tokens <= context_limit else "over_limit"
+    if context_fit == "over_limit":
+        context_action = "bounded_restore_then_native_compaction_candidate"
+    else:
+        context_action = "verbatim_question_plus_existing_kv_reuse"
+
+    return {
+        "schema": "ai-core.mimo-stage1-compound-reasoning-support-plan/v1",
+        "selection_basis": "verbatim_question_difficulty_and_question_visible_constraints",
+        "difficulty": features,
+        "condition_relation_count": len(relations),
+        "condition_integrity_check_enabled": bool(relations),
+        "self_check_policy": dict(self_check_policy),
+        "active_components": active_components,
+        "bounded_execution": {
+            "existing_path": "draft_self_check_optional_single_local_revision",
+            "max_revision_passes": _MAX_REVISION_PASSES,
+            "new_loop": False,
+            "new_storage": False,
+        },
+        "dynamic_budget_linkage": {
+            "plan": budget_plan,
+            "follow_up_policy": "existing_observed_budget_expansion_only",
+            "backend_application_claimed": False,
+        },
+        "context_kv_linkage": {
+            "context_tokens_observed": context_tokens,
+            "context_limit_observed": context_limit,
+            "fit": context_fit,
+            "action": context_action,
+            "question_retention": "verbatim",
+            "unresolved_issue_retention": "forward_to_revision",
+            "cache_prompt_requested": bool(cache_prompt),
+            "cache_reuse_claimed": False,
+            "overflow_compaction": "candidate_only_not_default",
+        },
+        "public_algorithm_adaptations": [
+            "Self-Refine: concrete critique before revision",
+            "Chain-of-Verification: bounded verification questions",
+            "Self-Debug: repair only criticized steps",
+        ],
+    }
+
+
 def read_first_pass_thinking_from_generate(
     generate: Callable[[list[dict[str, str]]], str],
     *,
@@ -943,6 +1096,10 @@ def run_bounded_two_pass(
     generate: Callable[[list[dict[str, str]]], str],
     max_revision_passes: int = _MAX_REVISION_PASSES,
     first_pass_thinking_probe: Callable[[], tuple[bool, int] | None] | None = None,
+    completion_max_tokens: int = 1024,
+    context_tokens: int | None = None,
+    context_limit: int | None = None,
+    cache_prompt: bool = True,
 ) -> BoundedTwoPassResult:
     """Run draft → self-check → optional single revision. ``generate`` is injected (tests use fakes)."""
     if max_revision_passes < 0 or max_revision_passes > _MAX_REVISION_PASSES:
@@ -971,6 +1128,16 @@ def run_bounded_two_pass(
     self_check_raw = ""
     model_issues: list[ContradictionIssue] = []
     diagnostics: dict[str, Any] = parse_self_check_diagnostics("")
+    condition_relations = extract_condition_relations(verbatim_question)
+    compound_plan = build_compound_reasoning_support_plan(
+        verbatim_question,
+        completion_max_tokens=completion_max_tokens,
+        thinking_happened=thinking_happened,
+        deterministic_issue_count=len(det_issues),
+        context_tokens=context_tokens,
+        context_limit=context_limit,
+        cache_prompt=cache_prompt,
+    )
     if may_skip_self_check:
         found = False
         all_issues: list[ContradictionIssue] = []
@@ -979,6 +1146,7 @@ def run_bounded_two_pass(
             verbatim_question,
             first_answer,
             deterministic_issues=det_issues,
+            condition_relations=condition_relations,
         )
         trace.extend(check_messages)
         self_check_raw = generate(check_messages)
@@ -1021,6 +1189,9 @@ def run_bounded_two_pass(
         verification_unknown_count=int(diagnostics["verification_unknown_count"]),
         verification_malformed_count=int(diagnostics["verification_malformed_count"]),
         local_repair_requested=bool(diagnostics["local_repair_requested"]),
+        condition_relation_count=len(condition_relations),
+        condition_integrity_check_enabled=bool(condition_relations),
+        compound_reasoning_support_plan=compound_plan,
     )
 
 
@@ -1072,12 +1243,14 @@ def run_given_input_accuracy_support_receipt(
     max_revision_passes: int = _MAX_REVISION_PASSES,
     runner_label: str | None = None,
     extra: dict[str, Any] | None = None,
+    completion_max_tokens: int = 1024,
 ) -> dict[str, Any]:
     """Wrap ``run_bounded_two_pass`` with a structured receipt (inject ``generate``; no live model here)."""
     result = run_bounded_two_pass(
         verbatim_question,
         generate=generate,
         max_revision_passes=max_revision_passes,
+        completion_max_tokens=completion_max_tokens,
     )
     return build_given_input_accuracy_support_receipt_from_result(
         verbatim_question,
@@ -1100,11 +1273,13 @@ class GivenInputAccuracySupportAdapter:
         *,
         runner_label: str | None = None,
         extra: dict[str, Any] | None = None,
+        completion_max_tokens: int = 1024,
     ) -> dict[str, Any]:
         receipt = run_given_input_accuracy_support_receipt(
             verbatim_question,
             generate=self.generate,
             max_revision_passes=self.max_revision_passes,
+            completion_max_tokens=completion_max_tokens,
             runner_label=runner_label or _GIVEN_INPUT_ACCURACY_ADAPTER,
             extra=extra,
         )

@@ -1,0 +1,38 @@
+{
+  "schema": "ai-core.mimo-stage1-b5w2w3-compound-preintegration/v1",
+  "status": "recovered_and_preserved",
+  "item_id": "arxiv2305.04091v3:A1.T17:e1",
+  "run": {
+    "endpoint": "http://127.0.0.1:18433/v1/chat/completions",
+    "image": "ghcr.io/ggml-org/llama.cpp:server-b13409@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+    "model": "MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+    "cpuset": "0-7",
+    "temperature": 0.4,
+    "seed": 1,
+    "max_tokens": 1024,
+    "chat_template_kwargs": {"enable_thinking": true},
+    "wall_time_seconds": 144.116397,
+    "generate_calls": 3,
+    "first_grade": "FAIL",
+    "final_grade": "PASS",
+    "revised": true
+  },
+  "support_observation": {
+    "deterministic_issue_count": 1,
+    "condition_relation_count": 0,
+    "condition_integrity_check_enabled": false,
+    "critique_records": 1,
+    "verification_records": 0,
+    "local_repair_requested": true,
+    "falsification_evidenced": false,
+    "self_correction_evidenced": false,
+    "reason": "The recovered run predates compound-plan integration; it demonstrates bounded repair, not full structured CoVe/refutation evidence."
+  },
+  "production_safety": {
+    "production_model_touched": false,
+    "gate_touched": false,
+    "disposable_container_removed": true,
+    "gold_in_prompt": false
+  },
+  "next_step": "Use non-inference contracts to validate the compound A-group selection plan before the next integrated model run."
+}

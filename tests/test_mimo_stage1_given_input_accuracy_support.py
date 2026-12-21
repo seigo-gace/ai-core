@@ -13,9 +13,11 @@ from runtime.mimo_stage1_given_input_accuracy_support import (
     ContradictionIssue,
     GivenInputAccuracySupportAdapter,
     build_first_pass_messages,
+    build_compound_reasoning_support_plan,
     build_revision_messages,
     build_self_check_messages,
     deterministic_constraint_audit,
+    extract_condition_relations,
     extract_explicit_constraints,
     given_input_verification_cue,
     histogram_constraint_kinds,
@@ -70,6 +72,40 @@ class PublicAssetReceiptTests(unittest.TestCase):
         )
         self.assertEqual(policy["decision"], "self_check_skipped")
 
+    def test_compound_plan_selects_existing_a_group_components_without_new_loop(self):
+        q = (
+            "John drives for 3 hours at 60 mph. He spends the first 2 hours in traffic, "
+            "then drives for a half-hour at 30 mph, before covering the remaining time at 80 mph. "
+            "How far is he from home?"
+        )
+        plan = build_compound_reasoning_support_plan(
+            q,
+            completion_max_tokens=1024,
+            context_tokens=900,
+            context_limit=16384,
+            cache_prompt=True,
+        )
+        self.assertIn("difficulty_planner", plan["active_components"])
+        self.assertIn("condition_dependency_integrity", plan["active_components"])
+        self.assertIn("self_refine_critique", plan["active_components"])
+        self.assertIn("self_debug_local_repair", plan["active_components"])
+        self.assertEqual(plan["context_kv_linkage"]["action"], "verbatim_question_plus_existing_kv_reuse")
+        self.assertFalse(plan["dynamic_budget_linkage"]["backend_application_claimed"])
+        self.assertFalse(plan["bounded_execution"]["new_loop"])
+
+    def test_compound_plan_marks_overflow_compaction_as_candidate_only(self):
+        plan = build_compound_reasoning_support_plan(
+            "How many remain if 5 start and 2 are removed?",
+            context_tokens=17000,
+            context_limit=16384,
+        )
+        self.assertEqual(plan["context_kv_linkage"]["fit"], "over_limit")
+        self.assertEqual(
+            plan["context_kv_linkage"]["action"],
+            "bounded_restore_then_native_compaction_candidate",
+        )
+        self.assertEqual(plan["context_kv_linkage"]["overflow_compaction"], "candidate_only_not_default")
+
 
 class ConstraintExtractionTests(unittest.TestCase):
     def test_extracts_prohibitions_and_quantities(self):
@@ -120,8 +156,12 @@ class ConstraintExtractionTests(unittest.TestCase):
         kinds = {constraint.kind for constraint in constraints}
         self.assertIn("quantity_or_aggregate", kinds)
         self.assertIn("ordered_state_transitions", kinds)
+        relations = extract_condition_relations(q)
+        self.assertGreaterEqual(len(relations), 2)
+        self.assertTrue(any(r["kind"] == "terminal_state_integrity" for r in relations))
         checklist = build_self_check_messages(q, "45 miles")[1]["content"]
         self.assertIn("ordered_state_transitions", checklist)
+        self.assertIn("CONDITION DEPENDENCY CHECKLIST", checklist)
 
     def test_extracts_ordinal_ordered_state_transitions(self):
         q = (
@@ -505,6 +545,10 @@ class BoundedTwoPassFakeTests(unittest.TestCase):
         self.assertFalse(receipt["self_correction_evidenced"])
         self.assertTrue(receipt["no_gold_in_prompts"])
         self.assertIn("quantity_or_aggregate", receipt["extracted_constraint_kinds"])
+        self.assertIn("compound_reasoning_support_plan", receipt)
+        self.assertFalse(
+            receipt["compound_reasoning_support_plan"]["bounded_execution"]["new_loop"]
+        )
 
     def test_given_input_adapter_injects_generate_without_live_model(self):
         q = "Is 1+1 equal to 2? Plain text only."
