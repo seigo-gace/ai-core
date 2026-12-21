@@ -743,7 +743,7 @@ def _cove_answer_signature(question: str, answer: str) -> tuple[str, str] | None
         if match and match.group(1).upper() in options:
             return ("choice", match.group(1).upper())
     if _yes_no_question(question):
-        match = re.search(r"(?i)\b(yes|no)\b", text)
+        match = re.match(r"(?is)^\s*(yes|no)(?=\s|[.!?,;:]|$)", text)
         if match:
             return ("yes_no", match.group(1).casefold())
     matches = re.findall(r"(-?\d+(?:\.\d+)?)\s*%", text)

@@ -1246,3 +1246,8 @@ shape detection requires a leading response token, avoiding prose such as
 claim of model accuracy, speed, token-efficiency, or backend budget
 application; those still require durable real-model evidence and COM_TRC
 observation.
+
+The same leading-token rule is used by the bounded independent-CoVe answer
+signature parser. A prose occurrence of ``yes`` or ``no`` therefore cannot
+create a disagreement signal by itself; the signal remains a comparison hint,
+not a correctness oracle.
