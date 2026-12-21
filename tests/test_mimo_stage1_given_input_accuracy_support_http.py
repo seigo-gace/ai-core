@@ -34,8 +34,11 @@ from runtime.mimo_stage1_gold_lock_given_input import (
 
 class AccuracySupportHttpAdapterTests(unittest.TestCase):
     def test_existing_native_overflow_delegate_reuses_pinned_compactor(self):
-        messages = [{"role": "user", "content": "x" * 8000}]
-        compacted = [{"role": "user", "content": "restored"}]
+        messages = [
+            {"role": "assistant", "content": "x" * 8000},
+            {"role": "user", "content": "active question"},
+        ]
+        compacted = [{"role": "assistant", "content": "restored"}]
         with patch(
             "runtime.mimo_stage1_given_input_accuracy_support_http.run_native_do_compact_on_messages",
             return_value=(compacted, {"native_compact_applied": True}),
@@ -44,10 +47,11 @@ class AccuracySupportHttpAdapterTests(unittest.TestCase):
                 "http://127.0.0.1:18420/v1/chat/completions"
             )
             result = delegate(messages, 17000, 16384)
-        self.assertEqual(result, compacted)
+        self.assertEqual(result[-1], messages[-1])
+        self.assertEqual(result[0], compacted[0])
         compact.assert_called_once()
         self.assertEqual(delegate.last_receipt["input_tokens_before"], 17000)
-        self.assertEqual(delegate.last_receipt["content_chars_after"], len("restored"))
+        self.assertTrue(delegate.last_receipt["latest_user_turn_reappended"])
 
     def test_locked_http_body_sample(self):
         messages = build_first_pass_messages("What is 2+2? Plain text only.")

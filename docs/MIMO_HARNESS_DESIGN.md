@@ -1294,3 +1294,15 @@ silently starved by a partial verifier result. It reuses the existing planner
 and two-pass path, adds no loop or store, and makes no claim that the backend
 applied the budget or that model quality improved; those still require a
 matched real-model evaluation.
+
+## Stage 1 overflow anchor preservation (2026-12-21)
+
+The existing native overflow delegate now treats the latest non-empty user
+turn as a reversible active-request anchor. After the pinned native summary is
+produced, the delegate reuses that exact user content if the summary omitted
+it; the caller then performs the existing tokenizer remeasurement and refuses
+generation if the anchor leaves insufficient context headroom. This does not
+make native compaction the default, does not create a new store or loop, and
+does not claim semantic preservation for older history. It closes the narrower
+failure mode in which a compaction summary could be shorter while silently
+dropping the request that the next inference turn must answer.

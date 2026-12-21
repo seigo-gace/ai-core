@@ -171,6 +171,14 @@ def create_existing_native_overflow_delegate(
         context_limit: int,
     ) -> list[dict[str, str]]:
         before_chars = sum(len(str(message.get("content") or "")) for message in messages)
+        latest_user_content = next(
+            (
+                str(message.get("content") or "")
+                for message in reversed(messages)
+                if message.get("role") == "user" and str(message.get("content") or "").strip()
+            ),
+            None,
+        )
         projected, compact_receipt = run_native_do_compact_on_messages(
             [dict(message) for message in messages],
             base_url=base_url,
@@ -180,6 +188,22 @@ def create_existing_native_overflow_delegate(
             context_window=context_limit,
             http_captures=delegate.http_captures,  # type: ignore[attr-defined]
         )
+        latest_user_preserved = (
+            latest_user_content is None
+            or any(
+                message.get("role") == "user"
+                and str(message.get("content") or "") == latest_user_content
+                for message in projected
+            )
+        )
+        if latest_user_content is not None and not latest_user_preserved:
+            # Keep the active request verbatim after the existing native summary.
+            # The caller remeasures this projection and fails closed if the
+            # preserved anchor leaves no valid context headroom.
+            projected = [
+                *projected,
+                {"role": "user", "content": latest_user_content},
+            ]
         after_chars = sum(len(str(message.get("content") or "")) for message in projected)
         delegate.last_receipt = {  # type: ignore[attr-defined]
             "source": "runtime.mimo_stage1_given_input_continuation.run_native_do_compact_on_messages",
@@ -187,6 +211,10 @@ def create_existing_native_overflow_delegate(
             "context_limit": context_limit,
             "content_chars_before": before_chars,
             "content_chars_after": after_chars,
+            "latest_user_turn_preserved": latest_user_preserved,
+            "latest_user_turn_reappended": bool(
+                latest_user_content is not None and not latest_user_preserved
+            ),
             "native_compaction": dict(compact_receipt),
         }
         if (
