@@ -1208,3 +1208,17 @@ policy preserves the planner budget rather than guessing weights. This is a
 bounded calculation, not a fixed floor or an efficiency claim, and the
 independent CoVe pass remains on the initial budget. Focused non-inference
 tests cover weighted reallocation and the conservative no-state fallback.
+
+## Stage 1 durable HTTP turn checkpoints (2026-12-21)
+
+The existing Stage 1 HTTP adapter now accepts the canonical ``receipt_path``
+and atomically checkpoints each completed generation turn to that same receipt
+path before returning control to the bounded runner. First-pass and revision
+public answers are retained for independent grading; independent-CoVe and
+self-check bodies remain redacted and are represented by message kind, length,
+SHA-256, capacity observations, and budget observations. The final receipt
+replaces the running checkpoint at the same path. This reuses the existing
+receipt/evidence path, adds no store or loop, and prevents a lost client stdout
+session from invalidating an otherwise completed turn. The checkpoint writer
+is covered by non-inference tests; it does not claim model quality, semantic
+compaction preservation, or backend budget efficiency.

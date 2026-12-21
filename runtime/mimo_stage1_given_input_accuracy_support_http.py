@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import os
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse, urlsplit
 
@@ -213,6 +216,7 @@ def create_accuracy_support_http_generate(
     input_token_measurement: Callable[[list[dict[str, str]]], int] | None = None,
     context_limit: int | None = None,
     overflow_delegate: Callable[[list[dict[str, str]], int, int], list[dict[str, str]]] | None = None,
+    durable_checkpoint: Callable[[dict[str, Any]], None] | None = None,
 ) -> Callable[[list[dict[str, str]]], str]:
     """Return a ``generate`` callback that POSTs locked sampling to a disposable endpoint."""
     if not lead_accuracy_support_run_authorized(env):
@@ -372,6 +376,7 @@ def create_accuracy_support_http_generate(
             reasoning_budget_tokens=effective_reasoning_budget,
         )
         response = post(url, body)
+        response_content = parse_chat_completion_content(response)
         capacity_observations.append({
             "message_kind": "revision" if is_revision else "self_check" if is_self_check else "independent_cove" if any(
                 str(message.get("content") or "").lstrip().startswith("Independent verification pass.")
@@ -385,7 +390,22 @@ def create_accuracy_support_http_generate(
             "capacity_decision": capacity_decision,
             "overflow_delegated": overflow_delegated,
         })
-        return parse_chat_completion_content(response)
+        if durable_checkpoint is not None:
+            durable_checkpoint({
+                "message_kind": capacity_observations[-1]["message_kind"],
+                "response_chars": len(response_content),
+                "response_sha256": hashlib.sha256(
+                    response_content.encode("utf-8")
+                ).hexdigest(),
+                "public_answer": (
+                    response_content
+                    if capacity_observations[-1]["message_kind"] in {"first_pass", "revision"}
+                    else None
+                ),
+                "capacity": dict(capacity_observations[-1]),
+                "budget_observations": list(budget_observations),
+            })
+        return response_content
 
     def set_reasoning_budget_tokens(value: int | None) -> None:
         nonlocal current_reasoning_budget
@@ -419,6 +439,7 @@ def execute_given_input_accuracy_support_http_run(
     independent_cove: bool = False,
     wire_planned_budget: bool = False,
     overflow_delegate: Callable[[list[dict[str, str]], int, int], list[dict[str, str]]] | None = None,
+    receipt_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Authorized-only HTTP-backed accuracy-support run (injected transport for tests)."""
     if not lead_accuracy_support_run_authorized(env):
@@ -434,6 +455,36 @@ def execute_given_input_accuracy_support_http_run(
     budget_plan: dict[str, Any] | None = None
     reasoning_budget_tokens: int | None = None
     item: dict[str, Any] | None = None
+    durable_requests: list[dict[str, Any]] = []
+
+    def persist_request_checkpoint(record: dict[str, Any]) -> None:
+        if receipt_path is None:
+            return
+        durable_requests.append(dict(record))
+        target = Path(receipt_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "schema": "ai-core.mimo-stage1-given-input-accuracy-support-http-checkpoint/v1",
+            "status": "RUNNING",
+            "item_id": item_id,
+            "started_at": started_at,
+            "request_count": len(durable_requests),
+            "requests": list(durable_requests),
+            "context_measurement": {
+                "enabled": measure_input_tokens,
+                "input_tokens": context_tokens,
+                "source": context_measurement_source,
+                "capacity_judgement": capacity_judgement,
+            },
+        }
+        temporary = target.with_name(f".{target.name}.tmp-{os.getpid()}")
+        temporary.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temporary, target)
+
+    started_at = time.time()
     if wire_planned_budget or measure_input_tokens:
         item = next(
             candidate for candidate in load_gold_lock(gold_lock_path)["included_items"]
@@ -529,6 +580,7 @@ def execute_given_input_accuracy_support_http_run(
         input_token_measurement=input_measurement,
         context_limit=(capacity_judgement or {}).get("context_limit") if capacity_judgement else None,
         overflow_delegate=effective_overflow_delegate,
+        durable_checkpoint=persist_request_checkpoint if receipt_path is not None else None,
     )
     started = time.monotonic()
     receipt = execute_given_input_accuracy_support_run(
@@ -577,6 +629,13 @@ def execute_given_input_accuracy_support_http_run(
             "budget_reallocation_observations": getattr(http_generate, "budget_observations", []),
             "overflow_delegate_connected": effective_overflow_delegate is not None,
             "overflow_delegate_receipt": getattr(effective_overflow_delegate, "last_receipt", None),
+            "durable_request_checkpoints": list(durable_requests),
+            "durable_checkpoint_path": str(receipt_path) if receipt_path is not None else None,
         }
     )
+    if receipt_path is not None:
+        target = Path(receipt_path)
+        temporary = target.with_name(f".{target.name}.tmp-{os.getpid()}")
+        temporary.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(temporary, target)
     return receipt

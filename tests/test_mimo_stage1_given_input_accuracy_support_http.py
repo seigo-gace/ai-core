@@ -1,6 +1,9 @@
 import copy
+import json
+import tempfile
 import unittest
 from unittest.mock import patch
+from pathlib import Path
 
 from runtime.mimo_stage1_given_input_accuracy_support import (
     _VERDICT_NO,
@@ -401,6 +404,33 @@ class AccuracySupportHttpFakeTransportTests(unittest.TestCase):
             [body["reasoning_budget_tokens"] for body in posted],
             [320, 320, 320],
         )
+
+    def test_receipt_path_durably_checkpoints_each_completed_public_turn(self):
+        scripted = iter(["The wage is $97, option (D).", _VERDICT_NO])
+
+        def fake_transport(_url: str, _body: dict) -> dict:
+            return {"choices": [{"message": {"content": next(scripted)}}]}
+
+        with tempfile.TemporaryDirectory() as directory:
+            receipt_path = Path(directory) / "receipt.json"
+            receipt = execute_given_input_accuracy_support_http_run(
+                "arxiv2305.04091v3:A1.T17:e1",
+                endpoint_url="http://127.0.0.1:18420/v1/chat/completions",
+                env={_LEAD_AUTH_ENV: "1"},
+                transport=fake_transport,
+                receipt_path=receipt_path,
+            )
+            persisted = json.loads(receipt_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(persisted["schema"], receipt["schema"])
+        self.assertEqual(persisted["item_id"], "arxiv2305.04091v3:A1.T17:e1")
+        checkpoints = persisted["durable_request_checkpoints"]
+        self.assertEqual(len(checkpoints), 2)
+        self.assertEqual(checkpoints[0]["message_kind"], "first_pass")
+        self.assertEqual(checkpoints[0]["public_answer"], "The wage is $97, option (D).")
+        self.assertIsNone(checkpoints[1]["public_answer"])
+        self.assertEqual(checkpoints[1]["message_kind"], "self_check")
+        self.assertEqual(len(checkpoints[0]["response_sha256"]), 64)
 
 
 if __name__ == "__main__":
