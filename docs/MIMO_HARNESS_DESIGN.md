@@ -1333,3 +1333,15 @@ the post-compaction capacity remains ``UNKNOWN``; no character estimate is
 promoted. This completes the existing measure → compact → remeasure boundary
 without changing the selected backend, enabling a later matched overflow
 evaluation while keeping native compaction unadopted.
+
+## Stage 1 overflow answer-reserve contract (2026-12-21)
+
+The HTTP overflow delegate uses the same configured answer-reserve boundary as
+the checkpoint policy after remeasurement: ``measured_input_tokens`` must be
+at most ``context_window - continuation_max_tokens - compaction_buffer``.
+Fitting below the raw context window is not sufficient. A projection that fits
+the context but cannot preserve the configured continuation and compaction
+reserve is refused before generation, rather than passing through with KV
+disabled and an arbitrarily shortened answer. This aligns both existing
+callers without changing the native-compaction candidate status or introducing
+another state owner.

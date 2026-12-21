@@ -354,19 +354,19 @@ def create_accuracy_support_http_generate(
                         request_messages = [dict(message) for message in delegated]
                         measured_tokens = int(input_token_measurement(request_messages))
                         overflow_delegated = True
-                        if measured_tokens > context_limit or context_limit - measured_tokens < 2:
+                        if measured_tokens > max_input:
                             capacity_observations.append({
                                 "input_tokens": measured_tokens,
                                 "context_limit": context_limit,
                                 "capacity_decision": (
                                     "delegate_failed_input_still_exceeds_context"
                                     if measured_tokens > context_limit
-                                    else "delegate_failed_generation_headroom"
+                                    else "delegate_failed_answer_reserve"
                                 ),
                                 "generation_posted": False,
                             })
                             raise AccuracySupportRunRefusedError(
-                                "refused: overflow delegate did not restore valid context and completion headroom"
+                                "refused: overflow delegate did not restore configured context and answer reserve"
                             )
                         capacity_decision = "delegated_checkpoint_compaction_resumed"
                         max_input = max_input_tokens_for_context(
@@ -408,15 +408,19 @@ def create_accuracy_support_http_generate(
                         request_messages = [dict(message) for message in delegated]
                         measured_tokens = int(input_token_measurement(request_messages))
                         overflow_delegated = True
-                        if measured_tokens > context_limit or context_limit - measured_tokens < 2:
+                        if measured_tokens > max_input:
                             capacity_observations.append({
                                 "input_tokens": measured_tokens,
                                 "context_limit": context_limit,
-                                "capacity_decision": "delegate_failed_generation_headroom",
+                                "capacity_decision": (
+                                    "delegate_failed_input_still_exceeds_context"
+                                    if measured_tokens > context_limit
+                                    else "delegate_failed_answer_reserve"
+                                ),
                                 "generation_posted": False,
                             })
                             raise AccuracySupportRunRefusedError(
-                                "refused: overflow delegate did not restore valid completion headroom"
+                                "refused: overflow delegate did not restore configured answer reserve"
                             )
                         capacity_decision = "delegated_checkpoint_compaction_resumed"
                         max_input = max_input_tokens_for_context(
