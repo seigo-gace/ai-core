@@ -1095,17 +1095,33 @@ def classify_constraint_verification_states(
             status = "UNKNOWN"
             basis = "deterministic_verifier_declined_semantic_judgment"
         elif key in positive_evidence and kind_counts.get(constraint.kind, 0) == 1:
+            evidence = positive_evidence[key]
             status = "VERIFIED"
-            basis = positive_evidence[key]
+            basis = evidence["basis"]
+            verification_class = evidence["verification_class"]
+            reasoning_reduction_eligible = bool(
+                evidence["reasoning_reduction_eligible"]
+            )
         else:
             status = "UNVERIFIED"
             basis = "no_positive_verification_evidence"
+        if related:
+            verification_class = "deterministic_contradiction"
+            reasoning_reduction_eligible = False
+        elif constraint.kind in unknown_kinds:
+            verification_class = "semantic_unknown"
+            reasoning_reduction_eligible = False
+        elif key not in positive_evidence or kind_counts.get(constraint.kind, 0) != 1:
+            verification_class = "unverified"
+            reasoning_reduction_eligible = False
         states.append({
             "constraint_index": index,
             "kind": constraint.kind,
             "source_span": constraint.source_span,
             "status": status,
             "basis": basis,
+            "verification_class": verification_class,
+            "reasoning_reduction_eligible": reasoning_reduction_eligible,
         })
     return states
 
@@ -1114,7 +1130,7 @@ def _deterministic_positive_constraint_evidence(
     verbatim_question: str,
     answer: str,
     issues: Sequence[ContradictionIssue],
-) -> dict[tuple[str, str], str]:
+) -> dict[tuple[str, str], dict[str, Any]]:
     """Return only positive, question-visible evidence safe for budget use.
 
     A missing contradiction is not evidence.  This helper is intentionally
@@ -1126,20 +1142,37 @@ def _deterministic_positive_constraint_evidence(
         extract_explicit_constraints(verbatim_question)
     )
     answer_text = (answer or "").strip()
-    evidence: dict[tuple[str, str], str] = {}
+    evidence: dict[tuple[str, str], dict[str, Any]] = {}
     issue_kinds = {item.constraint_kind for item in issues if item.constraint_kind}
 
-    def add(kind: str, basis: str) -> None:
+    def add(
+        kind: str,
+        basis: str,
+        *,
+        verification_class: str,
+        reasoning_reduction_eligible: bool,
+    ) -> None:
         matches = [item for item in constraints if item.kind == kind]
         if len(matches) == 1 and kind not in issue_kinds:
-            evidence[(matches[0].kind, matches[0].source_span)] = basis
+            evidence[(matches[0].kind, matches[0].source_span)] = {
+                "basis": basis,
+                "verification_class": verification_class,
+                "reasoning_reduction_eligible": reasoning_reduction_eligible,
+            }
 
     # A yes/no response is verified only when exactly one explicit response is
     # present; explanatory prose or both values remain unverified.
     if any(item.kind == "yes_no_response" for item in constraints):
-        responses = re.findall(r"(?i)\b(?:yes|no)\b", answer_text)
-        if len(responses) == 1:
-            add("yes_no_response", "deterministic_exact_yes_no_response_shape")
+        response_match = re.match(
+            r"(?is)^\s*(yes|no)(?=\s|[.!?,;:]|$)", answer_text
+        )
+        if response_match:
+            add(
+                "yes_no_response",
+                "deterministic_exact_yes_no_response_shape",
+                verification_class="format",
+                reasoning_reduction_eligible=False,
+            )
 
     # Multiple-choice verification is limited to the explicit contract that a
     # listed choice was selected.  It is not a claim that the selected choice
@@ -1148,7 +1181,12 @@ def _deterministic_positive_constraint_evidence(
         options = _multiple_choice_option_map(verbatim_question)
         selected = _answer_selected_choice_letter(answer_text, set(options))
         if selected is not None:
-            add("multiple_choice", "deterministic_listed_choice_selection")
+            add(
+                "multiple_choice",
+                "deterministic_listed_choice_selection",
+                verification_class="format",
+                reasoning_reduction_eligible=False,
+            )
 
     # The exact last-letter result is fully derivable from the quoted words;
     # length alone is deliberately insufficient.
@@ -1157,7 +1195,12 @@ def _deterministic_positive_constraint_evidence(
         expected = "".join(word[-1] for word in quoted.group(1).split()) if quoted else ""
         letters_only = re.sub(r"[^a-zA-Z]", "", answer_text).casefold()
         if expected and letters_only == expected.casefold():
-            add("last_letter_concatenation", "deterministic_exact_last_letter_result")
+            add(
+                "last_letter_concatenation",
+                "deterministic_exact_last_letter_result",
+                verification_class="deterministic_solution",
+                reasoning_reduction_eligible=True,
+            )
 
     # Reuse the existing generic percentage-chain verifier's supported
     # structure, but require an exact calculated result before marking it
@@ -1173,21 +1216,39 @@ def _deterministic_positive_constraint_evidence(
                 value for value in re.findall(r"(?i)\b(\d+(?:\.\d+)?)\s*%", question)
             ]
             answer_percentages = re.findall(r"(?i)(-?\d+(?:\.\d+)?)\s*%", answer_text)
-            if len(percentages) >= 2 and answer_percentages:
+            # The existing verifier supports exactly one two-stage chain.  Do
+            # not treat the first two percentages as a proof for a longer
+            # chain; an unsupported chain remains the model's responsibility.
+            if len(percentages) == 2 and answer_percentages:
                 from decimal import Decimal, InvalidOperation
                 try:
                     first, second = (Decimal(value) for value in percentages[:2])
                     expected = (Decimal(100) - first) * (Decimal(100) - second) / Decimal(100)
                     if expected == Decimal(answer_percentages[-1]):
-                        add("percentage_or_rate", "deterministic_exact_percentage_chain")
+                        add(
+                            "percentage_or_rate",
+                            "deterministic_exact_percentage_chain",
+                            verification_class="deterministic_solution",
+                            reasoning_reduction_eligible=True,
+                        )
                 except InvalidOperation:
                     pass
     return evidence
 
 
 def verified_constraint_count(states: Sequence[Mapping[str, Any]]) -> int:
-    """Count only explicit VERIFIED states; UNKNOWN/UNVERIFIED never count."""
-    return sum(1 for state in states if state.get("status") == "VERIFIED")
+    """Count only VERIFIED states that safely remove reasoning work.
+
+    Format compliance remains observable as ``VERIFIED`` but is not a solved
+    semantic/calculation constraint and therefore never reduces the next
+    reasoning budget.
+    """
+    return sum(
+        1
+        for state in states
+        if state.get("status") == "VERIFIED"
+        and state.get("reasoning_reduction_eligible") is True
+    )
 
 
 def parse_self_check_verdict(self_check_text: str) -> tuple[bool, list[ContradictionIssue]]:

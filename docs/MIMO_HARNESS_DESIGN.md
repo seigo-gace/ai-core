@@ -1222,3 +1222,27 @@ receipt/evidence path, adds no store or loop, and prevents a lost client stdout
 session from invalidating an otherwise completed turn. The checkpoint writer
 is covered by non-inference tests; it does not claim model quality, semantic
 compaction preservation, or backend budget efficiency.
+
+## Stage 1 verification evidence classes and budget eligibility (2026-12-21)
+
+Review integration keeps the public ``VERIFIED`` state for audit
+compatibility, but separates what was verified from what can safely reduce
+semantic reasoning work. Listed-choice selection and a leading Yes/No token
+are ``verification_class=format`` and have
+``reasoning_reduction_eligible=false``: they prove answer-shape compliance,
+not answer correctness. Exact supported two-stage percentage results and
+exact quoted last-letter results are
+``verification_class=deterministic_solution`` and may be budget-eligible
+only when the deterministic proof covers the complete supported structure.
+
+The bounded reallocator counts only budget-eligible deterministic solutions.
+Format, UNKNOWN, and UNVERIFIED states remain in the unresolved complexity
+weight, so a response cannot receive less reasoning merely because it selected
+an existing option or because a verifier failed to find a contradiction.
+The percentage verifier conservatively declines chains with more than two
+percentages rather than applying the first two as a partial proof. Yes/No
+shape detection requires a leading response token, avoiding prose such as
+``There is no clear answer``. These are contract-level safety changes, not a
+claim of model accuracy, speed, token-efficiency, or backend budget
+application; those still require durable real-model evidence and COM_TRC
+observation.

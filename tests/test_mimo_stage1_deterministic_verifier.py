@@ -31,6 +31,15 @@ class DeterministicVerifierTests(unittest.TestCase):
             verify_question_visible_numeric_constraints(question, "50% is the total."), []
         )
 
+    def test_declines_an_unsupported_three_stage_percentage_chain(self):
+        question = (
+            "Spend 20% first, then 25% of the remaining, then 50% of the remaining. "
+            "What percentage is left for the rest?"
+        )
+        self.assertEqual(
+            verify_question_visible_numeric_constraints(question, "30% remains."), []
+        )
+
     def test_does_not_treat_total_spent_as_remaining_result(self):
         question = (
             "A fund spends 20% of its budget, then 25% of the remaining budget. "

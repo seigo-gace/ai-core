@@ -339,7 +339,10 @@ def reallocate_given_input_thinking_budget(
         unresolved_weight = sum(
             weight
             for weight, state in zip(weights, constraint_states)
-            if state.get("status") != "VERIFIED"
+            if (
+                state.get("status") != "VERIFIED"
+                or state.get("reasoning_reduction_eligible") is not True
+            )
         )
         weighted_reallocation = total_weight > 0
     if total_parts == 0 or verified_parts == 0 or initial < 0:

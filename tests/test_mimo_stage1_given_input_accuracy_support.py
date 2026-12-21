@@ -57,12 +57,16 @@ class PublicAssetReceiptTests(unittest.TestCase):
             verified_parts=1,
             completion_max_tokens=1024,
             constraint_states=[
-                {"kind": "answer_shape", "status": "VERIFIED"},
+                {
+                    "kind": "quantity_or_aggregate",
+                    "status": "VERIFIED",
+                    "reasoning_reduction_eligible": True,
+                },
                 {"kind": "quantity_or_aggregate", "status": "UNVERIFIED"},
             ],
         )
         self.assertEqual(unchanged["reallocated_budget"], plan["server_cli_reasoning_budget_intent"])
-        self.assertEqual(reduced["reallocated_budget"], 240)
+        self.assertEqual(reduced["reallocated_budget"], 160)
 
     def test_budget_reallocation_weights_unresolved_semantic_constraint(self):
         plan = plan_given_input_thinking_budget(
@@ -76,7 +80,14 @@ class PublicAssetReceiptTests(unittest.TestCase):
             verified_parts=9,
             completion_max_tokens=1024,
             constraint_states=[
-                *({"kind": "answer_shape", "status": "VERIFIED"} for _ in range(9)),
+                *(
+                    {
+                        "kind": "quantity_or_aggregate",
+                        "status": "VERIFIED",
+                        "reasoning_reduction_eligible": True,
+                    }
+                    for _ in range(9)
+                ),
                 {"kind": "percentage_or_rate", "status": "UNVERIFIED"},
             ],
         )
@@ -101,6 +112,32 @@ class PublicAssetReceiptTests(unittest.TestCase):
             completion_max_tokens=1024,
         )
         self.assertFalse(result["weighted_reallocation"])
+        self.assertEqual(
+            result["reallocated_budget"],
+            plan["server_cli_reasoning_budget_intent"],
+        )
+
+    def test_format_verified_state_does_not_reduce_budget(self):
+        plan = plan_given_input_thinking_budget(
+            question_text="Which option is valid?",
+            completion_max_tokens=1024,
+            wire_enabled=True,
+        )
+        result = reallocate_given_input_thinking_budget(
+            plan,
+            total_parts=2,
+            verified_parts=0,
+            completion_max_tokens=1024,
+            constraint_states=[
+                {
+                    "kind": "multiple_choice",
+                    "status": "VERIFIED",
+                    "verification_class": "format",
+                    "reasoning_reduction_eligible": False,
+                },
+                {"kind": "quantity_or_aggregate", "status": "UNVERIFIED"},
+            ],
+        )
         self.assertEqual(
             result["reallocated_budget"],
             plan["server_cli_reasoning_budget_intent"],
@@ -286,7 +323,52 @@ class DeterministicAuditTests(unittest.TestCase):
         ]
         self.assertEqual(len(percentage_states), 1)
         self.assertEqual(percentage_states[0]["status"], "VERIFIED")
+        self.assertEqual(
+            percentage_states[0]["verification_class"], "deterministic_solution"
+        )
+        self.assertTrue(percentage_states[0]["reasoning_reduction_eligible"])
         self.assertEqual(verified_constraint_count(states), 1)
+
+    def test_format_verified_choice_does_not_reduce_reasoning_budget(self):
+        q = (
+            "Which route is valid? Answer Choices: (A) north (B) south "
+            "(C) east (D) west"
+        )
+        states = classify_constraint_verification_states(q, "Option (B)")
+        choice = next(item for item in states if item["kind"] == "multiple_choice")
+        self.assertEqual(choice["status"], "VERIFIED")
+        self.assertEqual(choice["verification_class"], "format")
+        self.assertFalse(choice["reasoning_reduction_eligible"])
+        self.assertEqual(verified_constraint_count(states), 0)
+
+    def test_three_stage_percentage_chain_is_not_marked_verified(self):
+        q = (
+            "Spend 20% first, then 25% of the remaining, then 50% of the remaining. "
+            "What percentage of the remaining is left?"
+        )
+        states = classify_constraint_verification_states(q, "30% remains.")
+        percentage = [
+            item for item in states if item["kind"] == "percentage_or_rate"
+        ]
+        self.assertTrue(percentage)
+        self.assertNotEqual(percentage[0]["status"], "VERIFIED")
+        self.assertEqual(verified_constraint_count(states), 0)
+
+    def test_yes_no_prose_is_not_verified_as_a_response_shape(self):
+        q = "Is the claim true? Answer yes or no."
+        states = classify_constraint_verification_states(q, "There is no clear answer.")
+        yes_no = next(item for item in states if item["kind"] == "yes_no_response")
+        self.assertNotEqual(yes_no["status"], "VERIFIED")
+        self.assertEqual(verified_constraint_count(states), 0)
+
+    def test_leading_yes_no_is_format_only(self):
+        q = "Is the claim true? Answer yes or no."
+        states = classify_constraint_verification_states(q, "No, because the premise is false.")
+        yes_no = next(item for item in states if item["kind"] == "yes_no_response")
+        self.assertEqual(yes_no["status"], "VERIFIED")
+        self.assertEqual(yes_no["verification_class"], "format")
+        self.assertFalse(yes_no["reasoning_reduction_eligible"])
+        self.assertEqual(verified_constraint_count(states), 0)
 
     def test_semantic_or_unsupported_numeric_constraint_stays_unverified(self):
         q = "How many days are left in the week after removing 2 days?"

@@ -172,7 +172,10 @@ def verify_question_visible_numeric_constraints(
     if re.search(r"(?i)\btotal\s+(?:amount\s+)?spent\b", text):
         return []
     percentages = _percentages(text)
-    if len(percentages) < 2 or not all(Decimal(0) <= value <= Decimal(100) for value in percentages[:2]):
+    # This verifier proves one specific two-stage chain.  A longer chain needs
+    # a different complete derivation; applying only the first two would turn
+    # an unsupported structure into a false contradiction.
+    if len(percentages) != 2 or not all(Decimal(0) <= value <= Decimal(100) for value in percentages):
         return []
     answer_percentage = _last_answer_percentage(answer)
     if answer_percentage is None:
