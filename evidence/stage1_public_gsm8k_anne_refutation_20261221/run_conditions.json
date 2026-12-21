@@ -1,0 +1,21 @@
+{
+  "schema": "ai-core.stage1-public-gsm8k-refutation/v1",
+  "public_benchmark": "GSM8K",
+  "public_problem_id": "test-1016",
+  "image": "ghcr.io/ggml-org/llama.cpp:server-b13409",
+  "image_digest": "sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+  "model": "MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+  "host_port": 18438,
+  "cpuset": "0-7",
+  "threads": 6,
+  "context_tokens": 16384,
+  "temperature": 0.4,
+  "seed": 1,
+  "max_tokens": 1024,
+  "thinking": true,
+  "tools": false,
+  "skills": false,
+  "self_check": "existing bounded two-pass support",
+  "known_answer": "78",
+  "production_untouched": true
+}

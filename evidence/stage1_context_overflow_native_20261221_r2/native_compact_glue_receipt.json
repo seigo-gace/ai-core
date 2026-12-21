@@ -1,0 +1,12 @@
+{
+  "generative_native_do_compact": true,
+  "tool_loop_required": false,
+  "native_compact_applied": true,
+  "compact_count_before": 0,
+  "compact_count_after": 1,
+  "message_count_before": 2,
+  "message_count_after": 4,
+  "content_chars_before": 196177,
+  "content_chars_after": 200911,
+  "http_capture_count": 2
+}

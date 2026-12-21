@@ -1,0 +1,120 @@
+[
+  {
+    "request": {
+      "model": "bench",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You solve the supplied question using plain text only. No tools or file access. A first-pass answer is not proof it satisfies the verbatim question. Re-read only the supplied question text. Build a short checklist from its explicit constraints (counts, do/don't rules, remaining quantities, required format). Check whether the answer contradicts any listed item using question-visible facts only. If a check cannot be decided from the question and answer alone, mark it UNKNOWN rather than inventing facts. Do not use tools, files, or grading keys."
+        },
+        {
+          "role": "user",
+          "content": "Answer the following verbatim question. Plain text only.\n\nAnne purchased a box of sweets that contains 15 packs, and each pack has 60 pieces. She kept two packs and gave the rest to her 10 friends equally. How many pieces of sweets did each of her friends receive?"
+        }
+      ],
+      "max_tokens": 1024,
+      "temperature": 0.4,
+      "seed": 1,
+      "stream": false,
+      "chat_template_kwargs": {
+        "enable_thinking": true
+      }
+    },
+    "response": {
+      "choices": [
+        {
+          "finish_reason": "stop",
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": "Total packs: 15 − 2 = 13 packs.\nPieces per pack: 60.\nTotal pieces given away: 13 × 60 = 780 pieces.\nShared equally among 10 friends: 780 ÷ 10 = 78 pieces.\n\nEach friend received 78 pieces of sweets."
+          }
+        }
+      ],
+      "created": 1797816826,
+      "model": "/models/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+      "system_fingerprint": "b13409-e2dd959de",
+      "object": "chat.completion",
+      "usage": {
+        "completion_tokens": 82,
+        "prompt_tokens": 182,
+        "total_tokens": 264,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "id": "chatcmpl-LoUiq4JvLF5gsDw1kDGxgRqNyv19txc2",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 182,
+        "prompt_ms": 4765.584,
+        "prompt_per_token_ms": 26.18452747252747,
+        "prompt_per_second": 38.19049249787644,
+        "predicted_n": 82,
+        "predicted_ms": 6421.908,
+        "predicted_per_token_ms": 79.28281481481481,
+        "predicted_per_second": 12.613073871503607
+      },
+      "_wall_seconds": 11.218955
+    }
+  },
+  {
+    "request": {
+      "model": "bench",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You solve the supplied question using plain text only. No tools or file access. A first-pass answer is not proof it satisfies the verbatim question. Re-read only the supplied question text. Build a short checklist from its explicit constraints (counts, do/don't rules, remaining quantities, required format). Check whether the answer contradicts any listed item using question-visible facts only. If a check cannot be decided from the question and answer alone, mark it UNKNOWN rather than inventing facts. Do not use tools, files, or grading keys."
+        },
+        {
+          "role": "user",
+          "content": "Self-check pass only. Do not rewrite the full answer yet.\n\nVERBATIM QUESTION:\nAnne purchased a box of sweets that contains 15 packs, and each pack has 60 pieces. She kept two packs and gave the rest to her 10 friends equally. How many pieces of sweets did each of her friends receive?\n\nFIRST-PASS ANSWER:\nTotal packs: 15 − 2 = 13 packs.\nPieces per pack: 60.\nTotal pieces given away: 13 × 60 = 780 pieces.\nShared equally among 10 friends: 780 ÷ 10 = 78 pieces.\n\nEach friend received 78 pieces of sweets.\n\nEXPLICIT CONSTRAINT CHECKLIST (from the question text only):\n- [quantity_or_aggregate] How many\n- [visible_operands] question mentions numbers: 15, 60, 10\n\nFor each checklist item, state whether the first-pass answer contradicts it (CONTRADICTS), supports it (CONSISTENT), or is undecidable (UNKNOWN). Then end with exactly one line:\nVERDICT: NO_CONTRADICTION\nor\nVERDICT: CONTRADICTION_FOUND\nfollowed by bullets listing only CONTRADICTS items."
+        }
+      ],
+      "max_tokens": 1024,
+      "temperature": 0.4,
+      "seed": 1,
+      "stream": false,
+      "chat_template_kwargs": {
+        "enable_thinking": true
+      }
+    },
+    "response": {
+      "choices": [
+        {
+          "finish_reason": "stop",
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": "- [quantity_or_aggregate] \"How many\" — the answer provides a numeric count (78 pieces). → CONSISTENT\n- [visible_operands] Numbers 15, 60, 10 — all three are used in the calculation. → CONSISTENT\n\nVERDICT: NO_CONTRADICTION"
+          }
+        }
+      ],
+      "created": 1797816839,
+      "model": "/models/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+      "system_fingerprint": "b13409-e2dd959de",
+      "object": "chat.completion",
+      "usage": {
+        "completion_tokens": 72,
+        "prompt_tokens": 400,
+        "total_tokens": 472,
+        "prompt_tokens_details": {
+          "cached_tokens": 113
+        }
+      },
+      "id": "chatcmpl-igZxToxxvxiGSh6K2ipTJpqCngDm3Gwf",
+      "timings": {
+        "cache_n": 113,
+        "prompt_n": 287,
+        "prompt_ms": 7541.667,
+        "prompt_per_token_ms": 26.27758536585366,
+        "prompt_per_second": 38.05524693678466,
+        "predicted_n": 72,
+        "predicted_ms": 5428.496,
+        "predicted_per_token_ms": 76.45769014084507,
+        "predicted_per_second": 13.079129099478013
+      },
+      "_wall_seconds": 13.008676
+    }
+  }
+]

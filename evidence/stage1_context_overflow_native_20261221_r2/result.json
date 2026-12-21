@@ -1,0 +1,20 @@
+{
+  "schema": "ai-core.stage1-context-overflow-native-compaction-live/v1",
+  "context_threshold_tokens": 32768,
+  "configured_server_context_tokens": 65536,
+  "input_tokens_before": 34048,
+  "input_tokens_after": 35164,
+  "overflow_before_32768": true,
+  "overflow_resolved_after": false,
+  "native_compact_applied": true,
+  "quality_marker_expected": "PLANE-ALPHA-47",
+  "quality_marker_retained": true,
+  "continuation_nonempty": true,
+  "continuation_content": "<analysis>\nThe user is asking two direct questions: (1) state the retained marker, and (2) confirm whether the context was compacted. Both answers are available from the conversation record: the retained marker is PLANE-ALPHA-47, and compaction occurred (a compact boundary record exists with compact_count: 0, pre_compact_estimated_tokens: 49045, and a compact summary was provided). No tools are needed.\n</analysis>\n\n<summary>\n1. Primary Request and Intent:\n   - State the retained marker and confirm whether the context was compacted.\n   - No other task is pending.\n\n2. Key Technical Concepts:\n   - Context compaction / long-context measurement\n   - Marker preservation\n   - Compact boundary metadata (compact_count, pre_compact_estimated_tokens, created_at)\n\n3. Files and Code Sections:\n   - No files were read, created, or modified. No code exists in this conversation.\n\n4. Errors and fixes:\n   - No errors. No tools were called.\n\n5. Problem Solving:\n   - Determined the answers directly from the compact boundary record and the compact summary.\n\n6.",
+  "native_compaction_wall_seconds": 1972.299,
+  "input_preflight_before_seconds": 0.059,
+  "input_preflight_after_seconds": 0.047,
+  "continuation_seconds": 1444.47,
+  "status": "FAIL",
+  "production_untouched": true
+}
