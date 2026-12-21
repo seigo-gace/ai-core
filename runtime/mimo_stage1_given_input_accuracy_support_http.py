@@ -261,6 +261,35 @@ def create_accuracy_support_http_generate(
     budget_observations: list[dict[str, Any]] = []
     current_reasoning_budget = reasoning_budget_tokens
 
+    def checkpoint_before_overflow_delegate(
+        request_messages: list[dict[str, str]],
+        measured_tokens: int,
+        context_limit: int,
+        reason: str,
+    ) -> None:
+        """Persist bounded pre-compaction state through the existing receipt path.
+
+        The message bodies are intentionally excluded. The caller already owns
+        the durable receipt and the next completed turn will replace this
+        RUNNING checkpoint with its normal redacted response record.
+        """
+        if durable_checkpoint is None:
+            return
+        durable_checkpoint({
+            "message_kind": "overflow_precompaction",
+            "response_chars": 0,
+            "response_sha256": None,
+            "public_answer": None,
+            "capacity": {
+                "input_tokens": measured_tokens,
+                "context_limit": context_limit,
+                "capacity_decision": reason,
+                "generation_posted": False,
+                "message_count": len(request_messages),
+            },
+            "budget_observations": list(budget_observations),
+        })
+
     def generate(messages: list[dict[str, str]]) -> str:
         is_revision = any(
             str(message.get("content") or "").lstrip().startswith("Revision pass.")
@@ -305,6 +334,12 @@ def create_accuracy_support_http_generate(
                                 "refused: measured input exceeds context window; "
                                 "delegate to existing checkpoint/compaction policy before generation"
                             )
+                        checkpoint_before_overflow_delegate(
+                            request_messages,
+                            measured_tokens,
+                            context_limit,
+                            "overflow_delegate_pending",
+                        )
                         delegated = overflow_delegate(
                             request_messages,
                             measured_tokens,
@@ -353,6 +388,12 @@ def create_accuracy_support_http_generate(
                             raise AccuracySupportRunRefusedError(
                                 "refused: measured input leaves insufficient context for a valid completion"
                             )
+                        checkpoint_before_overflow_delegate(
+                            request_messages,
+                            measured_tokens,
+                            context_limit,
+                            "overflow_delegate_pending_generation_headroom",
+                        )
                         delegated = overflow_delegate(
                             request_messages,
                             measured_tokens,

@@ -1306,3 +1306,17 @@ make native compaction the default, does not create a new store or loop, and
 does not claim semantic preservation for older history. It closes the narrower
 failure mode in which a compaction summary could be shorter while silently
 dropping the request that the next inference turn must answer.
+
+## Stage 1 overflow checkpoint boundary (2026-12-21)
+
+The existing durable receipt path now records a bounded
+``overflow_precompaction`` checkpoint immediately before the HTTP caller
+delegates an over-context or no-headroom request to the pinned native
+compaction path. It records only the message kind, measured input/context
+values, capacity decision, message count, and current budget observations; it
+does not persist message bodies or hidden reasoning. The subsequent tokenizer
+remeasurement remains authoritative: compaction must restore both context fit
+and at least two completion tokens, otherwise generation is refused. This
+closes the checkpoint → delegate → remeasure boundary without adding a loop,
+database, or new state owner. It does not claim native compaction quality or
+adoption.

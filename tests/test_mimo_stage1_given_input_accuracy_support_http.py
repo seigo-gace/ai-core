@@ -308,18 +308,27 @@ class AccuracySupportHttpFakeTransportTests(unittest.TestCase):
             delegated.append((measured, limit))
             return [*messages, {"role": "user", "content": "checkpoint-restored-context"}]
 
-        receipt = execute_given_input_accuracy_support_http_run(
-            "arxiv2305.04091v3:A1.T17:e1",
-            endpoint_url="http://127.0.0.1:18420/v1/chat/completions",
-            env={_LEAD_AUTH_ENV: "1", "MIMO_CONTEXT_WINDOW": "16384"},
-            transport=fake_transport,
-            measure_input_tokens=True,
-            overflow_delegate=delegate,
-        )
+        with tempfile.TemporaryDirectory() as directory:
+            receipt_path = Path(directory) / "overflow-receipt.json"
+            receipt = execute_given_input_accuracy_support_http_run(
+                "arxiv2305.04091v3:A1.T17:e1",
+                endpoint_url="http://127.0.0.1:18420/v1/chat/completions",
+                env={_LEAD_AUTH_ENV: "1", "MIMO_CONTEXT_WINDOW": "16384"},
+                transport=fake_transport,
+                measure_input_tokens=True,
+                overflow_delegate=delegate,
+                receipt_path=receipt_path,
+            )
+            persisted = json.loads(receipt_path.read_text(encoding="utf-8"))
         generation_bodies = [body for url, body in posted if url.endswith("/v1/chat/completions")]
         self.assertEqual(len(generation_bodies), 3)
         self.assertEqual(delegated, [(17000, 16384)])
         self.assertTrue(receipt["overflow_delegate_connected"])
+        self.assertEqual(
+            persisted["durable_request_checkpoints"][0]["message_kind"],
+            "overflow_precompaction",
+        )
+        self.assertFalse(persisted["durable_request_checkpoints"][0]["capacity"]["generation_posted"])
         self.assertTrue(any(
             item["capacity_decision"] == "delegated_checkpoint_compaction_resumed"
             and item["overflow_delegated"]
