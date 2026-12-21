@@ -1,0 +1,145 @@
+{
+  "schema": "ai-core.mimo-stage1-given-input-accuracy-support/v1.given-input-run/v1",
+  "verbatim_question_chars": 521,
+  "revised": false,
+  "deterministic_issue_count": 0,
+  "self_check_issue_count": 0,
+  "self_check_skipped": false,
+  "generate_call_count": 2,
+  "pass_count": 2,
+  "first_pass_thinking_happened": false,
+  "reasoning_content_present": false,
+  "reasoning_content_chars": 0,
+  "first_pass_thinking_probe_available": false,
+  "self_check_policy": {
+    "decision": "self_check_required",
+    "reason": "difficulty_or_multi_condition",
+    "difficulty_tier": 1,
+    "difficulty_score": 6
+  },
+  "public_asset_receipt": {
+    "schema": "ai-core.mimo-stage1-given-input-accuracy-support/v1.public-assets/v1",
+    "assets": [
+      {
+        "name": "Superpowers",
+        "skill": "verification-before-completion",
+        "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+        "adaptation": "plain_text_given_input_systematic_checklist_no_tools",
+        "tool_loop_source_message_excerpt": "A stable candidate is not proof of completion. Use the existing verification-before-completion Skill on demand if needed"
+      },
+      {
+        "name": "Superpowers",
+        "skill": "systematic-debugging",
+        "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+        "adaptation": "contradiction_as_evidence_not_completion_given_input"
+      },
+      {
+        "name": "runtime.mimo_public_inference",
+        "component": "completion_verification_guidance",
+        "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+        "role": "wording_and_public_asset_pointer_only"
+      }
+    ]
+  },
+  "no_gold_in_prompts": true,
+  "runner_label": "ai-core.stage1-public-gsm8k-test1012",
+  "runner_wired_into_stage1_given_input": false,
+  "stage1_complete": false,
+  "falsification_evidenced": false,
+  "self_correction_evidenced": false,
+  "extracted_constraint_kinds": [
+    "quantity_or_aggregate",
+    "quantity_or_aggregate",
+    "visible_operands"
+  ],
+  "extracted_constraint_count": 3,
+  "deterministic_issue_codes": [],
+  "self_check_issue_codes": [],
+  "first_answer_chars": 587,
+  "final_answer_chars": 587,
+  "first_answer_preview": "Let's break this down step by step.\n\n**Tank capacity:** 18,000 gallons\n\n**Day 1:**\n- Wanda filled 1/4 of the tank = 18,000 \u00d7 1/4 = 4,500 gallons\n- Ms. B pumped 3/4 as much as Wanda = 4,500 \u00d7 3/4 = 3,375 gallons\n- Day 1 total = 4,500 + 3,375 = 7,875 gallons\n\n**Day 2:**\n- Wanda pumped 2/3 of her day 1 amount = 4,500 \u00d7 2/3 = 3,000 gallons\n- Ms. B pumped 1/3 of her day 1 amount = 3,375 \u00d7 1/3 = 1,125 gallons\n- Day 2 total = 3,000 + 1,125 = 4,125 gallons\n\n**Total pumped:** 7,875 + 4,125 = 12,000 gallons\n\n**Remain",
+  "final_answer_preview": "Let's break this down step by step.\n\n**Tank capacity:** 18,000 gallons\n\n**Day 1:**\n- Wanda filled 1/4 of the tank = 18,000 \u00d7 1/4 = 4,500 gallons\n- Ms. B pumped 3/4 as much as Wanda = 4,500 \u00d7 3/4 = 3,375 gallons\n- Day 1 total = 4,500 + 3,375 = 7,875 gallons\n\n**Day 2:**\n- Wanda pumped 2/3 of her day 1 amount = 4,500 \u00d7 2/3 = 3,000 gallons\n- Ms. B pumped 1/3 of her day 1 amount = 3,375 \u00d7 1/3 = 1,125 gallons\n- Day 2 total = 3,000 + 1,125 = 4,125 gallons\n\n**Total pumped:** 7,875 + 4,125 = 12,000 gallons\n\n**Remain",
+  "extra": {
+    "public_benchmark": "GSM8K",
+    "public_problem_id": "test-1012",
+    "source_url": "https://github.com/openai/grade-school-math/blob/master/grade_school_math/data/test.jsonl",
+    "expected_answer": "6000",
+    "independent_grade_policy": "exact expected numeric answer retained outside model prompt",
+    "first_pass_expected_present": true,
+    "final_expected_present": true,
+    "wall_time_seconds": 61.558915,
+    "production_untouched": true
+  },
+  "run_conditions": {
+    "public_benchmark": "GSM8K",
+    "public_problem_id": "test-1012",
+    "source_url": "https://github.com/openai/grade-school-math/blob/master/grade_school_math/data/test.jsonl",
+    "temperature": 0.4,
+    "seed": 1,
+    "max_tokens": 1024,
+    "thinking": true,
+    "tools": false,
+    "skills": false,
+    "self_check": "existing bounded two-pass support",
+    "expected_answer": "6000",
+    "production_untouched": true
+  },
+  "independent_grade": {
+    "first_pass": {
+      "pass": true,
+      "expected": "6000"
+    },
+    "final": {
+      "pass": true,
+      "expected": "6000"
+    }
+  },
+  "calls_summary": [
+    {
+      "finish_reason": "stop",
+      "usage": {
+        "completion_tokens": 299,
+        "prompt_tokens": 301,
+        "total_tokens": 600,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 301,
+        "prompt_ms": 8309.468,
+        "prompt_per_token_ms": 27.60620598006645,
+        "prompt_per_second": 36.223738992676786,
+        "predicted_n": 299,
+        "predicted_ms": 23565.997,
+        "predicted_per_token_ms": 79.08052684563758,
+        "predicted_per_second": 12.645338111517201
+      },
+      "wall_seconds": 31.902981
+    },
+    {
+      "finish_reason": "stop",
+      "usage": {
+        "completion_tokens": 167,
+        "prompt_tokens": 767,
+        "total_tokens": 934,
+        "prompt_tokens_details": {
+          "cached_tokens": 141
+        }
+      },
+      "timings": {
+        "cache_n": 141,
+        "prompt_n": 626,
+        "prompt_ms": 16584.034,
+        "prompt_per_token_ms": 26.492067092651755,
+        "prompt_per_second": 37.74714885413284,
+        "predicted_n": 167,
+        "predicted_ms": 13019.349,
+        "predicted_per_token_ms": 78.42981325301204,
+        "predicted_per_second": 12.750253488096831
+      },
+      "wall_seconds": 29.651389
+    }
+  ]
+}
