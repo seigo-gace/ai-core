@@ -38,7 +38,7 @@ class Stage1CheckpointPolicyUnitTests(unittest.TestCase):
         )
         self.assertEqual(
             decide_compaction(estimated_input_tokens=20_000, max_input_tokens=14336),
-            "compact_native",
+            "compact_backend_unselected",
         )
         self.assertEqual(
             decide_compaction(
@@ -173,7 +173,7 @@ class Stage1CheckpointPolicyGoldTests(unittest.TestCase):
         self.assertFalse(receipt["compaction_skipped"])
         self.assertIn("glue", receipt)
 
-    def test_overflow_default_uses_native_without_local_quality_regression(self):
+    def test_explicit_native_candidate_can_be_measured_without_local_quality_regression(self):
         calls: list[list[dict]] = []
 
         def fake_native(msgs, **kwargs):
@@ -192,11 +192,24 @@ class Stage1CheckpointPolicyGoldTests(unittest.TestCase):
                 answered_item_count=10,
                 estimate_input_tokens=huge_estimate,
                 native_compact_runner=fake_native,
+                    compact_backend="native",
                 checkpoint_path=Path(tmp) / "checkpoint.json",
             )
         self.assertEqual(receipt["compact_backend"], "native")
         self.assertEqual(receipt["decision"], "compact_native")
         self.assertEqual(len(calls), 1)
+
+    def test_overflow_without_selected_backend_fails_closed(self):
+        def huge_estimate(_msgs):
+            return max_input_tokens_for_context() + 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "explicitly selected compaction candidate"):
+                apply_stage1_given_input_checkpoint_policy(
+                    answered_item_count=10,
+                    estimate_input_tokens=huge_estimate,
+                    checkpoint_path=Path(tmp) / "checkpoint.json",
+                )
 
 
 if __name__ == "__main__":

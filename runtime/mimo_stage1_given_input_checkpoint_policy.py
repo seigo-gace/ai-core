@@ -37,7 +37,12 @@ _DEFAULT_CONTINUATION_MAX_TOKENS = 1024
 _CHARS_PER_TOKEN_ESTIMATE = 4
 
 CompactBackend = Literal["local", "native"]
-CompactionDecision = Literal["skip_uncompressed", "compact_local", "compact_native"]
+CompactionDecision = Literal[
+    "skip_uncompressed",
+    "compact_local",
+    "compact_native",
+    "compact_backend_unselected",
+]
 
 
 def stage1_checkpoint_policy_rules() -> dict[str, Any]:
@@ -64,10 +69,10 @@ def stage1_checkpoint_policy_rules() -> dict[str, Any]:
         "compaction": {
             "skip_when": "protected_given_input_plus_continuation fits locked ctx with answer reserve",
             "compact_when": "estimated_input_exceeds_budget OR explicit_request_compact",
-            "default_overflow_backend": "native",
+            "default_overflow_backend": "unselected_pending_measurement",
             "backends": {
-                "local": "explicit diagnostic override only; not the default after quality regression",
-                "native": "prepare_given_input_native_compact_continuation with anchor-first input",
+                "local": "explicit diagnostic override only; rejected for adoption after quality regression",
+                "native": "explicit candidate only; prepare_given_input_native_compact_continuation with anchor-first input",
             },
             "forbidden": ["repair_prompt", "tool_loop_continuation"],
         },
@@ -224,10 +229,12 @@ def decide_compaction(
     estimated_input_tokens: int,
     max_input_tokens: int,
     request_compact: bool = False,
-    compact_backend: CompactBackend = "native",
+    compact_backend: CompactBackend | None = None,
 ) -> CompactionDecision:
     if not request_compact and estimated_input_tokens <= max_input_tokens:
         return "skip_uncompressed"
+    if compact_backend is None:
+        return "compact_backend_unselected"
     if compact_backend == "native":
         return "compact_native"
     return "compact_local"
@@ -248,7 +255,7 @@ def apply_stage1_given_input_checkpoint_policy(
     continuation_max_tokens: int = _DEFAULT_CONTINUATION_MAX_TOKENS,
     compaction_buffer: int = _DEFAULT_COMPACTION_BUFFER,
     request_compact: bool = False,
-    compact_backend: CompactBackend = "native",
+    compact_backend: CompactBackend | None = None,
     local_max_user_tokens: int = 4096,
     checkpoint_path: Path | None = None,
     estimate_input_tokens: Callable[[list[dict[str, Any]]], int] | None = None,
@@ -354,6 +361,12 @@ def apply_stage1_given_input_checkpoint_policy(
         policy_receipt["handoff"] = handoff
         policy_receipt["grading_gold_check"] = gold_check
         return projected, policy_receipt
+
+    if decision == "compact_backend_unselected":
+        raise RuntimeError(
+            "context overflow requires an explicitly selected compaction candidate; "
+            "native compaction remains unadopted pending measurement"
+        )
 
     if decision == "compact_local":
         projected, glue = prepare_given_input_continuation(
