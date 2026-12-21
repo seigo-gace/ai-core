@@ -232,6 +232,36 @@ class AccuracySupportHttpFakeTransportTests(unittest.TestCase):
         self.assertTrue(all(body.get("cache_prompt") is True for body in generation_bodies))
         self.assertTrue(all("reasoning_budget_tokens" in body for body in generation_bodies))
 
+    def test_per_turn_overflow_disables_kv_and_bounds_answer_headroom(self):
+        posted: list[tuple[str, dict]] = []
+        scripted = ["Answer (D) $97", _VERDICT_NO]
+
+        def fake_transport(url: str, body: dict) -> dict:
+            posted.append((url, copy.deepcopy(body)))
+            if url.endswith("/v1/chat/completions/input_tokens"):
+                return {"input_tokens": 16000}
+            return {"choices": [{"message": {"content": scripted.pop(0)}}]}
+
+        receipt = execute_given_input_accuracy_support_http_run(
+            "arxiv2305.04091v3:A1.T17:e1",
+            endpoint_url="http://127.0.0.1:18420/v1/chat/completions",
+            env={_LEAD_AUTH_ENV: "1", "MIMO_CONTEXT_WINDOW": "16384"},
+            transport=fake_transport,
+            max_tokens=1024,
+            measure_input_tokens=True,
+            wire_planned_budget=True,
+        )
+        generation_bodies = [body for url, body in posted if url.endswith("/v1/chat/completions")]
+        self.assertEqual(len(generation_bodies), 2)
+        self.assertTrue(all(body["cache_prompt"] is False for body in generation_bodies))
+        self.assertTrue(all(body["max_tokens"] == 384 for body in generation_bodies))
+        # The planner requested 320 for this medium item; the 383 headroom
+        # ceiling does not lower it, so 320 is sent.
+        self.assertTrue(all(body["reasoning_budget_tokens"] == 320 for body in generation_bodies))
+        observations = receipt["per_request_capacity_observations"]
+        self.assertEqual(len(observations), 2)
+        self.assertTrue(all(item["capacity_decision"] == "overflow_disable_kv_bound_answer" for item in observations))
+
 
 if __name__ == "__main__":
     unittest.main()
