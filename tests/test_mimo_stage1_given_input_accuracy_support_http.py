@@ -409,6 +409,30 @@ class AccuracySupportHttpFakeTransportTests(unittest.TestCase):
             [320, 320, 320],
         )
 
+    def test_independent_cove_disagreement_protects_self_check_budget(self):
+        posted: list[dict] = []
+        scripted = iter([
+            "The answer is yes.",
+            "The answer is no.",
+            "VERDICT: NO_CONTRADICTION\nCRITIQUE: none",
+        ])
+
+        def fake_transport(_url: str, body: dict) -> dict:
+            posted.append(copy.deepcopy(body))
+            return {"choices": [{"message": {"content": next(scripted)}}]}
+
+        execute_given_input_accuracy_support_http_run(
+            "arxiv2305.04091v3:A1.T26:e1",
+            endpoint_url="http://127.0.0.1:18420/v1/chat/completions",
+            env={_LEAD_AUTH_ENV: "1"},
+            transport=fake_transport,
+            wire_planned_budget=True,
+            independent_cove=True,
+        )
+        self.assertGreaterEqual(len(posted), 3)
+        self.assertEqual(posted[0]["reasoning_budget_tokens"], 512)
+        self.assertEqual(posted[1]["reasoning_budget_tokens"], 512)
+
     def test_receipt_path_durably_checkpoints_each_completed_public_turn(self):
         scripted = iter(["The wage is $97, option (D).", _VERDICT_NO])
 

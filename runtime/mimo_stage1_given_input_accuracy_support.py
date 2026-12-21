@@ -1632,6 +1632,8 @@ def run_bounded_two_pass(
                 state.get("status") in {"UNKNOWN", "CONTRADICTION"}
                 for state in constraint_states
             )
+            or independent_cove_disagreement
+            or independent_cove_status in {"FAIL", "UNKNOWN"}
         ),
     )
     compound_plan["dynamic_budget_linkage"]["reallocation"] = budget_reallocation

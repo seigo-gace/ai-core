@@ -189,7 +189,10 @@ def _cli_budget_for_tier(tier: int, completion_max_tokens: int, answer_reserve: 
     target = min(tier_targets[tier], headroom) if headroom else 0
     if headroom <= 0:
         return 0
-    return max(64, target)
+    # Never request more reasoning tokens than the completion budget can
+    # actually provide. A tiny completion budget is a caller constraint, not
+    # permission to claim a 64-token floor and silently clip it later.
+    return min(target, headroom)
 
 
 def plan_given_input_thinking_budget(

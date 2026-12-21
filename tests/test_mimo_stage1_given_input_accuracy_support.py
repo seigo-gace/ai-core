@@ -172,6 +172,15 @@ class PublicAssetReceiptTests(unittest.TestCase):
         self.assertEqual(result["reallocated_budget"], 320)
         self.assertEqual(result["reason"], "preserve_initial_budget_for_adversarial_review")
 
+    def test_planner_does_not_overrequest_tiny_completion_headroom(self):
+        plan = plan_given_input_thinking_budget(
+            question_text="What is the total?",
+            completion_max_tokens=64,
+            wire_enabled=True,
+        )
+        self.assertEqual(plan["answer_token_reserve"], 63)
+        self.assertEqual(plan["server_cli_reasoning_budget_intent"], 1)
+
     def test_receipt_lists_superpowers_revision(self):
         receipt = public_asset_receipt()
         skills = {a["skill"] for a in receipt["assets"] if a.get("skill")}
