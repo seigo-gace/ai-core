@@ -257,10 +257,53 @@ class AccuracySupportHttpFakeTransportTests(unittest.TestCase):
         self.assertTrue(all(body["max_tokens"] == 384 for body in generation_bodies))
         # The planner requested 320 for this medium item; the 383 headroom
         # ceiling does not lower it, so 320 is sent.
-        self.assertTrue(all(body["reasoning_budget_tokens"] == 320 for body in generation_bodies))
+        self.assertEqual(
+            [body["reasoning_budget_tokens"] for body in generation_bodies],
+            [320, 64],
+        )
         observations = receipt["per_request_capacity_observations"]
         self.assertEqual(len(observations), 2)
         self.assertTrue(all(item["capacity_decision"] == "overflow_disable_kv_bound_answer" for item in observations))
+
+    def test_input_over_context_is_refused_before_generation(self):
+        posted: list[tuple[str, dict]] = []
+
+        def fake_transport(url: str, body: dict) -> dict:
+            posted.append((url, copy.deepcopy(body)))
+            if url.endswith("/v1/chat/completions/input_tokens"):
+                return {"input_tokens": 17000}
+            raise AssertionError("generation must not be posted for over-context input")
+
+        with self.assertRaises(AccuracySupportRunRefusedError):
+            execute_given_input_accuracy_support_http_run(
+                "arxiv2305.04091v3:A1.T17:e1",
+                endpoint_url="http://127.0.0.1:18420/v1/chat/completions",
+                env={_LEAD_AUTH_ENV: "1", "MIMO_CONTEXT_WINDOW": "16384"},
+                transport=fake_transport,
+                measure_input_tokens=True,
+            )
+        self.assertTrue(posted)
+        self.assertTrue(all(url.endswith("/input_tokens") for url, _ in posted))
+
+    def test_budget_reallocation_is_recorded_and_sent_after_first_turn(self):
+        posted: list[dict] = []
+        scripted = ["Answer (D) $97", _VERDICT_NO]
+
+        def fake_transport(_url: str, body: dict) -> dict:
+            posted.append(copy.deepcopy(body))
+            return {"choices": [{"message": {"content": scripted.pop(0)}}]}
+
+        receipt = execute_given_input_accuracy_support_http_run(
+            "arxiv2305.04091v3:A1.T17:e1",
+            endpoint_url="http://127.0.0.1:18420/v1/chat/completions",
+            env={_LEAD_AUTH_ENV: "1"},
+            transport=fake_transport,
+            wire_planned_budget=True,
+        )
+        observations = receipt["budget_reallocation_observations"]
+        self.assertTrue(observations)
+        self.assertTrue(all(item["source"] == "bounded_reallocation" for item in observations))
+        self.assertTrue(all("reasoning_budget_tokens" in body for body in posted))
 
 
 if __name__ == "__main__":

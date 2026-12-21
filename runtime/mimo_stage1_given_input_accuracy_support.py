@@ -18,6 +18,7 @@ from runtime.mimo_public_inference import (
 from runtime.mimo_given_input_difficulty import (
     extract_given_input_difficulty_features,
     plan_given_input_thinking_budget,
+    reallocate_given_input_thinking_budget,
 )
 from runtime.mimo_stage1_given_input_checkpoint_policy import (
     max_input_tokens_for_context,
@@ -1343,6 +1344,19 @@ def run_bounded_two_pass(
         independent_cove=independent_cove,
         wire_planned_budget=wire_planned_budget,
     )
+    budget_reallocation = reallocate_given_input_thinking_budget(
+        compound_plan["dynamic_budget_linkage"]["plan"],
+        total_parts=len(extract_explicit_constraints(verbatim_question)),
+        resolved_parts=max(
+            0,
+            len(extract_explicit_constraints(verbatim_question)) - len(det_issues),
+        ),
+        completion_max_tokens=completion_max_tokens,
+    )
+    compound_plan["dynamic_budget_linkage"]["reallocation"] = budget_reallocation
+    budget_setter = getattr(generate, "set_reasoning_budget_tokens", None)
+    if callable(budget_setter) and wire_planned_budget:
+        budget_setter(int(budget_reallocation["reallocated_budget"]))
     if may_skip_self_check:
         found = False
         all_issues: list[ContradictionIssue] = []
@@ -1413,6 +1427,18 @@ def run_bounded_two_pass(
     revised = False
     final_answer = first_answer
     if all_issues and max_revision_passes > 0:
+        if callable(budget_setter) and wire_planned_budget:
+            revision_reallocation = reallocate_given_input_thinking_budget(
+                compound_plan["dynamic_budget_linkage"]["plan"],
+                total_parts=max(1, len(extract_explicit_constraints(verbatim_question))),
+                resolved_parts=max(
+                    0,
+                    len(extract_explicit_constraints(verbatim_question)) - len(all_issues),
+                ),
+                completion_max_tokens=completion_max_tokens,
+            )
+            compound_plan["dynamic_budget_linkage"]["revision_reallocation"] = revision_reallocation
+            budget_setter(int(revision_reallocation["reallocated_budget"]))
         rev_messages = build_revision_messages(verbatim_question, first_answer, all_issues)
         trace.extend(rev_messages)
         final_answer = call_generate(rev_messages)

@@ -168,6 +168,8 @@ def create_accuracy_support_http_generate(
         locked_stage1_accuracy_support_sampling(max_tokens=revision_max_tokens)
     post = transport or urllib_http_transport
     capacity_observations: list[dict[str, Any]] = []
+    budget_observations: list[dict[str, Any]] = []
+    current_reasoning_budget = reasoning_budget_tokens
 
     def generate(messages: list[dict[str, str]]) -> str:
         is_revision = any(
@@ -199,15 +201,23 @@ def create_accuracy_support_http_generate(
                     request_cache_prompt = bool(cache_prompt)
                     capacity_decision = "within_limit_keep_kv"
                 else:
-                    # Do not silently run an over-capacity prompt with the
-                    # original KV policy.  The existing bounded path has no
-                    # compaction executor, so disable prefix reuse and bound
-                    # the answer reserve rather than claiming compaction ran.
+                    if measured_tokens > context_limit:
+                        capacity_observations.append({
+                            "input_tokens": measured_tokens,
+                            "context_limit": context_limit,
+                            "capacity_decision": "refused_input_exceeds_context",
+                            "generation_posted": False,
+                        })
+                        raise AccuracySupportRunRefusedError(
+                            "refused: measured input exceeds context window; "
+                            "delegate to existing checkpoint/compaction policy before generation"
+                        )
+                    # KV disablement does not reduce an already measured input.
                     request_cache_prompt = False
-                    available = max(2, context_limit - measured_tokens)
+                    available = context_limit - measured_tokens
                     effective_max_tokens = min(effective_max_tokens, available)
                     capacity_decision = "overflow_disable_kv_bound_answer"
-        effective_reasoning_budget = reasoning_budget_tokens
+        effective_reasoning_budget = current_reasoning_budget
         if effective_reasoning_budget is not None:
             effective_reasoning_budget = min(
                 int(effective_reasoning_budget), max(1, int(effective_max_tokens) - 1)
@@ -233,7 +243,20 @@ def create_accuracy_support_http_generate(
         })
         return parse_chat_completion_content(response)
 
+    def set_reasoning_budget_tokens(value: int | None) -> None:
+        nonlocal current_reasoning_budget
+        if value is not None and (type(value) is not int or value < 0):
+            raise ValueError("reasoning budget must be a non-negative int or None")
+        current_reasoning_budget = value
+        budget_observations.append({
+            "reasoning_budget_tokens": value,
+            "source": "bounded_reallocation",
+            "application_claimed": False,
+        })
+
     generate.capacity_observations = capacity_observations  # type: ignore[attr-defined]
+    generate.budget_observations = budget_observations  # type: ignore[attr-defined]
+    generate.set_reasoning_budget_tokens = set_reasoning_budget_tokens  # type: ignore[attr-defined]
     return generate
 
 
@@ -326,6 +349,11 @@ def execute_given_input_accuracy_support_http_run(
                 "compaction_executed": False,
             }
         context_measurement_source = "llama_cpp_input_tokens_preflight"
+        if context_limit is not None and context_tokens is not None and context_tokens > context_limit:
+            raise AccuracySupportRunRefusedError(
+                "refused: preflight input exceeds context window; "
+                "delegate to existing checkpoint/compaction policy before generation"
+            )
 
     input_measurement = None
     if measure_input_tokens:
@@ -386,6 +414,7 @@ def execute_given_input_accuracy_support_http_run(
                 "plan": budget_plan,
             },
             "per_request_capacity_observations": getattr(http_generate, "capacity_observations", []),
+            "budget_reallocation_observations": getattr(http_generate, "budget_observations", []),
         }
     )
     return receipt

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Mapping
 
 _DIFFICULTY_LEVELS = ("low", "medium", "high")
 
@@ -264,6 +264,62 @@ def plan_given_input_thinking_budget(
             "Difficulty-dependent planning records CLI --reasoning-budget intent and answer-token reserve "
             "without claiming server application; rejects universal fixed budget 32."
         ),
+    }
+
+
+def reallocate_given_input_thinking_budget(
+    initial_plan: Mapping[str, Any],
+    *,
+    total_parts: int,
+    resolved_parts: int,
+    completion_max_tokens: int | None = None,
+) -> dict[str, Any]:
+    """Reallocate the bounded budget toward unresolved reasoning.
+
+    This is a pure policy calculation. It does not claim backend application;
+    the existing request adapter must send and observe the returned value.
+    """
+    if not isinstance(initial_plan, Mapping) or initial_plan.get("schema") != (
+        "ai-core.mimo-given-input-thinking-budget-plan/v1"
+    ):
+        raise ValueError("initial_plan must be a thinking-budget plan")
+    if type(total_parts) is not int or total_parts < 0:
+        raise ValueError("total_parts must be a non-negative int")
+    if type(resolved_parts) is not int or resolved_parts < 0:
+        raise ValueError("resolved_parts must be a non-negative int")
+    if resolved_parts > total_parts:
+        raise ValueError("resolved_parts cannot exceed total_parts")
+    initial = initial_plan.get("server_cli_reasoning_budget_intent")
+    reserve = initial_plan.get("answer_token_reserve")
+    planned_completion = initial_plan.get("completion_max_tokens")
+    if type(initial) is not int or type(reserve) is not int or type(planned_completion) is not int:
+        raise ValueError("initial_plan lacks numeric budget fields")
+    if completion_max_tokens is None:
+        completion_max_tokens = planned_completion
+    if type(completion_max_tokens) is not int or completion_max_tokens < 2:
+        raise ValueError("completion_max_tokens must be an integer >= 2")
+    unresolved = max(0, total_parts - resolved_parts)
+    headroom = max(0, completion_max_tokens - reserve)
+    if total_parts == 0 or resolved_parts == 0 or initial < 0:
+        target = min(initial, headroom) if initial >= 0 else initial
+        reason = "retain_initial_budget_without_verified_resolved_parts"
+    else:
+        scaled = (initial * unresolved + total_parts - 1) // total_parts
+        # Keep a small bounded semantic-check floor; a fully resolved
+        # deterministic portion must not starve the model's meaning check.
+        floor = 64 if initial >= 64 else 1
+        target = min(initial, max(floor, scaled), headroom)
+        reason = "reallocate_remaining_budget_after_deterministic_resolution"
+    return {
+        "schema": "ai-core.mimo-given-input-thinking-budget-reallocation/v1",
+        "initial_budget": initial,
+        "reallocated_budget": target,
+        "total_parts": total_parts,
+        "resolved_parts": resolved_parts,
+        "unresolved_parts": unresolved,
+        "completion_max_tokens": completion_max_tokens,
+        "reason": reason,
+        "application_claimed": False,
     }
 
 

@@ -1118,3 +1118,29 @@ with the first-pass signature is a bounded review signal that enters the
 existing self-check/local-repair path; it is not treated as a correctness
 oracle. Free-form semantic differences remain MiMo's responsibility. The
 disagreement signal is covered by the same focused non-inference suite.
+
+## Stage 1 compound package: overflow refusal and bounded reallocation (2026-12-21)
+
+The native input-token callback is fail-closed when the measured input itself
+exceeds the configured context window. Disabling ``cache_prompt`` does not
+reduce input tokens, so the HTTP caller refuses the generation before a
+completion POST and delegates the case to the existing checkpoint/compaction
+owner. The per-turn observation records the refusal and
+``generation_posted=false``. Inputs that fit the window retain the existing
+KV/cache decision and answer-reserve bound; this does not make native
+compaction the default or claim overflow resolution.
+
+The existing difficulty planner is connected to a bounded, pure reallocation
+policy. After the first draft, deterministic constraint parts that are
+actually resolved are excluded from the semantic-reasoning budget; the
+remaining budget is sent through the existing HTTP adapter for later
+self-check/revision turns. A 64-token floor prevents a semantic check from
+being starved, and the adapter records the requested reallocation while still
+making no backend-application claim until COM_TRC evidence exists. No new
+loop, database, or state owner was introduced.
+
+The literal action verifier now requires the question-visible object when the
+question specifies one and returns ``UNKNOWN`` for the same subject/action
+with a different or missing object. This prevents an object mismatch from
+being silently promoted to a contradiction; conditional and unsupported
+negation scope remains model-owned.

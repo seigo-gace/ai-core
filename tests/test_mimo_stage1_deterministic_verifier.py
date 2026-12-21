@@ -94,6 +94,21 @@ class DeterministicVerifierTests(unittest.TestCase):
         )
         self.assertEqual(findings[0]["status"], "CONTRADICTION")
 
+    def test_same_action_with_different_object_is_unknown(self):
+        findings = verify_question_visible_action_constraints(
+            "Walter does not flip the coin.",
+            "Walter flipped the card.",
+        )
+        self.assertEqual(findings[0]["status"], "UNKNOWN")
+        self.assertEqual(findings[0]["code"], "object_scope_unsupported")
+
+    def test_same_subject_and_action_without_object_is_not_contradiction(self):
+        findings = verify_question_visible_action_constraints(
+            "Walter does not flip the coin.",
+            "Walter flipped something.",
+        )
+        self.assertEqual(findings[0]["status"], "UNKNOWN")
+
 
 if __name__ == "__main__":
     unittest.main()

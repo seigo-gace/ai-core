@@ -69,10 +69,15 @@ def verify_question_visible_action_constraints(
         action_pattern = re.compile(
             rf"(?i){subject_pattern}\s+(?:(?:does|did|will|can|should)\s+)?"
             rf"(?P<verb>{verb_pattern})\b"
-            rf"(?:\s+{re.escape(object_text)})?"
+            rf"(?:\s+{re.escape(object_text)})"
             if object_text
             else rf"(?i){subject_pattern}\s+(?:(?:does|did|will|can|should)\s+)?{verb_pattern}\b"
         )
+        broad_action_pattern = re.compile(
+            rf"(?i){subject_pattern}\s+(?:(?:does|did|will|can|should)\s+)?"
+            rf"{verb_pattern}\b(?:\s+(?P<response_object>[^,.;?!\n]+))?"
+        )
+        exact_match = False
         for claim in action_pattern.finditer(response):
             sentence_start = max(response.rfind(".", 0, claim.start()), response.rfind("?", 0, claim.start()), response.rfind("!", 0, claim.start())) + 1
             sentence_end_candidates = [p for p in (response.find(".", claim.end()), response.find("?", claim.end()), response.find("!", claim.end())) if p >= 0]
@@ -106,7 +111,24 @@ def verify_question_visible_action_constraints(
                 "subject": subject,
                 "action": f"{verb} {object_text}".strip(),
             })
+            exact_match = True
             break
+        if object_text and not exact_match:
+            for claim in broad_action_pattern.finditer(response):
+                response_object = re.sub(
+                    r"\s+", " ", (claim.group("response_object") or "").strip()
+                ).casefold()
+                if response_object and response_object != object_text.casefold():
+                    findings.append({
+                        "status": "UNKNOWN",
+                        "code": "object_scope_unsupported",
+                        "detail": "The answer has the same subject and action but a different or unsupported object.",
+                        "subject": subject,
+                        "action": verb,
+                        "question_object": object_text,
+                        "response_object": response_object,
+                    })
+                    break
     return findings
 
 
