@@ -18,6 +18,7 @@ from runtime.mimo_stage1_given_input_checkpoint_policy import (
     default_checkpoint_snapshot_path,
     grading_gold_absent_from_messages,
     max_input_tokens_for_context,
+    native_tokenizer_input_measurement,
     stage1_checkpoint_policy_rules,
 )
 
@@ -60,6 +61,41 @@ class Stage1CheckpointPolicyUnitTests(unittest.TestCase):
         self.assertFalse(rules["stage1_complete"])
         self.assertIn("repair_prompt", rules["compaction"]["forbidden"])
         self.assertTrue(rules["checkpoint"]["always_persist"])
+
+    def test_native_tokenizer_measurement_reuses_existing_input_tokens_contract(self):
+        calls = []
+
+        def fake_post(url, payload, timeout):
+            calls.append((url, payload, timeout))
+            return {"input_tokens": 1500}
+
+        measure = native_tokenizer_input_measurement(
+            base_url="http://127.0.0.1:18420",
+            model_name="bench",
+            http_post_fn=fake_post,
+        )
+        measured = measure([{"role": "user", "content": "hello"}])
+        self.assertEqual(measured, 1500)
+        self.assertEqual(calls[0][0], "http://127.0.0.1:18420/v1/chat/completions/input_tokens")
+        self.assertEqual(calls[0][1]["model"], "bench")
+        self.assertEqual(calls[0][1]["max_tokens"], 1024)
+
+    def test_native_measurement_overrides_estimate_for_capacity_decision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _projected, receipt = apply_stage1_given_input_checkpoint_policy(
+                answered_item_count=10,
+                checkpoint_path=Path(tmp) / "checkpoint.json",
+                estimate_input_tokens=lambda _messages: 10,
+                native_input_token_measure=lambda _messages: 15_000,
+                context_window=16_384,
+                continuation_max_tokens=1024,
+                compaction_buffer=1024,
+                compact_backend="local",
+            )
+        self.assertEqual(receipt["measured_input_tokens"], 15_000)
+        self.assertEqual(receipt["input_token_measurement_source"], "native_tokenizer_endpoint")
+        self.assertEqual(receipt["decision"], "compact_local")
+        self.assertFalse(receipt["capacity_judgement"]["answer_reserve_satisfied"])
 
 
 @unittest.skipUnless(

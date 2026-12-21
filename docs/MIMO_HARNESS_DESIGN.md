@@ -1038,3 +1038,27 @@ and contract checkpoint, not a Stage 1 completion claim. The next model
 measurement must use a different existing failure or Gold item; T18e2, T17e2,
 the KV 2/2 comparisons, and lightweight passing items remain protected from
 repetition.
+
+## Stage 1 native tokenizer capacity measurement (2026-12-21)
+
+The given-input checkpoint policy now has an explicit adapter,
+`native_tokenizer_input_measurement()`, for the existing read-only
+`/v1/chat/completions/input_tokens` contract. It builds the same request shape
+used by the existing continuation glue and delegates response validation to the
+existing disposable-gate reader. The adapter performs no generation and does
+not create a second execution owner.
+
+The policy accepts this adapter only as an explicit callback. When supplied,
+the returned native `input_tokens` value drives the existing compaction
+decision and is recorded as `native_tokenizer_endpoint`. When it is absent, the
+policy retains the offline chars/4 estimate but records
+`offline_chars_per_four_estimate`; an estimate is never reported as a native
+measurement. The receipt additionally records the answer reserve, remaining
+context, whether the reserve is satisfied, and whether the value was measured.
+
+This establishes real-tokenizer measurement and capacity/answer-reserve
+judgement as a reusable connection, but does not claim generic Context
+overflow resolution, compaction adoption, KV reuse, or Stage 1 completion. A
+runtime caller must explicitly supply the existing endpoint adapter before a
+real run can make those measurements; absent that caller, the policy remains
+fail-closed and transparent about its estimate.

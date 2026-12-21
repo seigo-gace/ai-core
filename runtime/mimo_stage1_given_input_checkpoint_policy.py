@@ -21,9 +21,11 @@ from runtime.mimo_stage1_gold_lock_given_input import (
     write_given_input_checkpoint_snapshot,
 )
 from runtime.mimo_stage1_given_input_continuation import (
+    chat_completions_input_tokens_body,
     prepare_given_input_continuation,
     prepare_given_input_native_compact_continuation,
 )
+from runtime.mimo_stage2_disposable_gate import read_upstream_input_tokens
 
 _POLICY_SCHEMA = "ai-core.mimo-stage1-given-input-checkpoint-policy/v1"
 _HARNESS_ROOT = Path(__file__).resolve().parents[1]
@@ -137,6 +139,48 @@ def default_estimate_input_tokens(messages: list[dict[str, Any]]) -> int:
     """Conservative offline estimate (chars/4); inject server ``input_tokens`` when available."""
     chars = sum(len(str(message.get("content") or "")) for message in messages)
     return max(1, chars // _CHARS_PER_TOKEN_ESTIMATE)
+
+
+def native_tokenizer_input_measurement(
+    *,
+    base_url: str,
+    model_name: str,
+    max_tokens: int = _DEFAULT_CONTINUATION_MAX_TOKENS,
+    temperature: float = 0.4,
+    seed: int | None = 1,
+    enable_thinking: bool = True,
+    http_post_fn: Callable[[str, dict[str, Any], float], dict[str, Any]] | None = None,
+) -> Callable[[list[dict[str, Any]]], int]:
+    """Return a measurer using the existing llama.cpp input-token endpoint.
+
+    The callback performs no generation. It is intentionally explicit so the
+    caller can keep offline policy tests and real tokenizer measurement
+    separate. The existing disposable-gate HTTP helper owns response
+    validation; no token estimate is promoted when the endpoint is absent.
+    """
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("base_url is required for native tokenizer measurement")
+    if not isinstance(model_name, str) or not model_name.strip():
+        raise ValueError("model_name is required for native tokenizer measurement")
+    if type(max_tokens) is not int or max_tokens < 1:
+        raise ValueError("max_tokens must be a positive integer")
+
+    def measure(messages: list[dict[str, Any]]) -> int:
+        body = chat_completions_input_tokens_body(
+            model=model_name,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            seed=seed,
+            enable_thinking=enable_thinking,
+        )
+        return read_upstream_input_tokens(
+            base_url,
+            body,
+            http_post_fn=http_post_fn,
+        )
+
+    return measure
 
 
 def extract_protected_given_input_state(
@@ -259,6 +303,7 @@ def apply_stage1_given_input_checkpoint_policy(
     local_max_user_tokens: int = 4096,
     checkpoint_path: Path | None = None,
     estimate_input_tokens: Callable[[list[dict[str, Any]]], int] | None = None,
+    native_input_token_measure: Callable[[list[dict[str, Any]]], int] | None = None,
     native_compact_runner: Callable[..., tuple[list[dict[str, Any]], dict[str, Any]]] | None = None,
     gold_lock_path: Path | None = None,
     s12_results_dir: Path | None = None,
@@ -313,8 +358,14 @@ def apply_stage1_given_input_checkpoint_policy(
         _append_continuation_tail(compaction_messages, tail),
     )
     estimated = estimator(wire_before_compact)
+    measured: int | None = None
+    if native_input_token_measure is not None:
+        measured = native_input_token_measure(wire_before_compact)
+        if type(measured) is not int or measured < 1:
+            raise RuntimeError("native tokenizer returned invalid input token count")
+    decision_input_tokens = measured if measured is not None else estimated
     decision = decide_compaction(
-        estimated_input_tokens=estimated,
+        estimated_input_tokens=decision_input_tokens,
         max_input_tokens=max_input,
         request_compact=request_compact,
         compact_backend=compact_backend,
@@ -331,6 +382,21 @@ def apply_stage1_given_input_checkpoint_policy(
         "request_compact": request_compact,
         "compact_backend": compact_backend,
         "estimated_input_tokens": estimated,
+        "measured_input_tokens": measured,
+        "input_token_measurement_source": (
+            "native_tokenizer_endpoint" if measured is not None else "offline_chars_per_four_estimate"
+        ),
+        "capacity_judgement": {
+            "input_tokens": decision_input_tokens,
+            "max_input_tokens": max_input,
+            "answer_reserve_tokens": answer_reserve_tokens(
+                continuation_max_tokens=continuation_max_tokens,
+                compaction_buffer=compaction_buffer,
+            ),
+            "remaining_context_tokens": max(0, context_window - decision_input_tokens),
+            "answer_reserve_satisfied": decision_input_tokens <= max_input,
+            "measured": measured is not None,
+        },
         "max_input_tokens": max_input,
         "context_window": context_window,
         "answer_reserve_tokens": answer_reserve_tokens(
