@@ -274,14 +274,50 @@ def extract_explicit_constraints(verbatim_question: str) -> list[ExplicitConstra
         r"(?is)\b(first|initially)\b.+\b(next|then)\b.+\b(remaining|rest|finally|end)\b",
         text,
     )
-    ordinal_transition_match = re.search(
-        r"(?is)\b(first|1st)\b.+\b(second|2nd)\b.+\b(third|3rd)\b"
-        r"(?:.+\b(fourth|4th)\b)?",
-        text,
+    ordinal_transition_match = None
+    ordinal_matches = list(re.finditer(
+        r"(?i)\b(first|1st|second|2nd|third|3rd|fourth|4th)\b", text
+    ))
+    transition_signals = re.compile(
+        r"(?i)\b(arriv(?:e|es|ed|al)|leav(?:e|es|ing)|after|before|wait(?:ing)?|"
+        r"remain(?:ing|s)?|then|next|schedul(?:ed|e)|day|hour|minute|time|"
+        r"distance|speed|stay(?:s|ed)?|step|stage)\b"
     )
+    for first_index, first_match in enumerate(ordinal_matches):
+        if first_match.group(1).casefold() not in {"first", "1st"}:
+            continue
+        second_match = next(
+            (item for item in ordinal_matches[first_index + 1:]
+             if item.group(1).casefold() in {"second", "2nd"}),
+            None,
+        )
+        if second_match is None:
+            continue
+        third_match = next(
+            (item for item in ordinal_matches
+             if item.start() > second_match.end()
+             and item.group(1).casefold() in {"third", "3rd"}),
+            None,
+        )
+        if third_match is None:
+            continue
+        fourth_match = next(
+            (item for item in ordinal_matches
+             if item.start() > third_match.end()
+             and item.group(1).casefold() in {"fourth", "4th"}),
+            None,
+        )
+        end = fourth_match.end() if fourth_match is not None else third_match.end()
+        candidate_span = text[first_match.start():end]
+        if transition_signals.search(candidate_span):
+            ordinal_transition_match = (first_match.start(), end)
+            break
     if transition_match or ordinal_transition_match:
-        matched = transition_match or ordinal_transition_match
-        span = re.sub(r"\s+", " ", matched.group(0)).strip()
+        if transition_match:
+            span = re.sub(r"\s+", " ", transition_match.group(0)).strip()
+        else:
+            start, end = ordinal_transition_match
+            span = re.sub(r"\s+", " ", text[start:end]).strip()
         if transition_match:
             transition_style = "first/initial, next/then, and remaining/final"
         else:

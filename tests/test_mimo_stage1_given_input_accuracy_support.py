@@ -134,6 +134,25 @@ class ConstraintExtractionTests(unittest.TestCase):
         self.assertIn("first/second/third/fourth", ordered[0].text)
         self.assertIn("first train", ordered[0].source_span)
 
+    def test_ordinal_transition_requires_state_change_signal(self):
+        no_transition = "The first name is A, the second name is B, and the third name is C."
+        self.assertNotIn(
+            "ordered_state_transitions",
+            {constraint.kind for constraint in extract_explicit_constraints(no_transition)},
+        )
+
+    def test_three_ordinal_states_are_not_labeled_as_four(self):
+        q = (
+            "The first stage takes one hour, the second stage takes two hours, "
+            "and the third stage takes three hours. What is the total time?"
+        )
+        ordered = [
+            constraint for constraint in extract_explicit_constraints(q)
+            if constraint.kind == "ordered_state_transitions"
+        ]
+        self.assertEqual(len(ordered), 1)
+        self.assertIn("first/second/third ordinal", ordered[0].text)
+
 
 class DeterministicAuditTests(unittest.TestCase):
     def test_flags_missing_numeric_when_question_asks_how_many(self):

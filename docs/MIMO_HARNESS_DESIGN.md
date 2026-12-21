@@ -896,7 +896,11 @@ an initial/first, next/then, and remaining/final sequence. It also recognizes
 explicit ordinal sequences such as first/second/third/fourth, which occur in
 multi-stage word problems without the words "next" or "remaining". The item
 asks the model to verify ordering and use of the resulting state; it does not
-calculate an answer, add a grading oracle, or add a loop/tool/database.
+calculate an answer, add a grading oracle, or add a loop/tool/database. Ordinal
+extraction requires a nearby state-transition signal (for example arrival,
+departure, timing, remaining, or stage language) so unrelated prose such as
+"first name, second name, third name" is not promoted into a reasoning
+constraint.
 
 The focused support suite is 31/31 PASS after the ordinal extension. An
 isolated public GSM8K test item (test problem 12, John drives) was run before
