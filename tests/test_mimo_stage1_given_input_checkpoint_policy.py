@@ -180,16 +180,27 @@ class Stage1CheckpointPolicyGoldTests(unittest.TestCase):
         self.assertEqual(projected[-1]["role"], "user")
 
     def test_forced_local_compact_preserves_unresolved_verbatim(self):
-        projected, receipt = apply_stage1_given_input_checkpoint_policy(
-            answered_item_count=10,
-            request_compact=True,
-            compact_backend="local",
-            local_max_user_tokens=1170,
-        )
+        measured_values = iter([15_000, 10_000])
+        with tempfile.TemporaryDirectory() as tmp:
+            projected, receipt = apply_stage1_given_input_checkpoint_policy(
+                answered_item_count=10,
+                request_compact=True,
+                compact_backend="local",
+                local_max_user_tokens=1170,
+                native_input_token_measure=lambda _messages: next(measured_values),
+                checkpoint_path=Path(tmp) / "checkpoint.json",
+            )
         self.assertEqual(receipt["decision"], "compact_local")
         handoff = receipt["handoff"]
         self.assertTrue(handoff["meaning_retention_pass"])
         self.assertEqual(handoff["unresolved_verbatim_questions_present"], 6)
+        self.assertEqual(receipt["post_compaction_input_tokens"], 10_000)
+        self.assertEqual(
+            receipt["post_compaction_measurement_source"],
+            "native_tokenizer_endpoint",
+        )
+        self.assertTrue(receipt["post_compaction_capacity_judgement"]["measured"])
+        self.assertTrue(receipt["post_compaction_capacity_judgement"]["answer_reserve_satisfied"])
         gold_lock = load_gold_lock()
         check = grading_gold_absent_from_messages(projected, gold_lock)
         self.assertTrue(check["grading_gold_absent"])
