@@ -1653,6 +1653,25 @@ def run_bounded_two_pass(
                 first_answer,
                 independent_cove_raw,
             )
+        # CoVe status and answer disagreement only become observable after its
+        # bounded call. Recompute the self-check budget here rather than using
+        # the pre-CoVe policy result, so an adversarial signal cannot arrive
+        # after the budget decision has already been sent.
+        if (
+            independent_cove_disagreement
+            or independent_cove_status in {"FAIL", "UNKNOWN"}
+        ):
+            budget_reallocation = reallocate_given_input_thinking_budget(
+                compound_plan["dynamic_budget_linkage"]["plan"],
+                total_parts=len(canonicalize_explicit_constraints(
+                    extract_explicit_constraints(verbatim_question)
+                )),
+                verified_parts=verified_constraint_count(constraint_states),
+                completion_max_tokens=completion_max_tokens,
+                constraint_states=constraint_states,
+                preserve_for_review=True,
+            )
+            compound_plan["dynamic_budget_linkage"]["reallocation"] = budget_reallocation
         # Independent CoVe must receive the initial planned budget.  Apply any
         # verified-state reallocation only after that independent call, before
         # the bounded self-check/revision path.

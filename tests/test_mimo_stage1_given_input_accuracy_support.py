@@ -758,6 +758,40 @@ class SelfCheckParsingTests(unittest.TestCase):
 
 
 class BoundedTwoPassFakeTests(unittest.TestCase):
+    def test_cove_failure_is_known_before_self_check_budget_is_set(self):
+        question = (
+            'Take the last letters of each word in "red blue" and concatenate. '
+            'Note that "flip" here means "reverse".'
+        )
+        answers = iter([
+            "db",
+            "INDEPENDENT_ANSWER: db\nINDEPENDENT_STATUS: FAIL",
+            "CRITIQUE: NONE\nVERDICT: NO_CONTRADICTION",
+        ])
+        budget_updates: list[int | None] = []
+
+        def generate(_messages):
+            return next(answers)
+
+        def set_budget(value):
+            budget_updates.append(value)
+
+        generate.set_reasoning_budget_tokens = set_budget
+        result = run_bounded_two_pass(
+            question,
+            generate=generate,
+            independent_cove=True,
+            wire_planned_budget=True,
+        )
+        self.assertEqual(result.cove_independent_status, "FAIL")
+        self.assertTrue(budget_updates)
+        self.assertEqual(
+            budget_updates[0],
+            result.compound_reasoning_support_plan["dynamic_budget_linkage"]["plan"][
+                "server_cli_reasoning_budget_intent"
+            ],
+        )
+
     def test_strict_model_self_correction_evidence_requires_grade_improvement(self):
         q = (
             "If 27 bottles of soda cost A cents, how much will B bottles cost in dollars? "
