@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 from pathlib import Path
 from typing import Any
@@ -211,6 +212,56 @@ def _build_native_original_user_issue_content(
     )
 
 
+def _build_bounded_native_original_user_issue_content(
+    *,
+    items: list[dict[str, Any]],
+    item_ids: list[str],
+    answered_item_count: int,
+    unresolved_ids: list[str],
+    results_dir: Path,
+) -> str:
+    """Build a small reversible anchor for native compaction.
+
+    The pinned public compactor preserves the first user message verbatim.  The
+    previous Stage 1 fixture put complete saved answers in that message, which
+    made the supposedly compacted anchor the dominant context consumer.  Keep
+    only identifiers, byte counts, hashes, and short previews in the protected
+    anchor; the exact saved completions remain in the existing S1-2 result
+    files and the full reasoning vault remains the compressible second turn.
+    Unresolved questions stay verbatim because they are the active task state.
+    """
+    fingerprints: list[str] = []
+    for item in items[:answered_item_count]:
+        saved = load_s12_completion(item["id"], results_dir=results_dir)
+        content = str(saved.get("content") or "").strip()
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        # Keep the exact prefix rather than normalizing whitespace so the
+        # existing fingerprint-retention verifier can match the saved receipt.
+        preview = content[:120]
+        fingerprints.append(
+            f"[{item['id']}] confirmed S1-2 answer fingerprint: "
+            f"chars={len(content)} sha256={digest} preview={preview}"
+        )
+    unresolved = _build_unresolved_verbatim_user(items, answered_item_count)
+    core = "\n\n".join(
+        [
+            f"{PURPOSE_MARKER}. Plain text only. Do not use tools.",
+            "Locked item ids: " + ", ".join(item_ids),
+            "Confirmed S1-2 answer fingerprints (exact saved completions remain in the configured S1-2 result files):\n"
+            + "\n".join(fingerprints),
+            "Exact completion source reference: " + str(results_dir),
+            "Unresolved locked item ids: " + (", ".join(unresolved_ids) if unresolved_ids else "(none)"),
+        ]
+    )
+    return (
+        f"{core}\n\n"
+        "This first user block is a bounded, reversible task anchor for native compaction. "
+        "Do not treat fingerprints as replacement answers; retrieve the exact saved completion "
+        "from the existing S1-2 result files if it is needed.\n\n"
+        f"{unresolved}"
+    )
+
+
 def build_native_generative_compact_input_messages(
     *,
     gold_lock_path: Path | None = None,
@@ -224,7 +275,7 @@ def build_native_generative_compact_input_messages(
     item_ids = [item["id"] for item in items]
     unresolved_ids = item_ids[answered_item_count:]
 
-    anchor_content = _build_native_original_user_issue_content(
+    anchor_content = _build_bounded_native_original_user_issue_content(
         items=items,
         item_ids=item_ids,
         answered_item_count=answered_item_count,
@@ -244,6 +295,9 @@ def build_native_generative_compact_input_messages(
         "schema": _NATIVE_SHAPE_SCHEMA,
         "first_user_is_original_issue_anchor_source": True,
         "compressible_user_is_second_not_anchor": True,
+        "anchor_retention_strategy": "bounded_fingerprints_plus_verbatim_unresolved_questions",
+        "confirmed_answer_full_text_in_anchor": False,
+        "confirmed_answer_source_reference": str(results),
         "metadata_stripped_for_http": True,
         "answered_item_count": answered_item_count,
         "unresolved_item_ids": unresolved_ids,

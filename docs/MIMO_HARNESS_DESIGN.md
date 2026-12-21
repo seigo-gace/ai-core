@@ -905,3 +905,30 @@ marked `how far`, `ordered_state_transitions`, and `visible_operands` as
 consistent, while the independent answer remained 45 miles. No first-pass
 failure or revision occurred, so this is a checklist-coverage improvement and
 not self-correction evidence or Stage 1 completion.
+## Stage 1 bounded native anchor measurement (2026-12-21)
+
+The saved 32K overflow evidence showed that the pinned public compactor retained
+the first user anchor verbatim. In that fixture the anchor also contained the
+complete ten saved S1-2 answers, so the anchor remained about 49,068 rough
+tokens and the post-compaction input grew from 34,048 to 35,164 tokens. This is
+not a summary-quality problem; it is an ownership boundary in the public
+`original_user_issue_anchor_message` contract.
+
+The Stage 1 Gold Lock path now uses a bounded reversible anchor for this
+checkpoint-shaped input: unresolved questions remain verbatim, while confirmed
+answers are represented by item ID, exact-result source reference, byte/character
+count, SHA-256, and a short exact prefix. The full answer remains in the
+existing S1-2 result directory and in the existing compressible reasoning vault;
+no new store, loop, or compaction owner was added. This is intentionally not a
+generic rewrite of arbitrary user input. Generic input has no safe archival
+source by default, so the production harness continues to preserve it verbatim
+unless an existing evidence-bound source reference is present.
+
+Focused regression passed 43/43. A bounded-anchor live run preserved the native
+structural handoff (10 confirmed fingerprints, 6 unresolved verbatim questions)
+and completed with 3,306 input tokens before compaction and 3,810 after, on the
+existing disposable llama.cpp b13409 path. That run used the recheck runner's
+16,384-token contract and therefore is not evidence that a 32K overflow is
+resolved. Context-overflow resolution, native default adoption, and generic
+production applicability remain UNKNOWN/unadopted pending a correctly
+configured >32K measurement.

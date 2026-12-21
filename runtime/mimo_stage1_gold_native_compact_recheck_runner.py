@@ -113,7 +113,7 @@ def _preflight_native_input(messages: list[dict], *, unresolved_expected: int) -
     first_is_vault = first_user.startswith(COMPRESSIBLE_VAULT_MARKER) or (
         COMPRESSIBLE_VAULT_MARKER in first_user[:200] and PURPOSE_MARKER not in first_user[:400]
     )
-    confirmed_markers = first_user.count("confirmed S1-2 answer:")
+    confirmed_markers = first_user.count("confirmed S1-2 answer fingerprint:")
     verbatim_blocks = 0
     if UNRESOLVED_VERBATIM_HEADER in first_user:
         tail = first_user.split(UNRESOLVED_VERBATIM_HEADER, 1)[1]

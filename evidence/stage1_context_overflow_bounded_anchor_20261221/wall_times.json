@@ -1,0 +1,8 @@
+{
+  "native_glue_seconds": 381.693,
+  "native_summary_inference_seconds": 0.0,
+  "input_tokens_preflight_before_s": 0.02,
+  "input_tokens_preflight_after_s": 0.006,
+  "continuation_s": 167.538,
+  "recheck_total_s": 549.263
+}

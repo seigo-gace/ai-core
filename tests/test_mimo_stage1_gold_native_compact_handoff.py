@@ -25,7 +25,11 @@ class Stage1GoldNativeCompactHandoffTests(unittest.TestCase):
         users = [m for m in messages if m.get("role") == "user"]
         self.assertEqual(len(users), 2)
         self.assertIn(UNRESOLVED_VERBATIM_HEADER, users[0]["content"])
-        self.assertIn("confirmed S1-2 answer", users[0]["content"])
+        self.assertIn("confirmed S1-2 answer fingerprint", users[0]["content"])
+        self.assertNotIn("confirmed S1-2 answer:\n", users[0]["content"])
+        self.assertTrue(receipt["anchor_retention_strategy"].startswith("bounded_"))
+        self.assertFalse(receipt["confirmed_answer_full_text_in_anchor"])
+        self.assertIn(str(DEFAULT_S12_RESULTS_DIR), users[0]["content"])
         self.assertIn(COMPRESSIBLE_VAULT_MARKER, users[1]["content"])
         self.assertNotIn("metadata", users[0])
 
