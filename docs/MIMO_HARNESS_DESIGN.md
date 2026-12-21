@@ -1195,3 +1195,16 @@ integrity, or long-context quality. Native remains a candidate backend and is
 not enabled for inputs that already fit. The delegate records its source and
 native receipt; a real overflow run is still required before any adoption or
 performance claim.
+
+## Stage 1 complexity-weighted budget reallocation (2026-12-21)
+
+Count-only reallocation is not sufficient: nine inexpensive surface checks
+must not starve one unresolved quantity, dependency, or semantic condition.
+The existing planner now accepts the already-produced per-condition states and
+uses generic complexity classes for the unresolved remainder. Shape checks
+have low weight; quantities, ordered dependencies, and semantic conditions
+retain more of the planned budget. If condition evidence is unavailable, the
+policy preserves the planner budget rather than guessing weights. This is a
+bounded calculation, not a fixed floor or an efficiency claim, and the
+independent CoVe pass remains on the initial budget. Focused non-inference
+tests cover weighted reallocation and the conservative no-state fallback.

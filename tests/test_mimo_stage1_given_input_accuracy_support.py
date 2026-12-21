@@ -52,11 +52,59 @@ class PublicAssetReceiptTests(unittest.TestCase):
             plan, total_parts=2, verified_parts=0, completion_max_tokens=1024
         )
         reduced = reallocate_given_input_thinking_budget(
-            plan, total_parts=2, verified_parts=1, completion_max_tokens=1024
+            plan,
+            total_parts=2,
+            verified_parts=1,
+            completion_max_tokens=1024,
+            constraint_states=[
+                {"kind": "answer_shape", "status": "VERIFIED"},
+                {"kind": "quantity_or_aggregate", "status": "UNVERIFIED"},
+            ],
         )
         self.assertEqual(unchanged["reallocated_budget"], plan["server_cli_reasoning_budget_intent"])
-        self.assertEqual(reduced["reallocated_budget"], plan["server_cli_reasoning_budget_intent"] // 2)
-        self.assertEqual(reduced["reallocated_budget"], 160)
+        self.assertEqual(reduced["reallocated_budget"], 240)
+
+    def test_budget_reallocation_weights_unresolved_semantic_constraint(self):
+        plan = plan_given_input_thinking_budget(
+            question_text="What percentage remains after two sequential reductions?",
+            completion_max_tokens=1024,
+            wire_enabled=True,
+        )
+        result = reallocate_given_input_thinking_budget(
+            plan,
+            total_parts=10,
+            verified_parts=9,
+            completion_max_tokens=1024,
+            constraint_states=[
+                *({"kind": "answer_shape", "status": "VERIFIED"} for _ in range(9)),
+                {"kind": "percentage_or_rate", "status": "UNVERIFIED"},
+            ],
+        )
+        self.assertTrue(result["weighted_reallocation"])
+        self.assertEqual(result["unresolved_constraint_weight"], 3)
+        self.assertGreater(result["reallocated_budget"], 1)
+        self.assertEqual(
+            result["reason"],
+            "reallocate_remaining_budget_by_unresolved_constraint_complexity",
+        )
+
+    def test_budget_reallocation_without_weights_preserves_planner_budget(self):
+        plan = plan_given_input_thinking_budget(
+            question_text="What percentage remains after two sequential reductions?",
+            completion_max_tokens=1024,
+            wire_enabled=True,
+        )
+        result = reallocate_given_input_thinking_budget(
+            plan,
+            total_parts=10,
+            verified_parts=9,
+            completion_max_tokens=1024,
+        )
+        self.assertFalse(result["weighted_reallocation"])
+        self.assertEqual(
+            result["reallocated_budget"],
+            plan["server_cli_reasoning_budget_intent"],
+        )
 
     def test_receipt_lists_superpowers_revision(self):
         receipt = public_asset_receipt()

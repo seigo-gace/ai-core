@@ -274,6 +274,7 @@ def reallocate_given_input_thinking_budget(
     verified_parts: int | None = None,
     resolved_parts: int | None = None,
     completion_max_tokens: int | None = None,
+    constraint_states: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...] | None = None,
 ) -> dict[str, Any]:
     """Reallocate only for constraints with explicit verification evidence.
 
@@ -307,6 +308,40 @@ def reallocate_given_input_thinking_budget(
         raise ValueError("completion_max_tokens must be an integer >= 2")
     unresolved = max(0, total_parts - verified_parts)
     headroom = max(0, completion_max_tokens - reserve)
+    weighted_reallocation = False
+    total_weight = 0
+    unresolved_weight = 0
+    if constraint_states is not None:
+        if len(constraint_states) != total_parts:
+            raise ValueError("constraint_states length must equal total_parts")
+        weights = []
+        for state in constraint_states:
+            kind = str(state.get("kind") or "")
+            # Generic semantic-complexity classes, not problem-specific rules.
+            # Surface shape checks are cheap; quantities, dependencies, and
+            # semantic conditions retain more budget when unresolved.
+            weight = {
+                "format": 1,
+                "answer_shape": 1,
+                "yes_no_response": 1,
+                "multiple_choice": 2,
+                "prohibition": 2,
+                "no_flip_action": 2,
+                "last_letter_concatenation": 2,
+                "ordered_state_transitions": 3,
+                "term_definition": 3,
+                "visible_operands": 3,
+                "percentage_or_rate": 3,
+                "quantity_or_aggregate": 3,
+            }.get(kind, 3)
+            weights.append(weight)
+        total_weight = sum(weights)
+        unresolved_weight = sum(
+            weight
+            for weight, state in zip(weights, constraint_states)
+            if state.get("status") != "VERIFIED"
+        )
+        weighted_reallocation = total_weight > 0
     if total_parts == 0 or verified_parts == 0 or initial < 0:
         target = min(initial, headroom) if initial >= 0 else initial
         reason = "retain_initial_budget_without_verified_resolved_parts"
@@ -317,13 +352,19 @@ def reallocate_given_input_thinking_budget(
         # verified surface conditions into artificial starvation.
         target = min(initial, headroom)
         reason = "retain_initial_budget_after_all_constraints_verified"
+    elif not weighted_reallocation:
+        # A count-only fallback cannot distinguish a cheap shape check from a
+        # difficult semantic condition. Preserve the planner budget rather
+        # than silently under-budgeting an unweighted remainder.
+        target = min(initial, headroom)
+        reason = "retain_initial_budget_without_condition_complexity_evidence"
     else:
-        scaled = (initial * unresolved + total_parts - 1) // total_parts
-        # Do not use a fixed token floor as a claimed optimum.  The bounded
+        scaled = (initial * unresolved_weight + total_weight - 1) // total_weight
+        # Do not use a fixed token floor as a claimed optimum. The bounded
         # planner may keep one token when the computed remainder is zero; the
         # independent CoVe pass is never routed through this value.
         target = min(initial, max(1, scaled), headroom)
-        reason = "reallocate_remaining_budget_after_explicit_verification"
+        reason = "reallocate_remaining_budget_by_unresolved_constraint_complexity"
     return {
         "schema": "ai-core.mimo-given-input-thinking-budget-reallocation/v1",
         "initial_budget": initial,
@@ -332,6 +373,9 @@ def reallocate_given_input_thinking_budget(
         "verified_parts": verified_parts,
         "resolved_parts": verified_parts,
         "unresolved_parts": unresolved,
+        "weighted_reallocation": weighted_reallocation,
+        "total_constraint_weight": total_weight,
+        "unresolved_constraint_weight": unresolved_weight,
         "completion_max_tokens": completion_max_tokens,
         "reason": reason,
         "application_claimed": False,
