@@ -155,6 +155,7 @@ def create_accuracy_support_http_generate(
     reasoning_budget_tokens: int | None = None,
     input_token_measurement: Callable[[list[dict[str, str]]], int] | None = None,
     context_limit: int | None = None,
+    overflow_delegate: Callable[[list[dict[str, str]], int, int], list[dict[str, str]]] | None = None,
 ) -> Callable[[list[dict[str, str]]], str]:
     """Return a ``generate`` callback that POSTs locked sampling to a disposable endpoint."""
     if not lead_accuracy_support_run_authorized(env):
@@ -190,8 +191,10 @@ def create_accuracy_support_http_generate(
         request_cache_prompt = bool(cache_prompt)
         measured_tokens: int | None = None
         capacity_decision = "static_request"
+        overflow_delegated = False
+        request_messages = [dict(message) for message in messages]
         if input_token_measurement is not None:
-            measured_tokens = int(input_token_measurement(messages))
+            measured_tokens = int(input_token_measurement(request_messages))
             if context_limit is not None and context_limit >= 1024:
                 max_input = max_input_tokens_for_context(
                     context_window=context_limit,
@@ -202,28 +205,111 @@ def create_accuracy_support_http_generate(
                     capacity_decision = "within_limit_keep_kv"
                 else:
                     if measured_tokens > context_limit:
-                        capacity_observations.append({
-                            "input_tokens": measured_tokens,
-                            "context_limit": context_limit,
-                            "capacity_decision": "refused_input_exceeds_context",
-                            "generation_posted": False,
-                        })
-                        raise AccuracySupportRunRefusedError(
-                            "refused: measured input exceeds context window; "
-                            "delegate to existing checkpoint/compaction policy before generation"
+                        if overflow_delegate is None:
+                            capacity_observations.append({
+                                "input_tokens": measured_tokens,
+                                "context_limit": context_limit,
+                                "capacity_decision": "refused_input_exceeds_context",
+                                "generation_posted": False,
+                            })
+                            raise AccuracySupportRunRefusedError(
+                                "refused: measured input exceeds context window; "
+                                "delegate to existing checkpoint/compaction policy before generation"
+                            )
+                        delegated = overflow_delegate(
+                            request_messages,
+                            measured_tokens,
+                            context_limit,
                         )
-                    # KV disablement does not reduce an already measured input.
-                    request_cache_prompt = False
-                    available = context_limit - measured_tokens
-                    effective_max_tokens = min(effective_max_tokens, available)
-                    capacity_decision = "overflow_disable_kv_bound_answer"
+                        if not isinstance(delegated, list) or not all(
+                            isinstance(message, dict) for message in delegated
+                        ):
+                            raise AccuracySupportRunRefusedError(
+                                "refused: overflow delegate returned invalid messages"
+                            )
+                        request_messages = [dict(message) for message in delegated]
+                        measured_tokens = int(input_token_measurement(request_messages))
+                        overflow_delegated = True
+                        if measured_tokens > context_limit:
+                            capacity_observations.append({
+                                "input_tokens": measured_tokens,
+                                "context_limit": context_limit,
+                                "capacity_decision": "delegate_failed_input_still_exceeds_context",
+                                "generation_posted": False,
+                            })
+                            raise AccuracySupportRunRefusedError(
+                                "refused: overflow delegate did not restore input within context"
+                            )
+                        capacity_decision = "delegated_checkpoint_compaction_resumed"
+                        max_input = max_input_tokens_for_context(
+                            context_window=context_limit,
+                            continuation_max_tokens=effective_max_tokens,
+                        )
+                    elif context_limit - measured_tokens < 2:
+                        # The input technically fits, but no valid completion
+                        # request (max_tokens >= 2) can be formed. Treat this
+                        # boundary exactly like overflow instead of allowing a
+                        # max_tokens=1 exception to escape the policy.
+                        if overflow_delegate is None:
+                            capacity_observations.append({
+                                "input_tokens": measured_tokens,
+                                "context_limit": context_limit,
+                                "capacity_decision": "refused_insufficient_generation_headroom",
+                                "generation_posted": False,
+                            })
+                            raise AccuracySupportRunRefusedError(
+                                "refused: measured input leaves insufficient context for a valid completion"
+                            )
+                        delegated = overflow_delegate(
+                            request_messages,
+                            measured_tokens,
+                            context_limit,
+                        )
+                        if not isinstance(delegated, list) or not all(
+                            isinstance(message, dict) for message in delegated
+                        ):
+                            raise AccuracySupportRunRefusedError(
+                                "refused: overflow delegate returned invalid messages"
+                            )
+                        request_messages = [dict(message) for message in delegated]
+                        measured_tokens = int(input_token_measurement(request_messages))
+                        overflow_delegated = True
+                        if measured_tokens > context_limit or context_limit - measured_tokens < 2:
+                            capacity_observations.append({
+                                "input_tokens": measured_tokens,
+                                "context_limit": context_limit,
+                                "capacity_decision": "delegate_failed_generation_headroom",
+                                "generation_posted": False,
+                            })
+                            raise AccuracySupportRunRefusedError(
+                                "refused: overflow delegate did not restore valid completion headroom"
+                            )
+                        capacity_decision = "delegated_checkpoint_compaction_resumed"
+                        max_input = max_input_tokens_for_context(
+                            context_window=context_limit,
+                            continuation_max_tokens=effective_max_tokens,
+                        )
+                    if measured_tokens <= max_input:
+                        request_cache_prompt = bool(cache_prompt)
+                        if not overflow_delegated:
+                            capacity_decision = "within_limit_keep_kv"
+                    else:
+                        # KV disablement does not reduce an already measured input.
+                        request_cache_prompt = False
+                        available = context_limit - measured_tokens
+                        effective_max_tokens = min(effective_max_tokens, available)
+                        capacity_decision = (
+                            "delegated_disable_kv_bound_answer"
+                            if overflow_delegated
+                            else "overflow_disable_kv_bound_answer"
+                        )
         effective_reasoning_budget = current_reasoning_budget
         if effective_reasoning_budget is not None:
             effective_reasoning_budget = min(
                 int(effective_reasoning_budget), max(1, int(effective_max_tokens) - 1)
             )
         body = build_accuracy_support_http_request_body(
-            messages,
+            request_messages,
             max_tokens=effective_max_tokens,
             cache_prompt=request_cache_prompt,
             reasoning_budget_tokens=effective_reasoning_budget,
@@ -240,6 +326,7 @@ def create_accuracy_support_http_generate(
             "reasoning_budget_tokens_sent": effective_reasoning_budget,
             "cache_prompt_sent": request_cache_prompt,
             "capacity_decision": capacity_decision,
+            "overflow_delegated": overflow_delegated,
         })
         return parse_chat_completion_content(response)
 
@@ -274,6 +361,7 @@ def execute_given_input_accuracy_support_http_run(
     measure_input_tokens: bool = False,
     independent_cove: bool = False,
     wire_planned_budget: bool = False,
+    overflow_delegate: Callable[[list[dict[str, str]], int, int], list[dict[str, str]]] | None = None,
 ) -> dict[str, Any]:
     """Authorized-only HTTP-backed accuracy-support run (injected transport for tests)."""
     if not lead_accuracy_support_run_authorized(env):
@@ -349,7 +437,12 @@ def execute_given_input_accuracy_support_http_run(
                 "compaction_executed": False,
             }
         context_measurement_source = "llama_cpp_input_tokens_preflight"
-        if context_limit is not None and context_tokens is not None and context_tokens > context_limit:
+        if (
+            context_limit is not None
+            and context_tokens is not None
+            and context_tokens > context_limit
+            and overflow_delegate is None
+        ):
             raise AccuracySupportRunRefusedError(
                 "refused: preflight input exceeds context window; "
                 "delegate to existing checkpoint/compaction policy before generation"
@@ -369,6 +462,7 @@ def execute_given_input_accuracy_support_http_run(
         reasoning_budget_tokens=reasoning_budget_tokens,
         input_token_measurement=input_measurement,
         context_limit=(capacity_judgement or {}).get("context_limit") if capacity_judgement else None,
+        overflow_delegate=overflow_delegate,
     )
     started = time.monotonic()
     receipt = execute_given_input_accuracy_support_run(
@@ -415,6 +509,7 @@ def execute_given_input_accuracy_support_http_run(
             },
             "per_request_capacity_observations": getattr(http_generate, "capacity_observations", []),
             "budget_reallocation_observations": getattr(http_generate, "budget_observations", []),
+            "overflow_delegate_connected": overflow_delegate is not None,
         }
     )
     return receipt

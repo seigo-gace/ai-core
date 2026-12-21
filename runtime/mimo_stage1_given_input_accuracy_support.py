@@ -90,6 +90,7 @@ class BoundedTwoPassResult:
     cove_independent_output_chars: int = 0
     cove_independent_disagreement: bool = False
     generate_call_count: int = 0
+    constraint_verification_states: list[dict[str, Any]] = field(default_factory=list)
     compound_reasoning_support_plan: dict[str, Any] = field(default_factory=dict)
 
     def equipment_lifecycle(self) -> dict[str, dict[str, Any]]:
@@ -209,6 +210,7 @@ class BoundedTwoPassResult:
                 "relation_count": self.condition_relation_count,
                 "integrity_check_enabled": self.condition_integrity_check_enabled,
             },
+            "constraint_verification_states": [dict(item) for item in self.constraint_verification_states],
             "cove_independence": {
                 "used": self.cove_independent_used,
                 "status": self.cove_independent_status,
@@ -1007,6 +1009,60 @@ def deterministic_constraint_audit(
     return issues
 
 
+def classify_constraint_verification_states(
+    verbatim_question: str,
+    answer: str,
+    issues: Sequence[ContradictionIssue] | None = None,
+) -> list[dict[str, Any]]:
+    """Classify visible constraints without treating silence as verification.
+
+    The deterministic verifier only emits a contradiction when it can prove
+    one.  Absence of such a finding is therefore ``UNVERIFIED`` (or
+    ``UNKNOWN`` when an intentionally unsupported semantic form is present),
+    never ``VERIFIED``.  This keeps the model responsible for meaning and
+    prevents budget reduction from a false negative.
+    """
+    constraints = extract_explicit_constraints(verbatim_question)
+    issue_list = list(issues or deterministic_constraint_audit(verbatim_question, answer))
+    action_findings = verify_question_visible_action_constraints(verbatim_question, answer)
+    unknown_kinds = {
+        str(item.get("constraint_kind") or "")
+        for item in action_findings
+        if item.get("status") == "UNKNOWN"
+    }
+    states: list[dict[str, Any]] = []
+    for constraint in constraints:
+        related = [
+            item for item in issue_list
+            if item.constraint_kind == constraint.kind
+            or (
+                item.constraint_kind == "action_constraint"
+                and constraint.kind == "no_flip_action"
+            )
+        ]
+        if related:
+            status = "CONTRADICTION"
+            basis = "deterministic_verifier_finding"
+        elif constraint.kind in unknown_kinds:
+            status = "UNKNOWN"
+            basis = "deterministic_verifier_declined_semantic_judgment"
+        else:
+            status = "UNVERIFIED"
+            basis = "no_positive_verification_evidence"
+        states.append({
+            "kind": constraint.kind,
+            "source_span": constraint.source_span,
+            "status": status,
+            "basis": basis,
+        })
+    return states
+
+
+def verified_constraint_count(states: Sequence[Mapping[str, Any]]) -> int:
+    """Count only explicit VERIFIED states; UNKNOWN/UNVERIFIED never count."""
+    return sum(1 for state in states if state.get("status") == "VERIFIED")
+
+
 def parse_self_check_verdict(self_check_text: str) -> tuple[bool, list[ContradictionIssue]]:
     text = (self_check_text or "").strip()
     if _VERDICT_YES in text:
@@ -1147,6 +1203,7 @@ def build_compound_reasoning_support_plan(
     cache_prompt: bool = True,
     independent_cove: bool = False,
     wire_planned_budget: bool = False,
+    constraint_verification_states: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Select the existing A-group supports as one bounded execution plan.
 
@@ -1167,6 +1224,8 @@ def build_compound_reasoning_support_plan(
         completion_max_tokens=completion_max_tokens,
         wire_enabled=wire_planned_budget,
     )
+    states = [dict(item) for item in (constraint_verification_states or [])]
+    verified_parts = verified_constraint_count(states)
     active_components = ["difficulty_planner", "question_visible_deterministic_audit"]
     if relations:
         active_components.append("condition_dependency_integrity")
@@ -1214,7 +1273,9 @@ def build_compound_reasoning_support_plan(
                 "deterministic_constraints_checked": len(extract_explicit_constraints(verbatim_question)),
                 "deterministic_issues_remaining": deterministic_issue_count,
                 "semantic_refutation_scope": "unresolved_meaning_and_counterexample_review",
-                "resolved_parts_removed_from_reasoning_claim": deterministic_issue_count == 0,
+                "constraint_verification_states": states,
+                "verified_parts_eligible_for_budget_reduction": verified_parts,
+                "resolved_parts_removed_from_reasoning_claim": False,
             },
             "follow_up_policy": "existing_observed_budget_expansion_only",
             "backend_application_claimed": False,
@@ -1313,6 +1374,11 @@ def run_bounded_two_pass(
     first_answer = call_generate(first_messages)
 
     det_issues = deterministic_constraint_audit(verbatim_question, first_answer)
+    constraint_states = classify_constraint_verification_states(
+        verbatim_question,
+        first_answer,
+        det_issues,
+    )
     probe_available, reasoning_present, reasoning_chars = read_first_pass_thinking_from_generate(
         generate,
         explicit_probe=first_pass_thinking_probe,
@@ -1343,20 +1409,16 @@ def run_bounded_two_pass(
         cache_prompt=cache_prompt,
         independent_cove=independent_cove,
         wire_planned_budget=wire_planned_budget,
+        constraint_verification_states=constraint_states,
     )
     budget_reallocation = reallocate_given_input_thinking_budget(
         compound_plan["dynamic_budget_linkage"]["plan"],
         total_parts=len(extract_explicit_constraints(verbatim_question)),
-        resolved_parts=max(
-            0,
-            len(extract_explicit_constraints(verbatim_question)) - len(det_issues),
-        ),
+        verified_parts=verified_constraint_count(constraint_states),
         completion_max_tokens=completion_max_tokens,
     )
     compound_plan["dynamic_budget_linkage"]["reallocation"] = budget_reallocation
     budget_setter = getattr(generate, "set_reasoning_budget_tokens", None)
-    if callable(budget_setter) and wire_planned_budget:
-        budget_setter(int(budget_reallocation["reallocated_budget"]))
     if may_skip_self_check:
         found = False
         all_issues: list[ContradictionIssue] = []
@@ -1372,6 +1434,11 @@ def run_bounded_two_pass(
                 first_answer,
                 independent_cove_raw,
             )
+        # Independent CoVe must receive the initial planned budget.  Apply any
+        # verified-state reallocation only after that independent call, before
+        # the bounded self-check/revision path.
+        if callable(budget_setter) and wire_planned_budget:
+            budget_setter(int(budget_reallocation["reallocated_budget"]))
         check_messages = build_self_check_messages(
             verbatim_question,
             first_answer,
@@ -1431,10 +1498,7 @@ def run_bounded_two_pass(
             revision_reallocation = reallocate_given_input_thinking_budget(
                 compound_plan["dynamic_budget_linkage"]["plan"],
                 total_parts=max(1, len(extract_explicit_constraints(verbatim_question))),
-                resolved_parts=max(
-                    0,
-                    len(extract_explicit_constraints(verbatim_question)) - len(all_issues),
-                ),
+                verified_parts=verified_constraint_count(constraint_states),
                 completion_max_tokens=completion_max_tokens,
             )
             compound_plan["dynamic_budget_linkage"]["revision_reallocation"] = revision_reallocation
@@ -1476,6 +1540,7 @@ def run_bounded_two_pass(
         cove_independent_output_chars=len(independent_cove_raw),
         cove_independent_disagreement=independent_cove_disagreement,
         generate_call_count=generate_call_count,
+        constraint_verification_states=constraint_states,
         compound_reasoning_support_plan=compound_plan,
     )
 

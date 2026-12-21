@@ -257,13 +257,49 @@ class AccuracySupportHttpFakeTransportTests(unittest.TestCase):
         self.assertTrue(all(body["max_tokens"] == 384 for body in generation_bodies))
         # The planner requested 320 for this medium item; the 383 headroom
         # ceiling does not lower it, so 320 is sent.
+        # The visible answer has no positive VERIFIED constraint state, so
+        # capacity pressure must not be mistaken for semantic resolution.
         self.assertEqual(
             [body["reasoning_budget_tokens"] for body in generation_bodies],
-            [320, 64],
+            [320, 320],
         )
         observations = receipt["per_request_capacity_observations"]
         self.assertEqual(len(observations), 2)
         self.assertTrue(all(item["capacity_decision"] == "overflow_disable_kv_bound_answer" for item in observations))
+
+    def test_input_over_context_delegates_once_then_remeasures_and_resumes(self):
+        posted: list[tuple[str, dict]] = []
+        measurements = iter([17000, 17000, 120, 120, 120])
+        scripted = iter(["The answer is $97.", _VERDICT_NO, "The answer is (D) $97."])
+        delegated: list[tuple[int, int]] = []
+
+        def fake_transport(url: str, body: dict) -> dict:
+            posted.append((url, copy.deepcopy(body)))
+            if url.endswith("/v1/chat/completions/input_tokens"):
+                return {"input_tokens": next(measurements)}
+            return {"choices": [{"message": {"content": next(scripted)}}]}
+
+        def delegate(messages: list[dict[str, str]], measured: int, limit: int) -> list[dict[str, str]]:
+            delegated.append((measured, limit))
+            return [*messages, {"role": "user", "content": "checkpoint-restored-context"}]
+
+        receipt = execute_given_input_accuracy_support_http_run(
+            "arxiv2305.04091v3:A1.T17:e1",
+            endpoint_url="http://127.0.0.1:18420/v1/chat/completions",
+            env={_LEAD_AUTH_ENV: "1", "MIMO_CONTEXT_WINDOW": "16384"},
+            transport=fake_transport,
+            measure_input_tokens=True,
+            overflow_delegate=delegate,
+        )
+        generation_bodies = [body for url, body in posted if url.endswith("/v1/chat/completions")]
+        self.assertEqual(len(generation_bodies), 3)
+        self.assertEqual(delegated, [(17000, 16384)])
+        self.assertTrue(receipt["overflow_delegate_connected"])
+        self.assertTrue(any(
+            item["capacity_decision"] == "delegated_checkpoint_compaction_resumed"
+            and item["overflow_delegated"]
+            for item in receipt["per_request_capacity_observations"]
+        ))
 
     def test_input_over_context_is_refused_before_generation(self):
         posted: list[tuple[str, dict]] = []
@@ -285,6 +321,27 @@ class AccuracySupportHttpFakeTransportTests(unittest.TestCase):
         self.assertTrue(posted)
         self.assertTrue(all(url.endswith("/input_tokens") for url, _ in posted))
 
+    def test_context_boundary_16383_and_16384_refuses_without_invalid_max_tokens(self):
+        for measured in (16383, 16384):
+            posted: list[tuple[str, dict]] = []
+
+            def fake_transport(url: str, body: dict, measured=measured) -> dict:
+                posted.append((url, copy.deepcopy(body)))
+                if url.endswith("/v1/chat/completions/input_tokens"):
+                    return {"input_tokens": measured}
+                raise AssertionError("generation must not be posted at context boundary")
+
+            with self.assertRaises(AccuracySupportRunRefusedError):
+                execute_given_input_accuracy_support_http_run(
+                    "arxiv2305.04091v3:A1.T17:e1",
+                    endpoint_url="http://127.0.0.1:18420/v1/chat/completions",
+                    env={_LEAD_AUTH_ENV: "1", "MIMO_CONTEXT_WINDOW": "16384"},
+                    transport=fake_transport,
+                    measure_input_tokens=True,
+                )
+            self.assertTrue(posted)
+            self.assertTrue(all(url.endswith("/input_tokens") for url, _ in posted))
+
     def test_budget_reallocation_is_recorded_and_sent_after_first_turn(self):
         posted: list[dict] = []
         scripted = ["Answer (D) $97", _VERDICT_NO]
@@ -304,6 +361,28 @@ class AccuracySupportHttpFakeTransportTests(unittest.TestCase):
         self.assertTrue(observations)
         self.assertTrue(all(item["source"] == "bounded_reallocation" for item in observations))
         self.assertTrue(all("reasoning_budget_tokens" in body for body in posted))
+
+    def test_independent_cove_keeps_initial_budget_before_reallocation(self):
+        posted: list[dict] = []
+        scripted = iter(["The wage is $97, option (D).", "The wage is $97, option (D).", _VERDICT_NO])
+
+        def fake_transport(_url: str, body: dict) -> dict:
+            posted.append(copy.deepcopy(body))
+            return {"choices": [{"message": {"content": next(scripted)}}]}
+
+        execute_accuracy_support_http_run = execute_given_input_accuracy_support_http_run
+        execute_accuracy_support_http_run(
+            "arxiv2305.04091v3:A1.T17:e1",
+            endpoint_url="http://127.0.0.1:18420/v1/chat/completions",
+            env={_LEAD_AUTH_ENV: "1"},
+            transport=fake_transport,
+            wire_planned_budget=True,
+            independent_cove=True,
+        )
+        self.assertEqual(
+            [body["reasoning_budget_tokens"] for body in posted],
+            [320, 320, 320],
+        )
 
 
 if __name__ == "__main__":

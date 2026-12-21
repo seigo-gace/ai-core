@@ -1123,21 +1123,26 @@ disagreement signal is covered by the same focused non-inference suite.
 
 The native input-token callback is fail-closed when the measured input itself
 exceeds the configured context window. Disabling ``cache_prompt`` does not
-reduce input tokens, so the HTTP caller refuses the generation before a
-completion POST and delegates the case to the existing checkpoint/compaction
-owner. The per-turn observation records the refusal and
+reduce input tokens. The HTTP caller therefore makes one bounded call to an
+explicit callback owned by the existing checkpoint/compaction route, remeasures
+the returned messages, and posts only when the restored input fits. If no
+callback is supplied, or the restored input is still too large, generation is
+refused before a completion POST and the observation records the refusal and
 ``generation_posted=false``. Inputs that fit the window retain the existing
 KV/cache decision and answer-reserve bound; this does not make native
 compaction the default or claim overflow resolution.
 
 The existing difficulty planner is connected to a bounded, pure reallocation
-policy. After the first draft, deterministic constraint parts that are
-actually resolved are excluded from the semantic-reasoning budget; the
-remaining budget is sent through the existing HTTP adapter for later
-self-check/revision turns. A 64-token floor prevents a semantic check from
-being starved, and the adapter records the requested reallocation while still
-making no backend-application claim until COM_TRC evidence exists. No new
-loop, database, or state owner was introduced.
+policy. Each extracted constraint is classified as ``VERIFIED``,
+``CONTRADICTION``, ``UNKNOWN``, or ``UNVERIFIED``. Only explicit ``VERIFIED``
+evidence can reduce the semantic-reasoning budget; a silent verifier result is
+not resolution. The independent CoVe call always uses the initial planned
+budget, and any reallocation is applied only to the later bounded self-check
+and revision path. There is no fixed 64-token optimum: the reduced value is a
+bounded calculation from the verified remainder and answer headroom. The
+adapter records the requested reallocation while still making no
+backend-application claim until COM_TRC evidence exists. No new loop, database,
+or state owner was introduced.
 
 The literal action verifier now requires the question-visible object when the
 question specifies one and returns ``UNKNOWN`` for the same subject/action

@@ -16,6 +16,7 @@ from runtime.mimo_stage1_given_input_accuracy_support import (
     build_compound_reasoning_support_plan,
     build_revision_messages,
     build_self_check_messages,
+    classify_constraint_verification_states,
     deterministic_constraint_audit,
     extract_condition_relations,
     extract_explicit_constraints,
@@ -26,15 +27,37 @@ from runtime.mimo_stage1_given_input_accuracy_support import (
     prompts_contain_no_gold_leak,
     public_asset_receipt,
     run_bounded_two_pass,
+    verified_constraint_count,
     model_self_correction_evidenced,
     select_self_check_policy,
     run_given_input_accuracy_support_receipt,
     _VERDICT_NO,
     _VERDICT_YES,
 )
+from runtime.mimo_given_input_difficulty import (
+    plan_given_input_thinking_budget,
+    reallocate_given_input_thinking_budget,
+)
 
 
 class PublicAssetReceiptTests(unittest.TestCase):
+    def test_budget_reallocation_requires_verified_parts_and_has_no_fixed_64_floor(self):
+        plan = plan_given_input_thinking_budget(
+            question_text="How many items remain?",
+            completion_max_tokens=1024,
+            wire_enabled=True,
+        )
+        plan["server_cli_reasoning_budget_intent"] = 320
+        unchanged = reallocate_given_input_thinking_budget(
+            plan, total_parts=2, verified_parts=0, completion_max_tokens=1024
+        )
+        reduced = reallocate_given_input_thinking_budget(
+            plan, total_parts=2, verified_parts=1, completion_max_tokens=1024
+        )
+        self.assertEqual(unchanged["reallocated_budget"], plan["server_cli_reasoning_budget_intent"])
+        self.assertEqual(reduced["reallocated_budget"], plan["server_cli_reasoning_budget_intent"] // 2)
+        self.assertEqual(reduced["reallocated_budget"], 160)
+
     def test_receipt_lists_superpowers_revision(self):
         receipt = public_asset_receipt()
         skills = {a["skill"] for a in receipt["assets"] if a.get("skill")}
@@ -204,6 +227,21 @@ class ConstraintExtractionTests(unittest.TestCase):
 
 
 class DeterministicAuditTests(unittest.TestCase):
+    def test_silent_verifier_result_is_unverified_not_verified(self):
+        q = "What is 2 + 2? Plain text only."
+        states = classify_constraint_verification_states(q, "4")
+        self.assertTrue(states)
+        self.assertTrue(all(item["status"] in {"UNKNOWN", "UNVERIFIED"} for item in states))
+        self.assertEqual(verified_constraint_count(states), 0)
+
+    def test_contradiction_is_not_counted_as_verified(self):
+        q = "How many days are left after removing 2 days?"
+        answer = "Several days remain."
+        issues = deterministic_constraint_audit(q, answer)
+        states = classify_constraint_verification_states(q, answer, issues)
+        self.assertIn("CONTRADICTION", {item["status"] for item in states})
+        self.assertEqual(verified_constraint_count(states), 0)
+
     def test_flags_missing_numeric_when_question_asks_how_many(self):
         q = "How many days are left in the week after removing 2 days?"
         issues = deterministic_constraint_audit(q, "Several days remain.")
