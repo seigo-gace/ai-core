@@ -275,6 +275,7 @@ def reallocate_given_input_thinking_budget(
     resolved_parts: int | None = None,
     completion_max_tokens: int | None = None,
     constraint_states: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...] | None = None,
+    preserve_for_review: bool = False,
 ) -> dict[str, Any]:
     """Reallocate only for constraints with explicit verification evidence.
 
@@ -297,6 +298,8 @@ def reallocate_given_input_thinking_budget(
         raise ValueError("verified_parts must be a non-negative int")
     if verified_parts > total_parts:
         raise ValueError("verified_parts cannot exceed total_parts")
+    if type(preserve_for_review) is not bool:
+        raise ValueError("preserve_for_review must be bool")
     initial = initial_plan.get("server_cli_reasoning_budget_intent")
     reserve = initial_plan.get("answer_token_reserve")
     planned_completion = initial_plan.get("completion_max_tokens")
@@ -306,6 +309,23 @@ def reallocate_given_input_thinking_budget(
         completion_max_tokens = planned_completion
     if type(completion_max_tokens) is not int or completion_max_tokens < 2:
         raise ValueError("completion_max_tokens must be an integer >= 2")
+    if preserve_for_review:
+        target = min(initial, max(0, completion_max_tokens - reserve)) if initial >= 0 else initial
+        return {
+            "schema": "ai-core.mimo-given-input-thinking-budget-reallocation/v1",
+            "initial_budget": initial,
+            "reallocated_budget": target,
+            "total_parts": total_parts,
+            "verified_parts": verified_parts,
+            "resolved_parts": verified_parts,
+            "unresolved_parts": max(0, total_parts - verified_parts),
+            "weighted_reallocation": False,
+            "total_constraint_weight": 0,
+            "unresolved_constraint_weight": 0,
+            "completion_max_tokens": completion_max_tokens,
+            "reason": "preserve_initial_budget_for_adversarial_review",
+            "application_claimed": False,
+        }
     unresolved = max(0, total_parts - verified_parts)
     headroom = max(0, completion_max_tokens - reserve)
     weighted_reallocation = False

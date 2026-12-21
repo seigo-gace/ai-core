@@ -143,6 +143,35 @@ class PublicAssetReceiptTests(unittest.TestCase):
             plan["server_cli_reasoning_budget_intent"],
         )
 
+    def test_review_signal_preserves_initial_budget(self):
+        plan = plan_given_input_thinking_budget(
+            question_text="What percentage remains after two sequential reductions?",
+            completion_max_tokens=1024,
+            wire_enabled=True,
+        )
+        plan["server_cli_reasoning_budget_intent"] = 320
+        result = reallocate_given_input_thinking_budget(
+            plan,
+            total_parts=2,
+            verified_parts=1,
+            completion_max_tokens=1024,
+            constraint_states=[
+                {
+                    "kind": "last_letter_concatenation",
+                    "status": "VERIFIED",
+                    "reasoning_reduction_eligible": True,
+                },
+                {
+                    "kind": "percentage_or_rate",
+                    "status": "UNVERIFIED",
+                    "reasoning_reduction_eligible": False,
+                },
+            ],
+            preserve_for_review=True,
+        )
+        self.assertEqual(result["reallocated_budget"], 320)
+        self.assertEqual(result["reason"], "preserve_initial_budget_for_adversarial_review")
+
     def test_receipt_lists_superpowers_revision(self):
         receipt = public_asset_receipt()
         skills = {a["skill"] for a in receipt["assets"] if a.get("skill")}

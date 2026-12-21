@@ -1626,6 +1626,13 @@ def run_bounded_two_pass(
         verified_parts=verified_constraint_count(constraint_states),
         completion_max_tokens=completion_max_tokens,
         constraint_states=constraint_states,
+        preserve_for_review=bool(
+            len(det_issues) > 0
+            or any(
+                state.get("status") in {"UNKNOWN", "CONTRADICTION"}
+                for state in constraint_states
+            )
+        ),
     )
     compound_plan["dynamic_budget_linkage"]["reallocation"] = budget_reallocation
     budget_setter = getattr(generate, "set_reasoning_budget_tokens", None)
@@ -1714,6 +1721,7 @@ def run_bounded_two_pass(
                 verified_parts=verified_constraint_count(constraint_states),
                 completion_max_tokens=completion_max_tokens,
                 constraint_states=constraint_states,
+                preserve_for_review=bool(all_issues),
             )
             compound_plan["dynamic_budget_linkage"]["revision_reallocation"] = revision_reallocation
             budget_setter(int(revision_reallocation["reallocated_budget"]))

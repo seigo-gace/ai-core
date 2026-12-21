@@ -1282,3 +1282,15 @@ or new verifier rule. The focused contract test proves that a verified
 mechanical condition is omitted while an unverified condition remains. It is an
 execution-path improvement, not evidence of model accuracy or efficiency until
 a later matched real-model evaluation.
+
+## Stage 1 adversarial-review budget protection (2026-12-21)
+
+The bounded reallocator now preserves the initial planner budget whenever a
+deterministic contradiction or UNKNOWN state requires adversarial review, and
+for the bounded revision when any review issue has been raised. Verified,
+reduction-eligible surface constraints remain the only candidates for ordinary
+reallocation. This prevents a CoVe/self-check or local-repair turn from being
+silently starved by a partial verifier result. It reuses the existing planner
+and two-pass path, adds no loop or store, and makes no claim that the backend
+applied the budget or that model quality improved; those still require a
+matched real-model evaluation.
