@@ -449,6 +449,20 @@ class SelfCheckParsingTests(unittest.TestCase):
         ))
         self.assertTrue(receipt["cove_independence"]["raw_output_forwarded_to_trace"] is False)
 
+    def test_independent_cove_disagreement_enters_existing_revision_path(self):
+        q = "The switch is on. Is the switch on? Answer Yes or No."
+        answers = iter([
+            "Yes.",
+            "INDEPENDENT_ANSWER: No.\nINDEPENDENT_STATUS: PASS",
+            "VERDICT: NO_CONTRADICTION",
+            "No.",
+        ])
+        result = run_bounded_two_pass(q, generate=lambda _messages: next(answers), independent_cove=True)
+        receipt = result.to_receipt()
+        self.assertTrue(receipt["cove_independence"]["answer_signature_disagreement"])
+        self.assertTrue(result.revised)
+        self.assertIn("cove_independent_disagreement", [issue.code for issue in result.self_check_issues])
+
     def test_malformed_cove_record_does_not_trigger_revision(self):
         q = "Alice spends 20% of her budget, then 25% of the remaining budget. What is left?"
         answers = iter([

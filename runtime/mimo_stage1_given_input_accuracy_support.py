@@ -87,6 +87,7 @@ class BoundedTwoPassResult:
     cove_independent_used: bool = False
     cove_independent_status: str = "NOT_RUN"
     cove_independent_output_chars: int = 0
+    cove_independent_disagreement: bool = False
     generate_call_count: int = 0
     compound_reasoning_support_plan: dict[str, Any] = field(default_factory=dict)
 
@@ -213,6 +214,7 @@ class BoundedTwoPassResult:
                 "output_chars": self.cove_independent_output_chars,
             "raw_output_persisted": False,
             "raw_output_forwarded_to_trace": False,
+                "answer_signature_disagreement": self.cove_independent_disagreement,
             },
             "compound_reasoning_support_plan": dict(self.compound_reasoning_support_plan),
             "equipment_lifecycle": self.equipment_lifecycle(),
@@ -717,6 +719,54 @@ def build_independent_cove_messages(verbatim_question: str) -> list[dict[str, st
 def parse_independent_cove_status(text: str) -> str:
     match = re.search(r"(?im)^\s*INDEPENDENT_STATUS\s*:\s*(PASS|FAIL|UNKNOWN)\s*$", text or "")
     return match.group(1).upper() if match else "UNKNOWN"
+
+
+def _cove_answer_signature(question: str, answer: str) -> tuple[str, str] | None:
+    """Extract only explicit, machine-comparable answer forms.
+
+    This is a disagreement signal, not a correctness oracle.  Free-form
+    semantic answers stay with MiMo; only choice letters, yes/no, and explicit
+    percentages are compared.
+    """
+    text = (answer or "").strip()
+    if not text:
+        return None
+    options = _multiple_choice_option_map(question)
+    if options:
+        match = re.search(
+            r"(?i)(?:independent_answer|correct\s+answer|answer|option|choice)\s*(?:is|:)?\s*\*?\(?([A-E])\)?",
+            text,
+        )
+        if match and match.group(1).upper() in options:
+            return ("choice", match.group(1).upper())
+    if _yes_no_question(question):
+        match = re.search(r"(?i)\b(yes|no)\b", text)
+        if match:
+            return ("yes_no", match.group(1).casefold())
+    matches = re.findall(r"(-?\d+(?:\.\d+)?)\s*%", text)
+    if matches:
+        return ("percentage", matches[-1])
+    return None
+
+
+def cove_independent_answer_disagrees(
+    question: str,
+    first_answer: str,
+    independent_output: str,
+) -> bool:
+    independent_match = re.search(
+        r"(?is)\bINDEPENDENT_ANSWER\s*:\s*(.*?)(?:\n\s*INDEPENDENT_STATUS\s*:|$)",
+        independent_output or "",
+    )
+    independent_answer = independent_match.group(1).strip() if independent_match else independent_output
+    first_signature = _cove_answer_signature(question, first_answer)
+    independent_signature = _cove_answer_signature(question, independent_answer)
+    return bool(
+        first_signature
+        and independent_signature
+        and first_signature[0] == independent_signature[0]
+        and first_signature[1] != independent_signature[1]
+    )
 
 
 def build_revision_messages(
@@ -1278,6 +1328,7 @@ def run_bounded_two_pass(
     independent_cove_raw = ""
     independent_cove_status = "NOT_RUN"
     independent_cove_executed = False
+    independent_cove_disagreement = False
     model_issues: list[ContradictionIssue] = []
     diagnostics: dict[str, Any] = parse_self_check_diagnostics("")
     condition_relations = extract_condition_relations(verbatim_question)
@@ -1302,6 +1353,11 @@ def run_bounded_two_pass(
             independent_cove_raw = call_generate(independent_messages)
             independent_cove_executed = True
             independent_cove_status = parse_independent_cove_status(independent_cove_raw)
+            independent_cove_disagreement = cove_independent_answer_disagrees(
+                verbatim_question,
+                first_answer,
+                independent_cove_raw,
+            )
         check_messages = build_self_check_messages(
             verbatim_question,
             first_answer,
@@ -1336,6 +1392,18 @@ def run_bounded_two_pass(
                         f"{diagnostics['verification_failure_count']} FAIL result(s) "
                         "without an explicit contradiction verdict."
                     ),
+                )
+            )
+        if independent_cove_disagreement:
+            found = True
+            model_issues.append(
+                ContradictionIssue(
+                    code="cove_independent_disagreement",
+                    detail=(
+                        "Independent verification produced a different explicit answer "
+                        "signature; inspect the draft before accepting it."
+                    ),
+                    constraint_kind="independent_verification",
                 )
             )
         all_issues = list(det_issues)
@@ -1380,6 +1448,7 @@ def run_bounded_two_pass(
         cove_independent_used=independent_cove_executed,
         cove_independent_status=independent_cove_status,
         cove_independent_output_chars=len(independent_cove_raw),
+        cove_independent_disagreement=independent_cove_disagreement,
         generate_call_count=generate_call_count,
         compound_reasoning_support_plan=compound_plan,
     )

@@ -1111,3 +1111,10 @@ bounded owner is retained and the gaps are fixed as follows:
 Focused regression for these fixes is 74/74 PASS. This is a contract and
 correctness gate, not a Stage 1 completion claim and not evidence that the
 integrated model run improved accuracy.
+
+The independent CoVe phase also extracts only explicit answer signatures
+(choice letter, Yes/No, or percentage) from its short answer. A disagreement
+with the first-pass signature is a bounded review signal that enters the
+existing self-check/local-repair path; it is not treated as a correctness
+oracle. Free-form semantic differences remain MiMo's responsibility. The
+disagreement signal is covered by the same focused non-inference suite.
