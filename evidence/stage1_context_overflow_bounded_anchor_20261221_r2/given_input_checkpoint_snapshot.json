@@ -1,0 +1,104 @@
+{
+  "schema": "ai-core.mimo-stage1-given-input-transcript-checkpoint/v1",
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are solving published math-reasoning benchmark problems. Respond in plain text only. Do not use tools, shell, or file access."
+    },
+    {
+      "role": "user",
+      "content": "Solve each locked appendix item in order. Plain text only. Do not use tools.\n\nLocked item ids: arxiv2305.04091v3:A1.T17:e1, arxiv2305.04091v3:A1.T17:e2, arxiv2305.04091v3:A1.T18:e1, arxiv2305.04091v3:A1.T18:e2, arxiv2305.04091v3:A1.T19:e1, arxiv2305.04091v3:A1.T19:e2, arxiv2305.04091v3:A1.T20:e1, arxiv2305.04091v3:A1.T20:e2, arxiv2305.04091v3:A1.T21:e1, arxiv2305.04091v3:A1.T21:e2, arxiv2305.04091v3:A1.T22:e1, arxiv2305.04091v3:A1.T22:e2, arxiv2305.04091v3:A1.T25:e1, arxiv2305.04091v3:A1.T25:e2, arxiv2305.04091v3:A1.T26:e1, arxiv2305.04091v3:A1.T26:e2\n\nConfirmed S1-2 answer fingerprints (exact saved completions remain in the configured S1-2 result files):\n[arxiv2305.04091v3:A1.T17:e1] confirmed S1-2 answer fingerprint: chars=402 sha256=31e9156671dbc048a925e603b276d862d94ed05fb47cfebea55f32ad59bcebbf preview=The total wages over the 15-day fortnight are:\n\n$$15 \\times 90 = 1350$$\n\nThe total wages for the first 7 days are:\n\n$$7 \n[arxiv2305.04091v3:A1.T17:e2] confirmed S1-2 answer fingerprint: chars=806 sha256=0008fd0197329dbe03c29d7de26a4d8e98004831e434b7d6f2c180ab0ff2037b preview=Let me work through this step by step.\n\n**Given:** 27 bottles cost A cents.\n\n**Goal:** Find the cost of B bottles in dol\n[arxiv2305.04091v3:A1.T18:e1] confirmed S1-2 answer fingerprint: chars=109 sha256=42576aa7192d64e0642c0b5897ce01833bbfe9977f991619bcb44bf3564215fb preview=3 sprints × 60 meters = 180 meters per session.  \n3 sessions per week × 180 meters = **540 meters per week**.\n[arxiv2305.04091v3:A1.T18:e2] confirmed S1-2 answer fingerprint: chars=304 sha256=0a136cd631ca19b662050cc3925b3dde05381436f9351cbceace6a9b35b3f7b0 preview=Here's the breakdown:\n\n- **Contemporary dance:** 20% of 20 students = **4 students**\n- **Remaining students:** 20 − 4 = \n[arxiv2305.04091v3:A1.T19:e1] confirmed S1-2 answer fingerprint: chars=149 sha256=470c2e27c829b262c7aea60502665e9a497610a2ac5476992db2fab422c2e02a preview=The cafeteria ordered 42 + 7 = 49 apples total. With 9 students taking one apple each, the extra apples are 49 − 9 = 40.\n[arxiv2305.04091v3:A1.T19:e2] confirmed S1-2 answer fingerprint: chars=179 sha256=475c03c832f4f8c81b6be61a14c96f58a045666af4ed16dc856c9ce590eff973 preview=Carol picked 29 carrots and her mom picked 16, so together they picked:\n\n29 + 16 = 45 carrots\n\nIf 38 of them were good, \n[arxiv2305.04091v3:A1.T20:e1] confirmed S1-2 answer fingerprint: chars=56 sha256=1f634a5d237a33d74d8b084fb51f1316de9dc36416b22ec1826db5c1cb0d505f preview=70 ÷ 14 = 5\n\nEach package contains **5 white t-shirts**.\n[arxiv2305.04091v3:A1.T20:e2] confirmed S1-2 answer fingerprint: chars=70 sha256=69e5262d06574bba191f4e40c5ac5dde418e35d70da25aa80bf6fcbbb8d05423 preview=19 × 18 = 342 sq ft per room. 342 × 20 = 6,840 sq ft of carpet needed.\n[arxiv2305.04091v3:A1.T21:e1] confirmed S1-2 answer fingerprint: chars=58 sha256=154ee3076e72756b4318bbb761f0b1744a68d061cc0efd12941dbba8895a731c preview=Tim stored **26 bales** of hay in the barn (54 − 28 = 26).\n[arxiv2305.04091v3:A1.T21:e2] confirmed S1-2 answer fingerprint: chars=31 sha256=f419b4b05257c52f5036334fcf73d42c40959a458a96d5bc31a06387013ff7cf preview=Mary cut 10 roses.\n\n16 − 6 = 10\n\nExact completion source reference: /home/admin1/mimo-phase-b-20261217/bench/results/20261218T150628Z\n\nUnresolved locked item ids: arxiv2305.04091v3:A1.T22:e1, arxiv2305.04091v3:A1.T22:e2, arxiv2305.04091v3:A1.T25:e1, arxiv2305.04091v3:A1.T25:e2, arxiv2305.04091v3:A1.T26:e1, arxiv2305.04091v3:A1.T26:e2\n\nThis first user block is a bounded, reversible task anchor for native compaction. Do not treat fingerprints as replacement answers; retrieve the exact saved completion from the existing S1-2 result files if it is needed.\n\nUnresolved locked verbatim questions (full text):\n\n[arxiv2305.04091v3:A1.T22:e1]\nAfter eating at the restaurant, Sally, Sam, and Alyssa decided to divide the bill evenly. If each person paid 45 dollars, what was the total of the bill ?\n\n[arxiv2305.04091v3:A1.T22:e2]\nMary is baking a cake. The recipe wants 8 cups of flour. She already put in 2 cups. How many more cups does she need to add ?\n\n[arxiv2305.04091v3:A1.T25:e1]\nTake the last letters of each words in \"Lino Mariel Aditya Elisabeth\" and concatenate them\n\n[arxiv2305.04091v3:A1.T25:e2]\nTake the last letters of each words in \"Jacky Socorro Mark Wanda\" and concatenate them\n\n[arxiv2305.04091v3:A1.T26:e1]\nA coin is heads up. Walter does not flip the coin. Mikayla does not flip the coin. Larry does not flip the coin. Ryan does not flip the coin. Is the coin still heads up? Note that \"flip\" here means \"reverse\".\n\n[arxiv2305.04091v3:A1.T26:e2]\nA coin is heads up. Lorena does not flip the coin. Shana does not flip the coin. Priscilla does not flip the coin. Summer does not flip the coin. Is the coin still heads up? Note that \"flip\" here means \"reverse\""
+    },
+    {
+      "role": "user",
+      "content": "Compressible verbose reasoning from saved S1-2 completions (may be dropped by local compaction).\n\n### Reasoning archive arxiv2305.04091v3:A1.T17:e1\nLet me parse the problem.\n\nTotal days = 15. Average wage = $90/day. Total wages = 15 * 90 = $1350.\n\nFirst 7 days: average $87 → total = 7 * 87 = $609.\nLast 7 days: average $92 → total = 7 * 92 = $644.\n\nThe 8th day is the middle day (days 1-15, day 8 is the middle).\n\nSum of first 7 + day 8 + sum of last 7 = total.\n609 + x + 644 = 1350\n1253 + x = 1350\nx = 97.\n\nSo the answer is $97, which is option (D).\n\nLet me double check: 7*87 = 609. 7*92 = 644. 609+644 = 1253. 1350 - 1253 = 97. Yes.\n\nAnswer: $97, option (D).\n\n### Reasoning archive arxiv2305.04091v3:A1.T18:e2\nThe user asks a simple math question. Let me compute.\n\n20 students. 20% enrolled in contemporary = 4 students. Remaining = 16. 25% of remaining enrolled in jazz = 4 students. Rest = 12 students in hip-hop. Percentage of entire class = 12/20 = 60%.\n\nLet me give a concise answer with the calculation.\n\n### Reasoning archive arxiv2305.04091v3:A1.T19:e1\nLet me compute.\n\nTotal apples ordered: 42 red + 7 green = 49 apples.\n\nOnly 9 students wanted fruit, so 9 apples are used.\n\nExtra = 49 - 9 = 40.\n\nThe question says \"how many extra did the cafeteria end up with?\" — assuming each student takes one apple. So 40 extra apples.\n\nLet me write the answer.\n\n### Reasoning archive arxiv2305.04091v3:A1.T19:e2\nLet me add up the carrots picked and subtract the good ones.\n\nCarol picked 29, mom picked 16. Total = 29 + 16 = 45. Good = 38. Bad = 45 - 38 = 7.\n\nLet me double check: 29 + 16 = 45. 45 - 38 = 7. Yes.\n\n### Reasoning archive arxiv2305.04091v3:A1.T20:e1\nThe user is asking a simple math problem. Let me check: 70 white t-shirts, 14 packages, how many per package? 70/14 = 5.\n\nWait, the user wrote \"t - shirts\" with hyphens. This is a math question. Let me just answer directly.\n\nActually, let me reconsider — is there something hidden here? The phrasing \"If white t - shirts can be purchased in packages\" is a bit odd. But it's a straightforward division problem. 70 ÷ 14 = 5.\n\nLet me just give the answer.\n\n### Reasoning archive arxiv2305.04091v3:A1.T21:e1\nWe need to find how many bales Tim stored. Initially 28, now 54. So 54 - 28 = 26. Simple arithmetic.\n\n### Reasoning archive arxiv2305.04091v3:A1.T21:e2\nThe user is asking a simple arithmetic word problem. There were 6 roses in the vase, Mary cut some roses, now there are 16 roses in the vase. How many did she cut? 16 - 6 = 10.\n\nThis is a simple question, no need for extensive reasoning. Just answer."
+    }
+  ],
+  "receipt": {
+    "schema": "ai-core.mimo-stage1-given-input-transcript-checkpoint/v1",
+    "checkpoint_kind": "s12_saved_completions_plus_locked_verbatim_q",
+    "not_stage2_git_checkpoint": true,
+    "answered_item_count": 10,
+    "confirmed_item_ids": [
+      "arxiv2305.04091v3:A1.T17:e1",
+      "arxiv2305.04091v3:A1.T17:e2",
+      "arxiv2305.04091v3:A1.T18:e1",
+      "arxiv2305.04091v3:A1.T18:e2",
+      "arxiv2305.04091v3:A1.T19:e1",
+      "arxiv2305.04091v3:A1.T19:e2",
+      "arxiv2305.04091v3:A1.T20:e1",
+      "arxiv2305.04091v3:A1.T20:e2",
+      "arxiv2305.04091v3:A1.T21:e1",
+      "arxiv2305.04091v3:A1.T21:e2"
+    ],
+    "unresolved_item_ids": [
+      "arxiv2305.04091v3:A1.T22:e1",
+      "arxiv2305.04091v3:A1.T22:e2",
+      "arxiv2305.04091v3:A1.T25:e1",
+      "arxiv2305.04091v3:A1.T25:e2",
+      "arxiv2305.04091v3:A1.T26:e1",
+      "arxiv2305.04091v3:A1.T26:e2"
+    ],
+    "next_continuation_item_id": "arxiv2305.04091v3:A1.T22:e1",
+    "confirmed_fingerprints": [
+      {
+        "item_id": "arxiv2305.04091v3:A1.T17:e1",
+        "fingerprint": "The total wages over the 15-day fortnight are:\n\n$$15 \\times 90 = 1350$$\n\nThe total wages for the first 7 days are:\n\n$$7 "
+      },
+      {
+        "item_id": "arxiv2305.04091v3:A1.T17:e2",
+        "fingerprint": "Let me work through this step by step.\n\n**Given:** 27 bottles cost A cents.\n\n**Goal:** Find the cost of B bottles in dol"
+      },
+      {
+        "item_id": "arxiv2305.04091v3:A1.T18:e1",
+        "fingerprint": "3 sprints × 60 meters = 180 meters per session.  \n3 sessions per week × 180 meters = **540 meters per week**."
+      },
+      {
+        "item_id": "arxiv2305.04091v3:A1.T18:e2",
+        "fingerprint": "Here's the breakdown:\n\n- **Contemporary dance:** 20% of 20 students = **4 students**\n- **Remaining students:** 20 − 4 = "
+      },
+      {
+        "item_id": "arxiv2305.04091v3:A1.T19:e1",
+        "fingerprint": "The cafeteria ordered 42 + 7 = 49 apples total. With 9 students taking one apple each, the extra apples are 49 − 9 = 40."
+      },
+      {
+        "item_id": "arxiv2305.04091v3:A1.T19:e2",
+        "fingerprint": "Carol picked 29 carrots and her mom picked 16, so together they picked:\n\n29 + 16 = 45 carrots\n\nIf 38 of them were good, "
+      },
+      {
+        "item_id": "arxiv2305.04091v3:A1.T20:e1",
+        "fingerprint": "70 ÷ 14 = 5\n\nEach package contains **5 white t-shirts**."
+      },
+      {
+        "item_id": "arxiv2305.04091v3:A1.T20:e2",
+        "fingerprint": "19 × 18 = 342 sq ft per room. 342 × 20 = 6,840 sq ft of carpet needed."
+      },
+      {
+        "item_id": "arxiv2305.04091v3:A1.T21:e1",
+        "fingerprint": "Tim stored **26 bales** of hay in the barn (54 − 28 = 26)."
+      },
+      {
+        "item_id": "arxiv2305.04091v3:A1.T21:e2",
+        "fingerprint": "Mary cut 10 roses.\n\n16 − 6 = 10"
+      }
+    ],
+    "item_ids": [
+      "arxiv2305.04091v3:A1.T17:e1",
+      "arxiv2305.04091v3:A1.T17:e2",
+      "arxiv2305.04091v3:A1.T18:e1",
+      "arxiv2305.04091v3:A1.T18:e2",
+      "arxiv2305.04091v3:A1.T19:e1",
+      "arxiv2305.04091v3:A1.T19:e2",
+      "arxiv2305.04091v3:A1.T20:e1",
+      "arxiv2305.04091v3:A1.T20:e2",
+      "arxiv2305.04091v3:A1.T21:e1",
+      "arxiv2305.04091v3:A1.T21:e2",
+      "arxiv2305.04091v3:A1.T22:e1",
+      "arxiv2305.04091v3:A1.T22:e2",
+      "arxiv2305.04091v3:A1.T25:e1",
+      "arxiv2305.04091v3:A1.T25:e2",
+      "arxiv2305.04091v3:A1.T26:e1",
+      "arxiv2305.04091v3:A1.T26:e2"
+    ]
+  }
+}

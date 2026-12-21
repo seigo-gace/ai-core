@@ -924,11 +924,14 @@ generic rewrite of arbitrary user input. Generic input has no safe archival
 source by default, so the production harness continues to preserve it verbatim
 unless an existing evidence-bound source reference is present.
 
-Focused regression passed 43/43. A bounded-anchor live run preserved the native
-structural handoff (10 confirmed fingerprints, 6 unresolved verbatim questions)
-and completed with 3,306 input tokens before compaction and 3,810 after, on the
-existing disposable llama.cpp b13409 path. That run used the recheck runner's
-16,384-token contract and therefore is not evidence that a 32K overflow is
-resolved. Context-overflow resolution, native default adoption, and generic
-production applicability remain UNKNOWN/unadopted pending a correctly
-configured >32K measurement.
+Focused regression passed 43/43. The first bounded-anchor live run preserved the
+native structural handoff (10 confirmed fingerprints, 6 unresolved verbatim
+questions) but used the recheck runner's old 16,384-token receipt contract; it
+is retained only as structural evidence. The runner now records
+`MIMO_CONTEXT_WINDOW`, and one corrected disposable run used `ctx=65,536`:
+3,349 input tokens before compaction, 3,380 after, native handoff PASS, 5/6
+independent unresolved Gold grades, and 546.106 seconds total wall. This proves
+the corrected receipt/65K execution path and bounded-anchor handoff, but it does
+not by itself prove a >32K pre-compaction input was resolved because the bounded
+input was already below 32K. Context-overflow resolution, native default
+adoption, and generic production applicability remain UNKNOWN/unadopted.

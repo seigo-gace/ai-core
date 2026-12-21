@@ -1,0 +1,7 @@
+{
+  "MemTotal": 49330596,
+  "MemAvailable": 17140012,
+  "SwapTotal": 0,
+  "SwapFree": 0,
+  "psi_memory": "some avg10=0.00 avg60=0.00 avg300=0.00 total=33572408\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=31264874"
+}

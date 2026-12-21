@@ -42,6 +42,7 @@ CONTINUATION_TEMPERATURE = float(os.environ.get("CONTINUATION_TEMPERATURE", "0.4
 CONTINUATION_SEED = int(os.environ.get("CONTINUATION_SEED", "1"))
 NATIVE_COMPACT_MAX_TOKENS = int(os.environ.get("NATIVE_COMPACT_MAX_TOKENS", "2048"))
 ANSWERED_ITEM_COUNT = int(os.environ.get("ANSWERED_ITEM_COUNT", "10"))
+CONTEXT_WINDOW = int(os.environ.get("MIMO_CONTEXT_WINDOW", "16384"))
 
 
 def _read_resources() -> dict[str, Any]:
@@ -206,7 +207,7 @@ def main() -> int:
         "host_bind": "127.0.0.1:18433",
         "cpuset": "0-7",
         "threads": 6,
-        "ctx": 16384,
+        "ctx": CONTEXT_WINDOW,
         "kv": "q8_0",
         "fa": "on",
         "ub": 512,

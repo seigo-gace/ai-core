@@ -1,0 +1,15 @@
+{
+  "roles": [
+    "system",
+    "user",
+    "user"
+  ],
+  "metadata_present": false,
+  "first_user_is_vault": false,
+  "first_user_has_purpose": true,
+  "first_user_confirmed_s12_markers": 10,
+  "first_user_unresolved_verbatim_blocks": 6,
+  "first_user_unresolved_verbatim_expected": 6,
+  "second_user_is_compressible_vault": true,
+  "preflight_pass": true
+}

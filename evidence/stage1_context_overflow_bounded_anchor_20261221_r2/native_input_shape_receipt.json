@@ -1,0 +1,41 @@
+{
+  "schema": "ai-core.mimo-stage1-native-compact-input-shape/v1",
+  "first_user_is_original_issue_anchor_source": true,
+  "compressible_user_is_second_not_anchor": true,
+  "anchor_retention_strategy": "bounded_fingerprints_plus_verbatim_unresolved_questions",
+  "confirmed_answer_full_text_in_anchor": false,
+  "confirmed_answer_source_reference": "/home/admin1/mimo-phase-b-20261217/bench/results/20261218T150628Z",
+  "metadata_stripped_for_http": true,
+  "answered_item_count": 10,
+  "unresolved_item_ids": [
+    "arxiv2305.04091v3:A1.T22:e1",
+    "arxiv2305.04091v3:A1.T22:e2",
+    "arxiv2305.04091v3:A1.T25:e1",
+    "arxiv2305.04091v3:A1.T25:e2",
+    "arxiv2305.04091v3:A1.T26:e1",
+    "arxiv2305.04091v3:A1.T26:e2"
+  ],
+  "item_ids": [
+    "arxiv2305.04091v3:A1.T17:e1",
+    "arxiv2305.04091v3:A1.T17:e2",
+    "arxiv2305.04091v3:A1.T18:e1",
+    "arxiv2305.04091v3:A1.T18:e2",
+    "arxiv2305.04091v3:A1.T19:e1",
+    "arxiv2305.04091v3:A1.T19:e2",
+    "arxiv2305.04091v3:A1.T20:e1",
+    "arxiv2305.04091v3:A1.T20:e2",
+    "arxiv2305.04091v3:A1.T21:e1",
+    "arxiv2305.04091v3:A1.T21:e2",
+    "arxiv2305.04091v3:A1.T22:e1",
+    "arxiv2305.04091v3:A1.T22:e2",
+    "arxiv2305.04091v3:A1.T25:e1",
+    "arxiv2305.04091v3:A1.T25:e2",
+    "arxiv2305.04091v3:A1.T26:e1",
+    "arxiv2305.04091v3:A1.T26:e2"
+  ],
+  "native_helpers": [
+    "original_user_issue_anchor_message",
+    "messages_for_compaction",
+    "create_compact_summary_message"
+  ]
+}
