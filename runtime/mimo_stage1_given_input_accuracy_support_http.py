@@ -319,15 +319,19 @@ def create_accuracy_support_http_generate(
                         request_messages = [dict(message) for message in delegated]
                         measured_tokens = int(input_token_measurement(request_messages))
                         overflow_delegated = True
-                        if measured_tokens > context_limit:
+                        if measured_tokens > context_limit or context_limit - measured_tokens < 2:
                             capacity_observations.append({
                                 "input_tokens": measured_tokens,
                                 "context_limit": context_limit,
-                                "capacity_decision": "delegate_failed_input_still_exceeds_context",
+                                "capacity_decision": (
+                                    "delegate_failed_input_still_exceeds_context"
+                                    if measured_tokens > context_limit
+                                    else "delegate_failed_generation_headroom"
+                                ),
                                 "generation_posted": False,
                             })
                             raise AccuracySupportRunRefusedError(
-                                "refused: overflow delegate did not restore input within context"
+                                "refused: overflow delegate did not restore valid context and completion headroom"
                             )
                         capacity_decision = "delegated_checkpoint_compaction_resumed"
                         max_input = max_input_tokens_for_context(

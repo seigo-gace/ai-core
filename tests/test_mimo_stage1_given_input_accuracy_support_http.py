@@ -346,6 +346,31 @@ class AccuracySupportHttpFakeTransportTests(unittest.TestCase):
         self.assertTrue(posted)
         self.assertTrue(all(url.endswith("/input_tokens") for url, _ in posted))
 
+    def test_overflow_delegate_must_restore_completion_headroom_not_just_context_fit(self):
+        posted: list[tuple[str, dict]] = []
+        measurements = iter([17000, 17000, 16383])
+
+        def fake_transport(url: str, body: dict) -> dict:
+            posted.append((url, copy.deepcopy(body)))
+            if url.endswith("/v1/chat/completions/input_tokens"):
+                return {"input_tokens": next(measurements)}
+            raise AssertionError("generation must not be posted without completion headroom")
+
+        def delegate(messages: list[dict[str, str]], _measured: int, _limit: int) -> list[dict[str, str]]:
+            return [*messages, {"role": "user", "content": "still-too-large-for-reserve"}]
+
+        with self.assertRaises(AccuracySupportRunRefusedError):
+            execute_given_input_accuracy_support_http_run(
+                "arxiv2305.04091v3:A1.T17:e1",
+                endpoint_url="http://127.0.0.1:18420/v1/chat/completions",
+                env={_LEAD_AUTH_ENV: "1", "MIMO_CONTEXT_WINDOW": "16384"},
+                transport=fake_transport,
+                measure_input_tokens=True,
+                overflow_delegate=delegate,
+            )
+        self.assertTrue(posted)
+        self.assertTrue(all(url.endswith("/input_tokens") for url, _ in posted))
+
     def test_context_boundary_16383_and_16384_refuses_without_invalid_max_tokens(self):
         for measured in (16383, 16384):
             posted: list[tuple[str, dict]] = []
