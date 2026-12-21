@@ -282,11 +282,13 @@ def extract_explicit_constraints(verbatim_question: str) -> list[ExplicitConstra
     if transition_match or ordinal_transition_match:
         matched = transition_match or ordinal_transition_match
         span = re.sub(r"\s+", " ", matched.group(0)).strip()
-        transition_style = (
-            "first/initial, next/then, and remaining/final"
-            if transition_match
-            else "first/second/third/fourth ordinal"
-        )
+        if transition_match:
+            transition_style = "first/initial, next/then, and remaining/final"
+        else:
+            ordinal_style = "first/second/third/fourth" if re.search(
+                r"(?i)\b(fourth|4th)\b", span
+            ) else "first/second/third"
+            transition_style = f"{ordinal_style} ordinal"
         out.append(
             ExplicitConstraint(
                 kind="ordered_state_transitions",
