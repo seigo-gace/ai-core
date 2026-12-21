@@ -44,6 +44,14 @@ class AccuracySupportHttpAdapterTests(unittest.TestCase):
         self.assertEqual(len(body["messages"]), 2)
         self.assertIn("Answer the following verbatim question", body["messages"][1]["content"])
 
+    def test_isolated_measurement_can_lower_output_budget_without_changing_other_sampling(self):
+        messages = build_first_pass_messages("What is 2+2? Plain text only.")
+        body = build_accuracy_support_http_request_body(messages, max_tokens=64)
+        self.assertEqual(body["max_tokens"], 64)
+        self.assertEqual(body["temperature"], 0.4)
+        self.assertEqual(body["seed"], 1)
+        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": True})
+
     def test_default_endpoint_policy_uses_18420_not_8080(self):
         policy = default_endpoint_policy()
         self.assertEqual(_HTTP_TIMEOUT_SECONDS, 7200)
@@ -130,6 +138,94 @@ class AccuracySupportHttpFakeTransportTests(unittest.TestCase):
         )
         self.assertIn("answers", receipt)
         self.assertIn("grading_after_generation", receipt)
+
+    def test_revision_pass_can_receive_reserved_answer_budget(self):
+        posted: list[dict] = []
+        scripted = [
+            "The total is 1350 and the answer is incomplete.",
+            "The checklist is incomplete.",
+            "The wage is $97, so the correct answer is (D).",
+        ]
+        index = [0]
+
+        def fake_transport(_url: str, body: dict) -> dict:
+            posted.append(copy.deepcopy(body))
+            content = scripted[min(index[0], len(scripted) - 1)]
+            index[0] += 1
+            return {"choices": [{"message": {"content": content}}]}
+
+        receipt = execute_given_input_accuracy_support_http_run(
+            "arxiv2305.04091v3:A1.T17:e1",
+            endpoint_url="http://127.0.0.1:18420/v1/chat/completions",
+            env={_LEAD_AUTH_ENV: "1"},
+            transport=fake_transport,
+            max_tokens=64,
+            revision_max_tokens=128,
+        )
+        self.assertEqual([body["max_tokens"] for body in posted], [64, 64, 128])
+        self.assertTrue(receipt["accuracy_support"]["revised"])
+        self.assertTrue(receipt["grading_after_generation"]["final"]["pass"])
+        self.assertEqual(receipt["revision_max_tokens"], 128)
+
+    def test_self_check_and_revision_can_share_reserved_recovery_budget(self):
+        posted: list[dict] = []
+        scripted = [
+            "The total is 1350 and the answer is incomplete.",
+            "The answer lacks the required choice.\nVERDICT: CONTRADICTION_FOUND\n- multiple-choice letter missing",
+            "The wage is $97, so the correct answer is (D).",
+        ]
+        index = [0]
+
+        def fake_transport(_url: str, body: dict) -> dict:
+            posted.append(copy.deepcopy(body))
+            content = scripted[min(index[0], len(scripted) - 1)]
+            index[0] += 1
+            return {"choices": [{"message": {"content": content}}]}
+
+        receipt = execute_given_input_accuracy_support_http_run(
+            "arxiv2305.04091v3:A1.T17:e1",
+            endpoint_url="http://127.0.0.1:18420/v1/chat/completions",
+            env={_LEAD_AUTH_ENV: "1"},
+            transport=fake_transport,
+            max_tokens=64,
+            self_check_max_tokens=128,
+            revision_max_tokens=128,
+        )
+        self.assertEqual([body["max_tokens"] for body in posted], [64, 128, 128])
+        self.assertEqual(receipt["accuracy_support"]["self_check_issue_count"], 1)
+        self.assertTrue(receipt["grading_after_generation"]["final"]["pass"])
+        self.assertEqual(receipt["self_check_max_tokens"], 128)
+
+    def test_native_input_preflight_drives_capacity_and_budget_wire(self):
+        posted: list[tuple[str, dict]] = []
+        scripted = ["Answer (D) $97", _VERDICT_NO]
+        index = [0]
+
+        def fake_transport(url: str, body: dict) -> dict:
+            posted.append((url, copy.deepcopy(body)))
+            if url.endswith("/v1/chat/completions/input_tokens"):
+                return {"input_tokens": 120}
+            content = scripted[min(index[0], len(scripted) - 1)]
+            index[0] += 1
+            return {"choices": [{"message": {"content": content}}]}
+
+        receipt = execute_given_input_accuracy_support_http_run(
+            "arxiv2305.04091v3:A1.T17:e1",
+            endpoint_url="http://127.0.0.1:18420/v1/chat/completions",
+            env={_LEAD_AUTH_ENV: "1", "MIMO_CONTEXT_WINDOW": "16384"},
+            transport=fake_transport,
+            measure_input_tokens=True,
+            wire_planned_budget=True,
+        )
+        self.assertEqual(len(posted), 3)
+        self.assertTrue(posted[0][0].endswith("/v1/chat/completions/input_tokens"))
+        self.assertEqual(receipt["context_tokens"], 120)
+        self.assertEqual(receipt["context_measurement_source"], "llama_cpp_input_tokens_preflight")
+        self.assertTrue(receipt["context_measurement"]["capacity_judgement"]["answer_reserve_satisfied"])
+        self.assertTrue(receipt["dynamic_budget_wire"]["enabled"])
+        self.assertIsNotNone(receipt["dynamic_budget_wire"]["requested_tokens"])
+        self.assertTrue(all(body.get("cache_prompt") is True for _, body in posted[1:]))
+        self.assertTrue(all("reasoning_budget_tokens" in body for _, body in posted[1:]))
 
 
 if __name__ == "__main__":

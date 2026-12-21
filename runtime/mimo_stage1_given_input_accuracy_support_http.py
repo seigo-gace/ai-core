@@ -7,7 +7,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from runtime.mimo_stage1_given_input_accuracy_support_runner import (
     AccuracySupportRunRefusedError,
@@ -15,6 +15,13 @@ from runtime.mimo_stage1_given_input_accuracy_support_runner import (
     execute_given_input_accuracy_support_run,
     lead_accuracy_support_run_authorized,
 )
+from runtime.mimo_stage1_given_input_checkpoint_policy import (
+    max_input_tokens_for_context,
+    native_tokenizer_input_measurement,
+)
+from runtime.mimo_stage1_gold_lock_given_input import load_gold_lock
+from runtime.mimo_stage1_given_input_accuracy_support import build_first_pass_messages
+from runtime.mimo_given_input_difficulty import plan_given_input_thinking_budget
 
 _SCHEMA = "ai-core.mimo-stage1-given-input-accuracy-support-http/v1"
 _DEFAULT_ENDPOINT_ENV = "MIMO_STAGE1_DISPOSABLE_COMPLETIONS_URL"
@@ -33,13 +40,15 @@ _LOCKED_SEED = 1
 _LOCKED_MAX_TOKENS = 1024
 
 
-def locked_stage1_accuracy_support_sampling() -> dict[str, Any]:
+def locked_stage1_accuracy_support_sampling(*, max_tokens: int = _LOCKED_MAX_TOKENS) -> dict[str, Any]:
     """Locked per-request sampling aligned with Stage 1 disposable planning defaults."""
+    if type(max_tokens) is not int or max_tokens < 2:
+        raise ValueError("max_tokens must be an integer >= 2")
     return {
         "model": _LOCKED_MODEL,
         "temperature": _LOCKED_TEMPERATURE,
         "seed": _LOCKED_SEED,
-        "max_tokens": _LOCKED_MAX_TOKENS,
+        "max_tokens": max_tokens,
         "stream": False,
         "chat_template_kwargs": {"enable_thinking": True},
     }
@@ -47,10 +56,17 @@ def locked_stage1_accuracy_support_sampling() -> dict[str, Any]:
 
 def build_accuracy_support_http_request_body(
     messages: list[dict[str, str]],
+    *,
+    max_tokens: int = _LOCKED_MAX_TOKENS,
+    cache_prompt: bool = True,
+    reasoning_budget_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Build OpenAI-style chat body from accuracy-support messages (not S1-2 verbatim-only shape)."""
-    body = locked_stage1_accuracy_support_sampling()
+    body = locked_stage1_accuracy_support_sampling(max_tokens=max_tokens)
     body["messages"] = [dict(m) for m in messages]
+    body["cache_prompt"] = bool(cache_prompt)
+    if reasoning_budget_tokens is not None:
+        body["reasoning_budget_tokens"] = reasoning_budget_tokens
     return body
 
 
@@ -132,6 +148,11 @@ def create_accuracy_support_http_generate(
     *,
     env: Mapping[str, str] | None = None,
     transport: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+    max_tokens: int = _LOCKED_MAX_TOKENS,
+    self_check_max_tokens: int | None = None,
+    revision_max_tokens: int | None = None,
+    cache_prompt: bool = True,
+    reasoning_budget_tokens: int | None = None,
 ) -> Callable[[list[dict[str, str]]], str]:
     """Return a ``generate`` callback that POSTs locked sampling to a disposable endpoint."""
     if not lead_accuracy_support_run_authorized(env):
@@ -139,10 +160,34 @@ def create_accuracy_support_http_generate(
             f"refused: set {_LEAD_AUTH_ENV} before creating HTTP generate adapter"
         )
     url = validate_disposable_completions_url(endpoint_url or disposable_endpoint_url(env))
+    if self_check_max_tokens is not None:
+        locked_stage1_accuracy_support_sampling(max_tokens=self_check_max_tokens)
+    if revision_max_tokens is not None:
+        locked_stage1_accuracy_support_sampling(max_tokens=revision_max_tokens)
     post = transport or urllib_http_transport
 
     def generate(messages: list[dict[str, str]]) -> str:
-        body = build_accuracy_support_http_request_body(messages)
+        is_revision = any(
+            str(message.get("content") or "").lstrip().startswith("Revision pass.")
+            for message in messages
+            if message.get("role") == "user"
+        )
+        is_self_check = any(
+            str(message.get("content") or "").lstrip().startswith("Self-check pass only.")
+            for message in messages
+            if message.get("role") == "user"
+        )
+        effective_max_tokens = (
+            revision_max_tokens if is_revision and revision_max_tokens is not None else max_tokens
+        )
+        if is_self_check and self_check_max_tokens is not None:
+            effective_max_tokens = self_check_max_tokens
+        body = build_accuracy_support_http_request_body(
+            messages,
+            max_tokens=effective_max_tokens,
+            cache_prompt=cache_prompt,
+            reasoning_budget_tokens=reasoning_budget_tokens,
+        )
         response = post(url, body)
         return parse_chat_completion_content(response)
 
@@ -157,6 +202,12 @@ def execute_given_input_accuracy_support_http_run(
     transport: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     gold_lock_path: Any = None,
     s12_results_dir: Any = None,
+    max_tokens: int = _LOCKED_MAX_TOKENS,
+    self_check_max_tokens: int | None = None,
+    revision_max_tokens: int | None = None,
+    measure_input_tokens: bool = False,
+    independent_cove: bool = False,
+    wire_planned_budget: bool = False,
 ) -> dict[str, Any]:
     """Authorized-only HTTP-backed accuracy-support run (injected transport for tests)."""
     if not lead_accuracy_support_run_authorized(env):
@@ -164,10 +215,84 @@ def execute_given_input_accuracy_support_http_run(
             f"refused: set {_LEAD_AUTH_ENV} to authorize HTTP generate"
         )
     url = validate_disposable_completions_url(endpoint_url or disposable_endpoint_url(env))
+    context_tokens: int | None = None
+    context_measurement_source: str | None = None
+    cache_prompt = True
+    capacity_judgement: dict[str, Any] | None = None
+    budget_plan: dict[str, Any] | None = None
+    reasoning_budget_tokens: int | None = None
+    item: dict[str, Any] | None = None
+    if wire_planned_budget or measure_input_tokens:
+        item = next(
+            candidate for candidate in load_gold_lock(gold_lock_path)["included_items"]
+            if candidate["id"] == item_id
+        )
+    if wire_planned_budget:
+        budget_plan = plan_given_input_thinking_budget(
+            question_text=str(item["verbatim_q"]),
+            completion_max_tokens=max_tokens,
+            wire_enabled=True,
+        )
+        reasoning_budget_tokens = int(budget_plan["server_cli_reasoning_budget_intent"])
+    if measure_input_tokens:
+        parsed = urlsplit(url)
+        base_url = f"{parsed.scheme}://{parsed.netloc}"
+
+        def input_token_post(
+            input_url: str,
+            body: dict[str, Any],
+            timeout_seconds: float,
+        ) -> dict[str, Any]:
+            if transport is not None:
+                return transport(input_url, body)
+            return urllib_http_transport(
+                input_url,
+                body,
+                timeout_seconds=max(1, int(timeout_seconds)),
+            )
+
+        measure = native_tokenizer_input_measurement(
+            base_url=base_url,
+            model_name=_LOCKED_MODEL,
+            max_tokens=max_tokens,
+            temperature=_LOCKED_TEMPERATURE,
+            seed=_LOCKED_SEED,
+            enable_thinking=True,
+            http_post_fn=input_token_post,
+        )
+        context_tokens = measure(build_first_pass_messages(str(item["verbatim_q"])))
+        context_limit_raw = str((env or {}).get("MIMO_CONTEXT_WINDOW", "")).strip()
+        try:
+            context_limit = int(context_limit_raw) if context_limit_raw else None
+        except ValueError:
+            context_limit = None
+        if context_limit is not None and context_limit >= 1024:
+            max_input = max_input_tokens_for_context(
+                context_window=context_limit,
+                continuation_max_tokens=max_tokens,
+            )
+            fits = context_tokens <= max_input
+            cache_prompt = fits
+            capacity_judgement = {
+                "input_tokens": context_tokens,
+                "context_limit": context_limit,
+                "max_input_tokens": max_input,
+                "answer_reserve_tokens": context_limit - max_input,
+                "answer_reserve_satisfied": fits,
+                "execution_effect": "keep_existing_kv_reuse" if fits else "overflow_compaction_candidate",
+                "compaction_executed": False,
+            }
+        context_measurement_source = "llama_cpp_input_tokens_preflight"
+
     http_generate = create_accuracy_support_http_generate(
         url,
         env=env,
         transport=transport,
+        max_tokens=max_tokens,
+        self_check_max_tokens=self_check_max_tokens,
+        revision_max_tokens=revision_max_tokens,
+        cache_prompt=cache_prompt,
+        reasoning_budget_tokens=reasoning_budget_tokens,
     )
     started = time.monotonic()
     receipt = execute_given_input_accuracy_support_run(
@@ -176,6 +301,11 @@ def execute_given_input_accuracy_support_http_run(
         gold_lock_path=gold_lock_path,
         s12_results_dir=s12_results_dir,
         env=env,
+        completion_max_tokens=max_tokens,
+        context_tokens=context_tokens,
+        context_measurement_source=context_measurement_source,
+        independent_cove=independent_cove,
+        wire_planned_budget=wire_planned_budget,
     )
     receipt.update(
         {
@@ -188,9 +318,25 @@ def execute_given_input_accuracy_support_http_run(
                 "accuracy_support_prompt": "system_plus_wrapped_verbatim_user",
                 "same_prompt_as_s12_remeasure": False,
             },
-            "locked_http_sampling": locked_stage1_accuracy_support_sampling(),
+            "locked_http_sampling": locked_stage1_accuracy_support_sampling(max_tokens=max_tokens),
+            "self_check_max_tokens": self_check_max_tokens,
+            "revision_max_tokens": revision_max_tokens,
             "disposable_endpoint_policy": default_endpoint_policy(),
             "http_timeout_seconds": _HTTP_TIMEOUT_SECONDS,
+            "context_measurement": {
+                "enabled": measure_input_tokens,
+                "input_tokens": context_tokens,
+                "source": context_measurement_source,
+                "capacity_judgement": capacity_judgement,
+                "cache_prompt_sent": cache_prompt,
+            },
+            "independent_cove_requested": independent_cove,
+            "dynamic_budget_wire": {
+                "enabled": wire_planned_budget,
+                "requested_tokens": reasoning_budget_tokens,
+                "claimed_applied": False,
+                "plan": budget_plan,
+            },
         }
     )
     return receipt

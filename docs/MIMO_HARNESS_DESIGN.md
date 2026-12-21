@@ -1034,10 +1034,10 @@ success. Each selected A-group component also records separate
 unisolated or unmeasured effects remain `UNKNOWN` and are not promoted.
 
 Focused non-inference coverage for this unit is 83/83. This is an implementation
-and contract checkpoint, not a Stage 1 completion claim. The next model
-measurement must use a different existing failure or Gold item; T18e2, T17e2,
-the KV 2/2 comparisons, and lightweight passing items remain protected from
-repetition.
+and contract checkpoint, not a Stage 1 completion claim. The prior T18e2,
+T17e2, KV 2/2 comparisons, and lightweight passing items remain protected from
+unmodified repetition; the current supervisory gate explicitly permits one
+T18e2 re-evaluation only as the integrated compound-configuration comparison.
 
 ## Stage 1 native tokenizer capacity measurement (2026-12-21)
 
@@ -1062,3 +1062,25 @@ overflow resolution, compaction adoption, KV reuse, or Stage 1 completion. A
 runtime caller must explicitly supply the existing endpoint adapter before a
 real run can make those measurements; absent that caller, the policy remains
 fail-closed and transparent about its estimate.
+
+## Stage 1 compound A-group effectiveness package (2026-12-21)
+
+The bounded accuracy-support HTTP caller now explicitly connects the existing
+llama.cpp `/v1/chat/completions/input_tokens` preflight to the same
+`run_bounded_two_pass` path. When enabled for an isolated run, the measured
+native count is passed into the compound plan, compared with the configured
+answer reserve, and controls the request's existing `cache_prompt` choice. An
+overflow is recorded as an existing compaction candidate; no compaction is
+claimed or made the default. The existing dynamic planner can also emit its
+canonical `reasoning_budget_tokens` field when explicitly enabled, while
+`claimed_applied` remains false until COM_TRC/backend evidence is available.
+
+CoVe has a bounded independent phase: an independent answer is generated before
+the draft is shown to the critique pass, then the existing critique/revision
+path consumes the independent result. The raw independent response is not
+persisted. The deterministic verifier now handles literal negated action
+constraints generically and returns `UNKNOWN` for conditional/hypothetical
+claims instead of applying a task-specific exception. These changes keep the
+single bounded owner, no new database, no tool loop, and no hidden reasoning
+storage. The package still requires one integrated model comparison before any
+effect or adoption claim.

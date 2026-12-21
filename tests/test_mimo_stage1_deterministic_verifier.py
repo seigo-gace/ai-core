@@ -1,6 +1,7 @@
 import unittest
 
 from runtime.mimo_stage1_deterministic_verifier import (
+    verify_question_visible_action_constraints,
     verify_question_visible_numeric_constraints,
 )
 
@@ -38,6 +39,30 @@ class DeterministicVerifierTests(unittest.TestCase):
         self.assertEqual(
             verify_question_visible_numeric_constraints(question, "40% was spent."), []
         )
+
+    def test_generic_negated_action_detects_direct_claim(self):
+        findings = verify_question_visible_action_constraints(
+            "Walter does not flip the coin.",
+            "Walter flipped the coin.",
+        )
+        self.assertEqual(findings[0]["status"], "CONTRADICTION")
+        self.assertEqual(findings[0]["code"], "negated_action_contradiction")
+
+    def test_generic_negated_action_does_not_flag_negated_or_plural_claim(self):
+        question = "Walter does not flip the coin. Mikayla does not flip the coin."
+        self.assertEqual(
+            verify_question_visible_action_constraints(question, "No one flipped the coin."), []
+        )
+        self.assertEqual(
+            verify_question_visible_action_constraints(question, "Walter did not flip the coin."), []
+        )
+
+    def test_conditional_action_is_unknown_not_contradiction(self):
+        findings = verify_question_visible_action_constraints(
+            "Walter does not flip the coin.",
+            "If Walter flipped the coin, the state would change.",
+        )
+        self.assertEqual(findings[0]["status"], "UNKNOWN")
 
 
 if __name__ == "__main__":

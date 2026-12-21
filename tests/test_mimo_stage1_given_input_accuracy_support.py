@@ -418,6 +418,32 @@ class SelfCheckParsingTests(unittest.TestCase):
         self.assertFalse(result.revised)
         self.assertEqual(result.verification_failure_count, 1)
 
+    def test_independent_cove_is_bounded_and_not_persisted_raw(self):
+        q = (
+            "Alice spends 20% of her budget, then 25% of the remaining budget. "
+            "What percentage is left for the rest?"
+        )
+        calls: list[list[dict[str, str]]] = []
+        answers = iter([
+            "56.25% remains.",
+            "INDEPENDENT_ANSWER: 60% remains.\nINDEPENDENT_STATUS: PASS",
+            "VERDICT: NO_CONTRADICTION",
+            "60% remains.",
+        ])
+
+        def fake_generate(messages: list[dict[str, str]]) -> str:
+            calls.append(messages)
+            return next(answers)
+
+        result = run_bounded_two_pass(q, generate=fake_generate, independent_cove=True)
+        receipt = result.to_receipt()
+        self.assertTrue(result.revised)
+        self.assertTrue(receipt["cove_independence"]["used"])
+        self.assertEqual(receipt["cove_independence"]["status"], "PASS")
+        self.assertFalse(receipt["cove_independence"]["raw_output_persisted"])
+        self.assertEqual(receipt["generate_call_count"], 4)
+        self.assertIn("INDEPENDENT VERIFICATION OUTPUT", calls[2][-1]["content"])
+
     def test_malformed_cove_record_does_not_trigger_revision(self):
         q = "Alice spends 20% of her budget, then 25% of the remaining budget. What is left?"
         answers = iter([

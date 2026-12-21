@@ -147,6 +147,10 @@ def execute_given_input_accuracy_support_run(
     s12_results_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
     completion_max_tokens: int = 1024,
+    context_tokens: int | None = None,
+    context_measurement_source: str | None = None,
+    independent_cove: bool = False,
+    wire_planned_budget: bool = False,
 ) -> dict[str, Any]:
     """Run bounded two-pass support with injected ``generate``; refuse unless Lead authorization env is set."""
     source = os.environ if env is None else env
@@ -167,15 +171,21 @@ def execute_given_input_accuracy_support_run(
         verbatim_q,
         generate=adapter.generate,
         completion_max_tokens=completion_max_tokens,
+        context_tokens=context_tokens,
         context_limit=context_limit,
         cache_prompt=cache_prompt,
+        independent_cove=independent_cove,
+        wire_planned_budget=wire_planned_budget,
     )
     wall_time_seconds = round(time.monotonic() - started, 6)
     support_receipt = build_given_input_accuracy_support_receipt_from_result(
         verbatim_q,
         result,
         runner_label=_SCHEMA,
-        extra={"item_id": item_id},
+        extra={
+            "item_id": item_id,
+            "context_measurement_source": context_measurement_source,
+        },
     )
 
     first_pass_grade = grade_continuation_against_gold(item, result.first_answer)
@@ -238,4 +248,8 @@ def execute_given_input_accuracy_support_run(
         "accuracy_support": support_receipt,
         "given_input_accuracy_adapter": _GIVEN_INPUT_ACCURACY_ADAPTER,
         "generate_injected": True,
+        "context_tokens": context_tokens,
+        "context_measurement_source": context_measurement_source,
+        "independent_cove_requested": independent_cove,
+        "wire_planned_budget": wire_planned_budget,
     }

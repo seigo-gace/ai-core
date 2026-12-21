@@ -24,6 +24,7 @@ from runtime.mimo_stage1_given_input_checkpoint_policy import (
     stage1_checkpoint_policy_rules,
 )
 from runtime.mimo_stage1_deterministic_verifier import (
+    verify_question_visible_action_constraints,
     verify_question_visible_numeric_constraints,
 )
 
@@ -83,6 +84,9 @@ class BoundedTwoPassResult:
     local_repair_requested: bool = False
     condition_relation_count: int = 0
     condition_integrity_check_enabled: bool = False
+    cove_independent_used: bool = False
+    cove_independent_status: str = "NOT_RUN"
+    cove_independent_output_chars: int = 0
     compound_reasoning_support_plan: dict[str, Any] = field(default_factory=dict)
 
     def equipment_lifecycle(self) -> dict[str, dict[str, Any]]:
@@ -134,7 +138,11 @@ class BoundedTwoPassResult:
             "cove_bounded_verification": entry(
                 "cove_bounded_verification",
                 connected="AVAILABLE",
-                executed="EXECUTED" if self.verification_question_count else "NOT_EXECUTED",
+                executed=(
+                    "EXECUTED"
+                    if self.verification_question_count or self.cove_independent_used
+                    else "NOT_EXECUTED"
+                ),
             ),
             "self_debug_local_repair": entry(
                 "self_debug_local_repair",
@@ -157,9 +165,9 @@ class BoundedTwoPassResult:
         if self_check_skipped:
             generate_passes = 1
         elif self.revised:
-            generate_passes = 3
+            generate_passes = 4 if self.cove_independent_used else 3
         else:
-            generate_passes = 2
+            generate_passes = 3 if self.cove_independent_used else 2
         return {
             "schema": _SCHEMA,
             "verbatim_question_chars": len(self.verbatim_question),
@@ -202,6 +210,12 @@ class BoundedTwoPassResult:
             "condition_integration_observation": {
                 "relation_count": self.condition_relation_count,
                 "integrity_check_enabled": self.condition_integrity_check_enabled,
+            },
+            "cove_independence": {
+                "used": self.cove_independent_used,
+                "status": self.cove_independent_status,
+                "output_chars": self.cove_independent_output_chars,
+                "raw_output_persisted": False,
             },
             "compound_reasoning_support_plan": dict(self.compound_reasoning_support_plan),
             "equipment_lifecycle": self.equipment_lifecycle(),
@@ -620,6 +634,7 @@ def build_self_check_messages(
     system: str | None = None,
     deterministic_issues: Sequence[ContradictionIssue] | None = None,
     condition_relations: Sequence[dict[str, Any]] | None = None,
+    independent_verification: str | None = None,
 ) -> list[dict[str, str]]:
     constraints = extract_explicit_constraints(verbatim_question)
     checklist = "\n".join(f"- [{c.kind}] {c.text}" for c in constraints) or "- (none extracted)"
@@ -629,6 +644,14 @@ def build_self_check_messages(
         f"- {relation['label']}"
         for relation in (condition_relations or [])
     ) or "- (none extracted)"
+    independent_text = (independent_verification or "").strip()
+    independent_block = (
+        "INDEPENDENT VERIFICATION OUTPUT (generated without seeing the first-pass answer):\n"
+        f"{independent_text[:1600]}\n\n"
+        "Use it only as a separate check; do not assume it is correct.\n\n"
+        if independent_text
+        else ""
+    )
     return [
         {"role": "system", "content": system or _default_system()},
         {
@@ -639,6 +662,7 @@ def build_self_check_messages(
                 f"{verbatim_question.strip()}\n\n"
                 "FIRST-PASS ANSWER:\n"
                 f"{first_answer.strip()}\n\n"
+                f"{independent_block}"
                 "EXPLICIT CONSTRAINT CHECKLIST (from the question text only):\n"
                 f"{checklist}\n\n"
                 "QUESTION-VISIBLE AUDIT OBSERVATIONS (not an answer key):\n"
@@ -669,6 +693,33 @@ def build_self_check_messages(
             ),
         },
     ]
+
+
+def build_independent_cove_messages(verbatim_question: str) -> list[dict[str, str]]:
+    """Ask for a bounded independent solution before exposing the draft.
+
+    The output is kept in memory and only structured status/length is recorded;
+    hidden reasoning is never persisted. This is a bounded CoVe separation, not
+    a second agent loop.
+    """
+    return [
+        {"role": "system", "content": _default_system()},
+        {
+            "role": "user",
+            "content": (
+                "Independent verification pass. Do not inspect or assume any draft answer.\n\n"
+                "Solve the following verbatim question independently and concisely. Return only:\n"
+                "INDEPENDENT_ANSWER: <short answer>\n"
+                "INDEPENDENT_STATUS: PASS\n\n"
+                f"VERBATIM QUESTION:\n{verbatim_question.strip()}"
+            ),
+        },
+    ]
+
+
+def parse_independent_cove_status(text: str) -> str:
+    match = re.search(r"(?im)^\s*INDEPENDENT_STATUS\s*:\s*(PASS|FAIL|UNKNOWN)\s*$", text or "")
+    return match.group(1).upper() if match else "UNKNOWN"
 
 
 def build_revision_messages(
@@ -751,38 +802,6 @@ def _primary_answer_dollar_amount(answer: str) -> float | None:
             continue
     if amounts:
         return amounts[-1]
-    return None
-
-
-def _no_flip_actor_names(question: str) -> set[str]:
-    names: set[str] = set()
-    for match in re.finditer(r"(?i)\b([A-Za-z]+)\s+does not flip the coin\b", question):
-        names.add(match.group(1).casefold())
-    return names
-
-
-def _answer_claims_coin_flip_contradiction(question: str, answer: str) -> str | None:
-    al = answer.casefold()
-    if re.search(
-        r"(?i)\b(?:none|nobody|no one)\s+(?:of\s+[^.\n]+\s+)?flipped the coin\b",
-        answer,
-    ):
-        return None
-    if re.search(r"(?i)\bwithout\b.+\bflipping the coin\b", answer):
-        return None
-    forbidden = _no_flip_actor_names(question)
-    for match in re.finditer(r"(?i)\b([A-Za-z]+)\s+flipped the coin\b", answer):
-        actor = match.group(1).casefold()
-        if actor in {"not", "does", "did", "flip", "coin", "note"}:
-            continue
-        if actor in forbidden:
-            return match.group(0)
-    generic = re.search(r"(?i)\bflipped the coin\b", answer)
-    if generic and not re.search(r"(?i)\bdoes not flip the coin\b", answer):
-        if forbidden and re.search(r"(?i)\bflipped the coin\b", answer):
-            before = answer[: generic.start()].casefold()
-            if "does not flip" not in before[-80:]:
-                return generic.group(0)
     return None
 
 
@@ -927,17 +946,13 @@ def deterministic_constraint_audit(
                         )
                     )
 
-    if any(c.kind == "no_flip_action" for c in constraints):
-        flip_claim = _answer_claims_coin_flip_contradiction(q, a)
-        if flip_claim:
+    for finding in verify_question_visible_action_constraints(q, a):
+        if finding.get("status") == "CONTRADICTION":
             issues.append(
                 ContradictionIssue(
                     code="no_flip_contradiction",
-                    detail=(
-                        f"Answer claims a coin flip ({flip_claim}) while the question states "
-                        "named actors do not flip the coin."
-                    ),
-                    constraint_kind="no_flip_action",
+                    detail=str(finding.get("detail") or "Question-visible action contradiction."),
+                    constraint_kind="action_constraint",
                 )
             )
 
@@ -1082,6 +1097,8 @@ def build_compound_reasoning_support_plan(
     context_tokens: int | None = None,
     context_limit: int | None = None,
     cache_prompt: bool = True,
+    independent_cove: bool = False,
+    wire_planned_budget: bool = False,
 ) -> dict[str, Any]:
     """Select the existing A-group supports as one bounded execution plan.
 
@@ -1100,13 +1117,15 @@ def build_compound_reasoning_support_plan(
     budget_plan = plan_given_input_thinking_budget(
         question_text=verbatim_question,
         completion_max_tokens=completion_max_tokens,
-        wire_enabled=False,
+        wire_enabled=wire_planned_budget,
     )
     active_components = ["difficulty_planner", "question_visible_deterministic_audit"]
     if relations:
         active_components.append("condition_dependency_integrity")
     if self_check_policy["decision"] == "self_check_required":
         active_components.extend(("self_refine_critique", "cove_bounded_verification"))
+        if independent_cove:
+            active_components.append("cove_independent_verification")
     if deterministic_issue_count or relations:
         active_components.append("self_debug_local_repair")
 
@@ -1143,6 +1162,12 @@ def build_compound_reasoning_support_plan(
         },
         "dynamic_budget_linkage": {
             "plan": budget_plan,
+            "focus": {
+                "deterministic_constraints_checked": len(extract_explicit_constraints(verbatim_question)),
+                "deterministic_issues_remaining": deterministic_issue_count,
+                "semantic_refutation_scope": "unresolved_meaning_and_counterexample_review",
+                "resolved_parts_removed_from_reasoning_claim": deterministic_issue_count == 0,
+            },
             "follow_up_policy": "existing_observed_budget_expansion_only",
             "backend_application_claimed": False,
         },
@@ -1177,6 +1202,7 @@ def build_compound_reasoning_support_plan(
             "Self-Refine: concrete critique before revision",
             "Chain-of-Verification: bounded verification questions",
             "Self-Debug: repair only criticized steps",
+            "CoVe: independent bounded solution before draft-visible critique when enabled",
         ],
     }
 
@@ -1218,6 +1244,8 @@ def run_bounded_two_pass(
     context_tokens: int | None = None,
     context_limit: int | None = None,
     cache_prompt: bool = True,
+    independent_cove: bool = False,
+    wire_planned_budget: bool = False,
 ) -> BoundedTwoPassResult:
     """Run draft → self-check → optional single revision. ``generate`` is injected (tests use fakes)."""
     if max_revision_passes < 0 or max_revision_passes > _MAX_REVISION_PASSES:
@@ -1244,6 +1272,8 @@ def run_bounded_two_pass(
     may_skip_self_check = self_check_policy["decision"] == "self_check_skipped"
 
     self_check_raw = ""
+    independent_cove_raw = ""
+    independent_cove_status = "NOT_RUN"
     model_issues: list[ContradictionIssue] = []
     diagnostics: dict[str, Any] = parse_self_check_diagnostics("")
     condition_relations = extract_condition_relations(verbatim_question)
@@ -1255,16 +1285,24 @@ def run_bounded_two_pass(
         context_tokens=context_tokens,
         context_limit=context_limit,
         cache_prompt=cache_prompt,
+        independent_cove=independent_cove,
+        wire_planned_budget=wire_planned_budget,
     )
     if may_skip_self_check:
         found = False
         all_issues: list[ContradictionIssue] = []
     else:
+        if independent_cove:
+            independent_messages = build_independent_cove_messages(verbatim_question)
+            trace.extend(independent_messages)
+            independent_cove_raw = generate(independent_messages)
+            independent_cove_status = parse_independent_cove_status(independent_cove_raw)
         check_messages = build_self_check_messages(
             verbatim_question,
             first_answer,
             deterministic_issues=det_issues,
             condition_relations=condition_relations,
+            independent_verification=independent_cove_raw if independent_cove else None,
         )
         trace.extend(check_messages)
         self_check_raw = generate(check_messages)
@@ -1322,6 +1360,9 @@ def run_bounded_two_pass(
         local_repair_requested=bool(diagnostics["local_repair_requested"]),
         condition_relation_count=len(condition_relations),
         condition_integrity_check_enabled=bool(condition_relations),
+        cove_independent_used=bool(independent_cove_raw),
+        cove_independent_status=independent_cove_status,
+        cove_independent_output_chars=len(independent_cove_raw),
         compound_reasoning_support_plan=compound_plan,
     )
 

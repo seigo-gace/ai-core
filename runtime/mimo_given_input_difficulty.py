@@ -197,6 +197,7 @@ def plan_given_input_thinking_budget(
     question_text: str,
     completion_max_tokens: int,
     server_cli_budget_override: int | None = None,
+    wire_enabled: bool = False,
 ) -> dict[str, Any]:
     """Plan CLI --reasoning-budget intent and answer-token reserve for a given-input item."""
     if type(completion_max_tokens) is not int or completion_max_tokens < 2:
@@ -210,7 +211,11 @@ def plan_given_input_thinking_budget(
     if server_cli_budget_override is not None:
         if type(server_cli_budget_override) is not int:
             raise ValueError("server_cli_budget_override must be int or None")
-        cli_budget_intent = server_cli_budget_override
+        cli_budget_intent = (
+            server_cli_budget_override
+            if server_cli_budget_override < 0
+            else min(server_cli_budget_override, max(0, completion_max_tokens - answer_token_reserve))
+        )
         budget_source = "env_override_MIMO_SERVER_REASONING_BUDGET"
     else:
         cli_budget_intent = dynamic_cli
@@ -231,27 +236,112 @@ def plan_given_input_thinking_budget(
         "budget_source": budget_source,
         "thinking_token_ceiling_estimate": thinking_ceiling,
         "per_request_reasoning_budget": {
-            "wire_enabled": False,
+            "wire_enabled": wire_enabled,
             "canonical_field": "reasoning_budget_tokens",
             "legacy_field_not_sent": "reasoning_budget",
             "claimed_applied": False,
             "note": (
-                "per-request reasoning_budget_tokens may be wired only on Lead-authorized "
-                "1-item path; not treated as applied until live check"
+                (
+                    "per-request reasoning_budget_tokens is enabled for this plan; "
+                    "backend sampler application remains unverified"
+                )
+                if wire_enabled
+                else (
+                    "per-request reasoning_budget_tokens is opt-in; this plan does not send it "
+                    "unless wire_enabled; backend sampler application remains unverified"
+                )
             ),
         },
         "not_adopted_reference": {
             "fixed_cli_or_per_request_32": "NOT_ADOPTED (T17e1 mechanism evidence; do not use as default)",
             "reasoning_format_default": "NOT_ADOPTED unless explicitly set via MIMO_REASONING_FORMAT",
             "dynamic_thinking_budget_policy": (
-                "CONNECTED_NOT_MEASURED (plan + disposable argv only; harness wire path not connected; "
-                "no Stage 1 corpus measurement)"
+                "CONNECTED_NOT_MEASURED (Harness wire reached one live request; backend "
+                "application and Stage 1 corpus effect remain unverified)"
             ),
         },
         "policy_note": (
             "Difficulty-dependent planning records CLI --reasoning-budget intent and answer-token reserve "
             "without claiming server application; rejects universal fixed budget 32."
         ),
+    }
+
+
+def plan_follow_up_thinking_budget(
+    initial_plan: Mapping[str, Any],
+    *,
+    terminal_effect: str | None,
+    completion_complete: bool,
+    observation_verified: bool = False,
+    expansion_count: int = 0,
+    max_expansions: int = 1,
+) -> dict[str, Any]:
+    """Choose one bounded follow-up budget from observed terminal evidence.
+
+    This is a policy calculation only. It never treats a missing observation as
+    a failure, never retries a naturally completed answer, and never permits an
+    unbounded budget loop. The caller remains responsible for executing the
+    existing request path and recording the resulting evidence.
+    """
+    if initial_plan.get("schema") != "ai-core.mimo-given-input-thinking-budget-plan/v1":
+        raise ValueError("initial_plan must be a thinking-budget plan")
+    if terminal_effect not in {None, "budget_forced_end", "natural_end"}:
+        raise ValueError("unsupported terminal_effect")
+    if type(expansion_count) is not int or expansion_count < 0:
+        raise ValueError("expansion_count must be a non-negative int")
+    if type(max_expansions) is not int or max_expansions < 0:
+        raise ValueError("max_expansions must be a non-negative int")
+
+    current = initial_plan.get("server_cli_reasoning_budget_intent")
+    completion_max_tokens = initial_plan.get("completion_max_tokens")
+    answer_reserve = initial_plan.get("answer_token_reserve")
+    if type(current) is not int or type(completion_max_tokens) is not int or type(answer_reserve) is not int:
+        raise ValueError("initial_plan lacks numeric budget fields")
+    # The initial estimate is the selected budget, not the available expansion
+    # headroom. Keep the answer reserve and derive the bounded ceiling from the
+    # same completion budget used by the original plan.
+    ceiling = max(0, completion_max_tokens - answer_reserve)
+
+    eligible = (
+        not completion_complete
+        and terminal_effect == "budget_forced_end"
+        and observation_verified
+        and expansion_count < max_expansions
+        and current >= 0
+        and ceiling > current
+    )
+    if eligible:
+        next_budget = min(ceiling, max(current + 128, current * 2))
+        if next_budget > current:
+            return {
+                "schema": "ai-core.mimo-follow-up-thinking-budget-plan/v1",
+                "action": "expand_once",
+                "initial_budget": current,
+                "next_budget": next_budget,
+                "expansion_count": expansion_count + 1,
+                "max_expansions": max_expansions,
+                "reason": "budget_forced_end_with_incomplete_completion",
+                "evidence_required": ["request_attribution_verified", "trace_budget_matches_request"],
+                "application_claimed": False,
+            }
+    return {
+        "schema": "ai-core.mimo-follow-up-thinking-budget-plan/v1",
+        "action": "stop",
+        "initial_budget": current,
+        "next_budget": None,
+        "expansion_count": expansion_count,
+        "max_expansions": max_expansions,
+        "reason": (
+            "complete_or_natural_end"
+            if completion_complete or terminal_effect == "natural_end"
+            else (
+                "observation_not_verified"
+                if terminal_effect == "budget_forced_end" and not observation_verified
+                else "not_eligible_for_observed_budget_expansion"
+            )
+        ),
+        "evidence_required": ["request_attribution_verified", "trace_budget_matches_request"],
+        "application_claimed": False,
     }
 
 

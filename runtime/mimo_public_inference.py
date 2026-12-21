@@ -41,7 +41,7 @@ _SHORT_PROBE_EVIDENCE = (
 _REASONING_BUDGET_MECHANISM_EVIDENCE = (
     "/tmp/ai-core-mimo-harness/evidence/stage1_reasoning_budget_mechanism_T17e1_20261219T010200Z"
 )
-_REASONING_BUDGET_APPLICATION_STATUS = "cli_only_until_per_request_tokens_verified"
+_REASONING_BUDGET_APPLICATION_STATUS = "request_field_reachability_verified_application_unverified"
 _ENV_REASONING_FORMAT = "MIMO_REASONING_FORMAT"
 _ENV_REASONING_EFFORT = "MIMO_REASONING_EFFORT"
 _ENV_REASONING_BUDGET = "MIMO_REASONING_BUDGET"
@@ -51,6 +51,7 @@ _ENV_SERVER_REASONING_BUDGET = "MIMO_SERVER_REASONING_BUDGET"
 _ENV_SERVER_CACHE_REUSE = "MIMO_SERVER_CACHE_REUSE"
 _ENV_SERVER_JINJA = "MIMO_SERVER_JINJA"
 _ENV_SERVER_REASONING = "MIMO_SERVER_REASONING"
+_ENV_PROMPT_CACHE = "MIMO_PROMPT_CACHE"
 
 # Verified via `docker run ... ghcr.io/ggml-org/llama.cpp:server-b13409 --help` (inspect only; no model load).
 _B13409_LLAMA_SERVER_HELP_FLAGS = {
@@ -147,6 +148,19 @@ def _parse_server_reasoning_mode(env: Mapping[str, str]) -> str | None:
     return normalized
 
 
+def _prompt_cache_enabled(env: Mapping[str, str]) -> bool:
+    """Return the explicit prompt-cache choice, preserving the existing default."""
+    raw = env.get(_ENV_PROMPT_CACHE)
+    if not isinstance(raw, str) or not raw.strip():
+        return True
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError("invalid MIMO_PROMPT_CACHE")
+
+
 def _parse_server_cli_budget_intent(env: Mapping[str, str]) -> int | None:
     raw = env.get(_ENV_SERVER_REASONING_BUDGET)
     if not isinstance(raw, str) or not raw.strip():
@@ -171,7 +185,7 @@ def build_template_sampling_cache_receipt(
     reasoning_mode = _parse_server_reasoning_mode(source)
 
     per_request_template = {
-        "cache_prompt": True,
+        "cache_prompt": _prompt_cache_enabled(source),
         "chat_template_kwargs.enable_thinking": enable_thinking,
         "timings_per_token": True,
     }
@@ -243,6 +257,7 @@ def build_stage1_inference_support_wire(
     env: Mapping[str, str] | None = None,
     given_input_question_text: str | None = None,
     completion_max_tokens: int | None = None,
+    wire_planned_budget: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build llama.cpp request kwargs and a truthful public-inference support receipt."""
     if type(enable_thinking) is not bool:
@@ -250,6 +265,7 @@ def build_stage1_inference_support_wire(
     source = os.environ if env is None else env
     reasoning_format = _optional_reasoning_format(source)
     reasoning_effort = _optional_reasoning_effort(source)
+    prompt_cache = _prompt_cache_enabled(source)
     _optional_reasoning_budget_request(source)  # legacy field never wired
     reasoning_budget_tokens = _optional_reasoning_budget_tokens_request(source)
     cli_budget_intent = _parse_server_cli_budget_intent(source)
@@ -261,12 +277,18 @@ def build_stage1_inference_support_wire(
             question_text=given_input_question_text,
             completion_max_tokens=completion_max_tokens,
             server_cli_budget_override=cli_budget_intent,
+            wire_enabled=wire_planned_budget,
         )
         if cli_budget_intent is None:
             cli_budget_intent = thinking_budget_plan["server_cli_reasoning_budget_intent"]
+        if wire_planned_budget and reasoning_budget_tokens is None:
+            planned = thinking_budget_plan["server_cli_reasoning_budget_intent"]
+            if type(planned) is not int or planned <= 0:
+                raise ValueError("planned reasoning budget must be a positive integer")
+            reasoning_budget_tokens = planned
 
     request_fields: dict[str, Any] = {
-        "cache_prompt": True,
+        "cache_prompt": prompt_cache,
         "timings_per_token": True,
         "chat_template_kwargs": {"enable_thinking": enable_thinking},
     }
@@ -302,7 +324,7 @@ def build_stage1_inference_support_wire(
         not_sent["reasoning_budget_tokens"] = tokens_note
 
     request_fields_sent: dict[str, Any] = {
-        "cache_prompt": True,
+        "cache_prompt": prompt_cache,
         "timings_per_token": True,
         "chat_template_kwargs.enable_thinking": enable_thinking,
         **sent_optional,
@@ -342,6 +364,16 @@ def build_stage1_inference_support_wire(
         ),
         "server_cli_budget_intent": cli_budget_intent,
         "thinking_budget_plan": thinking_budget_plan,
+        "dynamic_budget_wire": {
+            "enabled": wire_planned_budget and reasoning_budget_tokens is not None,
+            "requested_tokens": reasoning_budget_tokens if wire_planned_budget else None,
+            "claimed_applied": False,
+            "status": (
+                "request_field_sent_unverified"
+                if wire_planned_budget and reasoning_budget_tokens is not None
+                else "not_sent"
+            ),
+        },
         "reasoning_field": reasoning_field_receipt(
             enable_thinking=enable_thinking,
             sent_optional=sent_optional,

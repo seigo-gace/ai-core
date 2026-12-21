@@ -12,6 +12,85 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 
+_NEGATION_WORDS = frozenset({"not", "never", "no", "nobody", "none", "without"})
+_CONDITIONAL_WORDS = frozenset({"if", "unless", "would", "could", "might", "possibly", "maybe"})
+
+
+def _normalise_action_verb(verb: str) -> str:
+    value = verb.casefold()
+    for suffix in ("ing", "ed", "es", "s"):
+        if value.endswith(suffix) and len(value) > len(suffix) + 2:
+            return value[: -len(suffix)]
+    return value
+
+
+def verify_question_visible_action_constraints(
+    question: str,
+    answer: str,
+) -> list[dict[str, Any]]:
+    """Check direct question-visible negative action constraints generically.
+
+    This is deliberately limited to literal subject/verb/object statements. It
+    never resolves conditionals or ambiguous prose; those findings are returned
+    as ``UNKNOWN`` so the model remains responsible for meaning. It replaces
+    task-specific action handlers (for example a coin-only exception).
+    """
+    text = question or ""
+    response = answer or ""
+    negative_pattern = re.compile(
+        r"(?i)\b(?P<subject>[A-Za-z][A-Za-z0-9_-]*|no\s+one|nobody|none)\s+"
+        r"(?:(?:does|did|will|can|should)\s+)?not\s+"
+        r"(?P<verb>[A-Za-z]+)(?:\s+(?P<object>[^.;?!\n]+))?"
+    )
+    findings: list[dict[str, Any]] = []
+    for match in negative_pattern.finditer(text):
+        subject = re.sub(r"\s+", " ", match.group("subject")).casefold()
+        verb = _normalise_action_verb(match.group("verb"))
+        object_text = (match.group("object") or "").strip()
+        verb_forms = {verb, f"{verb}s", f"{verb}es", f"{verb}ed", f"{verb}d", f"{verb}ing"}
+        if verb and verb[-1] not in "aeiouy":
+            verb_forms.update({f"{verb}{verb[-1]}ed", f"{verb}{verb[-1]}ing"})
+        verb_pattern = "(?:" + "|".join(sorted((re.escape(item) for item in verb_forms), key=len, reverse=True)) + ")"
+        action_pattern = re.compile(
+            rf"(?i)\b{verb_pattern}\b"
+            rf"(?:\s+{re.escape(object_text)})?"
+            if object_text
+            else rf"(?i)\b{verb_pattern}\b"
+        )
+        for claim in action_pattern.finditer(response):
+            window = response[max(0, claim.start() - 80):claim.end() + 40].casefold()
+            sentence = response[max(0, response.rfind(".", 0, claim.start()) + 1):
+                                response.find(".", claim.end()) if response.find(".", claim.end()) >= 0 else len(response)]
+            sentence_lower = sentence.casefold()
+            if any(word in sentence_lower.split() for word in _CONDITIONAL_WORDS):
+                findings.append({
+                    "status": "UNKNOWN",
+                    "code": "conditional_action_claim",
+                    "detail": "Action claim is conditional or hypothetical; no contradiction asserted.",
+                    "subject": subject,
+                    "action": f"{verb} {object_text}".strip(),
+                })
+                continue
+            if any(re.search(rf"\b{re.escape(word)}\b", window) for word in _NEGATION_WORDS):
+                continue
+            if subject not in {"no one", "nobody", "none"} and not re.search(
+                rf"(?i)\b{re.escape(subject)}\b", response[:claim.end()]
+            ):
+                continue
+            findings.append({
+                "status": "CONTRADICTION",
+                "code": "negated_action_contradiction",
+                "detail": (
+                    f"Question states that {subject} does not perform "
+                    f"{verb} {object_text}, but the answer asserts that action."
+                ).strip(),
+                "subject": subject,
+                "action": f"{verb} {object_text}".strip(),
+            })
+            break
+    return findings
+
+
 def _percentages(text: str) -> list[Decimal]:
     values: list[Decimal] = []
     for match in re.finditer(r"(?i)\b(\d+(?:\.\d+)?)\s*%", text or ""):
