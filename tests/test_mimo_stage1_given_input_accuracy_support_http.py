@@ -217,15 +217,20 @@ class AccuracySupportHttpFakeTransportTests(unittest.TestCase):
             measure_input_tokens=True,
             wire_planned_budget=True,
         )
-        self.assertEqual(len(posted), 3)
+        # One tokenizer preflight is performed before the run and once per
+        # actual generation turn so capacity/KV decisions follow the growing
+        # self-check context.
+        self.assertEqual(len(posted), 5)
         self.assertTrue(posted[0][0].endswith("/v1/chat/completions/input_tokens"))
         self.assertEqual(receipt["context_tokens"], 120)
         self.assertEqual(receipt["context_measurement_source"], "llama_cpp_input_tokens_preflight")
         self.assertTrue(receipt["context_measurement"]["capacity_judgement"]["answer_reserve_satisfied"])
         self.assertTrue(receipt["dynamic_budget_wire"]["enabled"])
         self.assertIsNotNone(receipt["dynamic_budget_wire"]["requested_tokens"])
-        self.assertTrue(all(body.get("cache_prompt") is True for _, body in posted[1:]))
-        self.assertTrue(all("reasoning_budget_tokens" in body for _, body in posted[1:]))
+        generation_bodies = [body for url, body in posted if url.endswith("/v1/chat/completions")]
+        self.assertEqual(len(generation_bodies), 2)
+        self.assertTrue(all(body.get("cache_prompt") is True for body in generation_bodies))
+        self.assertTrue(all("reasoning_budget_tokens" in body for body in generation_bodies))
 
 
 if __name__ == "__main__":

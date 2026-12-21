@@ -87,6 +87,7 @@ class BoundedTwoPassResult:
     cove_independent_used: bool = False
     cove_independent_status: str = "NOT_RUN"
     cove_independent_output_chars: int = 0
+    generate_call_count: int = 0
     compound_reasoning_support_plan: dict[str, Any] = field(default_factory=dict)
 
     def equipment_lifecycle(self) -> dict[str, dict[str, Any]]:
@@ -162,12 +163,7 @@ class BoundedTwoPassResult:
 
     def to_receipt(self) -> dict[str, Any]:
         self_check_skipped = not self.self_check_raw
-        if self_check_skipped:
-            generate_passes = 1
-        elif self.revised:
-            generate_passes = 4 if self.cove_independent_used else 3
-        else:
-            generate_passes = 3 if self.cove_independent_used else 2
+        generate_passes = self.generate_call_count or 1
         return {
             "schema": _SCHEMA,
             "verbatim_question_chars": len(self.verbatim_question),
@@ -215,7 +211,8 @@ class BoundedTwoPassResult:
                 "used": self.cove_independent_used,
                 "status": self.cove_independent_status,
                 "output_chars": self.cove_independent_output_chars,
-                "raw_output_persisted": False,
+            "raw_output_persisted": False,
+            "raw_output_forwarded_to_trace": False,
             },
             "compound_reasoning_support_plan": dict(self.compound_reasoning_support_plan),
             "equipment_lifecycle": self.equipment_lifecycle(),
@@ -1253,10 +1250,16 @@ def run_bounded_two_pass(
 
     receipt_assets = public_asset_receipt()
     trace: list[dict[str, Any]] = []
+    generate_call_count = 0
+
+    def call_generate(messages: list[dict[str, str]]) -> str:
+        nonlocal generate_call_count
+        generate_call_count += 1
+        return generate(messages)
 
     first_messages = build_first_pass_messages(verbatim_question)
     trace.extend(first_messages)
-    first_answer = generate(first_messages)
+    first_answer = call_generate(first_messages)
 
     det_issues = deterministic_constraint_audit(verbatim_question, first_answer)
     probe_available, reasoning_present, reasoning_chars = read_first_pass_thinking_from_generate(
@@ -1274,6 +1277,7 @@ def run_bounded_two_pass(
     self_check_raw = ""
     independent_cove_raw = ""
     independent_cove_status = "NOT_RUN"
+    independent_cove_executed = False
     model_issues: list[ContradictionIssue] = []
     diagnostics: dict[str, Any] = parse_self_check_diagnostics("")
     condition_relations = extract_condition_relations(verbatim_question)
@@ -1295,7 +1299,8 @@ def run_bounded_two_pass(
         if independent_cove:
             independent_messages = build_independent_cove_messages(verbatim_question)
             trace.extend(independent_messages)
-            independent_cove_raw = generate(independent_messages)
+            independent_cove_raw = call_generate(independent_messages)
+            independent_cove_executed = True
             independent_cove_status = parse_independent_cove_status(independent_cove_raw)
         check_messages = build_self_check_messages(
             verbatim_question,
@@ -1304,8 +1309,20 @@ def run_bounded_two_pass(
             condition_relations=condition_relations,
             independent_verification=independent_cove_raw if independent_cove else None,
         )
-        trace.extend(check_messages)
-        self_check_raw = generate(check_messages)
+        # Do not persist the independent model's raw answer in the trace.  It
+        # is supplied to the model for this call only and is represented in
+        # the receipt by status/length, never by hidden or free-form content.
+        trace.extend([
+            {
+                **message,
+                "content": str(message.get("content", "")).replace(
+                    independent_cove_raw[:1600],
+                    "[independent verification output redacted]",
+                ) if independent_cove_raw else message.get("content", ""),
+            }
+            for message in check_messages
+        ])
+        self_check_raw = call_generate(check_messages)
         found, model_issues = parse_self_check_verdict(self_check_raw)
         diagnostics = parse_self_check_diagnostics(self_check_raw)
         verdict_missing = any(issue.code == "self_check_verdict_missing" for issue in model_issues)
@@ -1330,7 +1347,7 @@ def run_bounded_two_pass(
     if all_issues and max_revision_passes > 0:
         rev_messages = build_revision_messages(verbatim_question, first_answer, all_issues)
         trace.extend(rev_messages)
-        final_answer = generate(rev_messages)
+        final_answer = call_generate(rev_messages)
         revised = True
 
     if not prompts_contain_no_gold_leak([str(m.get("content", "")) for m in trace]):
@@ -1360,9 +1377,10 @@ def run_bounded_two_pass(
         local_repair_requested=bool(diagnostics["local_repair_requested"]),
         condition_relation_count=len(condition_relations),
         condition_integrity_check_enabled=bool(condition_relations),
-        cove_independent_used=bool(independent_cove_raw),
+        cove_independent_used=independent_cove_executed,
         cove_independent_status=independent_cove_status,
         cove_independent_output_chars=len(independent_cove_raw),
+        generate_call_count=generate_call_count,
         compound_reasoning_support_plan=compound_plan,
     )
 

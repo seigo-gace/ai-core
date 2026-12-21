@@ -1084,3 +1084,30 @@ claims instead of applying a task-specific exception. These changes keep the
 single bounded owner, no new database, no tool loop, and no hidden reasoning
 storage. The package still requires one integrated model comparison before any
 effect or adoption claim.
+
+## Stage 1 compound package hardening (2026-12-21)
+
+Independent review found four contract gaps in the first compound package. The
+bounded owner is retained and the gaps are fixed as follows:
+
+* The question-visible action verifier is subject-specific and sentence-scoped.
+  Conditional premises, collective negation (for example ``none of Summer``),
+  unrelated actors' negation, and common contracted negatives are handled as
+  UNKNOWN/non-contradiction rather than by a task-specific exception. The
+  verifier remains literal-only; semantic interpretation stays with MiMo.
+* Independent CoVe output is used in memory for the critique request but is
+  redacted from ``messages_trace`` and is represented only by status and length
+  in the receipt. This preserves the no-hidden-reasoning persistence boundary.
+* Native tokenizer preflight is repeated for every actual generation turn. The
+  measured turn-specific value controls that turn's prefix-cache flag and, on
+  overflow, disables KV reuse and bounds answer reserve. The path records the
+  decision but does not claim that compaction executed.
+* Receipt generation count is incremented at the actual callback boundary,
+  including an empty independent-CoVe response. Planned pass counts are no
+  longer used as execution evidence. A requested reasoning budget is bounded
+  against the effective answer headroom before it is sent; backend application
+  remains unclaimed until COM_TRC evidence exists.
+
+Focused regression for these fixes is 74/74 PASS. This is a contract and
+correctness gate, not a Stage 1 completion claim and not evidence that the
+integrated model run improved accuracy.

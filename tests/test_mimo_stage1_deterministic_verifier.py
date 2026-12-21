@@ -64,6 +64,36 @@ class DeterministicVerifierTests(unittest.TestCase):
         )
         self.assertEqual(findings[0]["status"], "UNKNOWN")
 
+    def test_conditional_premise_is_not_treated_as_literal_prohibition(self):
+        findings = verify_question_visible_action_constraints(
+            "If Walter does not flip the coin, what happens next?",
+            "Walter flipped the coin.",
+        )
+        self.assertEqual(findings[0]["status"], "UNKNOWN")
+
+    def test_unrelated_negated_actor_does_not_hide_subject_contradiction(self):
+        findings = verify_question_visible_action_constraints(
+            "Walter does not flip the coin.",
+            "Walter flipped the coin. Alice did not complain.",
+        )
+        self.assertEqual(findings[0]["status"], "CONTRADICTION")
+
+    def test_collective_none_of_statement_is_not_affirmative_action(self):
+        self.assertEqual(
+            verify_question_visible_action_constraints(
+                "Summer does not flip the coin.",
+                "None of Summer, Lorena, or Shana flipped the coin.",
+            ),
+            [],
+        )
+
+    def test_contracted_negative_question_is_supported(self):
+        findings = verify_question_visible_action_constraints(
+            "Walter didn't flip the coin.",
+            "Walter flipped the coin.",
+        )
+        self.assertEqual(findings[0]["status"], "CONTRADICTION")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -39,30 +39,46 @@ def verify_question_visible_action_constraints(
     response = answer or ""
     negative_pattern = re.compile(
         r"(?i)\b(?P<subject>[A-Za-z][A-Za-z0-9_-]*|no\s+one|nobody|none)\s+"
-        r"(?:(?:does|did|will|can|should)\s+)?not\s+"
-        r"(?P<verb>[A-Za-z]+)(?:\s+(?P<object>[^.;?!\n]+))?"
+        r"(?:(?P<aux>does|did|will|can|should)\s+not\s+|"
+        r"(?P<contract>doesn't|didn't|won't|can't|shouldn't)\s+)"
+        r"(?P<verb>[A-Za-z]+)(?:\s+(?P<object>[^,.;?!\n]+))?"
     )
     findings: list[dict[str, Any]] = []
     for match in negative_pattern.finditer(text):
         subject = re.sub(r"\s+", " ", match.group("subject")).casefold()
         verb = _normalise_action_verb(match.group("verb"))
         object_text = (match.group("object") or "").strip()
+        sentence_start = max(text.rfind(".", 0, match.start()), text.rfind("?", 0, match.start()), text.rfind("!", 0, match.start())) + 1
+        question_sentence = text[sentence_start: text.find(".", match.end()) if text.find(".", match.end()) >= 0 else len(text)]
+        # A conditional premise is not a literal prohibition.  Leave it for
+        # semantic reasoning instead of turning the hypothetical into a fact.
+        if re.match(r"(?is)^\s*(if|unless|when|whenever)\b", question_sentence):
+            findings.append({
+                "status": "UNKNOWN",
+                "code": "conditional_action_claim",
+                "detail": "Action constraint occurs in a conditional or hypothetical premise.",
+                "subject": subject,
+                "action": f"{verb} {object_text}".strip(),
+            })
+            continue
         verb_forms = {verb, f"{verb}s", f"{verb}es", f"{verb}ed", f"{verb}d", f"{verb}ing"}
         if verb and verb[-1] not in "aeiouy":
             verb_forms.update({f"{verb}{verb[-1]}ed", f"{verb}{verb[-1]}ing"})
         verb_pattern = "(?:" + "|".join(sorted((re.escape(item) for item in verb_forms), key=len, reverse=True)) + ")"
+        subject_pattern = rf"\b{re.escape(subject)}\b"
         action_pattern = re.compile(
-            rf"(?i)\b{verb_pattern}\b"
+            rf"(?i){subject_pattern}\s+(?:(?:does|did|will|can|should)\s+)?"
+            rf"(?P<verb>{verb_pattern})\b"
             rf"(?:\s+{re.escape(object_text)})?"
             if object_text
-            else rf"(?i)\b{verb_pattern}\b"
+            else rf"(?i){subject_pattern}\s+(?:(?:does|did|will|can|should)\s+)?{verb_pattern}\b"
         )
         for claim in action_pattern.finditer(response):
-            window = response[max(0, claim.start() - 80):claim.end() + 40].casefold()
-            sentence = response[max(0, response.rfind(".", 0, claim.start()) + 1):
-                                response.find(".", claim.end()) if response.find(".", claim.end()) >= 0 else len(response)]
+            sentence_start = max(response.rfind(".", 0, claim.start()), response.rfind("?", 0, claim.start()), response.rfind("!", 0, claim.start())) + 1
+            sentence_end_candidates = [p for p in (response.find(".", claim.end()), response.find("?", claim.end()), response.find("!", claim.end())) if p >= 0]
+            sentence = response[sentence_start:(min(sentence_end_candidates) if sentence_end_candidates else len(response))]
             sentence_lower = sentence.casefold()
-            if any(word in sentence_lower.split() for word in _CONDITIONAL_WORDS):
+            if re.search(r"(?i)\b(if|unless|when|whenever|would|could|might|possibly|maybe)\b", sentence_lower):
                 findings.append({
                     "status": "UNKNOWN",
                     "code": "conditional_action_claim",
@@ -71,12 +87,15 @@ def verify_question_visible_action_constraints(
                     "action": f"{verb} {object_text}".strip(),
                 })
                 continue
-            if any(re.search(rf"\b{re.escape(word)}\b", window) for word in _NEGATION_WORDS):
-                continue
-            if subject not in {"no one", "nobody", "none"} and not re.search(
-                rf"(?i)\b{re.escape(subject)}\b", response[:claim.end()]
+            if re.search(r"(?i)\bnone\s+of\b", sentence_lower) and re.search(
+                rf"(?i)\b{re.escape(subject)}\b", sentence_lower
             ):
+                # "None of Summer ..." is a collective negation, not an
+                # affirmative action by Summer.
                 continue
+            # The subject-specific pattern above prevents unrelated negations
+            # (for example, 'Alice did not complain') from suppressing or
+            # creating a finding for Walter's action.
             findings.append({
                 "status": "CONTRADICTION",
                 "code": "negated_action_contradiction",

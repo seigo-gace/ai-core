@@ -443,6 +443,11 @@ class SelfCheckParsingTests(unittest.TestCase):
         self.assertFalse(receipt["cove_independence"]["raw_output_persisted"])
         self.assertEqual(receipt["generate_call_count"], 4)
         self.assertIn("INDEPENDENT VERIFICATION OUTPUT", calls[2][-1]["content"])
+        self.assertNotIn("60% remains", "\n".join(
+            str(message.get("content", ""))
+            for message in result.messages_trace
+        ))
+        self.assertTrue(receipt["cove_independence"]["raw_output_forwarded_to_trace"] is False)
 
     def test_malformed_cove_record_does_not_trigger_revision(self):
         q = "Alice spends 20% of her budget, then 25% of the remaining budget. What is left?"

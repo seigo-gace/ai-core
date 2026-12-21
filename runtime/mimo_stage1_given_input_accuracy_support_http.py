@@ -153,6 +153,8 @@ def create_accuracy_support_http_generate(
     revision_max_tokens: int | None = None,
     cache_prompt: bool = True,
     reasoning_budget_tokens: int | None = None,
+    input_token_measurement: Callable[[list[dict[str, str]]], int] | None = None,
+    context_limit: int | None = None,
 ) -> Callable[[list[dict[str, str]]], str]:
     """Return a ``generate`` callback that POSTs locked sampling to a disposable endpoint."""
     if not lead_accuracy_support_run_authorized(env):
@@ -165,6 +167,7 @@ def create_accuracy_support_http_generate(
     if revision_max_tokens is not None:
         locked_stage1_accuracy_support_sampling(max_tokens=revision_max_tokens)
     post = transport or urllib_http_transport
+    capacity_observations: list[dict[str, Any]] = []
 
     def generate(messages: list[dict[str, str]]) -> str:
         is_revision = any(
@@ -182,15 +185,55 @@ def create_accuracy_support_http_generate(
         )
         if is_self_check and self_check_max_tokens is not None:
             effective_max_tokens = self_check_max_tokens
+        request_cache_prompt = bool(cache_prompt)
+        measured_tokens: int | None = None
+        capacity_decision = "static_request"
+        if input_token_measurement is not None:
+            measured_tokens = int(input_token_measurement(messages))
+            if context_limit is not None and context_limit >= 1024:
+                max_input = max_input_tokens_for_context(
+                    context_window=context_limit,
+                    continuation_max_tokens=effective_max_tokens,
+                )
+                if measured_tokens <= max_input:
+                    request_cache_prompt = bool(cache_prompt)
+                    capacity_decision = "within_limit_keep_kv"
+                else:
+                    # Do not silently run an over-capacity prompt with the
+                    # original KV policy.  The existing bounded path has no
+                    # compaction executor, so disable prefix reuse and bound
+                    # the answer reserve rather than claiming compaction ran.
+                    request_cache_prompt = False
+                    available = max(2, context_limit - measured_tokens)
+                    effective_max_tokens = min(effective_max_tokens, available)
+                    capacity_decision = "overflow_disable_kv_bound_answer"
+        effective_reasoning_budget = reasoning_budget_tokens
+        if effective_reasoning_budget is not None:
+            effective_reasoning_budget = min(
+                int(effective_reasoning_budget), max(1, int(effective_max_tokens) - 1)
+            )
         body = build_accuracy_support_http_request_body(
             messages,
             max_tokens=effective_max_tokens,
-            cache_prompt=cache_prompt,
-            reasoning_budget_tokens=reasoning_budget_tokens,
+            cache_prompt=request_cache_prompt,
+            reasoning_budget_tokens=effective_reasoning_budget,
         )
         response = post(url, body)
+        capacity_observations.append({
+            "message_kind": "revision" if is_revision else "self_check" if is_self_check else "independent_cove" if any(
+                str(message.get("content") or "").lstrip().startswith("Independent verification pass.")
+                for message in messages if message.get("role") == "user"
+            ) else "first_pass",
+            "input_tokens": measured_tokens,
+            "context_limit": context_limit,
+            "max_tokens_sent": effective_max_tokens,
+            "reasoning_budget_tokens_sent": effective_reasoning_budget,
+            "cache_prompt_sent": request_cache_prompt,
+            "capacity_decision": capacity_decision,
+        })
         return parse_chat_completion_content(response)
 
+    generate.capacity_observations = capacity_observations  # type: ignore[attr-defined]
     return generate
 
 
@@ -284,6 +327,9 @@ def execute_given_input_accuracy_support_http_run(
             }
         context_measurement_source = "llama_cpp_input_tokens_preflight"
 
+    input_measurement = None
+    if measure_input_tokens:
+        input_measurement = measure
     http_generate = create_accuracy_support_http_generate(
         url,
         env=env,
@@ -293,6 +339,8 @@ def execute_given_input_accuracy_support_http_run(
         revision_max_tokens=revision_max_tokens,
         cache_prompt=cache_prompt,
         reasoning_budget_tokens=reasoning_budget_tokens,
+        input_token_measurement=input_measurement,
+        context_limit=(capacity_judgement or {}).get("context_limit") if capacity_judgement else None,
     )
     started = time.monotonic()
     receipt = execute_given_input_accuracy_support_run(
@@ -337,6 +385,7 @@ def execute_given_input_accuracy_support_http_run(
                 "claimed_applied": False,
                 "plan": budget_plan,
             },
+            "per_request_capacity_observations": getattr(http_generate, "capacity_observations", []),
         }
     )
     return receipt
