@@ -1002,3 +1002,13 @@ The pre-integration B5-W2/W3 isolated run was recovered and preserved at
 one critique and local repair, but zero condition relations and zero structured
 verification records for that item. It therefore remains partial evidence and
 does not promote self-correction or Stage 1 completion.
+
+The compound plan now also reads the existing checkpoint/continuation policy
+contract (`runtime.mimo_stage1_given_input_checkpoint_policy`) instead of
+duplicating its rules. It records the existing protected fields, always-persist
+checkpoint rule, context reserve formula, and the distinction between
+`skip_uncompressed` within the limit and an explicit backend candidate on
+overflow. Native compaction remains candidate-only and local compaction remains
+diagnostic-only after its quality regression. This is a connection to the
+existing continuation owner; it does not claim generic overflow resolution or
+add a second state owner.
