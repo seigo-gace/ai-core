@@ -310,6 +310,13 @@ def reallocate_given_input_thinking_budget(
     if total_parts == 0 or verified_parts == 0 or initial < 0:
         target = min(initial, headroom) if initial >= 0 else initial
         reason = "retain_initial_budget_without_verified_resolved_parts"
+    elif verified_parts == total_parts:
+        # All eligible constraints being mechanically verified does not mean
+        # the answer/revision pass needs one token. Preserve the planner's
+        # difficulty budget and answer reserve; this avoids turning a count of
+        # verified surface conditions into artificial starvation.
+        target = min(initial, headroom)
+        reason = "retain_initial_budget_after_all_constraints_verified"
     else:
         scaled = (initial * unresolved + total_parts - 1) // total_parts
         # Do not use a fixed token floor as a claimed optimum.  The bounded

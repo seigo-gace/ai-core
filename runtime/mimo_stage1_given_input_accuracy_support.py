@@ -1009,6 +1009,36 @@ def deterministic_constraint_audit(
     return issues
 
 
+def canonicalize_explicit_constraints(
+    constraints: Sequence[ExplicitConstraint],
+) -> list[ExplicitConstraint]:
+    """Collapse overlapping same-kind extractor spans for condition accounting.
+
+    The extractor intentionally exposes several useful patterns, but budget
+    accounting must not count ``How many`` and ``How many days are left`` as
+    two independent conditions. Keep the more specific span and preserve
+    order; this is bookkeeping only and does not infer a solution.
+    """
+    canonical: list[ExplicitConstraint] = []
+    for candidate in constraints:
+        replaced = False
+        for index, existing in enumerate(canonical):
+            if existing.kind != candidate.kind:
+                continue
+            existing_span = existing.source_span.casefold()
+            candidate_span = candidate.source_span.casefold()
+            if existing_span in candidate_span:
+                canonical[index] = candidate
+                replaced = True
+                break
+            if candidate_span in existing_span:
+                replaced = True
+                break
+        if not replaced:
+            canonical.append(candidate)
+    return canonical
+
+
 def classify_constraint_verification_states(
     verbatim_question: str,
     answer: str,
@@ -1022,16 +1052,27 @@ def classify_constraint_verification_states(
     never ``VERIFIED``.  This keeps the model responsible for meaning and
     prevents budget reduction from a false negative.
     """
-    constraints = extract_explicit_constraints(verbatim_question)
+    constraints = canonicalize_explicit_constraints(
+        extract_explicit_constraints(verbatim_question)
+    )
     issue_list = list(issues or deterministic_constraint_audit(verbatim_question, answer))
     action_findings = verify_question_visible_action_constraints(verbatim_question, answer)
+    positive_evidence = _deterministic_positive_constraint_evidence(
+        verbatim_question,
+        answer,
+        issue_list,
+    )
     unknown_kinds = {
         str(item.get("constraint_kind") or "")
         for item in action_findings
         if item.get("status") == "UNKNOWN"
     }
-    states: list[dict[str, Any]] = []
+    kind_counts: dict[str, int] = {}
     for constraint in constraints:
+        kind_counts[constraint.kind] = kind_counts.get(constraint.kind, 0) + 1
+    states: list[dict[str, Any]] = []
+    for index, constraint in enumerate(constraints):
+        key = (constraint.kind, constraint.source_span)
         related = [
             item for item in issue_list
             if item.constraint_kind == constraint.kind
@@ -1041,21 +1082,107 @@ def classify_constraint_verification_states(
             )
         ]
         if related:
-            status = "CONTRADICTION"
-            basis = "deterministic_verifier_finding"
+            # A kind-only issue cannot safely identify one of several
+            # same-kind constraints.  Preserve the uncertainty instead of
+            # spreading one finding across unrelated conditions.
+            if kind_counts.get(constraint.kind, 0) > 1:
+                status = "UNKNOWN"
+                basis = "constraint_kind_ambiguous_for_deterministic_finding"
+            else:
+                status = "CONTRADICTION"
+                basis = "deterministic_verifier_finding"
         elif constraint.kind in unknown_kinds:
             status = "UNKNOWN"
             basis = "deterministic_verifier_declined_semantic_judgment"
+        elif key in positive_evidence and kind_counts.get(constraint.kind, 0) == 1:
+            status = "VERIFIED"
+            basis = positive_evidence[key]
         else:
             status = "UNVERIFIED"
             basis = "no_positive_verification_evidence"
         states.append({
+            "constraint_index": index,
             "kind": constraint.kind,
             "source_span": constraint.source_span,
             "status": status,
             "basis": basis,
         })
     return states
+
+
+def _deterministic_positive_constraint_evidence(
+    verbatim_question: str,
+    answer: str,
+    issues: Sequence[ContradictionIssue],
+) -> dict[tuple[str, str], str]:
+    """Return only positive, question-visible evidence safe for budget use.
+
+    A missing contradiction is not evidence.  This helper is intentionally
+    narrow: it marks response-shape constraints and the two deterministic
+    calculations already implemented by the verifier, but never claims that a
+    semantic, ordered, or quantity answer is correct.
+    """
+    constraints = canonicalize_explicit_constraints(
+        extract_explicit_constraints(verbatim_question)
+    )
+    answer_text = (answer or "").strip()
+    evidence: dict[tuple[str, str], str] = {}
+    issue_kinds = {item.constraint_kind for item in issues if item.constraint_kind}
+
+    def add(kind: str, basis: str) -> None:
+        matches = [item for item in constraints if item.kind == kind]
+        if len(matches) == 1 and kind not in issue_kinds:
+            evidence[(matches[0].kind, matches[0].source_span)] = basis
+
+    # A yes/no response is verified only when exactly one explicit response is
+    # present; explanatory prose or both values remain unverified.
+    if any(item.kind == "yes_no_response" for item in constraints):
+        responses = re.findall(r"(?i)\b(?:yes|no)\b", answer_text)
+        if len(responses) == 1:
+            add("yes_no_response", "deterministic_exact_yes_no_response_shape")
+
+    # Multiple-choice verification is limited to the explicit contract that a
+    # listed choice was selected.  It is not a claim that the selected choice
+    # is the semantically correct answer.
+    if any(item.kind == "multiple_choice" for item in constraints):
+        options = _multiple_choice_option_map(verbatim_question)
+        selected = _answer_selected_choice_letter(answer_text, set(options))
+        if selected is not None:
+            add("multiple_choice", "deterministic_listed_choice_selection")
+
+    # The exact last-letter result is fully derivable from the quoted words;
+    # length alone is deliberately insufficient.
+    if any(item.kind == "last_letter_concatenation" for item in constraints):
+        quoted = re.search(r'"([^"]+)"', verbatim_question)
+        expected = "".join(word[-1] for word in quoted.group(1).split()) if quoted else ""
+        letters_only = re.sub(r"[^a-zA-Z]", "", answer_text).casefold()
+        if expected and letters_only == expected.casefold():
+            add("last_letter_concatenation", "deterministic_exact_last_letter_result")
+
+    # Reuse the existing generic percentage-chain verifier's supported
+    # structure, but require an exact calculated result before marking it
+    # VERIFIED.  Unsupported numeric problems remain UNVERIFIED.
+    if any(item.kind == "percentage_or_rate" for item in constraints):
+        question = verbatim_question or ""
+        if (
+            re.search(r"(?i)\bof\s+the\s+remaining\b", question)
+            and re.search(r"(?i)\b(?:the\s+)?(?:rest|remaining|left)\b", question)
+            and not re.search(r"(?i)\btotal\s+(?:amount\s+)?spent\b", question)
+        ):
+            percentages = [
+                value for value in re.findall(r"(?i)\b(\d+(?:\.\d+)?)\s*%", question)
+            ]
+            answer_percentages = re.findall(r"(?i)(-?\d+(?:\.\d+)?)\s*%", answer_text)
+            if len(percentages) >= 2 and answer_percentages:
+                from decimal import Decimal, InvalidOperation
+                try:
+                    first, second = (Decimal(value) for value in percentages[:2])
+                    expected = (Decimal(100) - first) * (Decimal(100) - second) / Decimal(100)
+                    if expected == Decimal(answer_percentages[-1]):
+                        add("percentage_or_rate", "deterministic_exact_percentage_chain")
+                except InvalidOperation:
+                    pass
+    return evidence
 
 
 def verified_constraint_count(states: Sequence[Mapping[str, Any]]) -> int:
@@ -1270,7 +1397,9 @@ def build_compound_reasoning_support_plan(
         "dynamic_budget_linkage": {
             "plan": budget_plan,
             "focus": {
-                "deterministic_constraints_checked": len(extract_explicit_constraints(verbatim_question)),
+                "deterministic_constraints_checked": len(canonicalize_explicit_constraints(
+                    extract_explicit_constraints(verbatim_question)
+                )),
                 "deterministic_issues_remaining": deterministic_issue_count,
                 "semantic_refutation_scope": "unresolved_meaning_and_counterexample_review",
                 "constraint_verification_states": states,
@@ -1413,7 +1542,9 @@ def run_bounded_two_pass(
     )
     budget_reallocation = reallocate_given_input_thinking_budget(
         compound_plan["dynamic_budget_linkage"]["plan"],
-        total_parts=len(extract_explicit_constraints(verbatim_question)),
+        total_parts=len(canonicalize_explicit_constraints(
+            extract_explicit_constraints(verbatim_question)
+        )),
         verified_parts=verified_constraint_count(constraint_states),
         completion_max_tokens=completion_max_tokens,
     )
@@ -1497,7 +1628,9 @@ def run_bounded_two_pass(
         if callable(budget_setter) and wire_planned_budget:
             revision_reallocation = reallocate_given_input_thinking_budget(
                 compound_plan["dynamic_budget_linkage"]["plan"],
-                total_parts=max(1, len(extract_explicit_constraints(verbatim_question))),
+                total_parts=max(1, len(canonicalize_explicit_constraints(
+                    extract_explicit_constraints(verbatim_question)
+                ))),
                 verified_parts=verified_constraint_count(constraint_states),
                 completion_max_tokens=completion_max_tokens,
             )

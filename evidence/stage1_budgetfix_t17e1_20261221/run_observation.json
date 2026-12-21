@@ -1,0 +1,64 @@
+{
+  "schema": "ai-core.stage1-budgetfix-t17e1-observation/v1",
+  "source_revision": "24ee9563418faca55e4022bc230a8801a5904a3f",
+  "item": "arxiv2305.04091v3:A1.T17:e1",
+  "run_identity": "mimo-stage1-budgetfix-t17e1-20261221",
+  "model_container": "mimo-stage1-budgetfix-t17e1-20261221",
+  "model_container_mutated": false,
+  "image": "ghcr.io/ggml-org/llama.cpp:server-b13409@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+  "runtime": {
+    "cpuset": "0-7",
+    "threads": 6,
+    "context": 16384,
+    "temperature": 0.4,
+    "seed": 1,
+    "server_max_tokens": 1024
+  },
+  "server_observation": {
+    "status": "COMPLETED_BY_SERVER",
+    "request_count": 3,
+    "requests": [
+      {
+        "task": 0,
+        "prompt_tokens": 289,
+        "generated_tokens": 536,
+        "prefill_ms": 7740.24,
+        "decode_ms": 44423.24,
+        "total_ms": 52163.47,
+        "graphs_reused": 533
+      },
+      {
+        "task": 539,
+        "prompt_tokens": 165,
+        "generated_tokens": 22,
+        "prefill_ms": 4608.74,
+        "decode_ms": 1841.24,
+        "total_ms": 6449.98,
+        "graphs_reused": 553
+      },
+      {
+        "task": 563,
+        "prompt_tokens": 759,
+        "generated_tokens": 196,
+        "prefill_ms": 20815.56,
+        "decode_ms": 16934.43,
+        "total_ms": 37749.99,
+        "graphs_reused": 746
+      }
+    ],
+    "source": "llama.cpp server timing log",
+    "raw_response_bodies_available": false
+  },
+  "structured_runner_result": {
+    "status": "UNKNOWN",
+    "reason": "collector stdout was not persisted; no answer, grader, receipt, budget-application, or revision claim is made",
+    "independent_cove": "UNKNOWN",
+    "self_correction": "UNKNOWN",
+    "budget_backend_application": "UNKNOWN"
+  },
+  "interpretation": {
+    "usable_for": ["server-side request count", "prefill/decode timing", "token counts", "KV graph reuse"],
+    "not_usable_for": ["quality", "CoVe disagreement", "local repair", "actual budget application", "Stage 1 acceptance"],
+    "rerun": false
+  }
+}

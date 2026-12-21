@@ -1149,3 +1149,30 @@ question specifies one and returns ``UNKNOWN`` for the same subject/action
 with a different or missing object. This prevents an object mismatch from
 being silently promoted to a contradiction; conditional and unsupported
 negation scope remains model-owned.
+
+## Stage 1 budget-state evidence correction (2026-12-21)
+
+The first overflow/reallocation implementation correctly stopped treating a
+missing contradiction as proof of resolution, but its state classifier had no
+positive evidence path. The correction keeps the safe default and adds a
+narrow positive path only for deterministic facts already fully computable
+from the visible question and answer: an exact supported percentage-chain
+result, an exact quoted last-letter result, a listed-choice selection, or an
+unambiguous Yes/No response shape. It does not mark semantic quantities,
+ordering, ambiguity, or unsupported numeric forms as ``VERIFIED``. Unknown and
+unverified conditions remain budget-protected.
+
+Condition accounting canonicalizes overlapping same-kind extractor spans so a
+single finding cannot be spread across ``How many`` and its more specific
+``How many ... remain`` span. If a kind-only finding is still ambiguous, the
+state is ``UNKNOWN`` rather than a broad contradiction. When every eligible
+condition is mechanically verified, the difficulty planner retains its
+planned budget and answer reserve instead of starving the bounded revision
+pass; verified evidence is not a fixed-token optimum. Focused non-inference
+tests cover the positive evidence, unsupported numeric preservation, duplicate
+span handling, independent-CoVe budget protection, and overflow boundary.
+
+The persisted T17e1 server observation remains separate from this source
+correction: the server completed three requests and exposed timings, but the
+collector did not persist its structured response, so quality, CoVe
+disagreement, local repair, and backend budget application remain UNKNOWN.

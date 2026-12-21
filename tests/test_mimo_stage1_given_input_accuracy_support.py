@@ -227,6 +227,26 @@ class ConstraintExtractionTests(unittest.TestCase):
 
 
 class DeterministicAuditTests(unittest.TestCase):
+    def test_explicit_deterministic_evidence_can_produce_verified_state(self):
+        q = (
+            "Alice spends 20% of her budget, then 25% of the remaining budget. "
+            "What is the percentage left for the rest?"
+        )
+        states = classify_constraint_verification_states(q, "60% remains.")
+        percentage_states = [
+            item for item in states if item["kind"] == "percentage_or_rate"
+        ]
+        self.assertEqual(len(percentage_states), 1)
+        self.assertEqual(percentage_states[0]["status"], "VERIFIED")
+        self.assertEqual(verified_constraint_count(states), 1)
+
+    def test_semantic_or_unsupported_numeric_constraint_stays_unverified(self):
+        q = "How many days are left in the week after removing 2 days?"
+        states = classify_constraint_verification_states(q, "5 days remain.")
+        self.assertTrue(states)
+        self.assertNotIn("VERIFIED", {item["status"] for item in states})
+        self.assertEqual(verified_constraint_count(states), 0)
+
     def test_silent_verifier_result_is_unverified_not_verified(self):
         q = "What is 2 + 2? Plain text only."
         states = classify_constraint_verification_states(q, "4")
