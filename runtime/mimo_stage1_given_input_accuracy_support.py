@@ -637,9 +637,26 @@ def build_self_check_messages(
     deterministic_issues: Sequence[ContradictionIssue] | None = None,
     condition_relations: Sequence[dict[str, Any]] | None = None,
     independent_verification: str | None = None,
+    constraint_states: Sequence[Mapping[str, Any]] | None = None,
 ) -> list[dict[str, str]]:
     constraints = extract_explicit_constraints(verbatim_question)
-    checklist = "\n".join(f"- [{c.kind}] {c.text}" for c in constraints) or "- (none extracted)"
+    verified_for_reduction = {
+        int(state["constraint_index"])
+        for state in (constraint_states or [])
+        if state.get("status") == "VERIFIED"
+        and state.get("reasoning_reduction_eligible") is True
+        and isinstance(state.get("constraint_index"), int)
+    }
+    remaining_constraints = [
+        constraint
+        for index, constraint in enumerate(constraints)
+        if index not in verified_for_reduction
+    ]
+    checklist = (
+        "\n".join(f"- [{c.kind}] {c.text}" for c in remaining_constraints)
+        if remaining_constraints
+        else "- (all mechanically verified constraints omitted; inspect semantic and adversarial risks)"
+    )
     audit = deterministic_issues or []
     audit_text = "\n".join(f"- [{item.code}] {item.detail}" for item in audit) or "- (none)"
     relation_text = "\n".join(
@@ -1638,6 +1655,7 @@ def run_bounded_two_pass(
             deterministic_issues=det_issues,
             condition_relations=condition_relations,
             independent_verification=independent_cove_raw if independent_cove else None,
+            constraint_states=constraint_states,
         )
         # Do not persist the independent model's raw answer in the trace.  It
         # is supplied to the model for this call only and is represented in

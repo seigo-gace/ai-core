@@ -1268,3 +1268,17 @@ When ``receipt_path`` is omitted, the adapter explicitly reports no durable
 checkpoint path and does not claim persistence. These checks cover the
 collector contract only; an actual model run still requires an explicit path,
 readback of the resulting receipt, and separate COM_TRC/backend evidence.
+
+## Stage 1 unresolved-constraint focus (2026-12-21)
+
+The existing bounded self-check now receives the same per-constraint
+verification states used by the budget policy. It omits only constraints whose
+state is ``VERIFIED`` and ``reasoning_reduction_eligible=true`` from the
+repeated checklist; format-only, UNKNOWN, UNVERIFIED, and contradictory states
+remain in scope. The verbatim question is always retained, so this is not a
+lossy context rewrite and does not let a missing verifier result reduce model
+responsibility. This reuses the existing two-pass path and adds no loop, store,
+or new verifier rule. The focused contract test proves that a verified
+mechanical condition is omitted while an unverified condition remains. It is an
+execution-path improvement, not evidence of model accuracy or efficiency until
+a later matched real-model evaluation.

@@ -522,6 +522,33 @@ class LockedSixteenS12RegressionTests(unittest.TestCase):
 
 
 class SelfCheckParsingTests(unittest.TestCase):
+    def test_self_check_focuses_on_unverified_constraints(self):
+        q = 'Take the last letters of each words in "Lino Mariel" and concatenate them. Answer yes or no.'
+        states = [
+            {
+                "constraint_index": 0,
+                "status": "VERIFIED",
+                "reasoning_reduction_eligible": True,
+            },
+            {
+                "constraint_index": 1,
+                "status": "UNVERIFIED",
+                "reasoning_reduction_eligible": False,
+            },
+        ]
+        messages = build_self_check_messages(
+            q,
+            "ol. Yes.",
+            constraint_states=states,
+        )
+        prompt = messages[-1]["content"]
+        checklist = prompt.split(
+            "EXPLICIT CONSTRAINT CHECKLIST (from the question text only):\n", 1
+        )[1].split("\nQUESTION-VISIBLE AUDIT OBSERVATIONS:", 1)[0]
+        self.assertNotIn("[last_letter_concatenation]", checklist)
+        self.assertIn("[yes_no_response]", checklist)
+        self.assertIn("Lino Mariel", prompt)
+
     def test_parse_no_contradiction(self):
         found, issues = parse_self_check_verdict(
             "All consistent.\n" + _VERDICT_NO,
