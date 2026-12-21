@@ -92,6 +92,9 @@ class PublicAssetReceiptTests(unittest.TestCase):
         self.assertEqual(plan["context_kv_linkage"]["action"], "verbatim_question_plus_existing_kv_reuse")
         self.assertFalse(plan["dynamic_budget_linkage"]["backend_application_claimed"])
         self.assertFalse(plan["bounded_execution"]["new_loop"])
+        self.assertTrue(plan["checkpoint_continuation_linkage"]["always_persist_checkpoint"])
+        self.assertEqual(plan["checkpoint_continuation_linkage"]["checkpoint_decision"], "skip_uncompressed")
+        self.assertEqual(plan["checkpoint_continuation_linkage"]["computed_max_input_tokens"], 14336)
 
     def test_compound_plan_marks_overflow_compaction_as_candidate_only(self):
         plan = build_compound_reasoning_support_plan(
@@ -105,6 +108,10 @@ class PublicAssetReceiptTests(unittest.TestCase):
             "bounded_restore_then_native_compaction_candidate",
         )
         self.assertEqual(plan["context_kv_linkage"]["overflow_compaction"], "candidate_only_not_default")
+        self.assertEqual(
+            plan["checkpoint_continuation_linkage"]["checkpoint_decision"],
+            "existing_policy_selects_backend_candidate_only",
+        )
 
 
 class ConstraintExtractionTests(unittest.TestCase):

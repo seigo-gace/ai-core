@@ -19,6 +19,10 @@ from runtime.mimo_given_input_difficulty import (
     extract_given_input_difficulty_features,
     plan_given_input_thinking_budget,
 )
+from runtime.mimo_stage1_given_input_checkpoint_policy import (
+    max_input_tokens_for_context,
+    stage1_checkpoint_policy_rules,
+)
 
 _SCHEMA = "ai-core.mimo-stage1-given-input-accuracy-support/v1"
 _MAX_REVISION_PASSES = 1
@@ -1064,6 +1068,13 @@ def build_compound_reasoning_support_plan(
         context_action = "bounded_restore_then_native_compaction_candidate"
     else:
         context_action = "verbatim_question_plus_existing_kv_reuse"
+    checkpoint_rules = stage1_checkpoint_policy_rules()
+    if context_tokens is None or context_limit is None:
+        checkpoint_decision = "unobserved_pending_existing_policy"
+    elif context_fit == "within_limit":
+        checkpoint_decision = "skip_uncompressed"
+    else:
+        checkpoint_decision = "existing_policy_selects_backend_candidate_only"
 
     return {
         "schema": "ai-core.mimo-stage1-compound-reasoning-support-plan/v1",
@@ -1094,6 +1105,22 @@ def build_compound_reasoning_support_plan(
             "cache_prompt_requested": bool(cache_prompt),
             "cache_reuse_claimed": False,
             "overflow_compaction": "candidate_only_not_default",
+        },
+        "checkpoint_continuation_linkage": {
+            "policy_schema": checkpoint_rules["schema"],
+            "source": "runtime.mimo_stage1_given_input_checkpoint_policy",
+            "always_persist_checkpoint": checkpoint_rules["checkpoint"]["always_persist"],
+            "protected_fields": list(checkpoint_rules["checkpoint"]["protected_fields"]),
+            "checkpoint_decision": checkpoint_decision,
+            "max_input_tokens_formula": checkpoint_rules["context"]["max_input_tokens_formula"],
+            "computed_max_input_tokens": (
+                max_input_tokens_for_context(context_window=context_limit)
+                if context_limit is not None else None
+            ),
+            "native_compaction": "explicit_candidate_only",
+            "local_compaction": "explicit_diagnostic_only_rejected_for_adoption",
+            "continuation_tail": "existing_policy_appends_exactly_once",
+            "new_state_owner": False,
         },
         "public_algorithm_adaptations": [
             "Self-Refine: concrete critique before revision",
