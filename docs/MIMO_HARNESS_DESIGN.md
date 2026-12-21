@@ -1015,13 +1015,15 @@ add a second state owner.
 
 ## Stage 1 generic verification and lifecycle evidence (2026-12-21)
 
-The percentage-chain check is now a generic question-visible deterministic
-verifier in `runtime/mimo_stage1_deterministic_verifier.py`, using only the
-Python standard library (`Decimal` and regular expressions). It has no Gold
+The percentage-chain check is now one case of a generic question-visible
+deterministic verifier interface in
+`runtime/mimo_stage1_deterministic_verifier.py`, using only the Python standard
+library (`Decimal` and regular expressions). The implemented case has no Gold
 answer, task ID, or problem-specific handler. The existing support path adapts
 its findings into the bounded self-check/local-repair transition; semantic
-interpretation remains with MiMo. New numeric checks must remain cases of this
-generic verifier rather than accumulating task-specific functions.
+interpretation remains with MiMo. New numeric, unit, order, or dependency
+checks must remain generic verifier cases rather than accumulating
+task-specific functions.
 
 CoVe records are now effective evidence: a bounded self-check containing a
 complete `VERIFY_Q`/`VERIFY_A`/`VERIFY_STATUS=FAIL` record enters the existing

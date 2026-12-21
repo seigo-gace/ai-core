@@ -110,7 +110,7 @@ class BoundedTwoPassResult:
 
         return {
             "difficulty_planner": entry(
-                "difficulty_planner", connected="AVAILABLE", executed="PLANNED"
+                "difficulty_planner", connected="AVAILABLE", executed="EXECUTED"
             ),
             "question_visible_deterministic_audit": entry(
                 "question_visible_deterministic_audit",
@@ -120,7 +120,11 @@ class BoundedTwoPassResult:
             "condition_dependency_integrity": entry(
                 "condition_dependency_integrity",
                 connected="AVAILABLE",
-                executed="EXECUTED" if self.condition_relation_count else "NOT_EXECUTED",
+                executed=(
+                    "EXECUTED"
+                    if self.condition_relation_count
+                    else "NO_APPLICABLE_RELATION"
+                ),
             ),
             "self_refine_critique": entry(
                 "self_refine_critique",
@@ -759,7 +763,10 @@ def _no_flip_actor_names(question: str) -> set[str]:
 
 def _answer_claims_coin_flip_contradiction(question: str, answer: str) -> str | None:
     al = answer.casefold()
-    if re.search(r"(?i)\b(none|nobody|no one) of\b.+\bflipped the coin\b", answer):
+    if re.search(
+        r"(?i)\b(?:none|nobody|no one)\s+(?:of\s+[^.\n]+\s+)?flipped the coin\b",
+        answer,
+    ):
         return None
     if re.search(r"(?i)\bwithout\b.+\bflipping the coin\b", answer):
         return None

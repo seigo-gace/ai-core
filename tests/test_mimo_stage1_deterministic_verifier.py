@@ -30,6 +30,15 @@ class DeterministicVerifierTests(unittest.TestCase):
             verify_question_visible_numeric_constraints(question, "50% is the total."), []
         )
 
+    def test_does_not_treat_total_spent_as_remaining_result(self):
+        question = (
+            "A fund spends 20% of its budget, then 25% of the remaining budget. "
+            "What was the total amount spent?"
+        )
+        self.assertEqual(
+            verify_question_visible_numeric_constraints(question, "40% was spent."), []
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

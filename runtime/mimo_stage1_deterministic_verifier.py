@@ -36,16 +36,20 @@ def verify_question_visible_numeric_constraints(
     question: str,
     answer: str,
 ) -> list[dict[str, Any]]:
-    """Return generic findings for literal percentage-chain inconsistencies.
+    """Return findings through the generic numeric verifier interface.
 
-    The pattern is deliberately structural: two visible percentages, a
-    percentage of ``the remaining``, and a ``rest`` result. It does not use a
-    gold answer or a task identifier and does not infer a hidden interpretation.
+    The currently implemented pattern is deliberately structural: two visible
+    percentages, a percentage of ``the remaining``, and a ``rest`` result. It
+    does not use a gold answer or a task identifier and does not infer a hidden
+    interpretation. Other numeric/unit/order cases must be added as generic
+    verifier cases, not as task-specific handlers.
     """
     text = question or ""
     if not re.search(r"(?i)\bof\s+the\s+remaining\b", text):
         return []
-    if not re.search(r"(?i)\b(?:the\s+)?rest\b|\bremaining\b", text):
+    if not re.search(r"(?i)\b(?:the\s+)?(?:rest|remaining|left)\b", text):
+        return []
+    if re.search(r"(?i)\btotal\s+(?:amount\s+)?spent\b", text):
         return []
     percentages = _percentages(text)
     if len(percentages) < 2 or not all(Decimal(0) <= value <= Decimal(100) for value in percentages[:2]):

@@ -246,6 +246,17 @@ class DeterministicAuditTests(unittest.TestCase):
         issues = deterministic_constraint_audit(q, "Yes. Walter flipped the coin.")
         self.assertIn("no_flip_contradiction", {i.code for i in issues})
 
+    def test_t26_negative_plural_claim_is_not_a_flip_contradiction(self):
+        q = (
+            "A coin is heads up. Walter does not flip the coin. "
+            "Mikayla does not flip the coin. Is the coin still heads up?"
+        )
+        issues = deterministic_constraint_audit(
+            q,
+            "Yes. No one flipped the coin, so it remains heads up.",
+        )
+        self.assertNotIn("no_flip_contradiction", {i.code for i in issues})
+
     def test_t26_yes_no_extracted_and_missing_yes_flagged(self):
         q = (
             "A coin is heads up. Walter does not flip the coin. "
@@ -391,6 +402,33 @@ class SelfCheckParsingTests(unittest.TestCase):
         self.assertTrue(result.revised)
         self.assertEqual(result.verification_failure_count, 1)
         self.assertIn("cove_verification_failure", [issue.code for issue in result.self_check_issues])
+
+    def test_cove_fail_respects_zero_revision_bound(self):
+        q = "Alice spends 20% of her budget, then 25% of the remaining budget. What is left?"
+        answers = iter([
+            "56.25% remains.",
+            "VERIFY_Q[1]: Does the calculation use the remaining budget?\n"
+            "VERIFY_A[1]: No.\nVERIFY_STATUS[1]=FAIL",
+        ])
+        result = run_bounded_two_pass(
+            q,
+            generate=lambda _messages: next(answers),
+            max_revision_passes=0,
+        )
+        self.assertFalse(result.revised)
+        self.assertEqual(result.verification_failure_count, 1)
+
+    def test_malformed_cove_record_does_not_trigger_revision(self):
+        q = "Alice spends 20% of her budget, then 25% of the remaining budget. What is left?"
+        answers = iter([
+            "60% remains.",
+            "VERIFY_Q[1]: Is the result consistent?\n"
+            "VERIFY_STATUS[1]=FAIL\nVERDICT: NO_CONTRADICTION",
+        ])
+        result = run_bounded_two_pass(q, generate=lambda _messages: next(answers))
+        self.assertFalse(result.revised)
+        self.assertEqual(result.verification_question_count, 0)
+        self.assertGreater(result.verification_malformed_count, 0)
 
     def test_receipt_separates_equipment_lifecycle_stages(self):
         q = "How many remain if you start with 5 and remove 2? Plain text only."
