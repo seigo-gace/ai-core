@@ -96,6 +96,33 @@ class AccuracySupportRunnerGatingTests(unittest.TestCase):
         self.assertTrue(receipt["comparison_baseline"]["remeasure_s12_forbidden"])
         self.assertTrue(receipt["comparison_baseline"]["s12_gold_pass"])
 
+    def test_strict_self_correction_is_promoted_only_for_independent_fail_to_pass(self):
+        responses = iter(
+            [
+                "25%",
+                (
+                    "CRITIQUE[1] STEP=percentage chain; WHY=the remaining percentage was applied "
+                    "to the whole class; IMPACT=wrong remainder\n"
+                    "LOCAL_REPAIR: percentage chain\n"
+                    "VERDICT: CONTRADICTION_FOUND\n"
+                    "- CONTRADICTS: percentage chain"
+                ),
+                "60%",
+            ]
+        )
+
+        def fake_generate(_messages):
+            return next(responses)
+
+        receipt = execute_given_input_accuracy_support_run(
+            "arxiv2305.04091v3:A1.T18:e2",
+            generate=fake_generate,
+            env={_LEAD_AUTH_ENV: "authorized"},
+        )
+        self.assertTrue(receipt["self_correction_evidenced"])
+        self.assertTrue(receipt["accuracy_support"]["self_correction_evidenced"])
+        self.assertTrue(receipt["accuracy_support"]["self_correction_evidence_basis"]["independent_final_pass"])
+
 
 if __name__ == "__main__":
     unittest.main()

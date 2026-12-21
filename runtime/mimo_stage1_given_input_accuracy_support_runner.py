@@ -13,6 +13,7 @@ from runtime.mimo_stage1_given_input_accuracy_support import (
     _MAX_REVISION_PASSES,
     build_first_pass_messages,
     build_given_input_accuracy_support_receipt_from_result,
+    model_self_correction_evidenced,
     prompts_contain_no_gold_leak,
     run_bounded_two_pass,
 )
@@ -162,6 +163,22 @@ def execute_given_input_accuracy_support_run(
     first_pass_grade = grade_continuation_against_gold(item, result.first_answer)
     final_grade = grade_continuation_against_gold(item, result.final_answer)
     s12_grade = grade_continuation_against_gold(item, s12_text)
+    strict_self_correction = model_self_correction_evidenced(
+        result,
+        first_pass_grade,
+        final_grade,
+    )
+    support_receipt["self_correction_evidenced"] = strict_self_correction
+    support_receipt["self_correction_evidence_basis"] = {
+        "independent_first_pass_fail": not bool(first_pass_grade.get("pass")),
+        "independent_final_pass": bool(final_grade.get("pass")),
+        "single_revision": bool(result.revised),
+        "structured_critique": bool(result.critique_found),
+        "failed_verification_or_local_repair": bool(
+            result.verification_failure_count > 0 or result.local_repair_requested
+        ),
+        "gold_in_prompt": not bool(support_receipt.get("no_gold_in_prompts")),
+    }
 
     return {
         "schema": _SCHEMA,
@@ -175,7 +192,7 @@ def execute_given_input_accuracy_support_run(
         "runner_wired_into_stage1_given_input": False,
         "stage1_complete": False,
         "falsification_evidenced": False,
-        "self_correction_evidenced": False,
+        "self_correction_evidenced": strict_self_correction,
         "two_pass_bounds": {"max_revision_passes": _MAX_REVISION_PASSES},
         "grading_policy": "independent_gold_after_generation_only",
         "wall_time_seconds": wall_time_seconds,
