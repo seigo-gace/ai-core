@@ -432,6 +432,64 @@ class AccuracySupportHttpFakeTransportTests(unittest.TestCase):
         self.assertEqual(checkpoints[1]["message_kind"], "self_check")
         self.assertEqual(len(checkpoints[0]["response_sha256"]), 64)
 
+    def test_receipt_path_persists_failed_timeout_before_reraising(self):
+        def timeout_transport(_url: str, _body: dict) -> dict:
+            raise TimeoutError("mock completion timeout")
+
+        with tempfile.TemporaryDirectory() as directory:
+            receipt_path = Path(directory) / "timeout-receipt.json"
+            with self.assertRaises(TimeoutError):
+                execute_given_input_accuracy_support_http_run(
+                    "arxiv2305.04091v3:A1.T17:e1",
+                    endpoint_url="http://127.0.0.1:18420/v1/chat/completions",
+                    env={_LEAD_AUTH_ENV: "1"},
+                    transport=timeout_transport,
+                    wire_planned_budget=True,
+                    receipt_path=receipt_path,
+                )
+            persisted = json.loads(receipt_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(persisted["status"], "FAILED")
+        self.assertEqual(persisted["request_count"], 0)
+        self.assertEqual(persisted["failure"]["type"], "TimeoutError")
+        self.assertEqual(persisted["item_id"], "arxiv2305.04091v3:A1.T17:e1")
+        self.assertTrue(persisted["budget"]["planned"])
+        self.assertEqual(persisted["budget"]["requested_reasoning_budget_tokens"], 320)
+
+    def test_receipt_path_persists_forced_interrupt_before_reraising(self):
+        def interrupt_transport(_url: str, _body: dict) -> dict:
+            raise KeyboardInterrupt()
+
+        with tempfile.TemporaryDirectory() as directory:
+            receipt_path = Path(directory) / "interrupt-receipt.json"
+            with self.assertRaises(KeyboardInterrupt):
+                execute_given_input_accuracy_support_http_run(
+                    "arxiv2305.04091v3:A1.T17:e1",
+                    endpoint_url="http://127.0.0.1:18420/v1/chat/completions",
+                    env={_LEAD_AUTH_ENV: "1"},
+                    transport=interrupt_transport,
+                    receipt_path=receipt_path,
+                )
+            persisted = json.loads(receipt_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(persisted["status"], "FAILED")
+        self.assertEqual(persisted["failure"]["type"], "KeyboardInterrupt")
+
+    def test_receipt_path_unspecified_does_not_claim_persistence(self):
+        scripted = iter(["The wage is $97, option (D).", _VERDICT_NO])
+
+        def fake_transport(_url: str, _body: dict) -> dict:
+            return {"choices": [{"message": {"content": next(scripted)}}]}
+
+        receipt = execute_given_input_accuracy_support_http_run(
+            "arxiv2305.04091v3:A1.T17:e1",
+            endpoint_url="http://127.0.0.1:18420/v1/chat/completions",
+            env={_LEAD_AUTH_ENV: "1"},
+            transport=fake_transport,
+        )
+        self.assertIsNone(receipt["durable_checkpoint_path"])
+        self.assertEqual(receipt["durable_request_checkpoints"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

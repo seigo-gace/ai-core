@@ -457,15 +457,20 @@ def execute_given_input_accuracy_support_http_run(
     item: dict[str, Any] | None = None
     durable_requests: list[dict[str, Any]] = []
 
-    def persist_request_checkpoint(record: dict[str, Any]) -> None:
+    started_at = time.time()
+
+    def write_durable_checkpoint(
+        *,
+        status: str,
+        failure: dict[str, str] | None = None,
+    ) -> None:
         if receipt_path is None:
             return
-        durable_requests.append(dict(record))
         target = Path(receipt_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "schema": "ai-core.mimo-stage1-given-input-accuracy-support-http-checkpoint/v1",
-            "status": "RUNNING",
+            "status": status,
             "item_id": item_id,
             "started_at": started_at,
             "request_count": len(durable_requests),
@@ -476,7 +481,14 @@ def execute_given_input_accuracy_support_http_run(
                 "source": context_measurement_source,
                 "capacity_judgement": capacity_judgement,
             },
+            "budget": {
+                "planned": wire_planned_budget,
+                "requested_reasoning_budget_tokens": reasoning_budget_tokens,
+                "plan": budget_plan,
+            },
         }
+        if failure is not None:
+            payload["failure"] = dict(failure)
         temporary = target.with_name(f".{target.name}.tmp-{os.getpid()}")
         temporary.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
@@ -484,7 +496,17 @@ def execute_given_input_accuracy_support_http_run(
         )
         os.replace(temporary, target)
 
-    started_at = time.time()
+    def persist_request_checkpoint(record: dict[str, Any]) -> None:
+        if receipt_path is None:
+            return
+        durable_requests.append(dict(record))
+        write_durable_checkpoint(status="RUNNING")
+
+    # Establish a durable run identity before any model-facing or tokenizer
+    # operation. This leaves an auditable RUNNING state even if the session
+    # times out before its first completed response.
+    write_durable_checkpoint(status="RUNNING")
+
     if wire_planned_budget or measure_input_tokens:
         item = next(
             candidate for candidate in load_gold_lock(gold_lock_path)["included_items"]
@@ -583,18 +605,32 @@ def execute_given_input_accuracy_support_http_run(
         durable_checkpoint=persist_request_checkpoint if receipt_path is not None else None,
     )
     started = time.monotonic()
-    receipt = execute_given_input_accuracy_support_run(
-        item_id,
-        generate=http_generate,
-        gold_lock_path=gold_lock_path,
-        s12_results_dir=s12_results_dir,
-        env=env,
-        completion_max_tokens=max_tokens,
-        context_tokens=context_tokens,
-        context_measurement_source=context_measurement_source,
-        independent_cove=independent_cove,
-        wire_planned_budget=wire_planned_budget,
-    )
+    try:
+        receipt = execute_given_input_accuracy_support_run(
+            item_id,
+            generate=http_generate,
+            gold_lock_path=gold_lock_path,
+            s12_results_dir=s12_results_dir,
+            env=env,
+            completion_max_tokens=max_tokens,
+            context_tokens=context_tokens,
+            context_measurement_source=context_measurement_source,
+            independent_cove=independent_cove,
+            wire_planned_budget=wire_planned_budget,
+        )
+    except BaseException as exc:
+        # TimeoutError and KeyboardInterrupt are model-free stand-ins for the
+        # two outer termination paths. Persist only bounded diagnostic metadata
+        # before re-raising; response bodies remain governed by the existing
+        # redaction policy.
+        write_durable_checkpoint(
+            status="FAILED",
+            failure={
+                "type": type(exc).__name__,
+                "message": str(exc)[:500],
+            },
+        )
+        raise
     receipt.update(
         {
             "http_adapter_schema": _SCHEMA,

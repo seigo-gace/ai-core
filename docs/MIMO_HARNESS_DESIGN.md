@@ -1251,3 +1251,20 @@ The same leading-token rule is used by the bounded independent-CoVe answer
 signature parser. A prose occurrence of ``yes`` or ``no`` therefore cannot
 create a disagreement signal by itself; the signal remains a comparison hint,
 not a correctness oracle.
+
+## Stage 1 durable termination evidence (2026-12-21)
+
+The HTTP receipt path now writes an atomic ``RUNNING`` checkpoint before the
+first model-facing operation whenever ``receipt_path`` is explicitly supplied.
+Each completed response still replaces that checkpoint with the latest bounded
+turn record. If the injected transport or bounded runner raises a timeout or
+interrupt, the adapter atomically writes a ``FAILED`` checkpoint containing
+only the exception type/message, completed-turn count, context measurement,
+capacity decision, and planned budget metadata, then re-raises. This provides
+a model-free recovery contract for timeout/forced-interrupt testing without
+persisting raw hidden reasoning or inventing a final answer.
+
+When ``receipt_path`` is omitted, the adapter explicitly reports no durable
+checkpoint path and does not claim persistence. These checks cover the
+collector contract only; an actual model run still requires an explicit path,
+readback of the resulting receipt, and separate COM_TRC/backend evidence.
