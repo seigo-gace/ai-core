@@ -371,6 +371,40 @@ class SelfCheckParsingTests(unittest.TestCase):
         self.assertEqual(diagnostics["verification_failure_count"], 0)
         self.assertGreaterEqual(diagnostics["verification_malformed_count"], 2)
 
+    def test_cove_fail_record_enters_bounded_revision_without_verdict(self):
+        q = (
+            "Alice spends 20% of her budget, then 25% of the remaining budget. "
+            "What percentage is left for the rest?"
+        )
+        answers = iter([
+            "56.25% remains.",
+            (
+                "CRITIQUE[1] STEP=calculation; WHY=uses the wrong remainder; IMPACT=wrong result\n"
+                "VERIFY_Q[1]: Does the calculation use the remaining budget?\n"
+                "VERIFY_A[1]: No.\n"
+                "VERIFY_STATUS[1]=FAIL\n"
+                "LOCAL_REPAIR: calculation"
+            ),
+            "60% remains.",
+        ])
+        result = run_bounded_two_pass(q, generate=lambda _messages: next(answers))
+        self.assertTrue(result.revised)
+        self.assertEqual(result.verification_failure_count, 1)
+        self.assertIn("cove_verification_failure", [issue.code for issue in result.self_check_issues])
+
+    def test_receipt_separates_equipment_lifecycle_stages(self):
+        q = "How many remain if you start with 5 and remove 2? Plain text only."
+        answers = iter(["3", "VERDICT: NO_CONTRADICTION"])
+        result = run_bounded_two_pass(q, generate=lambda _messages: next(answers))
+        lifecycle = result.to_receipt()["equipment_lifecycle"]
+        self.assertIn("difficulty_planner", lifecycle)
+        for component in lifecycle.values():
+            self.assertEqual(
+                set(component), {"selection", "connection", "execution", "effect", "adoption"}
+            )
+        self.assertEqual(lifecycle["dynamic_budget"]["effect"]["status"], "UNKNOWN")
+        self.assertEqual(lifecycle["dynamic_budget"]["adoption"]["status"], "NOT_ADOPTED")
+
     def test_missing_verdict_is_not_clean(self):
         found, issues = parse_self_check_verdict("Checklist complete but forgot the verdict.")
         self.assertTrue(found)

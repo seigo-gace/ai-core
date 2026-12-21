@@ -1012,3 +1012,27 @@ overflow. Native compaction remains candidate-only and local compaction remains
 diagnostic-only after its quality regression. This is a connection to the
 existing continuation owner; it does not claim generic overflow resolution or
 add a second state owner.
+
+## Stage 1 generic verification and lifecycle evidence (2026-12-21)
+
+The percentage-chain check is now a generic question-visible deterministic
+verifier in `runtime/mimo_stage1_deterministic_verifier.py`, using only the
+Python standard library (`Decimal` and regular expressions). It has no Gold
+answer, task ID, or problem-specific handler. The existing support path adapts
+its findings into the bounded self-check/local-repair transition; semantic
+interpretation remains with MiMo. New numeric checks must remain cases of this
+generic verifier rather than accumulating task-specific functions.
+
+CoVe records are now effective evidence: a bounded self-check containing a
+complete `VERIFY_Q`/`VERIFY_A`/`VERIFY_STATUS=FAIL` record enters the existing
+single revision path even if the model omitted the explicit contradiction
+verdict. A run with zero structured verification records is still not CoVe
+success. Each selected A-group component also records separate
+`selection`, `connection`, `execution`, `effect`, and `adoption` stages;
+unisolated or unmeasured effects remain `UNKNOWN` and are not promoted.
+
+Focused non-inference coverage for this unit is 83/83. This is an implementation
+and contract checkpoint, not a Stage 1 completion claim. The next model
+measurement must use a different existing failure or Gold item; T18e2, T17e2,
+the KV 2/2 comparisons, and lightweight passing items remain protected from
+repetition.

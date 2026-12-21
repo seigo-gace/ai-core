@@ -23,6 +23,9 @@ from runtime.mimo_stage1_given_input_checkpoint_policy import (
     max_input_tokens_for_context,
     stage1_checkpoint_policy_rules,
 )
+from runtime.mimo_stage1_deterministic_verifier import (
+    verify_question_visible_numeric_constraints,
+)
 
 _SCHEMA = "ai-core.mimo-stage1-given-input-accuracy-support/v1"
 _MAX_REVISION_PASSES = 1
@@ -82,6 +85,69 @@ class BoundedTwoPassResult:
     condition_integrity_check_enabled: bool = False
     compound_reasoning_support_plan: dict[str, Any] = field(default_factory=dict)
 
+    def equipment_lifecycle(self) -> dict[str, dict[str, Any]]:
+        """Record selection through adoption without claiming unmeasured effect."""
+        active = set(self.compound_reasoning_support_plan.get("active_components", []))
+        selected = lambda name: name in active
+
+        def entry(name: str, *, connected: str, executed: str) -> dict[str, Any]:
+            return {
+                "selection": {
+                    "status": "SELECTED" if selected(name) else "NOT_SELECTED",
+                    "basis": "compound_reasoning_support_plan",
+                },
+                "connection": {"status": connected},
+                "execution": {"status": executed},
+                "effect": {
+                    "status": "UNKNOWN",
+                    "basis": "component_effect_not_isolated_in_this_run",
+                },
+                "adoption": {
+                    "status": "NOT_ADOPTED",
+                    "basis": "requires_nonregressing_independent_evidence",
+                },
+            }
+
+        return {
+            "difficulty_planner": entry(
+                "difficulty_planner", connected="AVAILABLE", executed="PLANNED"
+            ),
+            "question_visible_deterministic_audit": entry(
+                "question_visible_deterministic_audit",
+                connected="AVAILABLE",
+                executed="EXECUTED" if self.deterministic_issues or self.first_answer else "NOT_EXECUTED",
+            ),
+            "condition_dependency_integrity": entry(
+                "condition_dependency_integrity",
+                connected="AVAILABLE",
+                executed="EXECUTED" if self.condition_relation_count else "NOT_EXECUTED",
+            ),
+            "self_refine_critique": entry(
+                "self_refine_critique",
+                connected="AVAILABLE",
+                executed="EXECUTED" if self.critique_found else "NOT_EXECUTED",
+            ),
+            "cove_bounded_verification": entry(
+                "cove_bounded_verification",
+                connected="AVAILABLE",
+                executed="EXECUTED" if self.verification_question_count else "NOT_EXECUTED",
+            ),
+            "self_debug_local_repair": entry(
+                "self_debug_local_repair",
+                connected="AVAILABLE",
+                executed="EXECUTED" if self.local_repair_requested else "NOT_EXECUTED",
+            ),
+            "dynamic_budget": entry(
+                "dynamic_budget", connected="PLANNER_ONLY", executed="PLANNED"
+            ),
+            "context_kv": entry(
+                "context_kv", connected="REQUESTED_ONLY", executed="PLANNED"
+            ),
+            "checkpoint_continuation": entry(
+                "checkpoint_continuation", connected="AVAILABLE", executed="PLANNED"
+            ),
+        }
+
     def to_receipt(self) -> dict[str, Any]:
         self_check_skipped = not self.self_check_raw
         if self_check_skipped:
@@ -134,6 +200,7 @@ class BoundedTwoPassResult:
                 "integrity_check_enabled": self.condition_integrity_check_enabled,
             },
             "compound_reasoning_support_plan": dict(self.compound_reasoning_support_plan),
+            "equipment_lifecycle": self.equipment_lifecycle(),
             "public_asset_receipt": self.public_asset_receipt,
             "no_gold_in_prompts": prompts_contain_no_gold_leak(
                 [str(m.get("content", "")) for m in self.messages_trace]
@@ -189,6 +256,13 @@ def public_asset_receipt() -> dict[str, Any]:
                 "reuse_decision": "ADAPT_ALGORITHM_ONLY",
                 "implementation_status": "IMPLEMENTED_MINIMAL_ADAPTATION",
                 "adaptation": "repair_only_criticized_step_in_existing_single_revision_call",
+            },
+            {
+                "name": "Python standard library",
+                "component": "Decimal and regular-expression parsing",
+                "reuse_decision": "DIRECT_USE",
+                "implementation_status": "IMPLEMENTED",
+                "adaptation": "question_visible_numeric_constraint_verification_without_gold_or_task_id",
             },
         ],
     }
@@ -705,30 +779,6 @@ def _answer_claims_coin_flip_contradiction(question: str, answer: str) -> str | 
     return None
 
 
-def _percentage_chain_expected_remaining(question: str) -> float | None:
-    """Return the question-visible remainder for a two-stage percentage chain."""
-    text = question or ""
-    if not re.search(r"(?i)\bof\s+the\s+remaining\b", text):
-        return None
-    if not re.search(r"(?i)\b(?:the\s+)?rest\b|\bremaining\b", text):
-        return None
-    percentages = [
-        float(match.group(1))
-        for match in re.finditer(r"(?i)\b(\d+(?:\.\d+)?)\s*%", text)
-    ]
-    if len(percentages) < 2 or not all(0 <= value <= 100 for value in percentages[:2]):
-        return None
-    first, second = percentages[:2]
-    return (100.0 - first) * (100.0 - second) / 100.0
-
-
-def _answer_last_percentage(answer: str) -> float | None:
-    matches = list(re.finditer(r"(?i)(-?\d+(?:\.\d+)?)\s*%", answer or ""))
-    if not matches:
-        return None
-    return float(matches[-1].group(1))
-
-
 def _yes_no_question(text: str) -> bool:
     stripped = (text or "").strip()
     if not stripped:
@@ -793,21 +843,15 @@ def deterministic_constraint_audit(
                 )
             )
 
-    expected_chain_percentage = _percentage_chain_expected_remaining(q)
-    answer_chain_percentage = _answer_last_percentage(a)
-    if expected_chain_percentage is not None and answer_chain_percentage is not None:
-        if abs(expected_chain_percentage - answer_chain_percentage) > 1e-6:
-            issues.append(
-                ContradictionIssue(
-                    code="percentage_chain_value_mismatch",
-                    detail=(
-                        "Question-visible percentage chain leaves "
-                        f"{expected_chain_percentage:g}% for the rest, but the answer's final "
-                        f"visible percentage is {answer_chain_percentage:g}%."
-                    ),
-                    constraint_kind="percentage_or_rate",
-                )
+    for finding in verify_question_visible_numeric_constraints(q, a):
+        issues.append(
+            ContradictionIssue(
+                code=str(finding["code"]),
+                detail=str(finding["detail"]),
+                constraint_kind=str(finding.get("constraint_kind"))
+                if finding.get("constraint_kind") else None,
             )
+        )
 
     for c in constraints:
         if c.kind == "answer_shape" and "yes" in c.text.casefold() and "no" in c.text.casefold():
@@ -1219,6 +1263,19 @@ def run_bounded_two_pass(
         self_check_raw = generate(check_messages)
         found, model_issues = parse_self_check_verdict(self_check_raw)
         diagnostics = parse_self_check_diagnostics(self_check_raw)
+        verdict_missing = any(issue.code == "self_check_verdict_missing" for issue in model_issues)
+        if diagnostics["verification_failure_count"] > 0 and (not found or verdict_missing):
+            found = True
+            model_issues.append(
+                ContradictionIssue(
+                    code="cove_verification_failure",
+                    detail=(
+                        "CoVe verification recorded "
+                        f"{diagnostics['verification_failure_count']} FAIL result(s) "
+                        "without an explicit contradiction verdict."
+                    ),
+                )
+            )
         all_issues = list(det_issues)
         if found:
             all_issues.extend(model_issues)
