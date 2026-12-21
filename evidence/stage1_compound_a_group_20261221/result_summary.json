@@ -1,0 +1,28 @@
+{
+  "schema": "ai-core.stage1-compound-a-group-result/v1",
+  "source_revision": "8e472dfcac0059388f2d403398689f5b8750a298",
+  "item_id": "arxiv2305.04091v3:A1.T18:e2",
+  "wall_time_seconds": 43.199211,
+  "calls": 3,
+  "first_pass_grade": "PASS",
+  "final_grade": "PASS",
+  "revised": false,
+  "self_correction_evidenced": false,
+  "cove_independent": {"used": true, "status": "PASS", "output_chars": 48, "raw_output_persisted": false},
+  "native_input_tokens": 238,
+  "context_limit": 16384,
+  "max_input_tokens": 14336,
+  "answer_reserve_tokens": 2048,
+  "capacity_fit": "within_limit",
+  "capacity_effect": "keep_existing_kv_reuse",
+  "compaction_executed": false,
+  "reasoning_budget_requested": 512,
+  "reasoning_budget_claimed_applied": false,
+  "prefill_decode_source": "llama.cpp server log",
+  "calls_timing": [
+    {"call": 1, "prompt_tokens": 238, "output_tokens": 85, "prefill_ms": 6590.06, "decode_ms": 6240.34, "prefill_tps": 36.11, "decode_tps": 13.46, "total_ms": 12830.40, "graphs_reused": 83},
+    {"call": 2, "prompt_tokens": 114, "output_tokens": 20, "prefill_ms": 3047.20, "decode_ms": 1383.81, "prefill_tps": 37.41, "decode_tps": 13.73, "total_ms": 4431.00, "graphs_reused": 101},
+    {"call": 3, "prompt_tokens": 587, "output_tokens": 124, "prefill_ms": 15839.04, "decode_ms": 10073.14, "prefill_tps": 37.06, "decode_tps": 12.21, "total_ms": 25912.18, "graphs_reused": 222}
+  ],
+  "interpretation": "Integrated path and measurements were exercised, but T18e2 was already correct on the first pass; no accuracy or self-correction improvement is claimed. Effect/adoption remain UNKNOWN pending a naturally erroneous eligible problem."
+}
