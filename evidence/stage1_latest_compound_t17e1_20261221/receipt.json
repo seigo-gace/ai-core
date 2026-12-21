@@ -1,0 +1,86 @@
+{
+  "run_id": "stage1-latest-compound-t17e1-20261221",
+  "question_id": "arxiv2305.04091v3:A1.T17:e1",
+  "source_revision": "9986e5ccb4e5abda8a88dbdbbeabcf6793311195",
+  "model_image": "ghcr.io/ggml-org/llama.cpp:server-b13409@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+  "model_container": "mimo-stage1-latest-t17e1-20261221",
+  "runtime": {
+    "context_window": 16384,
+    "threads": 6,
+    "cpuset": "0-7",
+    "temperature": 0.4,
+    "seed": 1,
+    "cache_ram_mib": 2048,
+    "ctk": "q8_0",
+    "ctv": "q8_0"
+  },
+  "harness": {
+    "independent_cove_requested": true,
+    "wire_planned_budget": true,
+    "measure_input_tokens": true,
+    "structured_receipt_recovered": false,
+    "structured_receipt_status": "UNKNOWN",
+    "note": "The one-shot harness process completed, but its stdout session was unavailable after output truncation. No quality, CoVe, overflow-delegation, or independent-grading value is inferred from absence of the receipt."
+  },
+  "server_log_observation": {
+    "request_count_observed": 3,
+    "requests": [
+      {
+        "task_tokens": 289,
+        "prompt_tokens": 289,
+        "prompt_ms": 8066.56,
+        "prompt_tokens_per_second": 35.83,
+        "generated_tokens": 536,
+        "decode_ms": 45542.79,
+        "decode_tokens_per_second": 11.75,
+        "total_ms": 53609.35,
+        "reasoning_budget": 320,
+        "budget_event": "activated; exhausted; forced end sequence"
+      },
+      {
+        "task_tokens": 332,
+        "prompt_tokens": 165,
+        "prompt_ms": 4387.73,
+        "prompt_tokens_per_second": 37.60,
+        "generated_tokens": 22,
+        "decode_ms": 1589.49,
+        "decode_tokens_per_second": 13.21,
+        "total_ms": 5977.22,
+        "reasoning_budget": 320,
+        "budget_event": "activated; natural end",
+        "kv_event": "restored checkpoint at n_tokens=167"
+      },
+      {
+        "task_tokens": 926,
+        "prompt_tokens": 759,
+        "prompt_ms": 20327.05,
+        "prompt_tokens_per_second": 37.34,
+        "generated_tokens": 196,
+        "decode_ms": 18018.55,
+        "decode_tokens_per_second": 10.82,
+        "total_ms": 38345.60,
+        "reasoning_budget": 320,
+        "budget_event": "activated; natural end",
+        "kv_event": "restored checkpoint at n_tokens=167"
+      }
+    ],
+    "context_overflow": "not observed in server log",
+    "native_compaction_delegate": "not observed in server log",
+    "checkpoint_restore": "observed on requests 2 and 3",
+    "total_server_timing_ms": 99932.17
+  },
+  "assessment": {
+    "independent_grade": "UNKNOWN",
+    "cove_disagreement": "UNKNOWN",
+    "local_repair": "UNKNOWN",
+    "context_capacity_decision": "UNKNOWN",
+    "backend_budget_application": "OBSERVED_IN_SERVER_LOG",
+    "quality_improvement": "UNKNOWN",
+    "non_regression": "NOT_ASSESSED_BY_THIS_RUN"
+  },
+  "evidence_integrity": {
+    "raw_hidden_reasoning": "not persisted",
+    "source_of_observations": "docker logs from disposable container before removal",
+    "container_removed_after_capture": true
+  }
+}
