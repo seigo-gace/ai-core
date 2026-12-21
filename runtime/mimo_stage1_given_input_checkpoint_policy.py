@@ -64,8 +64,9 @@ def stage1_checkpoint_policy_rules() -> dict[str, Any]:
         "compaction": {
             "skip_when": "protected_given_input_plus_continuation fits locked ctx with answer reserve",
             "compact_when": "estimated_input_exceeds_budget OR explicit_request_compact",
+            "default_overflow_backend": "native",
             "backends": {
-                "local": "prepare_given_input_continuation / protected_compressible_split handoff",
+                "local": "explicit diagnostic override only; not the default after quality regression",
                 "native": "prepare_given_input_native_compact_continuation with anchor-first input",
             },
             "forbidden": ["repair_prompt", "tool_loop_continuation"],
@@ -223,7 +224,7 @@ def decide_compaction(
     estimated_input_tokens: int,
     max_input_tokens: int,
     request_compact: bool = False,
-    compact_backend: CompactBackend = "local",
+    compact_backend: CompactBackend = "native",
 ) -> CompactionDecision:
     if not request_compact and estimated_input_tokens <= max_input_tokens:
         return "skip_uncompressed"
@@ -247,7 +248,7 @@ def apply_stage1_given_input_checkpoint_policy(
     continuation_max_tokens: int = _DEFAULT_CONTINUATION_MAX_TOKENS,
     compaction_buffer: int = _DEFAULT_COMPACTION_BUFFER,
     request_compact: bool = False,
-    compact_backend: CompactBackend = "local",
+    compact_backend: CompactBackend = "native",
     local_max_user_tokens: int = 4096,
     checkpoint_path: Path | None = None,
     estimate_input_tokens: Callable[[list[dict[str, Any]]], int] | None = None,

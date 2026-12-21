@@ -38,7 +38,7 @@ class Stage1CheckpointPolicyUnitTests(unittest.TestCase):
         )
         self.assertEqual(
             decide_compaction(estimated_input_tokens=20_000, max_input_tokens=14336),
-            "compact_local",
+            "compact_native",
         )
         self.assertEqual(
             decide_compaction(
@@ -172,6 +172,31 @@ class Stage1CheckpointPolicyGoldTests(unittest.TestCase):
         self.assertTrue(receipt["handoff"]["meaning_retention_pass"])
         self.assertFalse(receipt["compaction_skipped"])
         self.assertIn("glue", receipt)
+
+    def test_overflow_default_uses_native_without_local_quality_regression(self):
+        calls: list[list[dict]] = []
+
+        def fake_native(msgs, **kwargs):
+            calls.append(list(msgs))
+            tail = kwargs.get("continuation_user") or STAGE1_GOLD_COMPARISON_CONTINUATION_USER
+            compacted = [dict(m) for m in msgs]
+            compacted.append({"role": "assistant", "content": "[native summary]"})
+            compacted.append({"role": "user", "content": tail})
+            return compacted, {"stage1_path": "native", "native_compaction": {"native_compact_applied": True}}
+
+        def huge_estimate(_msgs):
+            return max_input_tokens_for_context() + 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _projected, receipt = apply_stage1_given_input_checkpoint_policy(
+                answered_item_count=10,
+                estimate_input_tokens=huge_estimate,
+                native_compact_runner=fake_native,
+                checkpoint_path=Path(tmp) / "checkpoint.json",
+            )
+        self.assertEqual(receipt["compact_backend"], "native")
+        self.assertEqual(receipt["decision"], "compact_native")
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":
