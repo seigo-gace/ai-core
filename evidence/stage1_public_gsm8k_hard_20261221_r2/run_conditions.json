@@ -1,0 +1,14 @@
+{
+  "public_benchmark": "GSM8K",
+  "public_problem_id": "test-1077",
+  "source_url": "https://github.com/openai/grade-school-math/blob/master/grade_school_math/data/test.jsonl",
+  "temperature": 0.4,
+  "seed": 1,
+  "max_tokens": 1024,
+  "thinking": true,
+  "tools": false,
+  "skills": false,
+  "self_check": "existing bounded two-pass support",
+  "expected_answer": "145",
+  "production_untouched": true
+}

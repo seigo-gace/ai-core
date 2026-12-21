@@ -892,19 +892,24 @@ The existing no-tool bounded self-check remains the only reasoning-support pass.
 Its question-visible constraint extractor now recognizes distance/time/speed
 questions (`how far`, `how long`, and `how fast`) and emits one structural
 `ordered_state_transitions` checklist item when a question explicitly states
-an initial/first, next/then, and remaining/final sequence. The item asks the
-model to verify ordering and use of the resulting state; it does not calculate
-an answer, add a grading oracle, or add a loop/tool/database.
+an initial/first, next/then, and remaining/final sequence. It also recognizes
+explicit ordinal sequences such as first/second/third/fourth, which occur in
+multi-stage word problems without the words "next" or "remaining". The item
+asks the model to verify ordering and use of the resulting state; it does not
+calculate an answer, add a grading oracle, or add a loop/tool/database.
 
-The focused support suite is 30/30 PASS. An isolated public GSM8K test item
-(test problem 12, John drives) was run before and after the change with the
-same MiMo Q4_K_M image, temperature 0.4, seed 1, tools/skills disabled, and
-six threads on cpuset 0-7. Before the change the model was correct but the
-self-check checklist was empty. After the change the self-check received and
-marked `how far`, `ordered_state_transitions`, and `visible_operands` as
-consistent, while the independent answer remained 45 miles. No first-pass
-failure or revision occurred, so this is a checklist-coverage improvement and
-not self-correction evidence or Stage 1 completion.
+The focused support suite is 31/31 PASS after the ordinal extension. An
+isolated public GSM8K test item (test problem 12, John drives) was run before
+and after the prior change with the same MiMo Q4_K_M image, temperature 0.4,
+seed 1, tools/skills disabled, and six threads on cpuset 0-7. Before that
+change the model was correct but the self-check checklist was empty. After it,
+the self-check received and marked `how far`, `ordered_state_transitions`, and
+`visible_operands` as consistent, while the independent answer remained 45
+miles. The public GSM8K train-station item (test-1077) was also initially
+correct, but its checklist exposed the missing ordinal extraction; the focused
+fix now covers that structure. Neither run produced a first-pass failure or
+revision, so these are checklist-coverage improvements, not self-correction
+evidence or Stage 1 completion.
 ## Stage 1 bounded native anchor measurement (2026-12-21)
 
 The saved 32K overflow evidence showed that the pinned public compactor retained

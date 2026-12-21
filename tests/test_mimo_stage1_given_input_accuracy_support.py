@@ -121,6 +121,19 @@ class ConstraintExtractionTests(unittest.TestCase):
         checklist = build_self_check_messages(q, "45 miles")[1]["content"]
         self.assertIn("ordered_state_transitions", checklist)
 
+    def test_extracts_ordinal_ordered_state_transitions(self):
+        q = (
+            "The first train arrives after 10 minutes and stays 20 minutes. "
+            "The second train arrives after the first leaves, the third arrives "
+            "after the second leaves, and the fourth arrives after the third leaves. "
+            "How long is the total wait?"
+        )
+        constraints = extract_explicit_constraints(q)
+        ordered = [c for c in constraints if c.kind == "ordered_state_transitions"]
+        self.assertEqual(len(ordered), 1)
+        self.assertIn("first/second/third/fourth", ordered[0].text)
+        self.assertIn("first train", ordered[0].source_span)
+
 
 class DeterministicAuditTests(unittest.TestCase):
     def test_flags_missing_numeric_when_question_asks_how_many(self):
