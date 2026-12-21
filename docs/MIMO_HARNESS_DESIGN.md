@@ -1176,3 +1176,22 @@ The persisted T17e1 server observation remains separate from this source
 correction: the server completed three requests and exposed timings, but the
 collector did not persist its structured response, so quality, CoVe
 disagreement, local repair, and backend budget application remain UNKNOWN.
+
+## Stage 1 overflow delegate integration (2026-12-21)
+
+The HTTP caller now supplies the existing pinned
+``run_native_do_compact_on_messages`` path as the real disposable-endpoint
+overflow delegate when no explicit test delegate is provided. It is invoked
+only after native input-token measurement reports overflow or insufficient
+completion headroom, and it runs once before remeasurement. The delegate
+returns the original messages when native compaction did not apply or did not
+reduce content, so the caller still refuses generation rather than silently
+posting an over-context request. Injected transports continue to require an
+explicit delegate, keeping offline contract tests model-free.
+
+This is a connection to the existing native compaction component, not proof of
+semantic information preservation, reversible checkpoint restoration, KV
+integrity, or long-context quality. Native remains a candidate backend and is
+not enabled for inputs that already fit. The delegate records its source and
+native receipt; a real overflow run is still required before any adoption or
+performance claim.

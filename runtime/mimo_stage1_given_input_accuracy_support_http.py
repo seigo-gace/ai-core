@@ -19,6 +19,7 @@ from runtime.mimo_stage1_given_input_checkpoint_policy import (
     max_input_tokens_for_context,
     native_tokenizer_input_measurement,
 )
+from runtime.mimo_stage1_given_input_continuation import run_native_do_compact_on_messages
 from runtime.mimo_stage1_gold_lock_given_input import load_gold_lock
 from runtime.mimo_stage1_given_input_accuracy_support import build_first_pass_messages
 from runtime.mimo_given_input_difficulty import plan_given_input_thinking_budget
@@ -141,6 +142,62 @@ def disposable_endpoint_url(env: Mapping[str, str] | None = None) -> str:
     raw = source.get(_DEFAULT_ENDPOINT_ENV, "").strip()
     candidate = raw or _DEFAULT_DISPOSABLE_ENDPOINT
     return validate_disposable_completions_url(candidate)
+
+
+def create_existing_native_overflow_delegate(
+    endpoint_url: str,
+    *,
+    model_name: str = _LOCKED_MODEL,
+    max_tokens: int = _LOCKED_MAX_TOKENS,
+    temperature: float = _LOCKED_TEMPERATURE,
+) -> Callable[[list[dict[str, str]], int, int], list[dict[str, str]]]:
+    """Adapt the existing pinned native ``_do_compact`` path to overflow.
+
+    This is a bounded callback, not a second loop. It is intentionally created
+    only for the real HTTP path by ``execute_*``; injected transports must pass
+    an explicit test delegate so offline tests never contact a model. A failed
+    or non-reducing compaction returns the original messages and lets the
+    caller fail closed after remeasurement.
+    """
+    parsed = urlsplit(validate_disposable_completions_url(endpoint_url))
+    base_url = f"{parsed.scheme}://{parsed.netloc}"
+
+    def delegate(
+        messages: list[dict[str, str]],
+        measured_tokens: int,
+        context_limit: int,
+    ) -> list[dict[str, str]]:
+        before_chars = sum(len(str(message.get("content") or "")) for message in messages)
+        projected, compact_receipt = run_native_do_compact_on_messages(
+            [dict(message) for message in messages],
+            base_url=base_url,
+            model_name=model_name,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            context_window=context_limit,
+            http_captures=delegate.http_captures,  # type: ignore[attr-defined]
+        )
+        after_chars = sum(len(str(message.get("content") or "")) for message in projected)
+        delegate.last_receipt = {  # type: ignore[attr-defined]
+            "source": "runtime.mimo_stage1_given_input_continuation.run_native_do_compact_on_messages",
+            "input_tokens_before": measured_tokens,
+            "context_limit": context_limit,
+            "content_chars_before": before_chars,
+            "content_chars_after": after_chars,
+            "native_compaction": dict(compact_receipt),
+        }
+        if (
+            not compact_receipt.get("native_compact_applied")
+            or not isinstance(projected, list)
+            or not projected
+            or after_chars >= before_chars
+        ):
+            return [dict(message) for message in messages]
+        return [dict(message) for message in projected]
+
+    delegate.http_captures = []  # type: ignore[attr-defined]
+    delegate.last_receipt = None  # type: ignore[attr-defined]
+    return delegate
 
 
 def create_accuracy_support_http_generate(
@@ -371,6 +428,7 @@ def execute_given_input_accuracy_support_http_run(
     url = validate_disposable_completions_url(endpoint_url or disposable_endpoint_url(env))
     context_tokens: int | None = None
     context_measurement_source: str | None = None
+    context_limit: int | None = None
     cache_prompt = True
     capacity_judgement: dict[str, Any] | None = None
     budget_plan: dict[str, Any] | None = None
@@ -437,16 +495,24 @@ def execute_given_input_accuracy_support_http_run(
                 "compaction_executed": False,
             }
         context_measurement_source = "llama_cpp_input_tokens_preflight"
+        effective_overflow_delegate = overflow_delegate
+        if effective_overflow_delegate is None and transport is None and context_limit is not None:
+            effective_overflow_delegate = create_existing_native_overflow_delegate(
+                url,
+                max_tokens=max_tokens,
+            )
         if (
             context_limit is not None
             and context_tokens is not None
             and context_tokens > context_limit
-            and overflow_delegate is None
+            and effective_overflow_delegate is None
         ):
             raise AccuracySupportRunRefusedError(
                 "refused: preflight input exceeds context window; "
                 "delegate to existing checkpoint/compaction policy before generation"
             )
+    else:
+        effective_overflow_delegate = overflow_delegate
 
     input_measurement = None
     if measure_input_tokens:
@@ -462,7 +528,7 @@ def execute_given_input_accuracy_support_http_run(
         reasoning_budget_tokens=reasoning_budget_tokens,
         input_token_measurement=input_measurement,
         context_limit=(capacity_judgement or {}).get("context_limit") if capacity_judgement else None,
-        overflow_delegate=overflow_delegate,
+        overflow_delegate=effective_overflow_delegate,
     )
     started = time.monotonic()
     receipt = execute_given_input_accuracy_support_run(
@@ -509,7 +575,8 @@ def execute_given_input_accuracy_support_http_run(
             },
             "per_request_capacity_observations": getattr(http_generate, "capacity_observations", []),
             "budget_reallocation_observations": getattr(http_generate, "budget_observations", []),
-            "overflow_delegate_connected": overflow_delegate is not None,
+            "overflow_delegate_connected": effective_overflow_delegate is not None,
+            "overflow_delegate_receipt": getattr(effective_overflow_delegate, "last_receipt", None),
         }
     )
     return receipt

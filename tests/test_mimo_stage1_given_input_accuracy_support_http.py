@@ -1,5 +1,6 @@
 import copy
 import unittest
+from unittest.mock import patch
 
 from runtime.mimo_stage1_given_input_accuracy_support import (
     _VERDICT_NO,
@@ -11,6 +12,7 @@ from runtime.mimo_stage1_given_input_accuracy_support_http import (
     AccuracySupportRunRefusedError,
     build_accuracy_support_http_request_body,
     create_accuracy_support_http_generate,
+    create_existing_native_overflow_delegate,
     default_endpoint_policy,
     disposable_endpoint_url,
     execute_given_input_accuracy_support_http_run,
@@ -28,6 +30,22 @@ from runtime.mimo_stage1_gold_lock_given_input import (
 
 
 class AccuracySupportHttpAdapterTests(unittest.TestCase):
+    def test_existing_native_overflow_delegate_reuses_pinned_compactor(self):
+        messages = [{"role": "user", "content": "x" * 8000}]
+        compacted = [{"role": "user", "content": "restored"}]
+        with patch(
+            "runtime.mimo_stage1_given_input_accuracy_support_http.run_native_do_compact_on_messages",
+            return_value=(compacted, {"native_compact_applied": True}),
+        ) as compact:
+            delegate = create_existing_native_overflow_delegate(
+                "http://127.0.0.1:18420/v1/chat/completions"
+            )
+            result = delegate(messages, 17000, 16384)
+        self.assertEqual(result, compacted)
+        compact.assert_called_once()
+        self.assertEqual(delegate.last_receipt["input_tokens_before"], 17000)
+        self.assertEqual(delegate.last_receipt["content_chars_after"], len("restored"))
+
     def test_locked_http_body_sample(self):
         messages = build_first_pass_messages("What is 2+2? Plain text only.")
         body = build_accuracy_support_http_request_body(messages)
