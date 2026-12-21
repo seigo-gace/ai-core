@@ -1,0 +1,64 @@
+{
+  "arm": "deepseek",
+  "conditions": {
+    "model": "bench",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Take the last letters of each words in \"Lino Mariel Aditya Elisabeth\" and concatenate them"
+      }
+    ],
+    "temperature": 0.4,
+    "seed": 1,
+    "max_tokens": 1024,
+    "stream": false,
+    "chat_template_kwargs": {
+      "enable_thinking": true
+    }
+  },
+  "wall_seconds": 9.888655,
+  "response": {
+    "choices": [
+      {
+        "finish_reason": "stop",
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "The last letters are:\n\n- **Lino** → **o**\n- **Mariel** → **l**\n- **Aditya** → **a**\n- **Elisabeth** → **h**\n\nConcatenated: **\"olah\"**",
+          "reasoning_content": "We need: \"Lino Mariel Aditya Elisabeth\" — take last letters of each word.\n\nWords: Lino → o; Mariel → l; Aditya → a; Elisabeth → h.\n\nConcatenate: \"olah\"."
+        }
+      }
+    ],
+    "created": 1797812081,
+    "model": "/models/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+    "system_fingerprint": "b13409-e2dd959de",
+    "object": "chat.completion",
+    "usage": {
+      "completion_tokens": 110,
+      "prompt_tokens": 28,
+      "total_tokens": 138,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "id": "chatcmpl-bAZifXe4GgNQmfBUIwQtYDqZeSMGum3K",
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 28,
+      "prompt_ms": 1096.417,
+      "prompt_per_token_ms": 39.15775,
+      "prompt_per_second": 25.53772880208899,
+      "predicted_n": 110,
+      "predicted_ms": 8763.288,
+      "predicted_per_token_ms": 80.3971376146789,
+      "predicted_per_second": 12.438253769589679
+    }
+  },
+  "answer": "The last letters are:\n\n- **Lino** → **o**\n- **Mariel** → **l**\n- **Aditya** → **a**\n- **Elisabeth** → **h**\n\nConcatenated: **\"olah\"**",
+  "grade": {
+    "item_id": "arxiv2305.04091v3:A1.T25:e1",
+    "gold_type": "string",
+    "gold_value": "olah",
+    "pass": true
+  }
+}

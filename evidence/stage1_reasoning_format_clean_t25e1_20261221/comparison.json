@@ -1,0 +1,63 @@
+{
+  "schema": "ai-core.mimo-stage1-reasoning-format-clean-comparison/v1",
+  "task": {
+    "item_id": "arxiv2305.04091v3:A1.T25:e1",
+    "verbatim_question": "Take the last letters of each words in \"Lino Mariel Aditya Elisabeth\" and concatenate them",
+    "gold_not_sent": true
+  },
+  "axis": "llama.cpp reasoning-format default vs deepseek",
+  "conditions": {
+    "model": "MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+    "image": "ghcr.io/ggml-org/llama.cpp:server-b13409@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+    "temperature": 0.4,
+    "seed": 1,
+    "max_tokens": 1024,
+    "prompt_shape": "verbatim question only",
+    "cpuset": "0-7",
+    "threads": 6,
+    "tools": false,
+    "skills": false,
+    "production_untouched": true
+  },
+  "arms": {
+    "default": {
+      "wall_seconds": 9.974648,
+      "grade": {
+        "item_id": "arxiv2305.04091v3:A1.T25:e1",
+        "gold_type": "string",
+        "gold_value": "olah",
+        "pass": true
+      },
+      "usage": {
+        "completion_tokens": 110,
+        "prompt_tokens": 28,
+        "total_tokens": 138,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "finish_reason": "stop",
+      "reasoning_content_present": true
+    },
+    "deepseek": {
+      "wall_seconds": 9.888655,
+      "grade": {
+        "item_id": "arxiv2305.04091v3:A1.T25:e1",
+        "gold_type": "string",
+        "gold_value": "olah",
+        "pass": true
+      },
+      "usage": {
+        "completion_tokens": 110,
+        "prompt_tokens": 28,
+        "total_tokens": 138,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "finish_reason": "stop",
+      "reasoning_content_present": true
+    }
+  },
+  "interpretation": "One existing Gold Lock task only; this is a clean initial observation and not a 16-item acceptance result. The prior 154746Z run is not reused as a clean comparison because its payload wrapper was Q/A."
+}
