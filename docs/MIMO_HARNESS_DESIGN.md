@@ -885,3 +885,23 @@ The independent multiple-choice grader now rejects bare symbolic variables
 such as `A cents`; it accepts explicit option markers or the independent
 display value. The pre-fix adaptive receipt is preserved as raw evidence and
 must be regraded with the strict evaluator; it is not mutated in place.
+
+## Stage 1 multi-step constraint checklist refinement (2026-12-21)
+
+The existing no-tool bounded self-check remains the only reasoning-support pass.
+Its question-visible constraint extractor now recognizes distance/time/speed
+questions (`how far`, `how long`, and `how fast`) and emits one structural
+`ordered_state_transitions` checklist item when a question explicitly states
+an initial/first, next/then, and remaining/final sequence. The item asks the
+model to verify ordering and use of the resulting state; it does not calculate
+an answer, add a grading oracle, or add a loop/tool/database.
+
+The focused support suite is 30/30 PASS. An isolated public GSM8K test item
+(test problem 12, John drives) was run before and after the change with the
+same MiMo Q4_K_M image, temperature 0.4, seed 1, tools/skills disabled, and
+six threads on cpuset 0-7. Before the change the model was correct but the
+self-check checklist was empty. After the change the self-check received and
+marked `how far`, `ordered_state_transitions`, and `visible_operands` as
+consistent, while the independent answer remained 45 miles. No first-pass
+failure or revision occurred, so this is a checklist-coverage improvement and
+not self-correction evidence or Stage 1 completion.

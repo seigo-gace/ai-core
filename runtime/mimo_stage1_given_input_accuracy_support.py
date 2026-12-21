@@ -160,6 +160,8 @@ def given_input_verification_cue() -> dict[str, Any]:
             "A first-pass answer is not proof it satisfies the verbatim question. "
             "Re-read only the supplied question text. Build a short checklist from its explicit "
             "constraints (counts, do/don't rules, remaining quantities, required format). "
+            "For multi-step questions, track each stated state transition in order and verify "
+            "that the final calculation uses the resulting state, not an earlier intermediate. "
             "Check whether the answer contradicts any listed item using question-visible facts only. "
             "If a check cannot be decided from the question and answer alone, mark it UNKNOWN "
             "rather than inventing facts. Do not use tools, files, or grading keys."
@@ -240,7 +242,7 @@ def extract_explicit_constraints(verbatim_question: str) -> list[ExplicitConstra
         )
 
     quantitative_patterns = (
-        r"(?i)\b(how\s+many|how\s+much|what\s+is\s+the\s+(total|sum|difference|average|remainder|remaining))\b",
+        r"(?i)\b(how\s+(?:many|much|far|long|fast)|what\s+is\s+the\s+(total|sum|difference|average|remainder|remaining))\b",
         r"(?i)\bwhat was the (total|sum|amount)\b",
         r"(?i)\bwhat (?:was|is) (?:the )?percentage\b",
         r"(?i)\bpercentage of\b",
@@ -263,6 +265,27 @@ def extract_explicit_constraints(verbatim_question: str) -> list[ExplicitConstra
                         source_span=snippet,
                     )
                 )
+
+    # Preserve ordered state transitions as a question-visible checklist item.
+    # This is deliberately structural: it does not calculate an answer or infer
+    # hidden facts, but prevents the self-check prompt from reducing a
+    # multi-stage problem to a bare list of operands.
+    transition_match = re.search(
+        r"(?is)\b(first|initially)\b.+\b(next|then)\b.+\b(remaining|rest|finally|end)\b",
+        text,
+    )
+    if transition_match:
+        span = re.sub(r"\s+", " ", transition_match.group(0)).strip()
+        out.append(
+            ExplicitConstraint(
+                kind="ordered_state_transitions",
+                text=(
+                    "Check the first/initial, next/then, and remaining/final "
+                    "state transitions in the order stated"
+                ),
+                source_span=span[:240],
+            )
+        )
 
     choice_letters = re.findall(r"\(([A-E])\)", text)
     if re.search(r"(?i)answer choices:", text) or len(choice_letters) >= 2:

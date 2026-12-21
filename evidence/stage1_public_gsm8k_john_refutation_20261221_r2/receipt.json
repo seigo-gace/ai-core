@@ -1,0 +1,61 @@
+{
+  "schema": "ai-core.stage1-public-gsm8k-refutation/v1",
+  "verbatim_question_chars": 403,
+  "revised": false,
+  "deterministic_issue_count": 0,
+  "self_check_issue_count": 0,
+  "self_check_skipped": false,
+  "generate_call_count": 2,
+  "pass_count": 2,
+  "first_pass_thinking_happened": false,
+  "reasoning_content_present": false,
+  "reasoning_content_chars": 0,
+  "first_pass_thinking_probe_available": false,
+  "self_check_policy": {
+    "decision": "self_check_required",
+    "reason": "difficulty_or_multi_condition",
+    "difficulty_tier": 1,
+    "difficulty_score": 4
+  },
+  "public_asset_receipt": {
+    "schema": "ai-core.mimo-stage1-given-input-accuracy-support/v1.public-assets/v1",
+    "assets": [
+      {
+        "name": "Superpowers",
+        "skill": "verification-before-completion",
+        "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+        "adaptation": "plain_text_given_input_systematic_checklist_no_tools",
+        "tool_loop_source_message_excerpt": "A stable candidate is not proof of completion. Use the existing verification-before-completion Skill on demand if needed"
+      },
+      {
+        "name": "Superpowers",
+        "skill": "systematic-debugging",
+        "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+        "adaptation": "contradiction_as_evidence_not_completion_given_input"
+      },
+      {
+        "name": "runtime.mimo_public_inference",
+        "component": "completion_verification_guidance",
+        "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+        "role": "wording_and_public_asset_pointer_only"
+      }
+    ]
+  },
+  "no_gold_in_prompts": true,
+  "public_benchmark": "GSM8K",
+  "dataset_source": "openai/gsm8k public test problem 12 (public raw test.jsonl, line 12)",
+  "known_answer": "45 miles",
+  "first_answer": "Let's break this down step by step.\n\n**Outward journey:**\n- 3 hours at 60 mph = 3 × 60 = 180 miles from home.\n\n**Return journey (4 hours total):**\n- First 2 hours in standstill traffic: 2 × 0 mph = 0 miles.\n- Next half-hour (0.5 hours) at 30 mph: 0.5 × 30 = 15 miles.\n- Remaining time: 4 - 2 - 0.5 = 1.5 hours at 80 mph: 1.5 × 80 = 120 miles.\n\nTotal distance traveled back: 0 + 15 + 120 = 135 miles.\n\nDistance from home at the end: 180 - 135 = 45 miles.\n\n**Answer: 45 miles**",
+  "self_check_raw": "The first-pass answer follows the question's stated sequence and arithmetic.\n\n- [quantity_or_aggregate] \"How far\" — computes 45 miles from 180 − 135. CONSISTENT\n- [ordered_state_transitions] outward → first 2 hours standstill → next half-hour at 30 mph → remaining 1.5 hours at 80 mph, in the stated order. CONSISTENT\n- [visible_operands] uses 3, 60, 4, 2, 0.5, 30, 80 as stated. CONSISTENT\n\nVERDICT: NO_CONTRADICTION",
+  "final_answer": "Let's break this down step by step.\n\n**Outward journey:**\n- 3 hours at 60 mph = 3 × 60 = 180 miles from home.\n\n**Return journey (4 hours total):**\n- First 2 hours in standstill traffic: 2 × 0 mph = 0 miles.\n- Next half-hour (0.5 hours) at 30 mph: 0.5 × 30 = 15 miles.\n- Remaining time: 4 - 2 - 0.5 = 1.5 hours at 80 mph: 1.5 × 80 = 120 miles.\n\nTotal distance traveled back: 0 + 15 + 120 = 135 miles.\n\nDistance from home at the end: 180 - 135 = 45 miles.\n\n**Answer: 45 miles**",
+  "calls": 2,
+  "call_wall_seconds": [
+    18.299786,
+    35.053643
+  ],
+  "first_contains_45": true,
+  "final_contains_45": true,
+  "strict_self_correction_evidenced": false,
+  "tool_skill_used": false,
+  "production_untouched": true
+}

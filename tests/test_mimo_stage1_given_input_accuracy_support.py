@@ -108,6 +108,19 @@ class ConstraintExtractionTests(unittest.TestCase):
         msgs = build_self_check_messages(q, ans)
         self.assertTrue(prompts_contain_no_gold_leak([m["content"] for m in msgs]))
 
+    def test_extracts_distance_and_ordered_state_transitions(self):
+        q = (
+            "John drives for 3 hours at 60 mph. He spends the first 2 hours in traffic, "
+            "then drives for a half-hour at 30 mph, before covering the remaining time at 80 mph. "
+            "How far is he from home?"
+        )
+        constraints = extract_explicit_constraints(q)
+        kinds = {constraint.kind for constraint in constraints}
+        self.assertIn("quantity_or_aggregate", kinds)
+        self.assertIn("ordered_state_transitions", kinds)
+        checklist = build_self_check_messages(q, "45 miles")[1]["content"]
+        self.assertIn("ordered_state_transitions", checklist)
+
 
 class DeterministicAuditTests(unittest.TestCase):
     def test_flags_missing_numeric_when_question_asks_how_many(self):
