@@ -39,6 +39,21 @@ def lead_accuracy_support_run_authorized(env: Mapping[str, str] | None = None) -
     return isinstance(raw, str) and raw.strip().lower() in {"1", "true", "yes", "authorized"}
 
 
+def _compound_context_inputs(env: Mapping[str, str]) -> tuple[int | None, bool]:
+    raw_context = str(env.get("MIMO_CONTEXT_WINDOW", "")).strip()
+    context_limit: int | None = None
+    if raw_context:
+        try:
+            parsed = int(raw_context)
+        except ValueError:
+            parsed = 0
+        if parsed >= 1024:
+            context_limit = parsed
+    cache_value = str(env.get("MIMO_PROMPT_CACHE", "on")).strip().casefold()
+    cache_prompt = cache_value != "off"
+    return context_limit, cache_prompt
+
+
 def _gold_item(item_id: str, gold_lock_path: Path | None) -> dict[str, Any]:
     gold_lock = load_gold_lock(gold_lock_path)
     by_id = {item["id"]: item for item in gold_lock["included_items"]}
@@ -147,10 +162,13 @@ def execute_given_input_accuracy_support_run(
 
     adapter = GivenInputAccuracySupportAdapter(generate=generate)
     started = time.monotonic()
+    context_limit, cache_prompt = _compound_context_inputs(source)
     result = run_bounded_two_pass(
         verbatim_q,
         generate=adapter.generate,
         completion_max_tokens=completion_max_tokens,
+        context_limit=context_limit,
+        cache_prompt=cache_prompt,
     )
     wall_time_seconds = round(time.monotonic() - started, 6)
     support_receipt = build_given_input_accuracy_support_receipt_from_result(

@@ -123,6 +123,30 @@ class AccuracySupportRunnerGatingTests(unittest.TestCase):
         self.assertTrue(receipt["accuracy_support"]["self_correction_evidenced"])
         self.assertTrue(receipt["accuracy_support"]["self_correction_evidence_basis"]["independent_final_pass"])
 
+    def test_compound_plan_receives_explicit_context_and_cache_environment(self):
+        def fake_generate(messages):
+            if "Self-check" in messages[-1]["content"]:
+                return _VERDICT_NO
+            return "60%"
+
+        receipt = execute_given_input_accuracy_support_run(
+            "arxiv2305.04091v3:A1.T18:e2",
+            generate=fake_generate,
+            env={
+                _LEAD_AUTH_ENV: "authorized",
+                "MIMO_CONTEXT_WINDOW": "16384",
+                "MIMO_PROMPT_CACHE": "off",
+            },
+        )
+        plan = receipt["accuracy_support"]["compound_reasoning_support_plan"]
+        self.assertEqual(plan["context_kv_linkage"]["context_limit_observed"], 16384)
+        self.assertEqual(plan["context_kv_linkage"]["fit"], "unknown")
+        self.assertFalse(plan["context_kv_linkage"]["cache_prompt_requested"])
+        self.assertEqual(
+            plan["checkpoint_continuation_linkage"]["checkpoint_decision"],
+            "unobserved_pending_existing_policy",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
