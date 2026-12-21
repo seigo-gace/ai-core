@@ -1,0 +1,44 @@
+{
+  "schema": "ai-core.stage1-compound-a-group-result/v2",
+  "source_revision": "3f576d8468e58c4b456171b2ea9059e3882de6bf",
+  "item_id": "arxiv2305.04091v3:A1.T18:e2",
+  "wall_time_seconds": 44.61982,
+  "calls": 3,
+  "first_pass_grade": "PASS",
+  "final_grade": "PASS",
+  "revised": false,
+  "self_correction_evidenced": false,
+  "deterministic_issue_count": 0,
+  "cove_independent": {
+    "used": true,
+    "status": "PASS",
+    "output_chars": 48,
+    "raw_output_persisted": false,
+    "answer_signature_disagreement": false
+  },
+  "native_input_tokens": 238,
+  "context_limit": 16384,
+  "capacity_fit": "within_limit",
+  "capacity_effect": "keep_existing_kv_reuse",
+  "compaction_executed": false,
+  "cache_prompt_sent": true,
+  "reasoning_budget_requests": [512, 64, 64],
+  "budget_reallocation": {
+    "resolved_parts": 2,
+    "unresolved_parts": 0,
+    "application_claimed": false,
+    "backend_COM_TRC_confirmation": "NOT_OBSERVED"
+  },
+  "llama_timings": [
+    {"call": 1, "prompt_tokens": 238, "output_tokens": 85, "prefill_ms": 6901.99, "prefill_tps": 34.48, "decode_ms": 6567.83, "decode_tps": 12.79, "total_ms": 13469.82, "graphs_reused": 83},
+    {"call": 2, "prompt_tokens": 114, "output_tokens": 20, "prefill_ms": 3855.95, "prefill_tps": 29.56, "decode_ms": 1666.33, "decode_tps": 11.40, "total_ms": 5522.28, "graphs_reused": 101},
+    {"call": 3, "prompt_tokens": 587, "output_tokens": 124, "prefill_ms": 15750.79, "prefill_tps": 37.27, "decode_ms": 9809.34, "decode_tps": 12.54, "total_ms": 25560.14, "graphs_reused": 222}
+  ],
+  "timing_totals": {
+    "prefill_ms": 26508.73,
+    "decode_ms": 18043.50,
+    "llama_total_ms": 44552.23,
+    "client_wall_seconds": 44.61982
+  },
+  "interpretation": "Latest source was exercised in the isolated model path and remained non-degraded on this already-correct item. It is not an accuracy-improvement or self-correction proof. The bounded budget reallocation was sent as 512 then 64/64, but backend application remains unclaimed without COM_TRC evidence."
+}
