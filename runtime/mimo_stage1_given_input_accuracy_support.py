@@ -64,6 +64,13 @@ class BoundedTwoPassResult:
     reasoning_content_chars: int = 0
     first_pass_thinking_probe_available: bool = False
     self_check_policy: dict[str, Any] = field(default_factory=dict)
+    critique_found: bool = False
+    critique_step_count: int = 0
+    verification_question_count: int = 0
+    verification_failure_count: int = 0
+    verification_unknown_count: int = 0
+    verification_malformed_count: int = 0
+    local_repair_requested: bool = False
 
     def to_receipt(self) -> dict[str, Any]:
         self_check_skipped = not self.self_check_raw
@@ -87,6 +94,31 @@ class BoundedTwoPassResult:
             "reasoning_content_chars": self.reasoning_content_chars,
             "first_pass_thinking_probe_available": self.first_pass_thinking_probe_available,
             "self_check_policy": dict(self.self_check_policy),
+            "reasoning_support_method": {
+                "critique": "Self-Refine_adapted",
+                "verification_questions": "CoVe_adapted_bounded_to_three",
+                "local_repair": "Self-Debug_adapted_single_revision",
+                "new_loop": False,
+            },
+            "critique_found": self.critique_found,
+            "critique_step_count": self.critique_step_count,
+            "verification_question_count": self.verification_question_count,
+            "verification_failure_count": self.verification_failure_count,
+            "verification_unknown_count": self.verification_unknown_count,
+            "verification_malformed_count": self.verification_malformed_count,
+            "local_repair_requested": self.local_repair_requested,
+            "reasoning_support_observation": {
+                "critique_records_observed": self.critique_step_count,
+                "verification_records_observed": self.verification_question_count,
+                "verification_failures_observed": self.verification_failure_count,
+                "verification_unknowns_observed": self.verification_unknown_count,
+                "verification_malformed_records_observed": self.verification_malformed_count,
+            },
+            "context_retention_policy": {
+                "question_preserved_verbatim": True,
+                "unresolved_issues_forwarded_to_revision": True,
+                "new_storage_or_loop": False,
+            },
             "public_asset_receipt": self.public_asset_receipt,
             "no_gold_in_prompts": prompts_contain_no_gold_leak(
                 [str(m.get("content", "")) for m in self.messages_trace]
@@ -119,6 +151,30 @@ def public_asset_receipt() -> dict[str, Any]:
                 "revision": SUPERPOWERS_REVISION,
                 "role": "wording_and_public_asset_pointer_only",
             },
+            {
+                "name": "Self-Refine",
+                "source": "https://github.com/madaan/self-refine",
+                "license": "Apache-2.0",
+                "reuse_decision": "ADAPT_ALGORITHM_ONLY",
+                "implementation_status": "IMPLEMENTED_MINIMAL_ADAPTATION",
+                "adaptation": "specific_critique_then_single_refine_in_existing_bounded_two_pass",
+            },
+            {
+                "name": "Chain-of-Verification",
+                "source": "https://arxiv.org/abs/2309.11495",
+                "license": "paper_reference_not_vendored",
+                "reuse_decision": "ADAPT_ALGORITHM_ONLY",
+                "implementation_status": "IMPLEMENTED_MINIMAL_ADAPTATION",
+                "adaptation": "up_to_three_question_answer_status_checks_in_existing_self_check_call",
+            },
+            {
+                "name": "Self-Debug",
+                "source": "public_self_debug_method_pattern",
+                "license": "not_vendored",
+                "reuse_decision": "ADAPT_ALGORITHM_ONLY",
+                "implementation_status": "IMPLEMENTED_MINIMAL_ADAPTATION",
+                "adaptation": "repair_only_criticized_step_in_existing_single_revision_call",
+            },
         ],
     }
 
@@ -140,11 +196,17 @@ def model_self_correction_evidenced(
     contradiction, and the final independent grade must improve from FAIL to
     PASS without gold text entering the prompts.
     """
+    diagnostics = parse_self_check_diagnostics(result.self_check_raw)
     return bool(
         not first_grade.get("pass")
         and final_grade.get("pass")
         and result.revised
         and result.self_check_issues
+        and diagnostics["critique_found"]
+        and (
+            diagnostics["verification_failure_count"] > 0
+            or diagnostics["local_repair_requested"]
+        )
         and prompts_contain_no_gold_leak(
             [str(m.get("content", "")) for m in result.messages_trace]
         )
@@ -164,7 +226,9 @@ def given_input_verification_cue() -> dict[str, Any]:
             "that the final calculation uses the resulting state, not an earlier intermediate. "
             "Check whether the answer contradicts any listed item using question-visible facts only. "
             "If a check cannot be decided from the question and answer alone, mark it UNKNOWN "
-            "rather than inventing facts. Do not use tools, files, or grading keys."
+            "rather than inventing facts. Do not use tools, files, or grading keys. "
+            "When a contradiction is possible, identify the exact step or claim and why it fails; "
+            "do not merely say the answer is wrong."
         ),
     }
 
@@ -461,9 +525,12 @@ def build_self_check_messages(
     first_answer: str,
     *,
     system: str | None = None,
+    deterministic_issues: Sequence[ContradictionIssue] | None = None,
 ) -> list[dict[str, str]]:
     constraints = extract_explicit_constraints(verbatim_question)
     checklist = "\n".join(f"- [{c.kind}] {c.text}" for c in constraints) or "- (none extracted)"
+    audit = deterministic_issues or []
+    audit_text = "\n".join(f"- [{item.code}] {item.detail}" for item in audit) or "- (none)"
     return [
         {"role": "system", "content": system or _default_system()},
         {
@@ -476,8 +543,22 @@ def build_self_check_messages(
                 f"{first_answer.strip()}\n\n"
                 "EXPLICIT CONSTRAINT CHECKLIST (from the question text only):\n"
                 f"{checklist}\n\n"
+                "QUESTION-VISIBLE AUDIT OBSERVATIONS (not an answer key):\n"
+                f"{audit_text}\n\n"
+                "ADVERSARIAL CRITIQUE (Self-Refine adaptation):\n"
+                "If any step or claim is wrong, write one concise line per issue as "
+                "CRITIQUE[n] STEP=<step or claim>; WHY=<question-visible reason>; "
+                "IMPACT=<affected result>. When the audit observations are non-empty, "
+                "a complete CRITIQUE record is mandatory even if the first answer is empty. "
+                "If no issue exists, write CRITIQUE: NONE.\n\n"
+                "FINITE VERIFICATION QUESTIONS (CoVe adaptation, maximum 3):\n"
+                "Ask only questions needed to test a high-risk constraint. Use exactly these fields "
+                "when used: VERIFY_Q[n]: ..., VERIFY_A[n]: ..., "
+                "VERIFY_STATUS[n]=PASS|FAIL|UNKNOWN. Do not invent facts.\n\n"
                 "For each checklist item, state whether the first-pass answer contradicts it "
                 "(CONTRADICTS), supports it (CONSISTENT), or is undecidable (UNKNOWN). "
+                "Then write LOCAL_REPAIR: <step numbers to repair> or LOCAL_REPAIR: NONE. "
+                "This is a critique, not a rewritten answer.\n\n"
                 "Then end with exactly one line:\n"
                 f"{_VERDICT_NO}\n"
                 "or\n"
@@ -508,6 +589,9 @@ def build_revision_messages(
                 f"{first_answer.strip()}\n\n"
                 "CONTRADICTIONS TO RESOLVE:\n"
                 f"{issue_lines}\n\n"
+                "LOCAL REPAIR (Self-Debug adaptation): repair only the criticized step(s), "
+                "preserve unaffected calculations and constraints, and do not regenerate an "
+                "unrelated solution.\n\n"
                 "Produce a revised plain-text answer that resolves every contradiction "
                 "without introducing new claims unsupported by the question. "
                 "If something remains UNKNOWN, say so explicitly."
@@ -778,6 +862,54 @@ def parse_self_check_verdict(self_check_text: str) -> tuple[bool, list[Contradic
     ]
 
 
+def parse_self_check_diagnostics(self_check_text: str) -> dict[str, Any]:
+    """Parse bounded, visible critique metadata without storing hidden reasoning."""
+    text = self_check_text or ""
+    critique_matches = re.findall(
+        r"(?im)^\s*CRITIQUE\[\d+\]\s*STEP\s*=.+?;\s*WHY\s*=.+?;\s*IMPACT\s*=.+$",
+        text,
+    )
+    critique_found = bool(critique_matches)
+    step_count = len(critique_matches)
+    question_matches = {
+        int(item): value.strip()
+        for item, value in re.findall(r"(?im)^\s*VERIFY_Q\[(\d+)\]\s*:\s*(.+)$", text)
+    }
+    answer_matches = {
+        int(item): value.strip()
+        for item, value in re.findall(r"(?im)^\s*VERIFY_A\[(\d+)\]\s*:\s*(.+)$", text)
+    }
+    status_matches = {
+        int(item): value.upper()
+        for item, value in re.findall(
+            r"(?im)^\s*VERIFY_STATUS\[(\d+)\]\s*=\s*(PASS|FAIL|UNKNOWN)\s*$",
+            text,
+        )
+    }
+    all_ids = set(question_matches) | set(answer_matches) | set(status_matches)
+    valid_ids = {
+        item
+        for item in question_matches.keys() & answer_matches.keys() & status_matches.keys()
+        if 1 <= item <= 3 and question_matches[item] and answer_matches[item]
+    }
+    malformed_count = len(all_ids - valid_ids)
+    question_count = len(valid_ids)
+    failure_count = sum(1 for item in valid_ids if status_matches[item] == "FAIL")
+    unknown_count = sum(1 for item in valid_ids if status_matches[item] == "UNKNOWN")
+    local_repair_requested = bool(
+        re.search(r"(?im)^\s*LOCAL_REPAIR\s*:\s*(?!NONE\b).+", text)
+    )
+    return {
+        "critique_found": critique_found,
+        "critique_step_count": step_count,
+        "verification_question_count": question_count,
+        "verification_failure_count": failure_count,
+        "verification_unknown_count": unknown_count,
+        "verification_malformed_count": malformed_count,
+        "local_repair_requested": local_repair_requested,
+    }
+
+
 def read_first_pass_thinking_from_generate(
     generate: Callable[[list[dict[str, str]]], str],
     *,
@@ -838,14 +970,20 @@ def run_bounded_two_pass(
 
     self_check_raw = ""
     model_issues: list[ContradictionIssue] = []
+    diagnostics: dict[str, Any] = parse_self_check_diagnostics("")
     if may_skip_self_check:
         found = False
         all_issues: list[ContradictionIssue] = []
     else:
-        check_messages = build_self_check_messages(verbatim_question, first_answer)
+        check_messages = build_self_check_messages(
+            verbatim_question,
+            first_answer,
+            deterministic_issues=det_issues,
+        )
         trace.extend(check_messages)
         self_check_raw = generate(check_messages)
         found, model_issues = parse_self_check_verdict(self_check_raw)
+        diagnostics = parse_self_check_diagnostics(self_check_raw)
         all_issues = list(det_issues)
         if found:
             all_issues.extend(model_issues)
@@ -876,6 +1014,13 @@ def run_bounded_two_pass(
         reasoning_content_chars=reasoning_chars if probe_available else 0,
         first_pass_thinking_probe_available=probe_available,
         self_check_policy=self_check_policy,
+        critique_found=bool(diagnostics["critique_found"]),
+        critique_step_count=int(diagnostics["critique_step_count"]),
+        verification_question_count=int(diagnostics["verification_question_count"]),
+        verification_failure_count=int(diagnostics["verification_failure_count"]),
+        verification_unknown_count=int(diagnostics["verification_unknown_count"]),
+        verification_malformed_count=int(diagnostics["verification_malformed_count"]),
+        local_repair_requested=bool(diagnostics["local_repair_requested"]),
     )
 
 

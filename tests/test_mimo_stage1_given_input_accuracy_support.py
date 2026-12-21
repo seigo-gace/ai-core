@@ -10,6 +10,7 @@ from runtime.mimo_stage1_gold_lock_given_input import (
 )
 from runtime.mimo_stage1_given_input_accuracy_support import (
     BoundedTwoPassResult,
+    ContradictionIssue,
     GivenInputAccuracySupportAdapter,
     build_first_pass_messages,
     build_revision_messages,
@@ -19,6 +20,7 @@ from runtime.mimo_stage1_given_input_accuracy_support import (
     given_input_verification_cue,
     histogram_constraint_kinds,
     parse_self_check_verdict,
+    parse_self_check_diagnostics,
     prompts_contain_no_gold_leak,
     public_asset_receipt,
     run_bounded_two_pass,
@@ -279,6 +281,38 @@ class SelfCheckParsingTests(unittest.TestCase):
         self.assertTrue(found)
         self.assertEqual(len(issues), 1)
 
+    def test_parse_structured_critique_verification_and_local_repair(self):
+        text = (
+            "CRITIQUE[1] STEP=step 2; WHY=uses the earlier state; IMPACT=wrong total\n"
+            "VERIFY_Q[1]: Does step 2 use the remaining amount?\n"
+            "VERIFY_A[1]: No.\n"
+            "VERIFY_STATUS[1]=FAIL\n"
+            "LOCAL_REPAIR: step 2\n"
+            f"{_VERDICT_YES}\n"
+            "- CONTRADICTS: wrong total"
+        )
+        diagnostics = parse_self_check_diagnostics(text)
+        self.assertTrue(diagnostics["critique_found"])
+        self.assertEqual(diagnostics["critique_step_count"], 1)
+        self.assertEqual(diagnostics["verification_question_count"], 1)
+        self.assertEqual(diagnostics["verification_failure_count"], 1)
+        self.assertTrue(diagnostics["local_repair_requested"])
+
+    def test_parse_diagnostics_rejects_incomplete_and_fourth_verification(self):
+        text = (
+            "CRITIQUE: arbitrary text\n"
+            "VERIFY_Q[1]: question\n"
+            "VERIFY_STATUS[1]=FAIL\n"
+            "VERIFY_Q[4]: over bound\n"
+            "VERIFY_A[4]: answer\n"
+            "VERIFY_STATUS[4]=PASS\n"
+        )
+        diagnostics = parse_self_check_diagnostics(text)
+        self.assertFalse(diagnostics["critique_found"])
+        self.assertEqual(diagnostics["verification_question_count"], 0)
+        self.assertEqual(diagnostics["verification_failure_count"], 0)
+        self.assertGreaterEqual(diagnostics["verification_malformed_count"], 2)
+
     def test_missing_verdict_is_not_clean(self):
         found, issues = parse_self_check_verdict("Checklist complete but forgot the verdict.")
         self.assertTrue(found)
@@ -293,7 +327,12 @@ class BoundedTwoPassFakeTests(unittest.TestCase):
         )
         answers = iter([
             "None of the choices are correct.",
-            "VERDICT: CONTRADICTION_FOUND\n- missing choice",
+            "CRITIQUE[1] STEP=choice selection; WHY=no listed choice; IMPACT=invalid answer\n"
+            "VERIFY_Q[1]: Is a listed option selected?\n"
+            "VERIFY_A[1]: No.\n"
+            "VERIFY_STATUS[1]=FAIL\n"
+            "LOCAL_REPAIR: choice selection\n"
+            "VERDICT: CONTRADICTION_FOUND\n- CONTRADICTS: missing choice",
             "Answer: (A) AB/2700",
         ])
         result = run_bounded_two_pass(q, generate=lambda _messages: next(answers))
@@ -389,6 +428,30 @@ class BoundedTwoPassFakeTests(unittest.TestCase):
         result = run_bounded_two_pass(q, generate=fake_generate)
         self.assertTrue(result.revised)
         self.assertEqual(len(result.self_check_issues), 1)
+        self.assertTrue(result.to_receipt()["reasoning_support_method"]["new_loop"] is False)
+
+    def test_revision_prompt_requests_local_repair_not_full_regeneration(self):
+        messages = build_revision_messages(
+            "How many remain? Start with 5 and remove 2.",
+            "There are 5 remaining.",
+            [],
+        )
+        content = messages[-1]["content"]
+        self.assertIn("LOCAL REPAIR", content)
+        self.assertIn("preserve unaffected calculations", content)
+
+    def test_self_check_receives_question_visible_audit_only(self):
+        messages = build_self_check_messages(
+            "How many remain? Start with 5 and remove 2.",
+            "",
+            deterministic_issues=[
+                ContradictionIssue(code="empty_answer", detail="Answer is empty."),
+            ],
+        )
+        content = messages[-1]["content"]
+        self.assertIn("QUESTION-VISIBLE AUDIT OBSERVATIONS", content)
+        self.assertIn("empty_answer", content)
+        self.assertNotIn("oracle answer", content.casefold())
 
     def test_max_revision_zero_skips_revision_despite_issues(self):
         q = "How many fruits in total? Plain text only."

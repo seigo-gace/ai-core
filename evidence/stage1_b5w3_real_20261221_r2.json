@@ -1,0 +1,42 @@
+{
+  "schema": "ai-core.mimo-stage1-b5w3-real-summary/v1",
+  "purpose": "follow-up isolated model run after deterministic-audit handoff to self-check",
+  "item_id": "arxiv2305.04091v3:A1.T17:e1",
+  "post_run": {
+    "container": "mimo-bench-stage1-b5w3-20261221-r2",
+    "endpoint": "http://127.0.0.1:18432/v1/chat/completions",
+    "image": "ghcr.io/ggml-org/llama.cpp:server-b13409@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+    "cpuset": "0-7",
+    "threads": 6,
+    "temperature": 0.4,
+    "seed": 1,
+    "context": 16384,
+    "max_tokens": 1024,
+    "self_check_max_tokens": 1024,
+    "revision_max_tokens": 1024,
+    "wall_time_seconds": 137.155884,
+    "generate_call_count": 3,
+    "first_pass_grade": false,
+    "final_grade": true,
+    "revised": true,
+    "first_pass_empty": true,
+    "self_check_skipped": false,
+    "critique_found": false,
+    "critique_step_count": 0,
+    "verification_question_count": 0,
+    "verification_failure_count": 0,
+    "verification_unknown_count": 0,
+    "verification_malformed_count": 0,
+    "local_repair_requested": true,
+    "no_gold_in_prompts": true,
+    "new_loop": false
+  },
+  "assessment": {
+    "independent_fail_to_pass": true,
+    "structured_critique_observed": false,
+    "structured_verification_failure_observed": false,
+    "bounded_local_repair_observed": true,
+    "strict_self_correction_evidence": false,
+    "reason": "the model again repaired the empty first answer in the bounded path, but emitted no complete critique or verification record; preserve as partial integration evidence, not capability proof"
+  }
+}

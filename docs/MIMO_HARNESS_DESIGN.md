@@ -886,6 +886,37 @@ such as `A cents`; it accepts explicit option markers or the independent
 display value. The pre-fix adaptive receipt is preserved as raw evidence and
 must be regraded with the strict evaluator; it is not mutated in place.
 
+## Stage 1 bounded critique, verification, and local repair (2026-12-21)
+
+S1-B5-W3 now implements the useful algorithmic portions of three public
+reasoning methods in the existing no-tool bounded two-pass path.  Self-Refine's
+feedback/refine separation is represented by a concrete `CRITIQUE[n]` record
+that names the step or claim, the question-visible reason, and its impact.
+CoVe's verification-question phase is bounded to at most three
+`VERIFY_Q/VERIFY_A/VERIFY_STATUS` records in the existing self-check call.
+Self-Debug's local-repair principle is represented by `LOCAL_REPAIR` and a
+single revision prompt that preserves unaffected calculations and repairs only
+criticized steps.
+
+These are algorithm adaptations, not framework imports: no new agent loop,
+database, tool, skill, or execution owner was added.  The original question is
+kept verbatim, unresolved issues are forwarded to the one revision, and the
+receipt records whether critique, failed verification, and local repair were
+actually emitted.  The strict self-correction evidence predicate additionally
+requires independent FAIL→PASS grading, a contradiction issue, a structured
+critique, and either a failed verification or a requested local repair.  A
+unit-test pass therefore does not claim model capability improvement; an
+authorized isolated model run with independent gold remains required.
+
+The associated public-source decisions are: Self-Refine reference
+implementation (Apache-2.0), CoVe paper (arXiv:2309.11495), and the public
+Self-Debug method pattern are adapted at the prompt/transition level only.
+The existing Superpowers verification-before-completion and
+systematic-debugging cues remain the local text assets.  Full framework
+adoption, multi-iteration chains, and a second orchestration loop are rejected
+because they would duplicate the existing bounded owner and confound Stage 1
+measurements.
+
 ## Stage 1 multi-step constraint checklist refinement (2026-12-21)
 
 The existing no-tool bounded self-check remains the only reasoning-support pass.

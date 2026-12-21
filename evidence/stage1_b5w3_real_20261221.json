@@ -1,0 +1,53 @@
+{
+  "schema": "ai-core.mimo-stage1-b5w3-real-summary/v1",
+  "purpose": "one post-implementation isolated model run for S1-B5-W3",
+  "item_id": "arxiv2305.04091v3:A1.T17:e1",
+  "baseline": {
+    "evidence": "evidence/stage1_self_verification_balanced_budget_20261220/receipt.json",
+    "reuse_saved": true,
+    "remeasure_baseline": false,
+    "first_pass_grade": false,
+    "final_grade": true,
+    "note": "saved baseline used a deterministic missing-choice issue and did not provide structured model critique"
+  },
+  "post_run": {
+    "container": "mimo-bench-stage1-b5w3-20261221",
+    "image": "ghcr.io/ggml-org/llama.cpp:server-b13409@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+    "cpuset": "0-7",
+    "threads": 6,
+    "temperature": 0.4,
+    "seed": 1,
+    "context": 16384,
+    "max_tokens": 1024,
+    "self_check_max_tokens": 1024,
+    "revision_max_tokens": 1024,
+    "wall_time_seconds": 151.917945,
+    "generate_call_count": 3,
+    "first_pass_grade": false,
+    "final_grade": true,
+    "revised": true,
+    "first_pass_empty": true,
+    "self_check_skipped": false,
+    "critique_found": false,
+    "critique_step_count": 0,
+    "verification_question_count": 1,
+    "verification_failure_count": 0,
+    "verification_unknown_count": 0,
+    "local_repair_requested": true,
+    "no_gold_in_prompts": true,
+    "new_loop": false
+  },
+  "assessment": {
+    "independent_fail_to_pass": true,
+    "structured_critique_observed": false,
+    "structured_verification_failure_observed": false,
+    "strict_self_correction_evidence": false,
+    "reason": "the model repaired an empty first answer after a bounded self-check, but did not emit a complete CRITIQUE record or failed verification record; this is not capability proof"
+  },
+  "constraints": {
+    "production_model_container_touched": false,
+    "new_loop_or_database": false,
+    "tools_or_skills_in_task": false,
+    "gold_in_prompt": false
+  }
+}

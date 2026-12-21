@@ -24,6 +24,7 @@ class VerificationMethodAsset:
     wraps_two_pass_without_new_loop: bool
     reuse_decision: str
     notes: str
+    implementation_status: str = "SURVEY_ONLY"
 
 
 def two_pass_gating_policy() -> dict[str, Any]:
@@ -110,9 +111,10 @@ def survey_verification_reuse_assets() -> dict[str, Any]:
             wraps_two_pass_without_new_loop=True,
             reuse_decision="ADAPT_IDEA_ONLY",
             notes=(
-                "Map FEEDBACK→REFINE to existing self-check+single revision; do not import multi-iteration "
-                "prompt suite or new training. Not cloned on host (survey 2026-12-19)."
+                "FEEDBACK→REFINE is now a concrete critique plus one local-repair revision in the existing "
+                "bounded path; no multi-iteration prompt suite or new training. Not cloned on host."
             ),
+            implementation_status="IMPLEMENTED_MINIMAL_ADAPTATION",
         ),
         VerificationMethodAsset(
             name="Chain-of-Verification (CoVe paper)",
@@ -123,9 +125,10 @@ def survey_verification_reuse_assets() -> dict[str, Any]:
             wraps_two_pass_without_new_loop=True,
             reuse_decision="ADAPT_IDEA_ONLY",
             notes=(
-                "Independent verification answers are the costly step; Stage 1 given-input should keep "
-                "question-visible checklist + one revision unless Lead authorizes extra passes."
+                "Up to three question/answer/status checks are emitted inside the existing self-check call; "
+                "no independent multi-call verification chain or extra loop is added."
             ),
+            implementation_status="IMPLEMENTED_MINIMAL_ADAPTATION",
         ),
         VerificationMethodAsset(
             name="ritun16/chain-of-verification (community LangChain)",
@@ -159,6 +162,7 @@ def survey_verification_reuse_assets() -> dict[str, Any]:
             "wraps_two_pass_no_new_loop": asset.wraps_two_pass_without_new_loop,
             "reuse_decision": asset.reuse_decision,
             "notes": asset.notes,
+            "implementation_status": asset.implementation_status,
         }
 
     return {

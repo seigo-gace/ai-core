@@ -22,12 +22,26 @@ class VerificationMethodSurveyTests(unittest.TestCase):
         self.assertFalse(policy["self_check_generate_always_after_first_answer"])
         self.assertTrue(policy["first_pass_thinking_not_observable_fail_closed"])
 
-    def test_self_refine_and_cove_idea_only_not_framework(self):
+    def test_self_refine_and_cove_are_adapted_not_frameworks(self):
         receipt = survey_verification_reuse_assets()
         by_name = {r["name"]: r for r in receipt["public_originals"]}
-        self.assertEqual(by_name["Self-Refine (paper + reference implementation)"]["reuse_decision"], "ADAPT_IDEA_ONLY")
+        self.assertEqual(
+            by_name["Self-Refine (paper + reference implementation)"]["reuse_decision"],
+            "ADAPT_IDEA_ONLY",
+        )
         self.assertEqual(by_name["Self-Refine (paper + reference implementation)"]["license"], "Apache-2.0")
-        self.assertEqual(by_name["Chain-of-Verification (CoVe paper)"]["reuse_decision"], "ADAPT_IDEA_ONLY")
+        self.assertEqual(
+            by_name["Chain-of-Verification (CoVe paper)"]["reuse_decision"],
+            "ADAPT_IDEA_ONLY",
+        )
+        self.assertEqual(
+            by_name["Self-Refine (paper + reference implementation)"]["implementation_status"],
+            "IMPLEMENTED_MINIMAL_ADAPTATION",
+        )
+        self.assertEqual(
+            by_name["Chain-of-Verification (CoVe paper)"]["implementation_status"],
+            "IMPLEMENTED_MINIMAL_ADAPTATION",
+        )
         self.assertEqual(by_name["ritun16/chain-of-verification (community LangChain)"]["reuse_decision"], "REJECT_FRAMEWORK")
 
     def test_two_pass_gating_skips_without_confidence_only(self):
