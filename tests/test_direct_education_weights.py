@@ -104,7 +104,7 @@ class DirectEducationWeightsTests(unittest.TestCase):
         state={"state":"RELEASED","kernel_lock":"SHARED_AVAILABLE","dispatch":None,"record":record}
         selected={"dataset_version":"direct-native-first","target_model":"Qwen/Qwen3.5-4B","dev_holdout_digest":"b"*64,"memory_reservation_bytes":24*1024**3}
         kb=Mock()
-        kb.invoke.side_effect=lambda op,args:{"operations":["read_next_native_training"]} if op=="probe" else selected
+        kb.invoke.side_effect=lambda op,args:{"operations":["read_next_native_training","read_next_native_training_interleaved","read_next_native_training_alternate"]} if op=="probe" else selected
         def prep(folder,**kw):
             self.assertNotIn("prior_run_id",kw)
             return {"expected_generation":3,"run_id":selected["dataset_version"],"request_id":kw["request_id"]}
@@ -126,21 +126,29 @@ class DirectEducationWeightsTests(unittest.TestCase):
         state={"state":"NO_RECORD","kernel_lock":"SHARED_AVAILABLE","dispatch":None}
         selected={"dataset_version":"direct-native-first","target_model":"Qwen/Qwen3.5-4B",
                   "dev_holdout_digest":"b"*64,"memory_reservation_bytes":24*1024**3}
-        for supported in (False,True):
-            with self.subTest(supported=supported):
+        legacy="read_next_native_training"
+        interleaved="read_next_native_training_interleaved"
+        alternate="read_next_native_training_alternate"
+        for ops,enabled in (([legacy],False),([legacy,interleaved],False),
+                            ([legacy,alternate],False),([legacy,interleaved,alternate],True)):
+            with self.subTest(ops=ops):
                 kb=Mock()
-                ops=["read_next_native_training"]+ (["read_next_native_training_interleaved"] if supported else [])
-                expected=ops[-1]
                 def invoke(op,args):
                     if op=="probe":return {"operations":ops}
-                    self.assertEqual(op,expected)
+                    self.assertEqual(op,interleaved)  # legacy remains observation only
                     return selected
                 kb.invoke.side_effect=invoke
                 def prep(folder,**kw):
                     return {"expected_generation":0,"run_id":selected["dataset_version"],"request_id":kw["request_id"]}
-                with patch("runtime.training_control.writer_status",return_value=state),patch("runtime.training_writer.read_record",return_value=None),patch("runtime.training_owner_worker.configured_authority",return_value={"read_authorized_verified_batch":None,"read_dev_holdout":None}),patch("runtime.training_job.prepare",side_effect=prep):
-                    self.assertEqual(prepare_next_native_training("/unused","/authority","c"*64,kb,clock=lambda:3700)["state"],"NATIVE_READY")
-                self.assertEqual([c.args[0] for c in kb.invoke.call_args_list],["probe",expected,expected])
+                with patch("runtime.training_control.writer_status",return_value=state),patch("runtime.training_writer.read_record",return_value=None),patch("runtime.training_owner_worker.configured_authority",return_value={"read_authorized_verified_batch":None,"read_dev_holdout":None}),patch("runtime.training_job.prepare",side_effect=prep) as preparation:
+                    actual=prepare_next_native_training("/unused","/authority","c"*64,kb,clock=lambda:3700)
+                    if enabled:
+                        self.assertEqual(actual["state"],"NATIVE_READY")
+                        preparation.assert_called_once()
+                    else:
+                        self.assertEqual(actual,{"state":"DISABLED"})
+                        preparation.assert_not_called()
+                self.assertEqual([c.args[0] for c in kb.invoke.call_args_list],["probe",interleaved,interleaved] if enabled else ["probe"])
 
     def test_explicit_first_preparation_denial_isolated_but_unknown_is_not(self):
         from runtime.training_owner_worker import prepare_next_native_training
