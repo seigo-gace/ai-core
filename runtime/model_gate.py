@@ -3741,8 +3741,6 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                 and support_receipt is not None and model == 'mimo9b' and cove_state is None and reflection_state is None and continuation_state is None else None)
                             reflection_report = (reflection_receipt(reflection_state,decoded) if response.status==200
                                 and reflection_state is not None else None)
-                            continuation_report = (model_local_continuation_receipt(continuation_state,decoded) if response.status==200
-                                and continuation_state is not None else None)
                             # Buffer the fully validated, bounded result while the
                             # inference lease still binds the backend identity.
                             # Publish the terminal response only after upstream
@@ -3755,9 +3753,18 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                 if cache_observation['cache_intent_status']=='OFF_POSITIVE_REPORTED':
                                     # Dispatch still happened exactly once, but a contradictory
                                     # provider counter cannot support fresh-context qualification.
+                                    # The continuation receipt is consumed as a bound
+                                    # new visible output. An explicit contradictory cache
+                                    # report must not qualify that output, even though the
+                                    # HTTP body itself completed. Do not retry or infer
+                                    # physical cache isolation from zero/missing counters.
+                                    if continuation_state is not None:
+                                        raise AdmissionError(502,'MODEL_LOCAL_CONTINUATION_CACHE_OFF_CONTRADICTION')
                                     for phase_receipt in (cove_receipt,reflection_report):
                                         if phase_receipt is not None:
                                             phase_receipt['physical_context_isolation_status']='PROVIDER_CACHE_OFF_CONTRADICTION'
+                            continuation_report = (model_local_continuation_receipt(continuation_state,decoded) if response.status==200
+                                and continuation_state is not None else None)
                             headers = [('Content-Type','application/json')]
                             if cache_observation is not None:
                                 headers.append(('X-AI-Core-Native-Cache',json.dumps(cache_observation,separators=(',',':'))))
