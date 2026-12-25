@@ -164,7 +164,7 @@ class SmallConcurrencyProbeTests(unittest.TestCase):
                 batch.disposable_slot_observation(props,altered,4,4096)
 
 class DisposableSlotHttpTests(unittest.TestCase):
-    def test_four_processing_slots_on_actual_http_fixture_not_four_distinct(self):
+    def run_disposable_fixture(self, *, usage_extra=None, timings_extra=None):
         import urllib.request
         from scripts import host_small_disposable_slot_probe as native
         active=set()
@@ -188,6 +188,7 @@ class DisposableSlotHttpTests(unittest.TestCase):
                 if self.path==batch.PRE:
                     self.reply({"input_tokens":300})
                     return
+                assert body["cache_prompt"] is False
                 with lock:
                     free=next(i for i in range(4) if i not in active)
                     active.add(free);observed["posts"]+=1
@@ -195,8 +196,8 @@ class DisposableSlotHttpTests(unittest.TestCase):
                 try:
                     time.sleep(.15)
                     self.reply({"choices":[{"finish_reason":"stop","message":{"content":"60%"}}],
-                                "usage":{"prompt_tokens":300,"completion_tokens":20},
-                                "timings":{"prompt_ms":5,"predicted_ms":100}})
+                                "usage":{"prompt_tokens":300,"completion_tokens":20,**(usage_extra or {})},
+                                "timings":{"prompt_ms":5,"predicted_ms":100,**(timings_extra or {})}})
                 finally:
                     with lock:active.remove(free)
         server=ThreadingHTTPServer(("127.0.0.1",0),Backend)
@@ -215,8 +216,38 @@ class DisposableSlotHttpTests(unittest.TestCase):
             self.assertEqual(observed["peak"],4)
             self.assertEqual(observed["posts"],4)
             self.assertEqual(result["observed_processing_slots_max"],4)
-            self.assertEqual(result["result"],"COMPLETE_SLOT_COMPARISON_NOT_FORMAL_ACCEPTANCE",result)
             self.assertFalse(result["four_distinct_models_claimed"])
             self.assertFalse(result["production_gate_acceptance_claimed"])
+            return result
         finally:
             server.shutdown();server.server_close();thread.join(timeout=1)
+
+    def test_four_processing_slots_on_actual_http_fixture_not_four_distinct(self):
+        result=self.run_disposable_fixture()
+        self.assertEqual(result["result"],"COMPLETE_SLOT_COMPARISON_NOT_FORMAL_ACCEPTANCE",result)
+        for row in result["results"]:
+            self.assertEqual(row["native_cache_observation"]["status"],"INCOMPLETE")
+            self.assertEqual(row["native_cache_observation"]["cache_intent_status"],"UNKNOWN")
+            self.assertFalse(row["native_cache_observation"]["physical_cache_verified"])
+
+    def test_cache_off_positive_provider_counter_disqualifies_slot_comparison(self):
+        for usage,timing in (({"prompt_tokens_details":{"cached_tokens":7}},{}),({}, {"cache_n":7}),
+                             ({"prompt_tokens_details":{"cached_tokens":7}}, {"cache_n":0,"prompt_n":300,"predicted_n":20})):
+            with self.subTest(usage=usage,timing=timing):
+                result=self.run_disposable_fixture(usage_extra=usage,timings_extra=timing)
+                self.assertEqual(result["result"],"PARTIAL_OR_UNQUALIFIED")
+                self.assertIsNone(result["comparable_complete_output_tokens_per_s"])
+                for row in result["results"]:
+                    self.assertTrue(row["quality_pass"])
+                    self.assertEqual(row["result"],"FAIL")
+                    self.assertEqual(row["native_cache_observation"]["cache_intent_status"],"OFF_POSITIVE_REPORTED")
+                    self.assertEqual(row["native_cache_observation"]["status"],"CONTRADICTORY")
+
+    def test_cache_off_zero_fully_bound_counters_are_consistent_not_physical(self):
+        result=self.run_disposable_fixture(usage_extra={"prompt_tokens_details":{"cached_tokens":0}},
+                                           timings_extra={"cache_n":0,"prompt_n":300,"predicted_n":20})
+        self.assertEqual(result["result"],"COMPLETE_SLOT_COMPARISON_NOT_FORMAL_ACCEPTANCE")
+        for row in result["results"]:
+            self.assertEqual(row["native_cache_observation"]["status"],"CONSISTENT_REPORTED")
+            self.assertEqual(row["native_cache_observation"]["cache_intent_status"],"OFF_ZERO_REPORTED")
+            self.assertIsNone(row["native_cache_observation"]["physical_kv_bytes"])

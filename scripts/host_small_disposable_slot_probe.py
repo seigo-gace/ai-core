@@ -16,7 +16,7 @@ from scripts import host_uds_inference_probe as probe
 from scripts.host_small_concurrency_probe import CASES, SMALL, HEX, _finite, disposable_slot_observation
 from runtime.mimo_stage1_measurement_http import build_measurement_http_request_body
 from runtime.mimo_stage1_given_input_disposable_wire import STAGE1_LOCKED_DISPOSABLE_BASELINE
-from runtime.model_gate import observed_provider_metrics
+from runtime.model_gate import native_cache_observation, observed_provider_metrics
 
 AUTH = "AI_CORE_SMALL_DISPOSABLE_SLOT_PROBE_AUTHORIZED"
 ROOT = "http://127.0.0.1:18710"
@@ -91,11 +91,13 @@ def run_slots(n, case, model, context, owner_fence_sha, physical_identity_sha, *
             match=(choice.get("finish_reason")=="stop" and isinstance(msg,dict)
                    and isinstance(msg.get("content"),str) and msg["content"].strip()==expected)
             metrics=observed_provider_metrics(response)
+            cache_observation=native_cache_observation(body["cache_prompt"],input_count,metrics)
             output=metrics.get("output_tokens")
             valid_usage=(type(output) is int and 0<output<=body["max_tokens"] and metrics.get("prompt_tokens")==input_count)
             decode=metrics.get("backend_decode_ms")
             return {"job_id":job_id,"elapsed_s":time.monotonic()-started,
-                    "result":"PASS" if match and valid_usage else "FAIL",
+                    "result":"PASS" if match and valid_usage and cache_observation["status"]!="CONTRADICTORY" else "FAIL",
+                    "native_cache_observation":cache_observation,
                     "quality_pass":match,"metrics":{k:metrics.get(k) for k in ("prompt_tokens","output_tokens","reasoning_tokens","cached_prompt_tokens","backend_prefill_ms","backend_decode_ms")},
                     "decode_tokens_per_s":output*1000/decode if type(output) is int and output>0 and _finite(decode) and decode>0 else None,
                     "dispatch_terminal":"HTTP_RECEIPT_OBSERVED"}
