@@ -211,6 +211,15 @@ class TrainingControl:
                 if time.monotonic()>=deadline:
                     raise AdmissionError(429,"DECISION_QUALIFICATION_WRITER_BUSY")
                 time.sleep(min(0.25,max(0,deadline-time.monotonic())))
+            # Candidate-only qualification requires a completed existing
+            # writer. An idle FAILED/STOPPED/orphan is not RELEASED, and a
+            # current-generation dispatch (even an uncertain prior outcome)
+            # cannot authorize candidate loading or lifecycle changes.
+            # The actual callback still reacquires the same kernel lease
+            # and rechecks the journal/artifact/resources; this readback is
+            # a pre-callback refusal, never a new admission authority.
+            require(status["state"]=="RELEASED" and status["kernel_lock"]=="SHARED_AVAILABLE" and status["dispatch"] is None,
+                    "DECISION_QUALIFICATION_WRITER_BUSY",429)
             return self._qualify_decision_once(request_json)
         finally:
             self.replay_admission.release()

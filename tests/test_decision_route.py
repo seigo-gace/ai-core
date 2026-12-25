@@ -39,3 +39,33 @@ class DecisionRouteTests(unittest.TestCase):
                 self.assertEqual(seen,[["z","a"]])
             finally:
                 owner.shutdown();owner.server_close();ot.join()
+
+    def test_current_personal_model_gates_never_enter_legacy_decision_callback(self):
+        from unittest.mock import Mock
+        callback=Mock(return_value={"scope":"CANDIDATE_QUALIFICATION_NOT_ADOPTED"})
+        owner=SimpleNamespace(decision_qualify=callback)
+        body=json.dumps({"requests":[{"state":"fixture","questions":{"q":{"type":"choice","instructions":"Choose","criteria":{"a":"A","b":"B"}}}}],"merge_adapter":False}).encode()
+        for model in ("deepseek4b","qwen38","mimo9b","dasd4b","qwen35"):
+            gate=ThreadingHTTPServer(("127.0.0.1",0),make_handler(None,model,"test-key",training_owner=owner))
+            thread=threading.Thread(target=gate.serve_forever,daemon=True);thread.start()
+            try:
+                url="http://127.0.0.1:"+str(gate.server_port)+"/internal/decision/qualify"
+                with self.assertRaises(urllib.error.HTTPError) as err:urllib.request.urlopen(urllib.request.Request(url,data=body),timeout=5)
+                self.assertEqual(err.exception.code,401)
+                req=urllib.request.Request(url,data=body,headers={"Authorization":"Bearer test-key"})
+                if model=="qwen35":
+                    with urllib.request.urlopen(req,timeout=5) as resp:self.assertEqual(json.load(resp),{"scope":"CANDIDATE_QUALIFICATION_NOT_ADOPTED"})
+                else:
+                    with self.assertRaises(urllib.error.HTTPError) as err:urllib.request.urlopen(req,timeout=5)
+                    self.assertEqual(err.exception.code,404);callback.assert_not_called()
+            finally:gate.shutdown();gate.server_close();thread.join()
+        callback.assert_called_once_with(body.decode())
+
+    def test_unconfigured_owner_never_qualifies(self):
+        gate=ThreadingHTTPServer(("127.0.0.1",0),make_handler(None,"qwen35","test-key",training_owner=None))
+        thread=threading.Thread(target=gate.serve_forever,daemon=True);thread.start()
+        try:
+            req=urllib.request.Request("http://127.0.0.1:"+str(gate.server_port)+"/internal/decision/qualify",data=b"{}",headers={"Authorization":"Bearer test-key"})
+            with self.assertRaises(urllib.error.HTTPError) as err:urllib.request.urlopen(req,timeout=5)
+            self.assertEqual(err.exception.code,503);self.assertEqual(json.load(err.exception)["error"]["code"],"DECISION_OWNER_NOT_CONFIGURED")
+        finally:gate.shutdown();gate.server_close();thread.join()

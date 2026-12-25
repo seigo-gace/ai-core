@@ -42,6 +42,40 @@ class TrainingControlTests(unittest.TestCase):
                 control.decision_qualify("{}")
             callback.assert_called_once_with("{}");prepare.assert_not_called()
 
+    def test_decision_qualification_refuses_unsettled_writer_before_callback(self):
+        callback=Mock(return_value={"scope":"CANDIDATE_QUALIFICATION_NOT_ADOPTED"})
+        prepare=Mock()
+        control=tc.TrainingControl(self.folder,self.authorize,self.dispatch,
+                                   prepare_training=prepare,decision_qualify=callback)
+        journal=self.folder/"training-writer-v1.json"
+        # No record, failed/stopped, and orphaned ACTIVE are not RELEASED.
+        for state in (None,"FAILED","STOPPED","ACTIVE"):
+            if state is not None:self.record(state)
+            before=journal.read_bytes() if journal.exists() else None
+            with self.assertRaisesRegex(AdmissionError,"DECISION_QUALIFICATION_WRITER_BUSY"):
+                control.decision_qualify("{}")
+            self.assertEqual(journal.read_bytes() if journal.exists() else None,before)
+            callback.assert_not_called();prepare.assert_not_called()
+        self.record("RELEASED")
+        # Even a RELEASED record cannot permit a new qualification during
+        # another exact common lease or a current-generation pending dispatch.
+        with model_resource_lock(self.folder,exclusive=True):
+            with self.assertRaisesRegex(AdmissionError,"DECISION_QUALIFICATION_WRITER_BUSY"):
+                control.decision_qualify("{}")
+        pending=tc.dispatch_path(self.folder,1)
+        intent={"schema":"gace.ai-core.training-dispatch/v1","request_id":"req","run_id":"newrun",
+                "expected_generation":1,"packet_digest":"a"*64,"approval_digest":"b"*64,
+                "action":"start","model":"qwen35","binding_sha256":"c"*64,
+                "expires_at":int(time.time())+600,"state":"RESERVED"}
+        tc.reserve_intent(pending,intent)
+        with self.assertRaisesRegex(AdmissionError,"DECISION_QUALIFICATION_WRITER_BUSY"):
+            control.decision_qualify("{}")
+        self.assertEqual(tc.read_intent(pending),intent)
+        callback.assert_not_called();prepare.assert_not_called();self.authorize.assert_not_called();self.dispatch.assert_not_called()
+        pending.unlink()
+        self.assertEqual(control.decision_qualify("{}"),{"scope":"CANDIDATE_QUALIFICATION_NOT_ADOPTED"})
+        callback.assert_called_once_with("{}")
+
     def test_qualification_holds_existing_auto_dispatch_until_callback_finishes(self):
         from unittest.mock import patch
         active={"state":"ACTIVE","kernel_lock":"EXCLUSIVE_HELD","dispatch":None}
