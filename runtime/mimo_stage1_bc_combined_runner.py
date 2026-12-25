@@ -44,6 +44,7 @@ try:
     from runtime.mimo_given_input_difficulty import plan_given_input_thinking_budget
     from runtime.mimo_stage1_given_input_accuracy_support_http import (
         build_accuracy_support_http_request_body,
+        completed_first_pass_thinking_observation,
         parse_chat_completion_content,
         validate_disposable_completions_url,
     )
@@ -85,6 +86,7 @@ except ModuleNotFoundError:
     from mimo_given_input_difficulty import plan_given_input_thinking_budget  # type: ignore[no-redef]
     from mimo_stage1_given_input_accuracy_support_http import (  # type: ignore[no-redef]
         build_accuracy_support_http_request_body,
+        completed_first_pass_thinking_observation,
         parse_chat_completion_content,
         validate_disposable_completions_url,
     )
@@ -578,13 +580,12 @@ def unauthorized_bc_combined_t17e2_refusal_receipt(
 
 def _bind_first_pass_thinking_probe(
     generate: Callable[[list[dict[str, str]]], str],
-    first_post_observables: list[dict[str, Any]],
+    first_pass_observations: list[tuple[bool, int]],
 ) -> Callable[[list[dict[str, str]]], str]:
-    def probe_last_first_pass_thinking() -> tuple[bool, int]:
-        if not first_post_observables:
-            return False, 0
-        obs = first_post_observables[0]
-        return bool(obs.get("reasoning_content_present")), int(obs.get("reasoning_content_chars") or 0)
+    def probe_last_first_pass_thinking() -> tuple[bool, int] | None:
+        observed = first_pass_observations[0] if first_pass_observations else None
+        first_pass_observations.clear()
+        return observed
 
     generate.probe_last_first_pass_thinking = probe_last_first_pass_thinking  # type: ignore[attr-defined]
     return generate
@@ -642,9 +643,10 @@ def create_bc_combined_http_generate(
             raise RuntimeError(f"http generate failed: {status}")
         return completion
 
-    first_post_observables: list[dict[str, Any]] = []
+    first_pass_observations: list[tuple[bool, int]] = []
 
     def generate(messages: list[dict[str, str]]) -> str:
+        first_pass_observations.clear()
         body = build_bc_combined_accuracy_http_request_body(messages)
         if "reasoning_budget" in body:
             raise RuntimeError("legacy reasoning_budget must not be sent")
@@ -653,11 +655,14 @@ def create_bc_combined_http_generate(
             observables = evidence_recorder.record_post(body, response)
         else:
             observables = _bc_combined_per_post_observables(body, response)
-        if not first_post_observables:
-            first_post_observables.append(observables)
-        return parse_chat_completion_content(response)
+        content = parse_chat_completion_content(response)
+        if body["messages"] == messages:
+            observed = completed_first_pass_thinking_observation(body["messages"], response)
+            if observed is not None:
+                first_pass_observations.append(observed)
+        return content
 
-    return _bind_first_pass_thinking_probe(generate, first_post_observables)
+    return _bind_first_pass_thinking_probe(generate, first_pass_observations)
 
 
 def create_bc_combined_t19e1_http_generate(
@@ -681,9 +686,10 @@ def create_bc_combined_t19e1_http_generate(
             raise RuntimeError(f"http generate failed: {status}")
         return completion
 
-    first_post_observables: list[dict[str, Any]] = []
+    first_pass_observations: list[tuple[bool, int]] = []
 
     def generate(messages: list[dict[str, str]]) -> str:
+        first_pass_observations.clear()
         body = build_bc_combined_accuracy_http_request_body(messages)
         if "reasoning_budget" in body:
             raise RuntimeError("legacy reasoning_budget must not be sent")
@@ -692,11 +698,14 @@ def create_bc_combined_t19e1_http_generate(
             observables = evidence_recorder.record_post(body, response)
         else:
             observables = _bc_combined_per_post_observables(body, response)
-        if not first_post_observables:
-            first_post_observables.append(observables)
-        return parse_chat_completion_content(response)
+        content = parse_chat_completion_content(response)
+        if body["messages"] == messages:
+            observed = completed_first_pass_thinking_observation(body["messages"], response)
+            if observed is not None:
+                first_pass_observations.append(observed)
+        return content
 
-    return _bind_first_pass_thinking_probe(generate, first_post_observables)
+    return _bind_first_pass_thinking_probe(generate, first_pass_observations)
 
 
 def create_bc_combined_t17e2_http_generate(
@@ -720,9 +729,10 @@ def create_bc_combined_t17e2_http_generate(
             raise RuntimeError(f"http generate failed: {status}")
         return completion
 
-    first_post_observables: list[dict[str, Any]] = []
+    first_pass_observations: list[tuple[bool, int]] = []
 
     def generate(messages: list[dict[str, str]]) -> str:
+        first_pass_observations.clear()
         body = build_bc_combined_accuracy_http_request_body(messages)
         if "reasoning_budget" in body:
             raise RuntimeError("legacy reasoning_budget must not be sent")
@@ -731,11 +741,14 @@ def create_bc_combined_t17e2_http_generate(
             observables = evidence_recorder.record_post(body, response)
         else:
             observables = _bc_combined_per_post_observables(body, response)
-        if not first_post_observables:
-            first_post_observables.append(observables)
-        return parse_chat_completion_content(response)
+        content = parse_chat_completion_content(response)
+        if body["messages"] == messages:
+            observed = completed_first_pass_thinking_observation(body["messages"], response)
+            if observed is not None:
+                first_pass_observations.append(observed)
+        return content
 
-    return _bind_first_pass_thinking_probe(generate, first_post_observables)
+    return _bind_first_pass_thinking_probe(generate, first_pass_observations)
 
 
 def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -841,9 +854,10 @@ def orchestrate_bc_combined_live_two_pass(
         _wait_server_healthy(host_root, http_get_fn=http_get_fn)
         validate_disposable_completions_url(chat_url)
 
-        first_post_observables: list[dict[str, Any]] = []
+        first_pass_observations: list[tuple[bool, int]] = []
 
         def generate(messages: list[dict[str, str]]) -> str:
+            first_pass_observations.clear()
             body = build_bc_combined_accuracy_http_request_body(
                 messages, cache_prompt=cache_prompt
             )
@@ -851,11 +865,14 @@ def orchestrate_bc_combined_live_two_pass(
             if status >= 400:
                 raise RuntimeError(f"http generate failed: {status}")
             observables = recorder.record_post(body, completion)
-            if not first_post_observables:
-                first_post_observables.append(observables)
-            return parse_chat_completion_content(completion)
+            content = parse_chat_completion_content(completion)
+            if body["messages"] == messages:
+                observed = completed_first_pass_thinking_observation(body["messages"], completion)
+                if observed is not None:
+                    first_pass_observations.append(observed)
+            return content
 
-        generate = _bind_first_pass_thinking_probe(generate, first_post_observables)
+        generate = _bind_first_pass_thinking_probe(generate, first_pass_observations)
 
         started = time.monotonic()
         two_pass = run_bounded_two_pass(verbatim_q, generate=generate)
@@ -959,19 +976,23 @@ def orchestrate_bc_combined_t19e1_live_two_pass(
         _wait_server_healthy(host_root, http_get_fn=http_get_fn)
         validate_disposable_completions_url(chat_url)
 
-        first_post_observables: list[dict[str, Any]] = []
+        first_pass_observations: list[tuple[bool, int]] = []
 
         def generate(messages: list[dict[str, str]]) -> str:
+            first_pass_observations.clear()
             body = build_bc_combined_accuracy_http_request_body(messages)
             status, completion, _wall = post_fn(chat_url, body, 7200.0)
             if status >= 400:
                 raise RuntimeError(f"http generate failed: {status}")
             observables = recorder.record_post(body, completion)
-            if not first_post_observables:
-                first_post_observables.append(observables)
-            return parse_chat_completion_content(completion)
+            content = parse_chat_completion_content(completion)
+            if body["messages"] == messages:
+                observed = completed_first_pass_thinking_observation(body["messages"], completion)
+                if observed is not None:
+                    first_pass_observations.append(observed)
+            return content
 
-        generate = _bind_first_pass_thinking_probe(generate, first_post_observables)
+        generate = _bind_first_pass_thinking_probe(generate, first_pass_observations)
 
         started = time.monotonic()
         two_pass = run_bounded_two_pass(verbatim_q, generate=generate)
@@ -1083,9 +1104,10 @@ def orchestrate_bc_combined_t17e2_live_two_pass(
         _wait_server_healthy(host_root, http_get_fn=http_get_fn)
         validate_disposable_completions_url(chat_url)
 
-        first_post_observables: list[dict[str, Any]] = []
+        first_pass_observations: list[tuple[bool, int]] = []
 
         def generate(messages: list[dict[str, str]]) -> str:
+            first_pass_observations.clear()
             body = build_bc_combined_accuracy_http_request_body(
                 messages,
                 reasoning_budget_tokens=reasoning_budget_tokens,
@@ -1095,11 +1117,14 @@ def orchestrate_bc_combined_t17e2_live_two_pass(
             if status >= 400:
                 raise RuntimeError(f"http generate failed: {status}")
             observables = recorder.record_post(body, completion)
-            if not first_post_observables:
-                first_post_observables.append(observables)
-            return parse_chat_completion_content(completion)
+            content = parse_chat_completion_content(completion)
+            if body["messages"] == messages:
+                observed = completed_first_pass_thinking_observation(body["messages"], completion)
+                if observed is not None:
+                    first_pass_observations.append(observed)
+            return content
 
-        generate = _bind_first_pass_thinking_probe(generate, first_post_observables)
+        generate = _bind_first_pass_thinking_probe(generate, first_pass_observations)
 
         started = time.monotonic()
         two_pass = run_bounded_two_pass(verbatim_q, generate=generate)

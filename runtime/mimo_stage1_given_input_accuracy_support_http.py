@@ -79,6 +79,34 @@ def parse_chat_completion_content(response: dict[str, Any]) -> str:
     return str(message.get("content") or "")
 
 
+def completed_first_pass_thinking_observation(
+    messages: list[dict[str, Any]], response: Any,
+) -> tuple[bool, int] | None:
+    """Only current completed first-pass response evidence, not token telemetry.
+
+    The caller owns request identity and capacity; this helper neither alters
+    messages nor grants inference authority. Never return raw reasoning.
+    """
+    is_first_pass = (len(messages) == 2 and messages[0].get("role") == "system"
+                     and messages[1].get("role") == "user"
+                     and str(messages[1].get("content") or "").startswith(
+                         "Answer the following verbatim question. Plain text only.\n\n"))
+    if is_first_pass and isinstance(response, dict) and response.get("error") is None:
+        choices = response.get("choices")
+        if isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict):
+            choice = choices[0]
+            message = choice.get("message")
+            if (choice.get("finish_reason") == "stop" and isinstance(message, dict)
+                    and isinstance(message.get("content"), str) and message["content"].strip()
+                    and message.get("tool_calls") in (None, []) and message.get("function_call") is None):
+                reasoning = message.get("reasoning_content")
+                if reasoning is None:
+                    reasoning = message.get("reasoning")
+                if isinstance(reasoning, str) and reasoning.strip():
+                    return True, len(reasoning)
+    return None
+
+
 def default_endpoint_policy() -> dict[str, Any]:
     return {
         "explicit_env": _DEFAULT_ENDPOINT_ENV,
@@ -458,31 +486,12 @@ def create_accuracy_support_http_generate(
         )
         response = post(url, body)
         response_content = parse_chat_completion_content(response)
-        # The bounded runner already admits its fast path only for easy,
-        # mechanically clean questions with observed first-pass reasoning.
-        # Bind that existing observation to this exact completed response,
-        # not a preflight, prior turn, truncated answer, or text estimate.
-        is_first_pass = (len(messages) == 2 and messages[0].get("role") == "system"
-                         and messages[1].get("role") == "user"
-                         and str(messages[1].get("content") or "").startswith(
-                             "Answer the following verbatim question. Plain text only.\n\n"))
-        if (is_first_pass and request_messages == messages and not overflow_delegated
-                and effective_max_tokens == max_tokens and isinstance(response, dict)
-                and response.get("error") is None):
-            choices = response.get("choices")
-            if isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict):
-                choice = choices[0]
-                message = choice.get("message")
-                if (choice.get("finish_reason") == "stop" and isinstance(message, dict)
-                        and isinstance(message.get("content"), str) and message["content"].strip()
-                        and message.get("tool_calls") in (None, []) and message.get("function_call") is None):
-                    reasoning = message.get("reasoning_content")
-                    if reasoning is None:
-                        reasoning = message.get("reasoning")
-                    if isinstance(reasoning, str) and reasoning.strip():
-                        # Only presence and character length, never raw chain of
-                        # thought or a fabricated internal thinking-token count.
-                        first_pass_thinking_observation = (True, len(reasoning))
+        # Keep R35's exact request/capacity gate; share only the strict
+        # completed-response observation with the existing BC runner.
+        if (request_messages == messages and not overflow_delegated
+                and effective_max_tokens == max_tokens):
+            first_pass_thinking_observation = completed_first_pass_thinking_observation(
+                body["messages"], response)
         capacity_observations.append({
             "message_kind": "revision" if is_revision else "self_check" if is_self_check else "independent_cove" if any(
                 str(message.get("content") or "").lstrip().startswith("Independent verification pass.")

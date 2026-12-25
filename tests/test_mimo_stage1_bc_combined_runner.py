@@ -598,5 +598,92 @@ class BcCombinedInjectedEvidenceTests(unittest.TestCase):
             self.assertNotIn("thinking_tokens_status", obs)
 
 
+class BcCombinedFirstPassProbeTests(unittest.TestCase):
+    """Actual loopback BC fixture; no Docker, model, or original Gold data."""
+    def setUp(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        self.responses=[]; self.posts=[]
+        outer=self
+        class Backend(BaseHTTPRequestHandler):
+            def log_message(self,*_):pass
+            def do_POST(self):
+                outer.posts.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                raw=json.dumps(outer.responses.pop(0)).encode()
+                self.send_response(200);self.send_header("Content-Type","application/json")
+                self.send_header("Content-Length",str(len(raw)));self.end_headers();self.wfile.write(raw)
+        server=ThreadingHTTPServer(("127.0.0.1",0),Backend)
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        self.addCleanup(thread.join,2);self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
+        self.url=f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+
+    def creators(self):
+        return ((create_bc_combined_http_generate,_LEAD_AUTH_ENV),
+                (create_bc_combined_t19e1_http_generate,_LEAD_AUTH_ENV_T19E1),
+                (create_bc_combined_t17e2_http_generate,_LEAD_AUTH_ENV_T17E2))
+
+    def response(self, content="4", *, finish="stop", reasoning="PRIVATE_REASONING_FIXTURE", extra=None):
+        message={"content":content,**(extra or {})}
+        if reasoning is not None:message["reasoning_content"]=reasoning
+        return {"choices":[{"message":message,"finish_reason":finish}], "usage":{"reasoning_tokens":11}}
+
+    def run_turn(self, generate, response, *, question="What is 2+2? Answer briefly.", independent=False):
+        from runtime.mimo_stage1_given_input_accuracy_support import run_bounded_two_pass
+        start=len(self.posts)
+        self.responses=[response]
+        if independent:self.responses.append(self.response("INDEPENDENT_ANSWER: 4\nINDEPENDENT_STATUS: PASS",reasoning=None))
+        self.responses.extend([self.response("VERDICT: NO_CONTRADICTION",reasoning=None),self.response("4",reasoning=None)])
+        result=run_bounded_two_pass(question,generate=generate,independent_cove=independent)
+        return result.to_receipt(),self.posts[start:]
+
+    def test_truncated_malformed_and_tool_response_never_skip_across_three_creators(self):
+        for create,env in self.creators():
+            for bad in (self.response(finish="length"),self.response(finish=None),self.response(reasoning={"not":"text"}),
+                        self.response(reasoning=" "),self.response(extra={"tool_calls":[{}]}),self.response(extra={"function_call":{}}),
+                        {"choices":[self.response()["choices"][0],self.response("5")["choices"][0]]},
+                        {**self.response(),"error":{"code":"FIXTURE"}},self.response(reasoning=None)):
+                with self.subTest(creator=create.__name__,bad=bad):
+                    gen=create(self.url,env={env:"1"})
+                    receipt,posts=self.run_turn(gen,bad)
+                    self.assertGreaterEqual(len(posts),2)
+                    self.assertFalse(receipt["self_check_skipped"])
+                    self.assertFalse(receipt["first_pass_thinking_happened"])
+
+    def test_same_callback_valid_then_unknown_does_not_reuse_stale_reasoning(self):
+        for create,env in self.creators():
+            with self.subTest(creator=create.__name__):
+                gen=create(self.url,env={env:"1"})
+                receipt,posts=self.run_turn(gen,self.response())
+                self.assertEqual(len(posts),1)
+                self.assertTrue(receipt["self_check_skipped"])
+                self.assertNotIn("PRIVATE_REASONING_FIXTURE",json.dumps(receipt))
+                receipt,posts=self.run_turn(gen,self.response(reasoning=None))
+                self.assertGreaterEqual(len(posts),2)
+                self.assertFalse(receipt["first_pass_thinking_happened"])
+                self.assertFalse(receipt["self_check_skipped"])
+
+    def test_one_shot_probe_and_non_first_turn_are_not_eligible(self):
+        for create,env in self.creators():
+            with self.subTest(creator=create.__name__):
+                gen=create(self.url,env={env:"1"})
+                self.responses=[self.response(), self.response()]
+                gen(build_first_pass_messages("What is 2+2? Answer briefly."))
+                self.assertEqual(gen.probe_last_first_pass_thinking(),(True,len("PRIVATE_REASONING_FIXTURE")))
+                self.assertIsNone(gen.probe_last_first_pass_thinking())
+                gen([{"role":"system","content":"sys"},{"role":"user","content":"Self-check pass only."}])
+                self.assertIsNone(gen.probe_last_first_pass_thinking())
+
+    def test_explicit_cove_complex_and_visible_issue_are_not_skipped(self):
+        for create,env in self.creators():
+            for question,answer,independent in (("What is 2+2? Answer briefly.","4",True),
+                 ("What was his wage on the 8th day? Answer Choices: (A) $83 (B) $92 (C) $90 (D) $97 (E) $104","(D) $97",False),
+                 ("How many legs on one dog? Plain text only.","unknown",False)):
+                with self.subTest(creator=create.__name__,question=question,independent=independent):
+                    receipt,posts=self.run_turn(create(self.url,env={env:"1"}),self.response(answer),question=question,independent=independent)
+                    self.assertFalse(receipt["self_check_skipped"])
+                    self.assertGreaterEqual(len(posts),3 if independent else 2)
+                    if independent:self.assertTrue(receipt["cove_independence"]["used"])
+
+
 if __name__ == "__main__":
     unittest.main()
