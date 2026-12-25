@@ -3622,6 +3622,21 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                                 native_stream_failure = 'UPSTREAM_STREAM_PROVIDER_ERROR'
                                                 terminal_metrics.invalidate()
                                                 break
+                                            if guard_uncertain_generation:
+                                                # One admitted completion: usage-only chunks
+                                                # may have an empty choices list; valid older
+                                                # chunks may omit index. Explicit extra choices
+                                                # or a nonzero/noninteger completion index violate
+                                                # that bound. Drain to establish transport outcome
+                                                # and suppress this and subsequent provider deltas.
+                                                choices = payload.get('choices')
+                                                if isinstance(choices,list) and (len(choices)>1 or any(
+                                                        isinstance(choice,dict) and 'index' in choice
+                                                        and (type(choice['index']) is not int or choice['index']!=0)
+                                                        for choice in choices)):
+                                                    native_stream_failure = 'UPSTREAM_STREAM_EVENT_INVALID'
+                                                    terminal_metrics.invalidate()
+                                                    break
                                             # For successful events preserve wire; record
                                             # only numeric facts, never raw model output.
                                             content, generated = observed_stream_token_kinds(payload)

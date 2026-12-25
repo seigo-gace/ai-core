@@ -85,6 +85,22 @@ class NativeTransportRecoveryTests(unittest.TestCase):
                 if mode=='multiline-ok':
                     raw=b'data: {"choices":\r\ndata: [{"delta":{"content":"ok"}}]}\r\n\r\ndata:[DONE]\n\n'
                     self.send_body(raw,'text/event-stream');return
+                if mode in ('sse-multi','sse-duplicate','sse-index','sse-index-bool','sse-index-string','sse-index-incomplete','sse-index-short','sse-usage-only-ok'):
+                    raw=b'data: {"choices":[{"index":0,"delta":{"content":"before"}}]}\n\n'
+                    if mode=='sse-usage-only-ok':
+                        raw+=b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+                        raw+=b'data: {"choices":[],"usage":{"prompt_tokens":3000,"completion_tokens":8,"total_tokens":3008}}\n\n'
+                    else:
+                        event={"choices":[{"index":0,"delta":{"content":"PRIVATE_EXTRA_CHOICE"}}]}
+                        if mode in ('sse-multi','sse-duplicate'):
+                            event['choices'].append({"index":1 if mode=='sse-multi' else 0,"delta":{"content":"PRIVATE_EXTRA_CHOICE"}})
+                        else:
+                            event['choices'][0]['index']=True if mode=='sse-index-bool' else '0' if mode=='sse-index-string' else 1
+                        raw+=b'data: '+json.dumps(event).encode()+b'\n\n'
+                        raw+=b'data: {"choices":[{"index":0,"delta":{"content":"PRIVATE_AFTER_CONTRADICTION"}}]}\n\n'
+                    if mode!='sse-index-incomplete':raw+=b'data: [DONE]\n\n'
+                    state['busy']=mode in ('sse-index-incomplete','sse-index-short')
+                    self.send_body(raw,'text/event-stream',length=len(raw)+12 if mode=='sse-index-short' else None);return
                 if body.get('stream'):
                     raw=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
                     if mode!='incomplete-sse':raw+=b'data: [DONE]\n\n'
@@ -180,6 +196,55 @@ class NativeTransportRecoveryTests(unittest.TestCase):
                     deadline=time.monotonic()+2
                     while not self.coord.metric_samples and time.monotonic()<deadline:time.sleep(.005)
                     self.assertFalse(self.coord.metric_samples[-1]['success'])
+
+    def test_native_sse_single_choice_bound_rejects_multiple_choices_and_indexes(self):
+        for model in ('deepseek4b','qwen38','dasd4b','mimo9b'):
+            for mode in ('sse-multi','sse-duplicate','sse-index','sse-index-bool','sse-index-string'):
+                with self.subTest(model=model,mode=mode):
+                    self.configure(model)
+                    if model=='dasd4b':
+                        self.coord.specs[model]['native_inference_defaults']={'temperature':1.0,'top_p':1.0,'enable_thinking':True}
+                    state=self.install_provider();state['mode']=mode
+                    status,_,raw=self.call('/v1/chat/completions',dict(self.request(True),n=1))
+                    self.assertEqual(status,200,raw)
+                    self.assertNotIn(b'[DONE]',raw)
+                    terminal=json.loads([line[5:] for line in raw.splitlines() if line.startswith(b'data:')][-1])
+                    self.assertEqual(terminal,{'error':{'code':'UPSTREAM_STREAM_EVENT_INVALID'},'generation_outcome':'FAILED','gate_lease_status':'RELEASED'})
+                    self.assertIn(b'"before"',raw)
+                    self.assertNotIn(b'PRIVATE_EXTRA_CHOICE',raw)
+                    self.assertNotIn(b'PRIVATE_AFTER_CONTRADICTION',raw)
+                    self.assertNotIn(b'[DONE]',raw)
+                    self.assertEqual(self.coord.orphaned,set())
+                    self.assertEqual(self.coord.active[model],0)
+                    self.assertEqual(state['dispatches'],1)
+                    deadline=time.monotonic()+2
+                    while not self.coord.metric_samples and time.monotonic()<deadline:time.sleep(.005)
+                    self.assertFalse(self.coord.metric_samples[-1]['success'])
+
+    def test_native_sse_single_choice_incomplete_preserves_unknown(self):
+        for mode in ('sse-index-incomplete','sse-index-short'):
+            with self.subTest(mode=mode):
+                self.configure('qwen38');state=self.install_provider();state['mode']=mode
+                status,_,raw=self.call('/v1/chat/completions',self.request(True))
+                self.assertEqual(status,200,raw)
+                terminal=json.loads([line[5:] for line in raw.splitlines() if line.startswith(b'data:')][-1])
+                self.assertEqual(terminal,{'error':{'code':'UPSTREAM_STREAM_INCOMPLETE'},'generation_outcome':'UNKNOWN','backend_slot_status':'RECOVERY_PENDING'})
+                self.assertNotIn(b'PRIVATE_EXTRA_CHOICE',raw);self.assertNotIn(b'PRIVATE_AFTER_CONTRADICTION',raw)
+                self.assertNotIn(b'[DONE]',raw)
+                self.assert_reserved(state)
+
+    def test_native_sse_usage_only_and_legacy_multi_choice_remain_unchanged(self):
+        self.configure('qwen38');state=self.install_provider();state['mode']='sse-usage-only-ok'
+        status,_,raw=self.call('/v1/chat/completions',self.request(True))
+        self.assertEqual(status,200,raw)
+        self.assertIn(b'"choices":[],"usage"',raw)
+        self.assertIn(b'[DONE]',raw)
+        self.assertEqual(state['dispatches'],1)
+        self.assertEqual(self.coord.orphaned,set())
+        self.configure('qwen38');state=self.install_provider();state['mode']='sse-multi'
+        status,_,raw=self.call('/v1/chat/completions',self.body(n=2,stream=True),**{'X-AI-Core-Client':'default'})
+        self.assertEqual(status,200,raw);self.assertIn(b'PRIVATE_EXTRA_CHOICE',raw)
+        self.assertIn(b'[DONE]',raw);self.assertEqual(state['dispatches'],1)
 
     def test_native_multiline_json_and_done_without_space_preserve_success_wire(self):
         self.configure('mimo9b');state=self.install_provider();state['mode']='multiline-ok'
