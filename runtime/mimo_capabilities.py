@@ -162,7 +162,7 @@ class CapabilityCatalog:
         self._discover_local()
 
     @staticmethod
-    def _pinned_file(base: Path, relative: str, expected: str) -> Path | None:
+    def _pinned_file(base: Path, relative: str, expected: str) -> tuple[Path, bytes] | None:
         # A public skill is data, never execution authority. Only admit files
         # named by the image's fixed, reviewed asset manifest, with exact bytes.
         if not isinstance(relative, str) or not isinstance(expected, str):
@@ -175,9 +175,10 @@ class CapabilityCatalog:
             resolved = file.resolve(strict=True)
             if resolved != file or base not in resolved.parents or not resolved.is_file():
                 return None
-            if hashlib.sha256(resolved.read_bytes()).hexdigest() != expected:
+            raw = resolved.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != expected:
                 return None
-            return resolved
+            return resolved, raw
         except (OSError, ValueError):
             return None
 
@@ -209,10 +210,15 @@ class CapabilityCatalog:
                 if not isinstance(files, dict) or "SKILL.md" not in files or len(files) > 11:
                     continue
                 base = root / name
-                skill = self._pinned_file(base, "SKILL.md", files["SKILL.md"])
-                if skill is None:
+                admitted = self._pinned_file(base, "SKILL.md", files["SKILL.md"])
+                if admitted is None:
                     continue
-                text = skill.read_text(encoding="utf-8", errors="replace")[:8192]
+                skill, raw = admitted
+                # Derive metadata from the same bytes that passed the pinned
+                # digest. Avoid a second full read and unauthenticated metadata
+                # if the file changes between reads. Match read_text's universal
+                # newline behavior before applying the existing character bound.
+                text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")[:8192]
                 if _frontmatter_value(text, "name") != name or name in self._entries:
                     continue
                 source = f"{entry['source']} ({entry['revision']}); {entry['upstream']}"
@@ -362,9 +368,10 @@ class CapabilityCatalog:
         if name in self._public_assets:
             base, files = self._public_assets[name]
             for relative, expected in sorted(files.items()):
-                target = self._pinned_file(base, relative, expected)
-                if target is None:
+                admitted = self._pinned_file(base, relative, expected)
+                if admitted is None:
                     return None
+                target, _ = admitted
                 if relative != "SKILL.md":
                     skill_files.append(str(target))
             return Capability(item.name, item.aliases, item.description, content[offset:end], item.source,

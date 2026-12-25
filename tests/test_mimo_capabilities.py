@@ -247,3 +247,106 @@ class PinnedPublicSkillTests(unittest.TestCase):
             finally:
                 registry.MIMOCODE_TOOL_CLASSES.clear()
                 registry.MIMOCODE_TOOL_CLASSES.update(before)
+
+    def test_public_skill_discovery_reads_admitted_bytes_once_and_preserves_sdk_wire(self):
+        import hashlib
+        import json
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
+        from unittest.mock import patch
+        import mimoagent.tools.mimocode as registry
+        from mimoagent.models.openai_chat import OpenAIChatModel
+        from runtime import mimo_harness
+        with tempfile.TemporaryDirectory() as root:
+            public_root = Path(__file__).parents[1] / "runtime" / "vendor" / "skills"
+            target = public_root / "react-component-performance" / "SKILL.md"
+            expected = target.read_bytes()
+            source_reads = []
+            original = dict(registry.MIMOCODE_TOOL_CLASSES)
+            read_bytes, read_text = Path.read_bytes, Path.read_text
+            def counted_bytes(path, *args, **kwargs):
+                raw = read_bytes(path, *args, **kwargs)
+                if path == target:
+                    source_reads.append(("bytes", len(raw)))
+                return raw
+            def counted_text(path, *args, **kwargs):
+                result = read_text(path, *args, **kwargs)
+                if path == target:
+                    source_reads.append(("text", len(expected)))
+                return result
+            seen = []
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, *_): pass
+                def do_POST(self):
+                    seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                    raw = json.dumps({"id":"test","object":"chat.completion","created":0,"model":"local",
+                        "choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],
+                        "usage":{"prompt_tokens":200,"completion_tokens":1,"total_tokens":201}}).encode()
+                    self.send_response(200);self.send_header("Content-Type","application/json")
+                    self.send_header("Content-Length",str(len(raw)));self.end_headers();self.wfile.write(raw)
+            try:
+                with patch.object(Path,"read_bytes",counted_bytes), patch.object(Path,"read_text",counted_text):
+                    catalogue = CapabilityCatalog(root, public_roots=(public_root,))
+                    initial_reads = list(source_reads); source_reads.clear()
+                    with patch("runtime.mimo_capabilities.CapabilityCatalog", return_value=catalogue):
+                        mimo_harness._register_capability_tools()
+                    search = registry.MIMOCODE_TOOL_CLASSES["skill_search"]().execute(
+                        {"query":"react component performance slow renders"}, {})
+                    search_reads = list(source_reads);source_reads.clear()
+                    handoff = json.loads(search.output)["recommended_load"]
+                    loaded = registry.MIMOCODE_TOOL_CLASSES["skill_load"]().execute(
+                        {"name":handoff["name"],"revision":handoff["revision"]}, {})
+                    load_reads = list(source_reads)
+                body = json.loads(loaded.output)
+                self.assertTrue(loaded.success)
+                self.assertEqual(body["revision"], "sha256:"+hashlib.sha256(expected).hexdigest())
+                self.assertEqual(body["content"], expected.decode("utf-8",errors="replace")[:MAX_CONTENT_CHARS])
+                self.assertTrue(body["skill_files"][0].endswith("references/examples.md"))
+                messages = [{"role":"user","content":"Check React performance."},
+                    {"role":"assistant","tool_calls":[{"id":"skill-1","type":"function","function":{"name":"skill_load",
+                     "arguments":json.dumps({"name":handoff["name"],"revision":handoff["revision"]})}}]},
+                    {"role":"tool","tool_call_id":"skill-1","content":loaded.output}]
+                with ThreadingHTTPServer(("127.0.0.1",0),Handler) as server:
+                    t=Thread(target=server.serve_forever,daemon=True);t.start()
+                    defaults={"base_url":f"http://127.0.0.1:{server.server_port}/v1","api_key":"test-only",
+                              "temperature":0.6,"max_tokens":512,"stream":False}
+                    try:
+                        model=OpenAIChatModel(model_name="local",model_kwargs=defaults,max_retries=0,timeout=3)
+                        try:
+                            _,wire=mimo_harness._preflight_and_wire_kwargs(defaults,{})
+                            mimo_harness._call_unwrapped_query(OpenAIChatModel,model,messages,wire)
+                        finally:model.client.close()
+                    finally:server.shutdown();t.join(timeout=3)
+                self.assertEqual(len(seen),1)
+                self.assertEqual(seen[0]["messages"],messages)
+                # One hash-verified content read in each discovery, retaining
+                # the two independent load-time checks of the selected skill.
+                for phase, reads, count in (("initial",initial_reads,1),("search",search_reads,1),("load",load_reads,3)):
+                    with self.subTest(phase=phase):
+                        self.assertEqual(reads,[("bytes",len(expected))]*count)
+            finally:
+                registry.MIMOCODE_TOOL_CLASSES.clear();registry.MIMOCODE_TOOL_CLASSES.update(original)
+
+    def test_public_skill_metadata_is_from_exact_admitted_snapshot(self):
+        import hashlib
+        import json
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as root:
+            base=Path(root)
+            public=base/"public"; folder=public/"sample";folder.mkdir(parents=True)
+            skill=folder/"SKILL.md"
+            raw=b"name: sample\r\ndescription: exact admitted description\r\n\r\nbody"
+            skill.write_bytes(raw)
+            (public/"public-skill-sources.json").write_text(json.dumps({"sample":{
+                "source":"test","revision":"fixed","upstream":"test",
+                "files":{"SKILL.md":hashlib.sha256(raw).hexdigest()}}}))
+            original=Path.read_text
+            def changed_text_after_hash(path,*args,**kwargs):
+                if path==skill:return "name: sample\ndescription: unverified changed text\n"
+                return original(path,*args,**kwargs)
+            with patch.object(Path,"read_text",changed_text_after_hash):
+                catalog=CapabilityCatalog(base/"workspace",public_roots=(public,))
+            row=next(item for item in catalog.summary() if item["name"]=="sample")
+            self.assertEqual(row["description"],"exact admitted description")
+            skill.write_bytes(raw+b"changed")
+            self.assertIsNone(catalog.load("sample"))
