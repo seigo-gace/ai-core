@@ -146,7 +146,9 @@ def _factor_observation(factor,summary):
         return (type(requested) is int and requested>0 and type(reported) is int and
                 0<reported<=requested and obs["reasoning_observation_status"]=="REPORTED_WITHIN_REQUESTED_BOUND_NOT_PROOF")
     if factor in ("cache_prompt","cache_ram_mib"):
-        return obs["cached_prompt_tokens"] is not None
+        return (obs["cache_observation_gate_binding"] is True and obs["cache_accounting_status"]=="CONSISTENT_REPORTED"
+                and type(obs["prefill_processed_tokens"]) is int and obs["prefill_processed_tokens"]>0
+                and obs["cached_prompt_tokens"] is not None)
     if factor=="kv_cache_types":return obs["decode_tokens_per_s"] is not None
     return True
 
@@ -209,8 +211,18 @@ def evaluate(left,right,*,factor,left_values,right_values,left_evidence=None,rig
                 else:observed=(projection(exx,ex),projection(exy,ex))
                 axis_observed=(exact(observed[0],left_values) and exact(observed[1],right_values) and not exact(*observed))
                 if not axis_observed:reasons.append("DECLARED_FACTOR_NOT_MATCHED_BY_OBSERVED_OWNER_VALUES")
-            if (not _factor_observation(factor,a) or not _factor_observation(factor,b)
-                or factor=="cache_prompt" and not any((j["observed"]["cached_prompt_tokens"] or 0)>0 for j in a["jobs"]+b["jobs"])):
+            if not _factor_observation(factor,a) or not _factor_observation(factor,b):
+                reasons.append("FACTOR_RELEVANT_PROVIDER_OBSERVATION_REQUIRED")
+            if factor=="cache_prompt":
+                # Both arms must actually exercise the stated cache control
+                # under matched input counts; cold ON=0 is not a cache win.
+                off,on=(a,b) if left_values is False else (b,a)
+                off_obs,on_obs=off["jobs"][0]["observed"],on["jobs"][0]["observed"]
+                if not (off_obs["cache_intent_status"]=="OFF_ZERO_REPORTED" and off_obs["cached_prompt_tokens"]==0
+                    and on_obs["cache_intent_status"]=="ON_REUSE_REPORTED" and type(on_obs["cached_prompt_tokens"]) is int
+                    and on_obs["cached_prompt_tokens"]>0):
+                    reasons.append("CACHE_OFF_ZERO_AND_ON_POSITIVE_OBSERVATION_REQUIRED")
+            if factor=="cache_ram_mib" and not any((j["observed"]["cached_prompt_tokens"] or 0)>0 for j in a["jobs"]+b["jobs"]):
                 reasons.append("FACTOR_RELEVANT_PROVIDER_OBSERVATION_REQUIRED")
         except (TypeError,ValueError,KeyError,OverflowError):
             reasons.append("ABLATION_INPUT_OR_BINDING_INVALID")
@@ -223,6 +235,14 @@ def evaluate(left,right,*,factor,left_values,right_values,left_evidence=None,rig
     decode_a=a["jobs"][0]["observed"]["decode_tokens_per_s"] if len(a["jobs"])==1 else None
     decode_b=b["jobs"][0]["observed"]["decode_tokens_per_s"] if len(b["jobs"])==1 else None
     decode_ratio=same.rate(decode_b,decode_a) if comparable and same.duration(decode_a) and same.duration(decode_b) else None
+    obs_a=a["jobs"][0]["observed"] if len(a["jobs"])==1 else {}
+    obs_b=b["jobs"][0]["observed"] if len(b["jobs"])==1 else {}
+    proc_a,proc_b=obs_a.get("prefill_processed_tokens"),obs_b.get("prefill_processed_tokens")
+    pre_a,pre_b=obs_a.get("backend_prefill_ms"),obs_b.get("backend_prefill_ms")
+    prefill_bound=comparable and type(proc_a) is int and type(proc_b) is int
+    prefill_time_ratio=same.rate(pre_b,pre_a) if prefill_bound and same.duration(pre_a) is not None and same.duration(pre_b) is not None else None
+    total_a,total_b=obs_a.get("preflight_plus_generation_wall_s"),obs_b.get("preflight_plus_generation_wall_s")
+    total_time_ratio=same.rate(total_b,total_a) if comparable and same.duration(total_a) is not None and same.duration(total_b) is not None else None
     return {"schema":SCHEMA,"factor":factor if factor in FACTORS else "UNSUPPORTED",
         "declared_left_values":left_values if declared else None,"declared_right_values":right_values if declared else None,
         "left_report_sha256":sha_a,"right_report_sha256":sha_b,"left":a,"right":b,
@@ -232,6 +252,9 @@ def evaluate(left,right,*,factor,left_values,right_values,left_evidence=None,rig
             "reasons":reasons,"jobs_per_s_ratio":ratio("quality_gated_jobs_per_s"),
             "output_tokens_per_s_ratio":ratio("quality_gated_output_tokens_per_s"),
             "provider_decode_tokens_per_s_ratio":decode_ratio,
+            "provider_prefill_time_ratio":prefill_time_ratio,
+            "preflight_plus_generation_time_ratio":total_time_ratio,
+            "prefill_processed_tokens_delta_right_minus_left":proc_b-proc_a if prefill_bound else None,
             "ratio_direction":"RIGHT_OVER_LEFT","performance_adopted":False,
             "reasoning_application_verified":False,"causal_effect_of_individual_change_proven":False},
         "physical_evidence_independently_verified":False,"formal_acceptance_claimed":False}

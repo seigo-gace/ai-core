@@ -225,7 +225,7 @@ def personal_main(argv, *, call_fn=None, emit_fn=None):
     emit_fn = emit_fn or emit
     from runtime.personal_inference_profile import (PERSONAL_IDENTITIES, BENCHMARK_CANDIDATES,
         validate_personal_inference_profile)
-    from runtime.model_gate import observed_provider_metrics, INFERENCE_SUPPORT_SCHEMA, COVE_SCHEMA
+    from runtime.model_gate import observed_provider_metrics, native_cache_observation, INFERENCE_SUPPORT_SCHEMA, COVE_SCHEMA
     from runtime.model_lane_resources import validate_receipt as validate_lane_receipt
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("model")
@@ -379,6 +379,19 @@ def personal_main(argv, *, call_fn=None, emit_fn=None):
                                                  and content.strip() == expected_answer)
         metrics = observed_provider_metrics(answer)
         report["metrics"] = {key:metrics.get(key) for key in ("prompt_tokens","output_tokens","reasoning_tokens","cached_prompt_tokens","backend_prefill_ms","backend_decode_ms")}
+        cache_observation=native_cache_observation(report["cache_prompt_requested"],numbers[1],metrics)
+        report["cache_observation"]=cache_observation
+        cache_header=headers.get("X-AI-Core-Native-Cache")
+        cache_binding=False;cache_header_conflict=False
+        if cache_header is not None:
+            try:
+                given=json.loads(cache_header)
+                # Bind JSON types too: bool/int must not compare equal.
+                cache_binding=json.dumps(given,sort_keys=True,separators=(",",":"))==json.dumps(cache_observation,sort_keys=True,separators=(",",":"))
+            except (ValueError,TypeError):pass
+            cache_header_conflict=not cache_binding
+        report["cache_observation_gate_binding"]=cache_binding
+        report["cache_observation_header_conflict"]=cache_header_conflict
         try:
             lane_receipt = json.loads(headers.get("X-AI-Core-Lane-Resources","null"))
         except (ValueError,TypeError):
@@ -386,7 +399,8 @@ def personal_main(argv, *, call_fn=None, emit_fn=None):
         report["lane_resource_observation"] = validate_lane_receipt(lane_receipt)
         report["parent_resource_observation"] = _resource_comparison(before,_parent_resources(base, call_fn=call_fn))
         valid_usage = (report["metrics"]["prompt_tokens"] == numbers[1] and type(report["metrics"]["output_tokens"]) is int and 0 < report["metrics"]["output_tokens"] <= maximum)
-        case_qualified = (status == 200 and identity_ok and report["preflight_matches_generation"] and report["fixed_answer_check_pass"] and valid_usage)
+        case_qualified = (status == 200 and identity_ok and report["preflight_matches_generation"] and report["fixed_answer_check_pass"] and valid_usage
+                          and cache_observation["status"]!="CONTRADICTORY" and not cache_header_conflict)
         optimization = native_case_optimization_observation(selected, report["metrics"], generation_elapsed_s,
                                                             case_qualified=case_qualified)
         report["optimization_observation"] = optimization

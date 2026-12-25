@@ -22,7 +22,7 @@ class AblationTests(unittest.TestCase):
     configure=fixtures.InferenceSupportGateTests.configure
 
     def invoke(self,*,maximum=64,reasoning=32,answer="60%",reported_reasoning=10,temperature=.4,
-               cache="off",cpu="800000 100000",candidate="owner-defaults",context=8192):
+               cache="off",cpu="800000 100000",candidate="owner-defaults",context=8192,cached_override=None,processed_override=None):
         model="mimo9b";self.configure(model)
         self.coord.specs[model]["native_inference_defaults"]={"temperature":temperature,"seed":1}
         observed=self.fixture.backend_requests
@@ -37,11 +37,13 @@ class AblationTests(unittest.TestCase):
                 body=json.loads(self.rfile.read(int(self.headers["Content-Length"])));observed.append((self.path,body))
                 if self.path=="/v1/chat/completions/input_tokens":self.reply({"input_tokens":3000})
                 else:
+                    cached=(0 if body.get("cache_prompt") is False else 100) if cached_override is None else cached_override
+                    processed=3000-cached if processed_override is None else processed_override
                     usage={"prompt_tokens":3000,"completion_tokens":20,"total_tokens":3020,
-                           "prompt_tokens_details":{"cached_tokens":100}}
+                           "prompt_tokens_details":{"cached_tokens":cached}}
                     if reported_reasoning is not None:usage["completion_tokens_details"]={"reasoning_tokens":reported_reasoning}
                     self.reply({"choices":[{"message":{"content":answer},"finish_reason":"stop"}],
-                        "usage":usage,"timings":{"prompt_ms":10.5,"predicted_ms":40.0,"cache_n":100}})
+                        "usage":usage,"timings":{"prompt_ms":10.5,"predicted_ms":40.0,"cache_n":cached,"prompt_n":processed,"predicted_n":20}})
         self.fixture.backend.RequestHandlerClass=Backend
         mid,_=PERSONAL_IDENTITIES[model];port=self.fixture.gate.server_address[1]
         with tempfile.TemporaryDirectory() as temp:
@@ -154,6 +156,30 @@ class AblationTests(unittest.TestCase):
         self.assertTrue(v["requested_workload_match"])
         self.assertEqual(v["right"]["cpu_observation"],"NATIVE_CPU_READBACK_CONTRADICTS_FORMAL")
         self.assertIsNone(v["comparison"]["jobs_per_s_ratio"])
+
+    def test_cache_ablation_requires_exact_off_zero_on_positive_and_processed_partition(self):
+        _,off=self.invoke(cache="off");_,on=self.invoke(cache="on")
+        self.assertEqual(off["cache_observation"]["provider_prefill_processed_tokens"],3000)
+        self.assertEqual(on["cache_observation"]["provider_prefill_processed_tokens"],2900)
+        self.assertTrue(off["cache_observation_gate_binding"]);self.assertTrue(on["cache_observation_gate_binding"])
+        self.assertIsNone(on["cache_observation"]["physical_kv_bytes"])
+        def evaluate(a,b):return ablation.evaluate(a,b,factor="cache_prompt",left_values=False,right_values=True,
+            left_evidence=self.binding(a,"cache_prompt"),right_evidence=self.binding(b,"cache_prompt"))
+        good=evaluate(off,on)["comparison"]
+        self.assertIsNotNone(good["jobs_per_s_ratio"])
+        self.assertEqual(good["prefill_processed_tokens_delta_right_minus_left"],-100)
+        self.assertEqual(good["provider_prefill_time_ratio"],1.0)
+        code,wrong_off=self.invoke(cache="off",cached_override=100);self.assertNotEqual(code,0)
+        self.assertTrue(wrong_off["fixed_answer_check_pass"])
+        _,cold_on=self.invoke(cache="on",cached_override=0)
+        self.assertIsNone(evaluate(wrong_off,cold_on)["comparison"]["jobs_per_s_ratio"])
+        self.assertIsNone(evaluate(off,cold_on)["comparison"]["jobs_per_s_ratio"])
+        code,partition_bad=self.invoke(cache="on",processed_override=3000);self.assertNotEqual(code,0)
+        self.assertIsNone(evaluate(off,partition_bad)["comparison"]["jobs_per_s_ratio"])
+        changed=copy.deepcopy(on);changed["cache_observation"]["provider_prefill_processed_tokens"]=1
+        self.assertIsNone(evaluate(off,changed)["comparison"]["jobs_per_s_ratio"])
+        old=copy.deepcopy(on);old.pop("cache_observation");old.pop("cache_observation_gate_binding")
+        self.assertIsNone(evaluate(off,old)["comparison"]["jobs_per_s_ratio"])
 
     def test_legacy_roles_and_cpu_factor_explicitly_unqualified(self):
         legacy={"probe":"OLD_GATE_BASELINE","source_sha256":same.HISTORICAL_MIMO_SOURCE,"case_fixture_sha256":probe._probe_case("fixed_percentage_chain_v1")[3],

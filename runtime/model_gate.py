@@ -1020,7 +1020,14 @@ def reconcile_provider_cache(metrics):
     # from the other or treat an inconsistent counter as physical KV proof.
     cached=metrics.get('cached_prompt_tokens')
     reported=metrics.get('_provider_cache_n')
+    raw_cached=metrics.get('_provider_usage_cache_n')
+    pt=metrics.get('prompt_tokens')
+    if (raw_cached is not None and reported is not None and raw_cached!=reported
+            or pt is not None and any(v is not None and v>pt for v in (raw_cached,reported))):
+        metrics['_provider_cache_counter_conflict']=True
     if cached is not None and reported is not None and cached!=reported:
+        metrics['cached_prompt_tokens']=None
+    if metrics.get('_provider_cache_counter_conflict') is True:
         metrics['cached_prompt_tokens']=None
     return metrics
 
@@ -1044,6 +1051,7 @@ def observed_provider_metrics(payload):
         thinking = _provider_metric_number(token_details.get('reasoning_tokens')) if isinstance(token_details,dict) else None
         result['reasoning_tokens'] = thinking if thinking is not None and ct is not None and thinking <= ct else None
         cached = _provider_metric_number(prompt_details.get('cached_tokens')) if isinstance(prompt_details,dict) else None
+        result['_provider_usage_cache_n']=cached
         result['cached_prompt_tokens'] = cached if cached is not None and pt is not None and cached <= pt else None
     if 'timings' in payload:
         timings = payload.get('timings')
@@ -1051,7 +1059,56 @@ def observed_provider_metrics(payload):
             result[name] = _provider_metric_number(timings.get(key),fractional=True) if isinstance(timings,dict) else None
         # Internal comparison-only value; never added to the journal schema.
         result['_provider_cache_n']=_provider_metric_number(timings.get('cache_n')) if isinstance(timings,dict) else None
+        result['_provider_prompt_n']=_provider_metric_number(timings.get('prompt_n')) if isinstance(timings,dict) else None
+        result['_provider_predicted_n']=_provider_metric_number(timings.get('predicted_n')) if isinstance(timings,dict) else None
+    if any(type(result.get(k)) is int and result[k]>0 for k in ('_provider_usage_cache_n','_provider_cache_n')):
+        result['_provider_positive_cache_observed']=True
     return reconcile_provider_cache(result)
+
+
+NATIVE_CACHE_OBSERVATION_SCHEMA='gace.ai-core.native-cache-observation/v1'
+
+
+def native_cache_observation(cache_prompt_requested, preflight_input_tokens, metrics):
+    """Observable same-request accounting only, not physical KV verification.
+
+    b13409 server-context.cpp L4175-4257 sets n_past=0 when cache_prompt
+    is false; L4363-4370 records cached prefix and resets processed count.
+    server-common.cpp L149-159 reports actual cache_n/prompt_n/predicted_n.
+    Do not infer processed tokens from subtraction or certify an off/on
+    experiment with inconsistent, partial or unbound provider counters.
+    """
+    def integer(key):return _provider_metric_number(metrics.get(key))
+    request=cache_prompt_requested if type(cache_prompt_requested) is bool else None
+    preflight=preflight_input_tokens if type(preflight_input_tokens) is int and preflight_input_tokens>0 else None
+    pt,ct=integer('prompt_tokens'),integer('output_tokens')
+    uc,tc=integer('_provider_usage_cache_n'),integer('_provider_cache_n')
+    pn,dn=integer('_provider_prompt_n'),integer('_provider_predicted_n')
+    positive=metrics.get('_provider_positive_cache_observed') is True or any(v is not None and v>0 for v in (uc,tc))
+    cache_conflict=(metrics.get('_provider_cache_counter_conflict') is True
+                    or uc is not None and tc is not None and uc!=tc
+                    or pt is not None and pt>0 and any(v is not None and v>=pt for v in (uc,tc)))
+    cache_count=uc if not cache_conflict and uc is not None and uc==tc and pt is not None else None
+    alignment=('UNKNOWN' if pt is None or preflight is None else 'MATCH' if pt==preflight else 'MISMATCH')
+    partition=('UNKNOWN' if pt is None or cache_count is None or pn is None
+               else 'MATCH' if pn>0 and pn+cache_count==pt else 'MISMATCH')
+    decoded=('UNKNOWN' if ct is None or dn is None else 'MATCH' if ct==dn else 'MISMATCH')
+    if request is False and positive:policy='OFF_POSITIVE_REPORTED'
+    elif request is False and cache_count==0:policy='OFF_ZERO_REPORTED'
+    elif request is True and cache_count is not None:policy='ON_REUSE_REPORTED' if cache_count>0 else 'ON_ZERO_REPORTED'
+    else:policy='UNKNOWN'
+    contradiction=cache_conflict or policy=='OFF_POSITIVE_REPORTED' or 'MISMATCH' in (alignment,partition,decoded)
+    complete=(not contradiction and alignment==partition==decoded=='MATCH' and cache_count is not None
+              and request is not None and ct is not None and ct>0)
+    return {'schema':NATIVE_CACHE_OBSERVATION_SCHEMA,'status':'CONTRADICTORY' if contradiction else 'CONSISTENT_REPORTED' if complete else 'INCOMPLETE',
+            'cache_prompt_requested':request,'preflight_input_tokens':preflight,
+            'provider_prompt_tokens':pt,'provider_output_tokens':ct,
+            'provider_usage_cached_tokens':uc,'provider_timing_cached_tokens':tc,
+            'provider_prefill_processed_tokens':pn,'provider_timing_output_tokens':dn,
+            'provider_cache_counter_conflict':cache_conflict,'provider_positive_cache_observed':positive,
+            'matched_cached_tokens':cache_count,'prompt_alignment_status':alignment,
+            'prefill_partition_status':partition,'decode_counter_status':decoded,'cache_intent_status':policy,
+            'physical_kv_bytes':None,'physical_cache_verified':False,'formal_acceptance_claimed':False}
 
 
 class NativeTerminalMetrics:
@@ -1196,8 +1253,9 @@ class Coordinator:
         self.metric_journal_state = 'IN_MEMORY'
 
     def record_inference(self, model, elapsed_ms, success, *,
-                         first_token_ms=None, output_tokens=None, provider_metrics=None, lane_observation=None):
-        """Store numbers only, never client, prompt, answer, or headers."""
+                         first_token_ms=None, output_tokens=None, provider_metrics=None, lane_observation=None,
+                         cache_observation=None):
+        """Store numeric facts and fixed observation labels, never client/content."""
         if model not in self.specs:
             return
         sample = {'model': model, 'elapsed_ms': max(0, int(elapsed_ms)),
@@ -1211,6 +1269,10 @@ class Coordinator:
         # strictly reject new keys, so never persist new resource fields.
         if success:
             sample.update(validate_lane_receipt(lane_observation)['metrics'])
+            if isinstance(cache_observation,dict) and cache_observation.get('schema')==NATIVE_CACHE_OBSERVATION_SCHEMA:
+                sample['native_cache_observation']=cache_observation
+                if cache_observation['status']=='CONTRADICTORY':
+                    sample['cached_prompt_tokens']=None
         with self.metric_lock:
             self.metric_samples.append(sample)
             self._persist_metric_samples()
@@ -1275,7 +1337,7 @@ class Coordinator:
         # JSON when Gate is terminated, and samples never contain text.
         temp = self.metric_journal.with_suffix('.tmp')
         payload = json.dumps({'schema': 1, 'samples': [
-            {k:v for k,v in row.items() if k not in LANE_RESOURCE_FIELDS} for row in self.metric_samples]},
+            {k:v for k,v in row.items() if k not in LANE_RESOURCE_FIELDS and k!='native_cache_observation'} for row in self.metric_samples]},
                              separators=(',', ':'), sort_keys=True).encode('utf-8')
         try:
             fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC |
@@ -1323,6 +1385,14 @@ class Coordinator:
                 values = [row.get(field) for row in successful if row.get(field) is not None]
                 result[model][field+'_p50'] = percentile(values,.50)
                 result[model][field+'_p95'] = percentile(values,.95)
+            cache_rows=[row['native_cache_observation'] for row in successful if 'native_cache_observation' in row]
+            complete_cache=[row for row in cache_rows if row['status']=='CONSISTENT_REPORTED']
+            prefill=[row['provider_prefill_processed_tokens'] for row in complete_cache]
+            result[model]['native_cache_observed_samples']=len(cache_rows)
+            result[model]['native_cache_consistent_samples']=len(complete_cache)
+            result[model]['native_cache_contradictory_samples']=sum(row['status']=='CONTRADICTORY' for row in cache_rows)
+            result[model]['native_prefill_processed_tokens_p50']=percentile(prefill,.50)
+            result[model]['native_prefill_processed_tokens_p95']=percentile(prefill,.95)
             lanes = [row for row in successful if all(field in row for field in LANE_RESOURCE_FIELDS)]
             result[model]['lane_resource_observed_samples'] = len(lanes)
             for field in LANE_RESOURCE_FIELDS:
@@ -1332,6 +1402,7 @@ class Coordinator:
         return {'window_capacity': 256, 'window_completed': len(samples),
                 'persistence': self.metric_journal_state,
                 'lane_resource_observation_persistence':'IN_MEMORY_ONLY',
+                'native_cache_observation_persistence':'IN_MEMORY_ONLY',
                 'model_metrics': result}
 
     def _persist_leases(self):
@@ -2475,6 +2546,9 @@ def validate_native_owner_controls(payload):
     Preserve canonical sampling, cache_prompt, Tool/response schemas and
     reasoning-budget/format/effort controls. No physical application claim.
     """
+    if 'cache_prompt' in payload and type(payload['cache_prompt']) is not bool:
+        raise AdmissionError(422,'INVALID_INFERENCE_SUPPORT_CACHE' if 'ai_core_inference' in payload
+                             else 'NATIVE_DIRECT_CACHE_FLAG_INVALID')
     if any(key in payload for key in ('n_predict','max_completion_tokens')):
         raise AdmissionError(422,'NATIVE_DIRECT_OUTPUT_BUDGET_ALIAS_FORBIDDEN')
     if ('n_cmpl' in payload or ('n' in payload and (type(payload['n']) is not int or payload['n']!=1))):
@@ -3287,6 +3361,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
             metric_output_tokens = None
             provider_metrics = {}
             lane_observation = None
+            cache_observation = None
             local_token_diagnostic = {}
             nonstream_response = None
             nonstream_headers_started = False
@@ -3480,7 +3555,9 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                                 terminal_metrics.observe(payload)
                                             else:
                                                 provider_metrics.update(observed_provider_metrics(payload))
-                                            if support_receipt is not None and local_budget is not None:
+                                            if guard_uncertain_generation and local_budget is not None:
+                                                # Every admitted native route owns this exact
+                                                # reserve, including the bare Harness request.
                                                 # Budget refusal must retain independent raw count
                                                 # checks even if total/cached metrics contradict.
                                                 observed_prompt,observed_output=provider_usage_counts(payload)
@@ -3514,6 +3591,8 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                 generation_terminal_observed = True
                                 if terminal_metrics is not None:
                                     provider_metrics.update(terminal_metrics.snapshot())
+                                if guard_uncertain_generation:
+                                    cache_observation=native_cache_observation(obj.get('cache_prompt'),local_token_diagnostic.get('input_tokens'),provider_metrics)
                                 stream_terminal = (terminal_event, True)
                         else:
                             # An invalid upstream framing header is a backend
@@ -3563,7 +3642,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                 ct = usage.get('completion_tokens') if isinstance(usage,dict) else None
                                 context, limit = practice_budget if practice_budget is not None else local_budget
                                 if (type(pt) is not int or type(ct) is not int or pt < 1 or ct < 1
-                                        or pt + limit + (32 if support_receipt is not None else 0) > context or ct > limit):
+                                        or pt + limit + (32 if guard_uncertain_generation else 0) > context or ct > limit):
                                     raise AdmissionError(502,'STUDENT_PRACTICE_TOKEN_USAGE_MISMATCH' if practice_budget is not None else 'LOCAL_CHAT_TOKEN_USAGE_MISMATCH')
                             # Local DQ needs to distinguish a backend rejection from a
                             # Gate admission/validation failure without exposing raw
@@ -3585,7 +3664,18 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             # closes and Coordinator releases the actual slot.
                             # Otherwise a zero-wait sequential client can observe
                             # success yet race the preceding request's lease.
+                            provider_metrics.update(observed_provider_metrics(decoded))
+                            if response.status==200 and guard_uncertain_generation:
+                                cache_observation=native_cache_observation(obj.get('cache_prompt'),local_token_diagnostic.get('input_tokens'),provider_metrics)
+                                if cache_observation['cache_intent_status']=='OFF_POSITIVE_REPORTED':
+                                    # Dispatch still happened exactly once, but a contradictory
+                                    # provider counter cannot support fresh-context qualification.
+                                    for phase_receipt in (cove_receipt,reflection_report):
+                                        if phase_receipt is not None:
+                                            phase_receipt['physical_context_isolation_status']='PROVIDER_CACHE_OFF_CONTRADICTION'
                             headers = [('Content-Type','application/json')]
+                            if cache_observation is not None:
+                                headers.append(('X-AI-Core-Native-Cache',json.dumps(cache_observation,separators=(',',':'))))
                             if response.status == 200 and inference_identity:
                                 headers.append(('X-AI-Core-Weight-Identity',json.dumps(inference_identity,separators=(',',':'),ensure_ascii=True)))
                             if response.status == 200 and local_budget is not None:
@@ -3601,7 +3691,6 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             if continuation_report is not None:
                                 headers.append(('X-AI-Core-Inference-Continuation',json.dumps(continuation_report,separators=(',',':'),ensure_ascii=True)))
                             headers.append(('Content-Length',str(len(upstream))))
-                            provider_metrics.update(observed_provider_metrics(decoded))
                             nonstream_response = (response.status, headers, upstream)
                     finally:
                         try:
@@ -3694,7 +3783,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                     metric_model, int((time.monotonic()-metric_started)*1000),
                     metric_success, first_token_ms=metric_first_token_ms,
                     output_tokens=provider_metrics.get('output_tokens',metric_output_tokens),
-                    provider_metrics=provider_metrics,lane_observation=lane_observation)
+                    provider_metrics=provider_metrics,lane_observation=lane_observation,cache_observation=cache_observation)
     return Handler
 
 

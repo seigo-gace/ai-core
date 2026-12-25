@@ -40,9 +40,15 @@ class PersonalNativeQualificationProbeTests(unittest.TestCase):
                     count=3000+int(different_count and len(observed)>1)
                     output={'input_tokens':count}
                 else:
-                    output={'choices':[{'message':{'content':answer},'finish_reason':finish}], 'usage':actual_usage}
+                    selected_usage=dict(actual_usage)
+                    if usage is None and body.get('cache_prompt') is False:
+                        selected_usage['prompt_tokens_details']={'cached_tokens':0}
+                    output={'choices':[{'message':{'content':answer},'finish_reason':finish}], 'usage':selected_usage}
                     if not omit_timings:
-                        output['timings']={'prompt_ms':10.5,'predicted_ms':40.0,'cache_n':100}
+                        output['timings']={'prompt_ms':10.5,'predicted_ms':40.0}
+                        cached=selected_usage.get('prompt_tokens_details',{}).get('cached_tokens')
+                        if type(cached) is int:
+                            output['timings'].update(cache_n=cached,prompt_n=3000-cached,predicted_n=20)
                 raw=json.dumps(output).encode(); self.send_response(200)
                 self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(raw))); self.end_headers(); self.wfile.write(raw)
         self.fixture.backend.RequestHandlerClass=Backend
@@ -143,6 +149,16 @@ class PersonalNativeQualificationProbeTests(unittest.TestCase):
         self.assertIs(actual['cache_prompt'],False)
         self.assertEqual(actual['max_tokens'],1536)
 
+    def test_cache_off_positive_provider_counter_never_qualifies_correct_answer(self):
+        usage={'prompt_tokens':3000,'completion_tokens':20,'total_tokens':3020,
+               'prompt_tokens_details':{'cached_tokens':100},'completion_tokens_details':{'reasoning_tokens':10}}
+        code,report=self.invoke('mimo9b','stage1_measurement_locked',usage=usage,extra=('--cache-prompt','off'))
+        self.assertNotEqual(code,0);self.assertTrue(report['fixed_answer_check_pass'])
+        self.assertTrue(report['cache_observation_gate_binding'])
+        self.assertEqual(report['cache_observation']['cache_intent_status'],'OFF_POSITIVE_REPORTED')
+        self.assertEqual(report['cache_observation']['status'],'CONTRADICTORY')
+        self.assertEqual(sum(p=='/v1/chat/completions' for p,_ in self.fixture.backend_requests),1)
+
     def test_invalid_dasd_budget_and_unsupported_legacy_candidate_fail_before_gate(self):
         for candidate,extra in (('official_direct',()),('legacy_two_phase_comparison',('--reasoning-tokens','512')),
                                 ('official_direct',('--reasoning-tokens','999',))):
@@ -213,6 +229,17 @@ class PersonalNativeQualificationProbeTests(unittest.TestCase):
                     self.assertNotIn('40% PRIVATE_DRAFT_SENTINEL',json.dumps(body))
                 self.assertNotIn('INDEPENDENT_ANSWER',json.dumps(report))
 
+    def test_independent_cove_cache_off_positive_is_explicit_contradiction(self):
+        usage={'prompt_tokens':3000,'completion_tokens':20,'total_tokens':3020,
+               'prompt_tokens_details':{'cached_tokens':100},'completion_tokens_details':{'reasoning_tokens':10}}
+        code,report=self.invoke('mimo9b','stage1_measurement_locked',
+            answer='INDEPENDENT_ANSWER: 60%\nINDEPENDENT_STATUS: PASS',usage=usage,
+            extra=('--case','fixed_independent_cove_v1','--reasoning-tokens','512'))
+        self.assertNotEqual(code,0,report)
+        self.assertEqual(report['cache_observation']['cache_intent_status'],'OFF_POSITIVE_REPORTED')
+        self.assertFalse(report['independent_cove_observation']['physical_context_isolation_verified'])
+        self.assertEqual(sum(p=='/v1/chat/completions' for p,_ in self.fixture.backend_requests),1)
+
     def test_invalid_cove_model_budget_cache_or_authority_rejected_before_gate(self):
         for model,candidate,extra,authorized in (
             ('qwen38','research_candidate',('--case','fixed_independent_cove_v1','--reasoning-tokens','512'),True),
@@ -227,7 +254,7 @@ class PersonalNativeQualificationProbeTests(unittest.TestCase):
     def test_budget_calibration_same_task_distinguishes_correct_answer_from_reported_overrun(self):
         cases={'deepseek4b':'design_candidate_low','qwen38':'research_candidate','dasd4b':'official_direct'}
         usage={'prompt_tokens':3000,'completion_tokens':20,'total_tokens':3020,
-               'prompt_tokens_details':{'cached_tokens':100},'completion_tokens_details':{'reasoning_tokens':10}}
+               'prompt_tokens_details':{'cached_tokens':0},'completion_tokens_details':{'reasoning_tokens':10}}
         for model,candidate in cases.items():
             with self.subTest(model=model):
                 results=[]

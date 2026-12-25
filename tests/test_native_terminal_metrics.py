@@ -131,6 +131,31 @@ class NativeTerminalMetricTests(unittest.TestCase):
         self.assertIn(b'LOCAL_CHAT_TOKEN_USAGE_MISMATCH',raw);self.assertNotIn(b'[DONE]',raw)
         self.assertFalse(self.sample()['success'])
 
+    def test_non_boolean_native_cache_intent_rejected_before_tokenization(self):
+        for model,client in (('mimo9b','mimo-harness'),('deepseek4b','debug-ai')):
+            for route in ('/v1/chat/completions/input_tokens','/v1/chat/completions'):
+                self.configure(model)
+                status,_,raw=self.call(route,self.body(cache_prompt='false'),**{'X-AI-Core-Client':client})
+                self.assertEqual(status,422,raw);self.assertIn(b'NATIVE_DIRECT_CACHE_FLAG_INVALID',raw)
+                self.assertEqual(self.fixture.backend_requests,[])
+
+    def test_bare_native_routes_enforce_same_terminal_margin_without_support_envelope(self):
+        for model,client in (('mimo9b','mimo-harness'),('deepseek4b','debug-ai')):
+            for stream in (True,False):
+                with self.subTest(model=model,stream=stream):
+                    self.configure(model)
+                    # 8192-512=7680 fits only if the measured 32-token margin
+                    # is silently discarded. Native preflight owns the margin.
+                    bad=usage(pt=7680,ct=20)
+                    self.provider([stop(usage=bad)],{'choices':[{'message':{'content':'ok'},'finish_reason':'stop'}],'usage':bad})
+                    body=self.body(stream=stream)
+                    status,_,raw=self.call('/v1/chat/completions',body,**{'X-AI-Core-Client':client})
+                    self.assertEqual(status,200 if stream else 502,raw)
+                    self.assertIn(b'LOCAL_CHAT_TOKEN_USAGE_MISMATCH',raw)
+                    self.assertNotIn(b'[DONE]',raw)
+                    self.assertFalse(self.sample()['success'])
+                    self.assertEqual(sum(p=='/v1/chat/completions' for p,_ in self.fixture.backend_requests),1)
+
     def test_nonstream_inconsistent_usage_and_cache_not_published_as_genuine_metrics(self):
         self.configure('deepseek4b');bad=usage();bad['total_tokens']=1
         self.provider([],{'choices':[{'message':{'content':'ok'},'finish_reason':'stop'}],'usage':bad,'timings':{'cache_n':100,'prompt_ms':1,'predicted_ms':2}})
@@ -138,6 +163,53 @@ class NativeTerminalMetricTests(unittest.TestCase):
         sample=self.sample();self.assertIsNone(sample['prompt_tokens']);self.assertIsNone(sample['output_tokens']);self.assertIsNone(sample['reasoning_tokens']);self.assertIsNone(sample['cached_prompt_tokens'])
         other=observed_provider_metrics({'usage':usage(),'timings':{'cache_n':101,'prompt_ms':1,'predicted_ms':2}})
         self.assertIsNone(other['cached_prompt_tokens']);self.assertEqual(other['prompt_tokens'],3000)
+
+    def test_native_cache_accounting_noncached_and_reused_same_prompt_no_extra_dispatch(self):
+        for intent,cached,processed,expected_status in ((False,0,3000,'CONSISTENT_REPORTED'),
+                (True,100,2900,'CONSISTENT_REPORTED'),(False,100,2900,'CONTRADICTORY'),
+                (True,100,3000,'CONTRADICTORY')):
+            with self.subTest(intent=intent,cached=cached,processed=processed):
+                self.configure('mimo9b')
+                self.provider([],{'choices':[{'message':{'content':'ok'},'finish_reason':'stop'}],
+                    'usage':usage(cached=cached),'timings':{'cache_n':cached,'prompt_n':processed,'predicted_n':20,'prompt_ms':5,'predicted_ms':6}})
+                body=dict(self.request(False),cache_prompt=intent)
+                status,headers,raw=self.call('/v1/chat/completions',body)
+                self.assertEqual(status,200,raw)
+                observation=json.loads(headers['X-AI-Core-Native-Cache'])
+                self.assertEqual(observation['status'],expected_status)
+                self.assertEqual(observation['preflight_input_tokens'],3000)
+                self.assertEqual(observation['provider_prefill_processed_tokens'],processed)
+                self.assertIsNone(observation['physical_kv_bytes']);self.assertFalse(observation['physical_cache_verified'])
+                sample=self.sample();self.assertEqual(sample['native_cache_observation'],observation)
+                self.assertEqual(sample['success'],True);self.assertEqual(self.coord.active['mimo9b'],0)
+                paths=[p for p,_ in self.fixture.backend_requests]
+                self.assertEqual(paths,['/v1/chat/completions/input_tokens','/v1/chat/completions'])
+                if expected_status=='CONTRADICTORY':self.assertIsNone(sample['cached_prompt_tokens'])
+                else:self.assertEqual(sample['cached_prompt_tokens'],cached)
+                snap=self.coord.metrics_snapshot()['model_metrics']['mimo9b']
+                self.assertEqual(snap['native_cache_contradictory_samples'],int(expected_status=='CONTRADICTORY'))
+                self.assertEqual(snap['native_prefill_processed_tokens_p50'],processed if expected_status=='CONSISTENT_REPORTED' else None)
+
+    def test_stream_cache_off_terminal_positive_conflict_never_rehabilitated(self):
+        self.configure('mimo9b')
+        self.provider([PARTIAL,stop(),{'choices':[],'usage':usage(cached=100)},
+            {'choices':[],'timings':{'cache_n':0,'prompt_n':3000,'predicted_n':20,'prompt_ms':5}},
+            {'choices':[],'usage':usage(cached=0),'timings':{'cache_n':0,'prompt_n':3000,'predicted_n':20}}])
+        status,headers,raw=self.call('/v1/chat/completions',dict(self.request(),cache_prompt=False))
+        self.assertEqual(status,200,raw);self.assertIn(b'[DONE]',raw)
+        self.assertNotIn('X-AI-Core-Native-Cache',headers) # finished metrics after streaming headers
+        sample=self.sample();self.assertEqual(sample['native_cache_observation']['status'],'CONTRADICTORY')
+        self.assertEqual(sample['native_cache_observation']['cache_intent_status'],'OFF_POSITIVE_REPORTED')
+        self.assertIsNone(sample['cached_prompt_tokens']);self.assertTrue(sample['success'])
+        self.assertEqual(self.coord.active['mimo9b'],0)
+
+    def test_incomplete_provider_cache_accounting_is_not_derived(self):
+        self.configure('mimo9b');self.provider([],{'choices':[{'message':{'content':'ok'},'finish_reason':'stop'}],
+            'usage':usage(cached=100),'timings':{'cache_n':100,'prompt_ms':10,'predicted_ms':20}})
+        status,headers,raw=self.call('/v1/chat/completions',dict(self.request(False),cache_prompt=True))
+        self.assertEqual(status,200,raw)
+        observation=json.loads(headers['X-AI-Core-Native-Cache']);self.assertEqual(observation['status'],'INCOMPLETE')
+        self.assertIsNone(observation['provider_prefill_processed_tokens']);self.assertEqual(observation['matched_cached_tokens'],100)
 
     def test_only_terminal_metrics_survive_existing_numeric_journal(self):
         import tempfile
@@ -152,4 +224,5 @@ class NativeTerminalMetricTests(unittest.TestCase):
             saved=json.loads(journal.read_text())['samples'][0]
             self.assert_unknown(saved)
             self.assertNotIn('_provider_cache_n',saved)
+            self.assertNotIn('native_cache_observation',saved)
             self.coord.configure_metrics(folder);self.assert_unknown(self.coord.metric_samples[-1])

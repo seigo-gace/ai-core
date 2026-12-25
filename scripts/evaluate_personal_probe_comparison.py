@@ -15,6 +15,7 @@ from pathlib import Path
 from scripts import host_uds_inference_probe as probe
 from scripts import host_small_concurrency_probe as cohort_probe
 from runtime.personal_inference_profile import PERSONAL_IDENTITIES, validate_personal_inference_profile
+from runtime.model_gate import native_cache_observation
 
 SCHEMA = "gace.ai-core.personal-probe-comparison/v1"
 BINDING_SCHEMA = "gace.ai-core.owner-physical-comparison-binding/v1"
@@ -56,6 +57,41 @@ def fixed_case(case, sha):
     return sha == probe._probe_case(case)[3]
 
 
+def _cache_evidence(raw, *, legacy, p, c, cached):
+    """Recompute report arithmetic, not proof of independent owner identity."""
+    request=raw.get("cache_prompt_requested") if not legacy else None
+    off_positive=request is False and cached is not None and cached>0
+    result={"cache_accounting_status":"NOT_REPORTED","cache_intent_status":"UNKNOWN",
+            "prefill_processed_tokens":None,"cache_observation_gate_binding":False,
+            "cache_accounting_contradictory":off_positive}
+    observed=raw.get("cache_observation") if not legacy else None
+    if observed is None:
+        if off_positive:result.update(cache_accounting_status="CONTRADICTORY",cache_intent_status="OFF_POSITIVE_REPORTED")
+        return result
+    if not isinstance(observed,dict):
+        result["cache_accounting_contradictory"]=True;return result
+    # Do not trust a producer's positive status/boolean alone. Recreate the
+    # content-free observation from raw provider counters and request bound.
+    rebuilt=native_cache_observation(request,raw.get("input_tokens"),{
+        "prompt_tokens":p,"output_tokens":c,
+        "_provider_usage_cache_n":observed.get("provider_usage_cached_tokens"),
+        "_provider_cache_n":observed.get("provider_timing_cached_tokens"),
+        "_provider_prompt_n":observed.get("provider_prefill_processed_tokens"),
+        "_provider_predicted_n":observed.get("provider_timing_output_tokens")})
+    try:exact=digest(observed)==digest(rebuilt)
+    except (TypeError,ValueError,OverflowError):exact=False
+    counter_match=(rebuilt["matched_cached_tokens"]==cached if rebuilt["status"]=="CONSISTENT_REPORTED" else True)
+    gate_binding=(exact and counter_match and raw.get("cache_observation_gate_binding") is True
+                  and raw.get("cache_observation_header_conflict") is False)
+    result.update(cache_accounting_status=rebuilt["status"] if exact and counter_match else "CONTRADICTORY",
+        cache_intent_status=rebuilt["cache_intent_status"] if exact else "UNKNOWN",
+        prefill_processed_tokens=rebuilt["provider_prefill_processed_tokens"] if gate_binding and rebuilt["status"]=="CONSISTENT_REPORTED" else None,
+        cache_observation_gate_binding=gate_binding,
+        cache_accounting_contradictory=(off_positive or not exact or not counter_match
+            or rebuilt["status"]=="CONTRADICTORY" or raw.get("cache_observation_header_conflict") is True))
+    return result
+
+
 def _metrics(raw, *, legacy=False):
     source = raw if legacy else raw.get("metrics")
     source = source if isinstance(source,dict) else {}
@@ -66,8 +102,12 @@ def _metrics(raw, *, legacy=False):
                   or (cached is not None and p is not None and cached>p))
     if c is None or reasoning is not None and reasoning>c: reasoning=None
     if p is None or cached is not None and cached>p: cached=None
+    cache_evidence=_cache_evidence(raw,legacy=legacy,p=p,c=c,cached=cached)
+    inconsistent=inconsistent or cache_evidence["cache_accounting_contradictory"]
     pref,dec=duration(source.get("backend_prefill_ms")),duration(source.get("backend_decode_ms"))
+    cache_evidence["prefill_processed_tokens_per_s"]=rate(cache_evidence["prefill_processed_tokens"],pref/1000 if pref is not None else None)
     wall=duration(raw.get("elapsed_s") if legacy else raw.get("generation_elapsed_s"))
+    preflight_wall=duration(raw.get("preflight_elapsed_s")) if not legacy else None
     budget=integer(raw.get("fixed_profile_reasoning_budget_requested") if legacy else raw.get("reasoning_budget_requested"))
     reasoning_status=("NOT_REQUESTED" if budget is None else "NOT_OBSERVED" if reasoning is None
         else "REPORTED_OVER_REQUESTED_BOUND" if reasoning>budget
@@ -82,12 +122,14 @@ def _metrics(raw, *, legacy=False):
     evidence_overrun=(status=="REPORTED_REASONING_OVERRUN")
     return {"prompt_tokens":p,"output_tokens":c,"reasoning_tokens":reasoning,
             "cached_prompt_tokens":cached,"backend_prefill_ms":pref,"backend_decode_ms":dec,
-            "generation_wall_s":wall,"decode_tokens_per_s":rate(c,dec/1000 if dec is not None else None),
+            "generation_wall_s":wall,"preflight_wall_s":preflight_wall,
+            "preflight_plus_generation_wall_s":preflight_wall+wall if preflight_wall is not None and wall is not None else None,
+            "decode_tokens_per_s":rate(c,dec/1000 if dec is not None else None),
             "generation_wall_tokens_per_s":rate(c,wall),"reasoning_budget_requested":budget,
             "reasoning_observation_status":"REPORTED_OVER_REQUESTED_BOUND" if evidence_overrun else reasoning_status,
             "reasoning_application_verified":False,
             "optimization_observation_status":status if status in valid_statuses else "NOT_REPORTED",
-            "provider_counter_inconsistent":inconsistent,"physical_kv_bytes":None,"ttft_ms":None}
+            "provider_counter_inconsistent":inconsistent,**cache_evidence,"physical_kv_bytes":None,"ttft_ms":None}
 
 
 def _requested(raw, model, *, legacy=False):
