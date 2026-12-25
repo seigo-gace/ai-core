@@ -12,6 +12,11 @@ class Driver:
     def running(self, spec):
         return True
 
+    def healthy(self, spec):
+        # Explicit warm fixture readiness preserves the test's intended
+        # post-header upstream failure path under the new admission guard.
+        return True
+
 
 class BrokenStream:
     status = 200

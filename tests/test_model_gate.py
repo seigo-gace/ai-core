@@ -1338,7 +1338,7 @@ class ExistingContainerTests(unittest.TestCase):
 
     def test_shared_personal_missing_health_is_not_cold_start_or_legacy_fallback(self):
         self.record['State']['Running'] = True
-        shared = {**self.spec, 'parent_cpu_shared':True}
+        shared = {**self.spec, 'parent_cpu_shared':True, 'shared_parent_profile':'historical-pr12-6c-v1'}
         self.record['HostConfig'].update(CpusetCpus='0-5', MemorySwap=self.spec['memory_limit_bytes'])
         with patch.object(self.driver,'_run',return_value=json.dumps([self.record])) as inspect, patch.object(self.driver,'healthy') as health:
             with self.assertRaisesRegex(AdmissionError,'BACKEND_HEALTH_UNVERIFIED'):

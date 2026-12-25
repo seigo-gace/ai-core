@@ -1,0 +1,31 @@
+# TEST CANDIDATE ONLY: no activation; owner approval and actual resource/image/weight/lock readback required.
+schema: ai-core/model-policy/v1
+max_resident: 4
+max_active: 1
+parent_cpu_shared: true
+idle_seconds: 120
+restore_warm: true
+models:
+  deepseek4b:
+    gate_port: 18187
+    warm: true
+    native_direct_api: true
+  qwen38:
+    gate_port: 18188
+    warm: true
+    native_direct_api: true
+  mimo9b:
+    gate_port: 18189
+    warm: true
+    native_direct_api: true
+  dasd4b:
+    gate_port: 18190
+    warm: false
+    native_direct_api: true
+    native_inference_defaults:
+      temperature: 1
+      top_p: 1
+      enable_thinking: true
+personal_model_resource_profile: true
+shared_parent_profile: contabo-personal-8c-v1
+small_model_benchmark_max_requests: 1

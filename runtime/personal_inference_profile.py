@@ -209,7 +209,7 @@ def apply_native_inference_defaults(model, defaults, payload, support):
     return source
 
 
-def personal_lease_conflict(model, active_models, orphaned_models=(), transitioning_models=()):
+def personal_lease_conflict(model, active_models, orphaned_models=(), transitioning_models=(), *, small_model_limit=2):
     """Pure guard for sole Coordinator while its existing lock is held.
 
     Unknown outcome/orphan and a cold transition both reserve capacity; caller
@@ -218,6 +218,8 @@ def personal_lease_conflict(model, active_models, orphaned_models=(), transition
     can overlap a personal MiMo inference or reservation. No second scheduler,
     no assumption about resident vs active RAM, no admission side effect.
     """
+    if type(small_model_limit) is not int or not 1 <= small_model_limit <= 4:
+        _fail("PERSONAL_PROFILE_LEASE_INPUT_INVALID")
     groups = (active_models, orphaned_models, transitioning_models)
     if (not isinstance(model, str) or not model or
             any(isinstance(g, (str, bytes, Mapping)) for g in groups)):
@@ -235,7 +237,7 @@ def personal_lease_conflict(model, active_models, orphaned_models=(), transition
         return "MODEL_CONCURRENCY_LIMIT"
     if model == "mimo9b" and occupied or "mimo9b" in occupied:
         return "GLOBAL_CONCURRENCY_LIMIT"
-    if (model in personal or occupied & personal) and len(occupied) >= 2:
+    if (model in personal or occupied & personal) and len(occupied) >= small_model_limit:
         return "GLOBAL_CONCURRENCY_LIMIT"
     return None
 

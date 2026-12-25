@@ -1,0 +1,12 @@
+# OWNER REVIEW ONLY: apply solely to verified current owner Compose after explicit approval.
+# This delta does not set image, weight/mount, context/KV, threads, or slots.
+services:
+  deepseek4b:
+    cpuset: "0-7"
+  qwen38:
+    cpuset: "0-7"
+  mimo9b:
+    cpuset: "0-7"
+    cpus: 6
+  dasd4b:
+    cpuset: "0-7"

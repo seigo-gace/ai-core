@@ -52,6 +52,31 @@ BACKEND_UNIX_DIRECTORY = '/run/ai-core-backend'
 PERSONAL_NATIVE_MODELS = frozenset({'deepseek4b', 'qwen38', 'dasd4b'})
 INFERENCE_SUPPORT_MODELS = PERSONAL_NATIVE_MODELS | {'mimo9b'}
 INFERENCE_SUPPORT_SCHEMA = 'gace.ai-core.inference-support/v1'
+# Owner-selected serving resource contracts. Historical PR12 is preflight
+# evidence only; it is never silently selected for Contabo.
+CONTABO_SHARED_PARENT_PROFILE = 'contabo-personal-8c-v1'
+HISTORICAL_SHARED_PARENT_PROFILE = 'historical-pr12-6c-v1'
+SHARED_PARENT_PROFILES = {CONTABO_SHARED_PARENT_PROFILE: (8, '0-7'),
+                          HISTORICAL_SHARED_PARENT_PROFILE: (6, '0-5')}
+
+
+def shared_resource_policy(policy):
+    profile = policy.get('shared_parent_profile')
+    benchmark = policy.get('small_model_benchmark_max_requests')
+    if policy.get('parent_cpu_shared') is not True:
+        if 'shared_parent_profile' in policy or 'small_model_benchmark_max_requests' in policy:
+            raise ValueError('INVALID_SHARED_PARENT_CPU_POLICY')
+        return None, None
+    if not isinstance(profile, str) or profile not in SHARED_PARENT_PROFILES:
+        raise ValueError('INVALID_SHARED_PARENT_CPU_POLICY')
+    if 'small_model_benchmark_max_requests' in policy and (
+            profile != CONTABO_SHARED_PARENT_PROFILE or type(benchmark) is not int
+            or not 1 <= benchmark <= 4 or policy.get('max_active') != benchmark):
+        raise ValueError('INVALID_SHARED_PARENT_CPU_POLICY')
+    if benchmark is None and (type(policy.get('max_active')) is not int or not 1 <= policy['max_active'] <= 2):
+        raise ValueError('INVALID_PERSONAL_RESOURCE_PROFILE')
+    return profile, benchmark
+
 
 
 class UnixBackendConnection(http.client.HTTPConnection):
@@ -248,18 +273,19 @@ def load_policy(path):
     personal_resource_profile = policy.get('personal_model_resource_profile', False)
     if type(personal_resource_profile) is not bool:
         raise ValueError('INVALID_PERSONAL_RESOURCE_PROFILE')
+    shared_profile, benchmark = shared_resource_policy(policy)
     if personal_resource_profile:
         if __package__:
             from .personal_inference_profile import PERSONAL_IDENTITIES
         else:
             from personal_inference_profile import PERSONAL_IDENTITIES
-        if max_active > 2 or any(model not in PERSONAL_IDENTITIES or
+        if (max_active > 2 and benchmark is None) or any(model not in PERSONAL_IDENTITIES or
                 models[model]['gate_port'] != PERSONAL_IDENTITIES[model][1] for model in models):
             raise ValueError('INVALID_PERSONAL_RESOURCE_PROFILE')
     shared = policy.get('parent_cpu_shared', False)
     if type(shared) is not bool or (shared and (
             not personal_resource_profile or not valid_shared_personal_models(models)
-            or max_loaded != 4 or max_active > 2)):
+            or max_loaded != 4)):
         raise ValueError('INVALID_SHARED_PARENT_CPU_POLICY')
     # The existing shared-profile error remains authoritative for its
     # own exact profile. Non-shared personal policies cannot warm DASD either.
@@ -269,10 +295,10 @@ def load_policy(path):
 
 
 def valid_shared_personal_models(models):
-    """PR12 exact four-model serving profile, narrowed to the Round3 guard.
+    """Exact four registered identities and existing warm/on-demand roles.
 
-    PR12's optional cold legacy bridge and four-active policy are deliberately
-    not enabled: the current personal 9B-exclusive/two-4B admission remains.
+    Legacy bridges never participate; distinct-model limits and MiMo
+    exclusivity are separately enforced by the selected admission contract.
     """
     return (set(models) == {'deepseek4b', 'qwen38', 'mimo9b', 'dasd4b'}
             and {m for m, item in models.items() if item.get('warm')} ==
@@ -293,6 +319,7 @@ def model_specs_from_compose(path, policy):
     cfg = yaml.safe_load(Path(path).read_text(encoding='utf-8'))
     services = cfg.get('services') or {}
     specs = {}
+    shared_profile, _ = shared_resource_policy(policy)
     for model, item in policy['models'].items():
         svc = services.get(model)
         if not isinstance(svc, dict):
@@ -337,15 +364,20 @@ def model_specs_from_compose(path, policy):
                         'service':model, 'memory_limit_bytes':limit_bytes,
                         'cpu_limit':cpus, 'warm':item['warm']}
         if policy.get('parent_cpu_shared') is True:
-            # PR12 exact shared-parent profile: child CPU ceilings are not
+            # Explicit shared-parent profile: child CPU ceilings are not
             # exclusive allocations. Keep all source/runtime identities and
             # the private UDS boundary. Never activate from a request.
-            if (svc.get('cgroup_parent') != 'ai-core.slice' or svc.get('cpuset') != '0-5'
+            if (svc.get('cgroup_parent') != 'ai-core.slice' or svc.get('cpuset') != SHARED_PARENT_PROFILES[shared_profile][1]
                     or not unix):
                 raise ValueError('SHARED_CPU_BACKEND_NOT_PARENT_BOUND:' + model)
             if parse_bytes(str(svc.get('memswap_limit') or '')) != limit_bytes:
                 raise ValueError('SHARED_CPU_SWAP_LIMIT_MISMATCH:' + model)
+            cores, _ = SHARED_PARENT_PROFILES[shared_profile]
+            if (cpus > cores or (shared_profile == CONTABO_SHARED_PARENT_PROFILE
+                    and model == 'mimo9b' and cpus != 6)):
+                raise ValueError('SHARED_CPU_LIMIT_MISMATCH:' + model)
             specs[model]['parent_cpu_shared'] = True
+            specs[model]['shared_parent_profile'] = shared_profile
         if item.get('native_direct_api') is True:
             # Default off; only a registered owner policy can activate this
             # source candidate. The client label is not a security principal.
@@ -413,17 +445,28 @@ def verify_parent_budget(specs, policy, *, cgroup_root=Path('/sys/fs/cgroup'),
     maximum_cpu = sum(sorted((x['cpu_limit'] for x in specs.values()),
                              reverse=True)[:count])
     if policy.get('parent_cpu_shared') is True:
-        # PR12 87c2b71/3a7aae4: aggregate child ceilings are not reserved CPU;
-        # the actual six-core kernel parent quota is the limit.  Preserve the
-        # exact registered resident RAM bound and current personal active guard.
-        # A newer measured eight-core contract must be separately authorized,
-        # not inferred from this historical candidate.
+        # Child ceilings are not dedicated allocations. The approved
+        # kernel parent is authoritative; never switch profiles from live values.
+        try:
+            shared_profile, _ = shared_resource_policy(policy)
+        except ValueError as error:
+            raise AdmissionError(409, 'SHARED_PARENT_BUDGET_INVALID') from error
+        parent_cores, parent_cpuset = SHARED_PARENT_PROFILES[shared_profile]
+        contabo = shared_profile == CONTABO_SHARED_PARENT_PROFILE
+        if contabo:
+            try:
+                effective_cpuset = (folder/'cpuset.cpus.effective').read_text().strip()
+            except OSError as error:
+                raise AdmissionError(503, 'PARENT_BUDGET_UNAVAILABLE') from error
+            if (effective_cpuset != parent_cpuset or mem_high != 34 * 1024**3
+                    or mem_max != 36 * 1024**3 or specs.get('mimo9b',{}).get('cpu_limit') != 6):
+                raise AdmissionError(409, 'SHARED_PARENT_BUDGET_INVALID')
         if (policy.get('personal_model_resource_profile') is not True
                 or not valid_shared_personal_models(specs)
                 or count != 4 or type(policy.get('max_active')) is not int
-                or not 1 <= policy['max_active'] <= 2
-                or not all(s.get('parent_cpu_shared') is True for s in specs.values())
-                or int(period) <= 0 or int(quota) != 6 * int(period)
+                or not all(s.get('parent_cpu_shared') is True
+                           and s.get('shared_parent_profile') == shared_profile for s in specs.values())
+                or int(period) <= 0 or int(quota) != parent_cores * int(period)
                 or mem_high > 34 * 1024**3 or mem_max > 36 * 1024**3
                 or maximum_memory > mem_high
                 or any(s['cpu_limit'] > cpu_cores for s in specs.values())):
@@ -532,6 +575,8 @@ class ExistingContainerDriver:
             # PR12 serving-only transition: no unaccounted legacy model or
             # existing training owner may remain running beside the personal set.
             running=set(self._run("ps","--format","{{.Names}}").splitlines())
+            if "cursor-lord-mimo9b-dev" in running:
+                raise AdmissionError(409,"EXTERNAL_MIMO_OWNER_STILL_RUNNING")
             if "ai-core-training-owner" in running:
                 raise AdmissionError(409,"TRAINING_OWNER_STILL_RUNNING")
             if running & {"ai-granite","ai-qwen3","ai-ministral","ai-coder","ai-qwen35"}:
@@ -567,7 +612,8 @@ class ExistingContainerDriver:
         if int(hc.get('NanoCpus') or 0) != round(spec['cpu_limit']*1_000_000_000):
             raise AdmissionError(409, 'BACKEND_CPU_LIMIT_MISMATCH')
         if spec.get('parent_cpu_shared') is True:
-            if hc.get('CpusetCpus') != '0-5':
+            profile = spec.get('shared_parent_profile')
+            if profile not in SHARED_PARENT_PROFILES or hc.get('CpusetCpus') != SHARED_PARENT_PROFILES[profile][1]:
                 raise AdmissionError(409, 'BACKEND_CPUSET_MISMATCH')
             if type(hc.get('MemorySwap')) is not int or hc['MemorySwap'] != spec['memory_limit_bytes']:
                 raise AdmissionError(409, 'BACKEND_MEMORY_SWAP_LIMIT_MISMATCH')
@@ -1082,25 +1128,37 @@ class Coordinator:
     """All model-specific API listeners share one lease/capacity owner."""
     def __init__(self, specs, driver, max_loaded=2, max_active=2, idle_seconds=120,
                  start_timeout=180, clock=time.monotonic,
-                 handoff_budget_check=None, restore_warm=False, personal_model_resource_profile=False):
+                 handoff_budget_check=None, restore_warm=False, personal_model_resource_profile=False,
+                 small_model_benchmark_max_requests=None):
         if not (1 <= max_loaded <= len(specs) and 1 <= max_active <= max_loaded):
             raise ValueError('INVALID_ADMISSION_LIMITS')
         if type(personal_model_resource_profile) is not bool:
             raise ValueError('INVALID_PERSONAL_RESOURCE_PROFILE')
+        profiles = {s.get('shared_parent_profile') for s in specs.values()}
+        shared_profile = next(iter(profiles)) if len(profiles) == 1 else None
+        shared = bool(specs) and all(s.get('parent_cpu_shared') is True for s in specs.values())
+        benchmark = small_model_benchmark_max_requests
+        if benchmark is not None and (not personal_model_resource_profile or not shared
+                or shared_profile != CONTABO_SHARED_PARENT_PROFILE or type(benchmark) is not int
+                or not 1 <= benchmark <= 4 or max_active != benchmark):
+            raise ValueError('INVALID_SHARED_PARENT_CPU_POLICY')
         if personal_model_resource_profile:
             if __package__:
                 from .personal_inference_profile import validate_personal_model_spec
             else:
                 from personal_inference_profile import validate_personal_model_spec
-            if max_active > 2:
+            if max_active > 2 and benchmark is None:
                 raise ValueError('INVALID_PERSONAL_RESOURCE_PROFILE')
             for model, spec in specs.items():
                 validate_personal_model_spec(model, spec)
         self.personal_model_resource_profile = personal_model_resource_profile
-        self.parent_cpu_shared = bool(specs) and all(s.get('parent_cpu_shared') is True for s in specs.values())
+        self.parent_cpu_shared = shared
+        self.shared_parent_profile = shared_profile if shared else None
+        self.small_model_benchmark_max_requests = benchmark
         if any(s.get('parent_cpu_shared') for s in specs.values()) and (
                 not self.parent_cpu_shared or not personal_model_resource_profile
-                or not valid_shared_personal_models(specs) or max_loaded != 4):
+                or not valid_shared_personal_models(specs) or max_loaded != 4
+                or shared_profile not in SHARED_PARENT_PROFILES):
             raise ValueError('INVALID_SHARED_PARENT_CPU_POLICY')
         if personal_model_resource_profile and 'dasd4b' in specs and specs['dasd4b'].get('warm') is not False:
             raise ValueError('DASD_ON_DEMAND_WARM_FORBIDDEN')
@@ -1797,7 +1855,7 @@ class Coordinator:
         transitioning = self.transitioning - ({model} if own_transition else set())
         code = personal_lease_conflict(model,
             (name for name, active in self.active.items() if active),
-            self.orphaned, transitioning)
+            self.orphaned, transitioning, small_model_limit=self.small_model_benchmark_max_requests or 2)
         if code is not None:
             raise AdmissionError(429, code)
 
@@ -2079,7 +2137,10 @@ class Coordinator:
         budget = verify_parent_budget(
             self.specs, {'max_resident': self.max_loaded if self.parent_cpu_shared else self.max_active,
                          **({'max_active': self.max_active,'parent_cpu_shared':True,
-                             'personal_model_resource_profile':self.personal_model_resource_profile}
+                             'personal_model_resource_profile':self.personal_model_resource_profile,
+                             'shared_parent_profile':self.shared_parent_profile,
+                             **({'small_model_benchmark_max_requests':self.small_model_benchmark_max_requests}
+                                if self.small_model_benchmark_max_requests is not None else {})}
                             if self.parent_cpu_shared else {})})
         projected = sum(sorted(
             (item['memory_limit_bytes'] for item in self.specs.values()),
@@ -3025,6 +3086,9 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                     if coordinator.parent_cpu_shared:
                         data.update({'parent_cpu_shared': True,
                                      'personal_model_resource_profile': coordinator.personal_model_resource_profile,
+                                     'shared_parent_profile': coordinator.shared_parent_profile,
+                                     'small_model_benchmark_max_requests': coordinator.small_model_benchmark_max_requests,
+                                     'small_model_distinct_active_ceiling': min(3,coordinator.max_active),
                                      'max_active': coordinator.max_active,
                                      'max_resident': coordinator.max_loaded})
                 except (OSError, ValueError, TypeError):
@@ -3748,6 +3812,7 @@ def main(argv=None, *, training_owner=None, teacher_paid_owner=None):
     parser.add_argument('--preflight',action='store_true')
     parser.add_argument('--serve',action='store_true')
     parser.add_argument('--exclusive-traffic',action='store_true')
+    parser.add_argument('--isolated-small-model-benchmark',action='store_true')
     parser.add_argument('--state-dir',default='/home/admin1/projects/ai-core/.ai-core')
     args = parser.parse_args(argv)
     if args.preflight == args.serve:
@@ -3760,6 +3825,18 @@ def main(argv=None, *, training_owner=None, teacher_paid_owner=None):
         return 0
     if not args.exclusive_traffic:
         parser.error('--serve requires --exclusive-traffic')
+    profile, benchmark = shared_resource_policy(policy)
+    if profile == HISTORICAL_SHARED_PARENT_PROFILE:
+        parser.error('historical PR12 profile is preflight-only')
+    if args.isolated_small_model_benchmark != (benchmark is not None):
+        parser.error('isolated small-model benchmark requires matching explicit policy and serve flag')
+    if benchmark is not None:
+        # Use the existing canonical Gate volume/lock and lease journal, never
+        # a substitute state directory that could create a second owner.
+        if (Path(args.state_dir) != Path('/run/ai-core') or not os.path.ismount(args.state_dir)
+                or os.environ.get('AI_CORE_OPENROUTER_TOKEN_FILE')
+                or os.environ.get('AI_CORE_TRAINING_OWNER_UID')):
+            parser.error('isolated benchmark requires existing Gate owner volume and no remote/training owner')
     key = os.environ.get('AI_CORE_API_KEY','')
     if len(key) < 16:
         parser.error('AI_CORE_API_KEY environment must be configured')
@@ -3772,7 +3849,8 @@ def main(argv=None, *, training_owner=None, teacher_paid_owner=None):
                               max_active=policy['max_active'],
                               idle_seconds=policy['idle_seconds'],
                               restore_warm=policy.get('restore_warm',False),
-                              personal_model_resource_profile=policy.get('personal_model_resource_profile', False))
+                              personal_model_resource_profile=policy.get('personal_model_resource_profile', False),
+                              small_model_benchmark_max_requests=benchmark)
     print('MODEL_GATE_MODE=EXCLUSIVE_RESIDENCY')
     if training_owner is None:
         if __package__:

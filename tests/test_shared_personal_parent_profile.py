@@ -24,6 +24,7 @@ WARM={"deepseek4b","qwen38","mimo9b"}
 def fixture_policy():
     return {"schema":"ai-core/model-policy/v1","max_resident":4,"max_active":2,
             "parent_cpu_shared":True,"personal_model_resource_profile":True,
+            "shared_parent_profile":"historical-pr12-6c-v1",
             "idle_seconds":120,"restore_warm":True,
             "models":{m:{"gate_port":p,"warm":m in WARM}
                       for m,(_,p) in PERSONAL_IDENTITIES.items()}}
@@ -47,6 +48,7 @@ def fixture_specs():
     return {m:{"service":m,"model_id":md,"gate_port":port,"warm":m in WARM,
                "memory_limit_bytes":(9 if m=="mimo9b" else 6)*GIB,
                "cpu_limit":3.0,"parent_cpu_shared":True,
+               "shared_parent_profile":"historical-pr12-6c-v1",
                "backend_socket":f"/run/ai-core-backend/{m}.sock"}
             for m,(md,port) in PERSONAL_IDENTITIES.items()}
 
@@ -181,6 +183,7 @@ class SharedProfileTests(unittest.TestCase):
             d.assert_retired_backends_stopped(fixture_specs())
         for found,code in (("ai-core-training-owner","TRAINING_OWNER_STILL_RUNNING"),
                            ("ai-coder","RETIRED_BACKEND_STILL_RUNNING"),
+                           ("cursor-lord-mimo9b-dev","EXTERNAL_MIMO_OWNER_STILL_RUNNING"),
                            ("ai-qwen35","RETIRED_BACKEND_STILL_RUNNING")):
             with self.subTest(found=found):
                 with patch.object(d,"_run",return_value="ai-mimo9b\n"+found),self.assertRaisesRegex(AdmissionError,code):
