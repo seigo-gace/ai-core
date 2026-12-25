@@ -134,6 +134,37 @@ class IndependentModelBoundaryTests(unittest.TestCase):
                     live["active"]["coder"]=0;live["queued"]=1
                     with self.assertRaisesRegex(AdmissionError,"WAITERS_PRESENT"):
                         guard.check_gate(admission=True,allow_idle_residents=True)
+    def test_tokenizer_only_checkpoint_rejected_before_any_model_framework_import(self):
+        import builtins
+        from unittest.mock import patch
+        from runtime.adapter_evaluation import make_qwen_runtime
+        from runtime.qwen_distillation import CODER_MODEL,CODER_REVISION,DistillationError
+        real_import=builtins.__import__
+        attempted=[]
+        def guarded_import(name,*args,**kwargs):
+            if name.split(".")[0] in {"torch","transformers"}:
+                attempted.append(name)
+                raise AssertionError("framework import before admission")
+            return real_import(name,*args,**kwargs)
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)/"base";root.mkdir()
+            # Deliberately no weights, never treated as a valid checkpoint.
+            for name in ("config.json","tokenizer.json","tokenizer_config.json"):
+                (root/name).write_text("{}")
+            manifest=root.with_name(root.name+".manifest.json")
+            manifest.write_text(json.dumps({"revision":CODER_REVISION,
+                "sha256":{p.name:file_hash(p) for p in root.iterdir()}}))
+            events=[]
+            args=dict(checkpoint=root,revision=CODER_REVISION,manifest_sha256=file_hash(manifest),
+                fence=lambda:events.append("fence"),max_prompt_tokens=512,max_new_tokens=16)
+            with patch("builtins.__import__",side_effect=guarded_import):
+                with self.assertRaisesRegex(ReceiptError,"MODEL_IDENTITY_MISMATCH"):
+                    make_qwen_runtime(**args,model_id="unexpected")
+                with self.assertRaisesRegex(DistillationError,"CHECKPOINT_FILES_INVALID"):
+                    make_qwen_runtime(**args,model_id=CODER_MODEL)
+            self.assertEqual(events,["fence"])
+            self.assertEqual(attempted,[])
+
     def test_coder_evaluation_rejects_missing_actual_weights(self):
         import os
         from runtime.adapter_evaluation import make_qwen_runtime
