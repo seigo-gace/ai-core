@@ -96,9 +96,12 @@ class NativeTransportRecoveryTests(unittest.TestCase):
                     completion['error']={'message':'PRIVATE_PROVIDER_JSON_ERROR'}
                     completion['choices'][0]['message']['content']='PRIVATE_CONTRADICTORY_CHOICE'
                 elif mode=='json-error-null':completion['error']=None
+                elif mode in ('multiple-choices','multiple-choices-short'):
+                    completion['choices'][0]['index']=0
+                    completion['choices'].append({'index':1,'message':{'content':'PRIVATE_EXTRA_CHOICE'},'finish_reason':'stop'})
                 raw=json.dumps(completion).encode()
                 if mode=='malformed-full':raw=b'{bad json'
-                state['busy']=mode in ('short-json','mixed-json-error-short')
+                state['busy']=mode in ('short-json','mixed-json-error-short','multiple-choices-short')
                 self.send_body(raw,length=len(raw)+20 if state['busy'] else None)
         self.fixture.backend.RequestHandlerClass=Backend
         return state
@@ -249,6 +252,60 @@ class NativeTransportRecoveryTests(unittest.TestCase):
                 self.assertEqual(status,502,raw)
                 self.assertEqual(json.loads(raw),{'error':{'code':'UPSTREAM_COMPLETION_CONTRACT_INVALID'}})
                 self.assertEqual(self.coord.orphaned,set());self.assertEqual(state['dispatches'],1)
+
+    def test_native_single_choice_contract_rejects_multiple_complete_choices(self):
+        # Every native route admits one completion, with or without explicit n=1.
+        for model in ('deepseek4b','qwen38','dasd4b','mimo9b'):
+            for explicit_n in (False,True):
+                with self.subTest(model=model,explicit_n=explicit_n):
+                    self.configure(model)
+                    if model=='dasd4b':
+                        self.coord.specs[model]['native_inference_defaults']={'temperature':1.0,'top_p':1.0,'enable_thinking':True}
+                    state=self.install_provider();state['mode']='multiple-choices'
+                    body=self.request(False)
+                    if explicit_n:body['n']=1
+                    status,headers,raw=self.call('/v1/chat/completions',body)
+                    self.assertEqual(status,502,raw)
+                    self.assertEqual(json.loads(raw),{'error':{'code':'UPSTREAM_COMPLETION_CONTRACT_INVALID'}})
+                    self.assertNotIn(b'PRIVATE_EXTRA_CHOICE',raw)
+                    self.assertNotIn('X-AI-Core-Inference-Support',headers)
+                    self.assertEqual(self.coord.orphaned,set())
+                    self.assertEqual(self.coord.active[model],0)
+                    self.assertEqual(state['dispatches'],1)
+                    deadline=time.monotonic()+2
+                    while not self.coord.metric_samples and time.monotonic()<deadline:time.sleep(.005)
+                    self.assertFalse(self.coord.metric_samples[-1]['success'])
+                    state['mode']='ok'
+                    status,_,raw=self.call('/v1/chat/completions',body)
+                    self.assertEqual(status,200,raw)
+                    self.assertEqual(len(json.loads(raw)['choices']),1)
+                    self.assertEqual(state['dispatches'],2)
+        # Bare native specialist path also carries the one-completion invariant.
+        for model in ('deepseek4b','qwen38','mimo9b'):
+            with self.subTest(model=model,bare=True):
+                self.configure(model);state=self.install_provider();state['mode']='multiple-choices'
+                client='mimo-harness' if model=='mimo9b' else 'debug-ai'
+                status,_,raw=self.call('/v1/chat/completions',self.body(),**{'X-AI-Core-Client':client})
+                self.assertEqual(status,502,raw)
+                self.assertEqual(json.loads(raw),{'error':{'code':'UPSTREAM_COMPLETION_CONTRACT_INVALID'}})
+                self.assertEqual(state['dispatches'],1)
+                self.assertEqual(self.coord.orphaned,set())
+
+    def test_multiple_choices_truncated_native_remains_unknown(self):
+        self.configure('qwen38');state=self.install_provider();state['mode']='multiple-choices-short'
+        status,_,raw=self.call('/v1/chat/completions',self.request(False))
+        self.assertEqual(status,502,raw)
+        self.assertEqual(json.loads(raw),{'error':{'code':'UPSTREAM_HTTP_FRAMING_INCOMPLETE'},
+            'generation_outcome':'UNKNOWN','backend_slot_status':'RECOVERY_PENDING'})
+        self.assertNotIn(b'PRIVATE_EXTRA_CHOICE',raw)
+        self.assert_reserved(state)
+
+    def test_legacy_multi_choice_response_remains_unchanged(self):
+        self.configure('qwen38');state=self.install_provider();state['mode']='multiple-choices'
+        status,_,raw=self.call('/v1/chat/completions',self.body(n=2),**{'X-AI-Core-Client':'default'})
+        self.assertEqual(status,200,raw)
+        self.assertEqual(len(json.loads(raw)['choices']),2)
+        self.assertEqual(state['dispatches'],1)
 
     def test_truncated_mixed_json_error_remains_generation_unknown(self):
         self.configure('mimo9b');state=self.install_provider();state['mode']='mixed-json-error-short'

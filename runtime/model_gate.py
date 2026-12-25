@@ -3727,6 +3727,11 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                     (guard_uncertain_generation and decoded.get('error') is not None)
                                     or not isinstance(decoded.get('choices'),list)
                                     or not decoded['choices']
+                                    # Native admission authorizes exactly one
+                                    # completion (n absent or n=1). A complete
+                                    # response with multiple choices violates
+                                    # that bound even with valid usage counters.
+                                    or (guard_uncertain_generation and len(decoded['choices']) != 1)
                                     or not all(isinstance(choice,dict)
                                                for choice in decoded['choices'])):
                                 raise AdmissionError(502,'UPSTREAM_COMPLETION_CONTRACT_INVALID')
