@@ -60,9 +60,9 @@ def _personal_call(base, path, *, body=None, timeout=12):
         return response.status, response.headers, data
 
 
-def _parent_resources(base):
+def _parent_resources(base, *, call_fn=None):
     try:
-        status, _, value = _personal_call(base, "/internal/resources/status")
+        status, _, value = (call_fn or _personal_call)(base, "/internal/resources/status")
         if status != 200:
             return None
         memory = value["memory"]
@@ -163,7 +163,11 @@ def _cove_probe_observation(headers, content, finish, expected, phase):
     return correct, {"status":status,"gate_receipt_bound":bound,"physical_context_isolation_verified":False}
 
 
-def personal_main(argv):
+def personal_main(argv, *, call_fn=None, emit_fn=None):
+    # Optional finite owner benchmark instrumentation; the standalone CLI
+    # still uses the exact existing authenticated loopback transport.
+    call_fn = call_fn or _personal_call
+    emit_fn = emit_fn or emit
     from runtime.personal_inference_profile import (PERSONAL_IDENTITIES, BENCHMARK_CANDIDATES,
         validate_personal_inference_profile)
     from runtime.model_gate import observed_provider_metrics, INFERENCE_SUPPORT_SCHEMA, COVE_SCHEMA
@@ -179,32 +183,32 @@ def personal_main(argv):
     try:
         args = parser.parse_args(argv)
     except SystemExit:
-        emit(result="INVALID_PROBE_ARGUMENTS")
+        emit_fn(result="INVALID_PROBE_ARGUMENTS")
         return 2
     if args.model not in PERSONAL_IDENTITIES:
-        emit(result="INVALID_MODEL")
+        emit_fn(result="INVALID_MODEL")
         return 2
     if os.environ.get("AI_CORE_PERSONAL_PROBE_AUTHORIZED") != "1":
-        emit(model=args.model, result="NOT_AUTHORIZED")
+        emit_fn(model=args.model, result="NOT_AUTHORIZED")
         return 3
     if len(os.environ.get("AI_CORE_API_KEY", "")) < 16:
-        emit(model=args.model, result="KEY_NOT_AVAILABLE")
+        emit_fn(model=args.model, result="KEY_NOT_AVAILABLE")
         return 3
     model_id, port = PERSONAL_IDENTITIES[args.model]
     profile = next((item for item in BENCHMARK_CANDIDATES[args.model] if item["id"] == args.candidate), None)
     if args.candidate == "owner-defaults":
         profile = {"id": "owner-defaults"}
     if profile is None or args.model == "dasd4b" and args.candidate not in ("official_direct", "owner-defaults"):
-        emit(model=args.model, result="INVALID_CANDIDATE")
+        emit_fn(model=args.model, result="INVALID_CANDIDATE")
         return 2
     maximum, reserve, budget = args.max_tokens, args.answer_reserve, args.reasoning_tokens
     if (not 1 <= reserve < maximum <= 16384 or budget is not None and not 0 <= budget <= maximum-reserve
             or args.model == "dasd4b" and budget is None):
-        emit(model=args.model, result="INVALID_PROBE_BUDGET")
+        emit_fn(model=args.model, result="INVALID_PROBE_BUDGET")
         return 2
     question, expected_answer, draft, fixture_digest = _probe_case(args.case)
     if draft is not None and (args.model != "mimo9b" or budget is None or args.cache_prompt == "on"):
-        emit(model=args.model,result="INVALID_CASE_PROFILE")
+        emit_fn(model=args.model,result="INVALID_CASE_PROFILE")
         return 2
     mode = "auto" if args.model == "mimo9b" and budget is None else "explicit"
     purpose = ("review" if args.model == "qwen38" and args.candidate.startswith("review_") else
@@ -230,7 +234,7 @@ def personal_main(argv):
     try:
         expected = validate_personal_inference_profile(args.model, purpose, body, body["ai_core_inference"])
     except (ValueError, TypeError, OverflowError):
-        emit(model=args.model, result="INVALID_CANDIDATE")
+        emit_fn(model=args.model, result="INVALID_CANDIDATE")
         return 2
     base = "http://127.0.0.1:" + str(port)
     report = {"model": args.model, "candidate": args.candidate, "case": args.case, "case_fixture_sha256": fixture_digest,
@@ -238,14 +242,14 @@ def personal_main(argv):
               "weight_identity_status": "NOT_VERIFIED", "preflight_matches_generation": False,
               "fixed_answer_check_pass": False, "generation_dispatch": "NOT_ATTEMPTED"}
     try:
-        _, _, catalogue = _personal_call(base, "/v1/models")
+        _, _, catalogue = call_fn(base, "/v1/models")
         if not isinstance(catalogue.get("data"), list) or len(catalogue["data"]) != 1 or catalogue["data"][0].get("id") != model_id:
             raise ValueError("MODEL_ROUTE_MISMATCH")
-        before = _parent_resources(base)
+        before = _parent_resources(base, call_fn=call_fn)
         started = time.monotonic()
         # Cold-start time can be substantial. This is a client timeout, not
         # proof of backend cancellation. Gate remains the one lease owner.
-        status, _, planned = _personal_call(base, "/v1/chat/completions/input_tokens", body=body, timeout=210)
+        status, _, planned = call_fn(base, "/v1/chat/completions/input_tokens", body=body, timeout=210)
         report["preflight_elapsed_s"] = round(time.monotonic()-started, 3)
         receipt = planned.get("ai_core_inference")
         if phase is not None and planned.get("ai_core_cove") != {**phase,"dispatch_status":"NOT_EXECUTED"}:
@@ -300,7 +304,7 @@ def personal_main(argv):
         # Upstream Gate uses 600s inactivity timeout, not a total generation
         # deadline. A longer client read timeout avoids the old 210s cutoff;
         # it does not authorize resource changes or restart/retry on timeout.
-        status, headers, answer = _personal_call(base, "/v1/chat/completions", body=body, timeout=810)
+        status, headers, answer = call_fn(base, "/v1/chat/completions", body=body, timeout=810)
         report["generation_elapsed_s"] = round(time.monotonic()-started, 3)
         report["generation_dispatch"] = "HTTP_RECEIPT_OBSERVED"
         report["preflight_matches_generation"] = (json.loads(headers.get("X-AI-Core-Inference-Support", "null")) == receipt)
@@ -324,10 +328,10 @@ def personal_main(argv):
         except (ValueError,TypeError):
             lane_receipt = None
         report["lane_resource_observation"] = validate_lane_receipt(lane_receipt)
-        report["parent_resource_observation"] = _resource_comparison(before,_parent_resources(base))
+        report["parent_resource_observation"] = _resource_comparison(before,_parent_resources(base, call_fn=call_fn))
         valid_usage = (report["metrics"]["prompt_tokens"] == numbers[1] and type(report["metrics"]["output_tokens"]) is int and 0 < report["metrics"]["output_tokens"] <= maximum)
         passed = (status == 200 and identity_ok and report["preflight_matches_generation"] and report["fixed_answer_check_pass"] and valid_usage)
-        emit(**report,result="PROBE_CASE_PASS_NOT_FORMAL_ACCEPTANCE" if passed else "PROBE_CASE_FAIL")
+        emit_fn(**report,result="PROBE_CASE_PASS_NOT_FORMAL_ACCEPTANCE" if passed else "PROBE_CASE_FAIL")
         return 0 if passed else 1
     except urllib.error.HTTPError as error:
         report["http_status"] = error.code
@@ -340,7 +344,7 @@ def personal_main(argv):
             pass
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError) as error:
         report["error_type"] = type(error).__name__
-    emit(**report,result="PROBE_CASE_FAIL")
+    emit_fn(**report,result="PROBE_CASE_FAIL")
     return 1
 
 
