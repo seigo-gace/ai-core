@@ -69,6 +69,18 @@ class ReflectionGateTests(unittest.TestCase):
         self.assertIn('CONTRADICTIONS TO RESOLVE',self.fixture.backend_requests[-1][1]['messages'][-1]['content'])
         self.assertEqual(sum(p=='/v1/chat/completions' for p,_ in self.fixture.backend_requests),1)
 
+    def test_mixed_provider_error_cannot_issue_reflection_receipt(self):
+        for phase,answer in (('self_check','VERDICT: NO_CONTRADICTION'),('revision','No.')):
+            with self.subTest(phase=phase):
+                self.configure('mimo9b');self.mock_backend(answer,mixed_error=True)
+                status,headers,raw=self.call('/v1/chat/completions',self.phase_body(phase))
+                self.assertEqual(status,502,raw)
+                self.assertEqual(json.loads(raw),{'error':{'code':'UPSTREAM_COMPLETION_CONTRACT_INVALID'}})
+                self.assertNotIn('X-AI-Core-Inference-Reflection',headers)
+                self.assertNotIn(b'PRIVATE_PROVIDER_JSON_ERROR',raw)
+                self.assertEqual([p for p,_ in self.fixture.backend_requests],['/v1/chat/completions/input_tokens','/v1/chat/completions'])
+                self.assertEqual(self.coord.orphaned,set());self.assertEqual(self.coord.active['mimo9b'],0)
+
     def test_revision_requires_concrete_candidate_and_hash(self):
         self.configure('mimo9b'); self.mock_backend('Yes.')
         self.question='Is water wet?'; self.draft='Yes.'

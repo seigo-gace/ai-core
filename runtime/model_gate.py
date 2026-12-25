@@ -3709,7 +3709,14 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             # A syntactically valid JSON error or empty object
                             # cannot masquerade as successful inference.
                             if response.status == 200 and (
-                                    not isinstance(decoded.get('choices'),list)
+                                    # An explicit provider error cannot be an
+                                    # admitted native answer just because a
+                                    # plausible choice is also present. The
+                                    # complete HTTP body is terminal; refuse
+                                    # before phase observations or raw output,
+                                    # and preserve legacy caller behavior.
+                                    (guard_uncertain_generation and decoded.get('error') is not None)
+                                    or not isinstance(decoded.get('choices'),list)
                                     or not decoded['choices']
                                     or not all(isinstance(choice,dict)
                                                for choice in decoded['choices'])):

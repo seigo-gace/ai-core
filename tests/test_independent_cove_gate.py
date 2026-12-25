@@ -22,7 +22,7 @@ class IndependentCoveGateTests(unittest.TestCase):
             ai_core_cove={'schema':'gace.ai-core.independent-cove/v1','question_sha256':hash_text(self.question),
                 'draft_sha256':hash_text(self.draft),'draft':self.draft})
 
-    def mock_backend(self, answer):
+    def mock_backend(self, answer, *, mixed_error=False):
         observed=self.fixture.backend_requests
         class Backend(BaseHTTPRequestHandler):
             def log_message(self,*_): pass
@@ -35,6 +35,8 @@ class IndependentCoveGateTests(unittest.TestCase):
                 output=({'input_tokens':3000} if self.path=='/v1/chat/completions/input_tokens' else
                     {'choices':[{'message':{'content':answer},'finish_reason':'stop'}],
                     'usage':{'prompt_tokens':3000,'completion_tokens':20}})
+                if mixed_error and self.path=='/v1/chat/completions':
+                    output['error']={'message':'PRIVATE_PROVIDER_JSON_ERROR'}
                 raw=json.dumps(output).encode()
                 self.send_response(200); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(raw))); self.end_headers(); self.wfile.write(raw)
         self.fixture.backend.RequestHandlerClass=Backend
@@ -64,6 +66,17 @@ class IndependentCoveGateTests(unittest.TestCase):
             self.assertNotIn('ai_core_inference',payload)
             self.assertNotIn('PRIVATE_DRAFT_SENTINEL',json.dumps(payload))
         self.assertEqual(self.coord.active['mimo9b'],0)
+
+    def test_mixed_provider_error_cannot_issue_independent_cove_receipt(self):
+        self.configure('mimo9b');self.mock_backend('INDEPENDENT_ANSWER: Yes\nINDEPENDENT_STATUS: PASS',mixed_error=True)
+        status,headers,raw=self.call('/v1/chat/completions',self.phase_body())
+        self.assertEqual(status,502,raw)
+        self.assertEqual(json.loads(raw),{'error':{'code':'UPSTREAM_COMPLETION_CONTRACT_INVALID'}})
+        self.assertNotIn('X-AI-Core-Inference-Cove',headers)
+        self.assertNotIn(b'PRIVATE_PROVIDER_JSON_ERROR',raw)
+        self.assertNotIn(b'INDEPENDENT_STATUS',raw)
+        self.assertEqual([p for p,_ in self.fixture.backend_requests],['/v1/chat/completions/input_tokens','/v1/chat/completions'])
+        self.assertEqual(self.coord.orphaned,set());self.assertEqual(self.coord.active['mimo9b'],0)
 
     def test_malformed_response_does_not_claim_pass(self):
         self.configure('mimo9b'); self.mock_backend('INDEPENDENT_STATUS: PASS')

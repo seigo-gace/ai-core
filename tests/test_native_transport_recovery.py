@@ -90,11 +90,16 @@ class NativeTransportRecoveryTests(unittest.TestCase):
                     if mode!='incomplete-sse':raw+=b'data: [DONE]\n\n'
                     state['busy']=mode!='ok'
                     self.send_body(raw,'text/event-stream',length=len(raw)+12 if mode=='short-sse' else None); return
-                raw=json.dumps({'choices':[{'message':{'content':'ok'},'finish_reason':'stop'}],
-                                'usage':{'prompt_tokens':3000,'completion_tokens':8}}).encode()
+                completion={'choices':[{'message':{'content':'ok'},'finish_reason':'stop'}],
+                                'usage':{'prompt_tokens':3000,'completion_tokens':8}}
+                if mode in ('mixed-json-error','mixed-json-error-short'):
+                    completion['error']={'message':'PRIVATE_PROVIDER_JSON_ERROR'}
+                    completion['choices'][0]['message']['content']='PRIVATE_CONTRADICTORY_CHOICE'
+                elif mode=='json-error-null':completion['error']=None
+                raw=json.dumps(completion).encode()
                 if mode=='malformed-full':raw=b'{bad json'
-                state['busy']=mode=='short-json'
-                self.send_body(raw,length=len(raw)+20 if mode=='short-json' else None)
+                state['busy']=mode in ('short-json','mixed-json-error-short')
+                self.send_body(raw,length=len(raw)+20 if state['busy'] else None)
         self.fixture.backend.RequestHandlerClass=Backend
         return state
 
@@ -215,6 +220,56 @@ class NativeTransportRecoveryTests(unittest.TestCase):
             self.assertNotIn(b'[DONE]',raw)
             self.assertEqual(state['dispatches'],1)
             self.assertEqual(json.loads((Path(folder)/'active-leases.json').read_text())['active'][self.model],1)
+
+    def test_native_complete_json_error_with_choices_is_not_success(self):
+        for model in ('mimo9b','deepseek4b','qwen38','dasd4b'):
+            with self.subTest(model=model):
+                self.configure(model)
+                if model=='dasd4b':
+                    self.coord.specs[model]['native_inference_defaults']={'temperature':1.0,'top_p':1.0,'enable_thinking':True}
+                state=self.install_provider();state['mode']='mixed-json-error'
+                status,headers,raw=self.call('/v1/chat/completions',self.request(False))
+                self.assertEqual(status,502,raw)
+                self.assertEqual(json.loads(raw),{'error':{'code':'UPSTREAM_COMPLETION_CONTRACT_INVALID'}})
+                self.assertNotIn('X-AI-Core-Inference-Audit',headers)
+                self.assertNotIn('X-AI-Core-Inference-Support',headers)
+                self.assertNotIn('X-AI-Core-Native-Cache',headers)
+                self.assertNotIn(b'PRIVATE_PROVIDER_JSON_ERROR',raw)
+                self.assertNotIn(b'PRIVATE_CONTRADICTORY_CHOICE',raw)
+                self.assertEqual(self.coord.orphaned,set())
+                self.assertEqual(self.coord.active[model],0)
+                self.assertEqual(state['dispatches'],1)
+                deadline=time.monotonic()+2
+                while not self.coord.metric_samples and time.monotonic()<deadline:time.sleep(.005)
+                self.assertFalse(self.coord.metric_samples[-1]['success'])
+        for model,client in (('mimo9b','mimo-harness'),('deepseek4b','debug-ai')):
+            with self.subTest(model=model,client=client):
+                self.configure(model);state=self.install_provider();state['mode']='mixed-json-error'
+                status,_,raw=self.call('/v1/chat/completions',self.body(),**{'X-AI-Core-Client':client})
+                self.assertEqual(status,502,raw)
+                self.assertEqual(json.loads(raw),{'error':{'code':'UPSTREAM_COMPLETION_CONTRACT_INVALID'}})
+                self.assertEqual(self.coord.orphaned,set());self.assertEqual(state['dispatches'],1)
+
+    def test_truncated_mixed_json_error_remains_generation_unknown(self):
+        self.configure('mimo9b');state=self.install_provider();state['mode']='mixed-json-error-short'
+        status,_,raw=self.call('/v1/chat/completions',self.request(False))
+        self.assertEqual(status,502,raw)
+        self.assertEqual(json.loads(raw),{'error':{'code':'UPSTREAM_HTTP_FRAMING_INCOMPLETE'},
+            'generation_outcome':'UNKNOWN','backend_slot_status':'RECOVERY_PENDING'})
+        self.assertNotIn(b'PRIVATE_PROVIDER_JSON_ERROR',raw)
+        self.assertNotIn(b'PRIVATE_CONTRADICTORY_CHOICE',raw)
+        self.assert_reserved(state)
+
+    def test_null_error_native_and_legacy_compatibility_wire_unchanged(self):
+        self.configure('mimo9b');state=self.install_provider();state['mode']='json-error-null'
+        status,_,raw=self.call('/v1/chat/completions',self.request(False))
+        self.assertEqual(status,200,raw);self.assertIsNone(json.loads(raw)['error'])
+        self.assertEqual(self.coord.orphaned,set())
+        self.configure('mimo9b');state=self.install_provider();state['mode']='mixed-json-error'
+        status,_,raw=self.call('/v1/chat/completions',self.body(),**{'X-AI-Core-Client':'default'})
+        self.assertEqual(status,200,raw) # existing nonnative compatibility unchanged
+        self.assertEqual(json.loads(raw)['error']['message'],'PRIVATE_PROVIDER_JSON_ERROR')
+        self.assertEqual(state['dispatches'],1)
 
     def test_success_and_complete_malformed_response_do_not_false_reserve(self):
         self.configure('mimo9b');state=self.install_provider()
