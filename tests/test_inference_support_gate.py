@@ -50,6 +50,57 @@ class InferenceSupportGateTests(unittest.TestCase):
                         self.assertEqual(value['reasoning_budget_tokens'],128)
                 self.assertEqual(self.coord.active[model],0)
 
+    def test_bare_mimo_harness_rejects_contradictory_reasoning_intent_before_both_routes(self):
+        self.configure('mimo9b')
+        bad_cases=(
+            ({'reasoning_budget':128},'NATIVE_DIRECT_REASONING_BUDGET_INVALID'),
+            ({'reasoning_budget_tokens':128,'thinking_budget_tokens':128},'NATIVE_DIRECT_REASONING_BUDGET_INVALID'),
+            ({'reasoning_budget_tokens':512},'NATIVE_DIRECT_REASONING_BUDGET_INVALID'),
+            ({'reasoning_budget_tokens':-1},'NATIVE_DIRECT_REASONING_BUDGET_INVALID'),
+            ({'reasoning_budget_tokens':True},'NATIVE_DIRECT_REASONING_BUDGET_INVALID'),
+            ({'reasoning_budget_tokens':'128'},'NATIVE_DIRECT_REASONING_BUDGET_INVALID'),
+            ({'reasoning_budget_tokens':128,'chat_template_kwargs':{'enable_thinking':False}},'PERSONAL_PROFILE_THINKING_CONFLICT'),
+        )
+        for route in ('/v1/chat/completions/input_tokens','/v1/chat/completions'):
+            for fields,expected in bad_cases:
+                with self.subTest(route=route,fields=fields):
+                    self.fixture.backend_requests.clear()
+                    status,_,raw=self.call(route,self.body(**fields),**{'X-AI-Core-Client':'mimo-harness'})
+                    self.assertEqual(status,422,raw)
+                    self.assertEqual(json.loads(raw)['error']['code'],expected)
+                    self.assertEqual(self.fixture.backend_requests,[])
+                    self.assertEqual(self.coord.active['mimo9b'],0)
+
+    def test_bare_mimo_harness_valid_owned_budget_still_needs_no_new_reserve_header(self):
+        for enabled in (False,True):
+            for fields in ({'reasoning_budget_tokens':128,'chat_template_kwargs':{'enable_thinking':True}},
+                           {'thinking_budget_tokens':128},
+                           {'reasoning_budget_tokens':0,'chat_template_kwargs':{'enable_thinking':False}},{}):
+                with self.subTest(enabled=enabled,fields=fields):
+                    self.configure('mimo9b',enabled)
+                    body=self.body(**fields)
+                    for route in ('/v1/chat/completions/input_tokens','/v1/chat/completions'):
+                        status,_,raw=self.call(route,body,**{'X-AI-Core-Client':'mimo-harness'})
+                        self.assertEqual(status,200,raw)
+                    self.assertEqual([p for p,_ in self.fixture.backend_requests],['/v1/chat/completions/input_tokens','/v1/chat/completions/input_tokens','/v1/chat/completions'])
+                    self.assertTrue(all(payload==body for _,payload in self.fixture.backend_requests))
+                    self.assertEqual(self.coord.active['mimo9b'],0)
+
+    def test_debug_ai_native_direct_retains_required_reserve_and_explicit_conflict_rejection(self):
+        self.configure('deepseek4b')
+        for route in ('/v1/chat/completions/input_tokens','/v1/chat/completions'):
+            for fields,headers,expected in (({'reasoning_budget_tokens':128},{},'NATIVE_DIRECT_ANSWER_RESERVE_INVALID'),
+                    ({'reasoning_budget_tokens':128,'chat_template_kwargs':{'enable_thinking':False}},
+                     {'X-AI-Core-Answer-Reserve-Tokens':'256'},'PERSONAL_PROFILE_THINKING_CONFLICT')):
+                with self.subTest(route=route,fields=fields):
+                    self.fixture.backend_requests.clear()
+                    status,_,raw=self.call(route,self.body(**fields),**headers)
+                    self.assertEqual(status,422,raw)
+                    self.assertEqual(json.loads(raw)['error']['code'],expected)
+                    self.assertEqual(self.fixture.backend_requests,[])
+            status,_,raw=self.call(route,self.body(reasoning_budget_tokens=128),**{'X-AI-Core-Answer-Reserve-Tokens':'256'})
+            self.assertEqual(status,200,raw)
+
     def test_inference_support_rejects_unknown_disabled_and_untrusted(self):
         for model,enabled,headers,status in [('mimo9b',False,{},403),('qwen38',True,{'X-AI-Core-Client':'other'},403),('dasd4b',True,{'Authorization':'Bearer wrong'},401)]:
             self.configure(model,enabled)

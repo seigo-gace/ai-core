@@ -2592,7 +2592,7 @@ def validate_native_owner_controls(payload):
         raise AdmissionError(422,'NATIVE_DIRECT_REASONING_TAG_OVERRIDE_FORBIDDEN')
 
 
-def validate_native_direct_payload(model, payload, reserve_header):
+def validate_native_direct_payload(model, payload, reserve_header, *, harness_owned_reserve=False):
     """Admit a budget intent; this is not proof of backend thinking execution."""
     validate_native_owner_controls(payload)
     requested = payload.get('max_tokens')
@@ -2615,10 +2615,19 @@ def validate_native_direct_payload(model, payload, reserve_header):
         budget = payload[fields[0]]
         if type(budget) is not int or not 0 <= budget < requested:
             raise AdmissionError(422, 'NATIVE_DIRECT_REASONING_BUDGET_INVALID')
-        if (not isinstance(reserve_header, str) or not re.fullmatch(r'[1-9][0-9]{0,8}', reserve_header)
+        # A caller explicitly disabling thinking cannot request a positive
+        # reasoning ceiling. The existing personal support profile already
+        # rejects this contradiction; apply the same fact to the bare path.
+        template=payload.get('chat_template_kwargs')
+        if budget>0 and isinstance(template,dict) and template.get('enable_thinking') is False:
+            raise AdmissionError(422, 'PERSONAL_PROFILE_THINKING_CONFLICT')
+        # Bare MiMo Harness has an existing caller-owned answer/continuation
+        # allocation; never introduce a new required reserve header there.
+        if not harness_owned_reserve and (not isinstance(reserve_header, str)
+                or not re.fullmatch(r'[1-9][0-9]{0,8}', reserve_header)
                 or budget + int(reserve_header) > requested):
             raise AdmissionError(422, 'NATIVE_DIRECT_ANSWER_RESERVE_INVALID')
-    elif reserve_header is not None:
+    elif reserve_header is not None and not harness_owned_reserve:
         raise AdmissionError(422, 'NATIVE_DIRECT_ANSWER_RESERVE_INVALID')
 
 
@@ -3257,7 +3266,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                         # Existing Harness owns its explicit continuation budget;
                         # do not require a new reserve header, but protect the
                         # same canonical capacity before native tokenization.
-                        validate_native_owner_controls(obj)
+                        validate_native_direct_payload(model,obj,None,harness_owned_reserve=True)
                     wait_raw = self.headers.get('X-AI-Core-Wait-Ms', '0')
                     if not re.fullmatch(r'[0-9]{1,5}', wait_raw) or int(wait_raw) > 30000:
                         raise AdmissionError(422, 'INVALID_WAIT_DEADLINE')
@@ -3441,7 +3450,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                 elif native_direct:
                     validate_native_direct_payload(model, obj, self.headers.get('X-AI-Core-Answer-Reserve-Tokens'))
                 elif native_mimo:
-                    validate_native_owner_controls(obj)
+                    validate_native_direct_payload(model,obj,None,harness_owned_reserve=True)
                 guard_uncertain_generation = native_direct or native_mimo or support_receipt is not None
                 inference_identity = {}
                 expected_binding = self.headers.get('X-AI-Core-Expected-Weight-Binding')
