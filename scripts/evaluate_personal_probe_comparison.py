@@ -21,6 +21,7 @@ BINDING_SCHEMA = "gace.ai-core.owner-physical-comparison-binding/v1"
 HEX = re.compile(r"[a-f0-9]{64}\Z")
 GIB = 1024**3
 MAX_BYTES = 4 * 1024 * 1024
+HISTORICAL_MIMO_SOURCE = "6968dcd1c8c522bb1dac47f94a99b637c31210f0d2409556efcbb8fa25769537"
 RUNTIME_FIELDS = ("weight_sha256", "backend_image_sha256", "effective_settings_sha256",
                   "template_sha256", "execution_settings_sha256")
 
@@ -164,6 +165,24 @@ def _job(raw, model, job_id, *, legacy=False, exit_code=None):
             "quality_case_pass":bool(quality),"observed":observed}
 
 
+def native_cpu_observation(raw):
+    parent=raw.get("parent_resource_observation")
+    if not isinstance(parent,dict):return "CPU_UNKNOWN_NEEDS_OWNER_READBACK"
+    rows=[parent.get("before"),parent.get("after")]
+    quotas=[]
+    for row in rows:
+        if not isinstance(row,dict) or row.get("cpu_max") is None:
+            quotas.append(None);continue
+        value=row["cpu_max"]
+        parts=value.split() if isinstance(value,str) else []
+        if len(parts)!=2 or any(not re.fullmatch(r"[0-9]{1,19}",part) for part in parts) or int(parts[1])<=0:
+            return "NATIVE_CPU_READBACK_CONTRADICTS_FORMAL"
+        quotas.append(int(parts[0])==8*int(parts[1]))
+    if False in quotas:return "NATIVE_CPU_READBACK_CONTRADICTS_FORMAL"
+    if quotas==[True,True]:return "NATIVE_CPU800_READBACK_NOT_OWNER_VERIFIED"
+    return "CPU_UNKNOWN_NEEDS_OWNER_READBACK"
+
+
 def _cpu(raw, kind):
     if kind=="LEGACY_ORDINARY":
         n=integer(raw.get("actual_parent_cpu_percent"),positive=True)
@@ -172,7 +191,7 @@ def _cpu(raw, kind):
         # Existing producer validates quota800 on every successful readback,
         # but does not export observed cpuset/weight/physical owner proof.
         return "CPU800_COHORT_PROBE_ASSERTION_NOT_OWNER_VERIFIED"
-    return "CPU_UNKNOWN_NEEDS_OWNER_READBACK"
+    return native_cpu_observation(raw)
 
 
 def _parent_delta(parent, published_field):
@@ -242,7 +261,18 @@ def summarize(raw):
         # Amount is a shared-parent observation, not request attribution.
     elif raw.get("probe")=="OLD_GATE_BASELINE":
         kind="LEGACY_ORDINARY";count=1
-        jobs=[_job(raw,"mimo9b","case-1",legacy=True)]
+        # Historical first MiMo ordinary probe omitted the role. Newer
+        # ordinary probes provide explicit model_role; never relabel them MiMo.
+        role=raw.get("model_role")
+        if "model_role" not in raw:
+            if (raw.get("source_sha256")!=HISTORICAL_MIMO_SOURCE
+                    or "fixed_profile_max_tokens" not in raw or "fixed_profile_reasoning_budget_requested" not in raw):
+                raise ValueError("UNKNOWN_LEGACY_MODEL_ROLE")
+            role="mimo9b"
+        if not isinstance(role,str) or role not in PERSONAL_IDENTITIES:
+            raise ValueError("UNKNOWN_LEGACY_MODEL_ROLE")
+        jobs=[_job(raw,role,"case-1",legacy=True)]
+        jobs[0]["legacy_role_binding_status"]="EXPLICIT_MODEL_ROLE" if "model_role" in raw else "KNOWN_HISTORICAL_MIMO_PROBE_SOURCE"
         wall=duration(raw.get("elapsed_s"));complete=jobs[0]["quality_case_pass"]
         expected_source=raw.get("source_sha256");residency=fence=None
         resource_observed=False # prior ordinary observations cannot establish exclusive owner
@@ -284,7 +314,9 @@ def owner_binding(binding, report_sha, summary):
     if summary["kind"]=="SMALL_COHORT" and (not summary["cohort_resource_readback_consistent"]
             or not valid_hash(summary["owner_fence_receipt_sha256"])
             or binding.get("owner_fence_receipt_sha256")!=summary["owner_fence_receipt_sha256"]):return False
-    if summary["kind"]=="LEGACY_ORDINARY":return False # actual CPU600 ordinary readback not formal 800
+    if summary["kind"]=="LEGACY_ORDINARY" or summary["cpu_observation"]=="NATIVE_CPU_READBACK_CONTRADICTS_FORMAL":return False
+    # Actual CPU600 ordinary/native contradiction is never overridden by
+    # an asserted external CPU800 owner binding.
     resources=binding.get("resource")
     if not isinstance(resources,dict) or set(resources)!={"parent_cpu_percent","cpu_set","mimo_cpu_percent","memory_high","memory_max","zero_oom_kill_swap_verified"}:return False
     for k,want in (("parent_cpu_percent",800),("mimo_cpu_percent",600),("memory_high",34*GIB),("memory_max",36*GIB)):

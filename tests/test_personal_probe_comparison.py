@@ -57,7 +57,7 @@ class ComparisonTests(unittest.TestCase):
         self.assertFalse(value['requested_workload_match'])
         self.assertIsNone(value['comparison']['jobs_per_s_ratio'])
     def test_legacy_cpu600_http200_wrong_answer_cannot_be_fast_success(self):
-        legacy={'probe':'OLD_GATE_BASELINE','source_sha256':'6'*64,'case_fixture_sha256':probe._probe_case('fixed_percentage_chain_v1')[3],
+        legacy={'probe':'OLD_GATE_BASELINE','source_sha256':compare.HISTORICAL_MIMO_SOURCE,'case_fixture_sha256':probe._probe_case('fixed_percentage_chain_v1')[3],
              'actual_parent_cpu_percent':600,'formal_parent_cpu_percent':800,'generation_dispatch':'HTTP_RESPONSE_RECEIVED',
              'http_status':200,'fixed_answer_check_pass':False,'budget_not_clamped_observed':True,
              'fixed_profile_max_tokens':64,'fixed_profile_reasoning_budget_requested':32,

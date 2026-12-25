@@ -16,10 +16,12 @@ class ReasoningObserverTests(unittest.TestCase):
             requested_budget_tokens=128,
         )
         self.assertTrue(observation["trace_budget_matches_request"])
-        self.assertTrue(observation["request_attribution_verified"])
-        self.assertTrue(observation["control_effect_observed"])
+        self.assertFalse(observation["request_attribution_verified"])
+        self.assertTrue(observation["request_attribution_conditional"])
+        self.assertFalse(observation["control_effect_observed"])
+        self.assertTrue(observation["trace_terminal_observed_conditional"])
         self.assertEqual(observation["terminal_effect"], "budget_forced_end")
-        self.assertEqual(observation["application_status"], "budget_forced_end_observed")
+        self.assertEqual(observation["application_status"], "budget_forced_end_trace_observed_conditional")
         self.assertFalse(observation["claimed_applied"])
         self.assertIsNone(observation["remaining_tokens"])
 
@@ -33,11 +35,12 @@ class ReasoningObserverTests(unittest.TestCase):
             single_request_container=True,
             requested_budget_tokens=1024,
         )
-        self.assertTrue(observation["control_effect_observed"])
+        self.assertFalse(observation["control_effect_observed"])
+        self.assertTrue(observation["trace_terminal_observed_conditional"])
         self.assertEqual(observation["terminal_effect"], "natural_end")
-        self.assertEqual(observation["application_status"], "natural_end_observed")
+        self.assertEqual(observation["application_status"], "natural_end_trace_observed_conditional")
 
-    def test_repeated_posts_in_one_attributed_container_match_each_activation(self):
+    def test_repeated_posts_do_not_establish_per_request_attribution(self):
         observation = build_reasoning_observation(
             [
                 "COM_TRC activated, budget=512 tokens",
@@ -52,8 +55,10 @@ class ReasoningObserverTests(unittest.TestCase):
             requested_budget_tokens=512,
         )
         self.assertTrue(observation["trace_budget_matches_request"])
-        self.assertTrue(observation["control_effect_observed"])
-        self.assertEqual(observation["terminal_effect"], "natural_end")
+        self.assertFalse(observation["request_attribution_conditional"])
+        self.assertFalse(observation["control_effect_observed"])
+        self.assertFalse(observation["trace_terminal_observed_conditional"])
+        self.assertIsNone(observation["terminal_effect"])
         self.assertEqual(observation["activated_budget_tokens"], [512, 512, 512])
 
     def test_mismatch_and_multi_probe_remain_unverified(self):

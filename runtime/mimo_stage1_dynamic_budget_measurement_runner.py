@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import time
 import urllib.error
@@ -262,12 +263,89 @@ def _run_docker_cmd(
     argv: list[str],
     *,
     docker_cmd_runner: DockerCmdRunner | None,
+    timeout_s: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     for token in _FORBIDDEN_PRODUCTION_CONTAINER_SUBSTRINGS:
         if token in " ".join(argv):
             raise MeasurementRefusedError(f"refused: forbidden production reference in docker argv ({token})")
     runner = docker_cmd_runner or subprocess.run
-    return runner(argv, capture_output=True, text=True, check=False)
+    return runner(argv, capture_output=True, text=True, check=False, **({"timeout":timeout_s} if timeout_s is not None else {}))
+
+
+def _diagnostic_require_absent(container_name,docker_cmd_runner):
+    state=_run_docker_cmd(["docker","ps","-a","--filter",f"name=^/{container_name}$","--format","{{.ID}}"],
+        docker_cmd_runner=docker_cmd_runner,timeout_s=8)
+    if state.returncode!=0 or state.stdout.strip():
+        raise MeasurementRefusedError("disposable diagnostic name occupied or unknown; no removal")
+
+
+def _diagnostic_remove_owned(container_id,docker_cmd_runner):
+    if not isinstance(container_id,str) or not re.fullmatch(r"[a-f0-9]{64}",container_id):
+        raise MeasurementRefusedError("diagnostic disposable identity unknown; no removal")
+    state=_run_docker_cmd(["docker","inspect","--format","{{.Id}} {{.Image}}",container_id],
+        docker_cmd_runner=docker_cmd_runner,timeout_s=8)
+    if state.returncode!=0 or state.stdout.strip()!=f"{container_id} {_B13409_IMAGE_DIGEST}":
+        raise MeasurementRefusedError("diagnostic disposable identity changed; no removal")
+    removal=_run_docker_cmd(["docker","rm","-f",container_id],docker_cmd_runner=docker_cmd_runner,timeout_s=20)
+    if removal.returncode!=0:raise MeasurementRefusedError("diagnostic exact disposable cleanup unverified")
+
+
+def _diagnostic_log_snapshot(container_id, docker_cmd_runner):
+    """Same exact disposable only; bounded separate streams, no raw persistence."""
+    if not isinstance(container_id,str) or not re.fullmatch(r"[a-f0-9]{64}",container_id):
+        return None
+    try:
+        state = _run_docker_cmd(["docker","inspect","--format","{{.Id}} {{.Image}} {{.State.Running}}",container_id],
+            docker_cmd_runner=docker_cmd_runner, timeout_s=8)
+        if state.returncode!=0 or state.stdout.strip()!=f"{container_id} {_B13409_IMAGE_DIGEST} true":return None
+        logs = _run_docker_cmd(["docker","logs","--tail","8192",container_id],
+            docker_cmd_runner=docker_cmd_runner, timeout_s=8)
+        if logs.returncode!=0:return None
+        streams=(logs.stdout,logs.stderr)
+        if any(not isinstance(v,str) or len(v.encode('utf-8',errors='replace'))>2*1024*1024 for v in streams):return None
+        return streams
+    except (OSError,ValueError,TypeError,subprocess.TimeoutExpired):return None
+
+
+class _DiagnosticNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs):return None
+
+
+def _diagnostic_http_post(url,body,timeout):
+    # Same native HTTP body serialization as the original runner, but the
+    # optional evidence route must not redirect or proxy a request.
+    started=time.monotonic();data=json.dumps(body).encode('utf-8')
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),_DiagnosticNoRedirect())
+    req=urllib.request.Request(url,data=data,headers={"Content-Type":"application/json"},method="POST")
+    try:
+        with opener.open(req,timeout=min(timeout,180)) as response:
+            lengths=response.headers.get_all('Content-Length',[]);encodings=response.headers.get_all('Transfer-Encoding',[])
+            if (len(lengths)>1 or len(encodings)>1 or lengths and encodings
+                    or encodings and encodings[0].strip().lower()!='chunked'
+                    or lengths and not re.fullmatch(r'[0-9]{1,10}',lengths[0].strip())):raise ValueError('diagnostic response framing')
+            raw=response.read(2*1024*1024+1)
+            if (len(raw)>2*1024*1024 or lengths and len(raw)!=int(lengths[0])):raise ValueError('diagnostic response limit or framing')
+            return response.status,json.loads(raw),time.monotonic()-started
+    except urllib.error.HTTPError as error:
+        return error.code,{},time.monotonic()-started
+
+
+def _diagnostic_native_idle(root,http_get_fn):
+    try:
+        def get(path):
+            if http_get_fn is not None:
+                status,raw=http_get_fn(root+path,3)
+            else:
+                op=urllib.request.build_opener(urllib.request.ProxyHandler({}),_DiagnosticNoRedirect())
+                with op.open(root+path,timeout=3) as response:
+                    status,raw=response.status,response.read(65537)
+            if status!=200 or len(raw)>65536:raise ValueError
+            return json.loads(raw)
+        props=get('/props');slots=get('/slots')
+        return (isinstance(props,dict) and type(props.get('total_slots')) is int
+                and props['total_slots']==1 and isinstance(slots,list) and len(slots)==1
+                and isinstance(slots[0],dict) and slots[0].get('is_processing') is False)
+    except (OSError,ValueError,TypeError,AttributeError):return False
 
 
 def _docker_rm(container_name: str, docker_cmd_runner: DockerCmdRunner | None) -> None:
@@ -283,7 +361,7 @@ def _docker_logs(container_name: str, docker_cmd_runner: DockerCmdRunner | None)
     return "\n".join(value for value in (proc.stdout, proc.stderr) if value)
 
 
-def _docker_server_args(llama_argv: list[str], *, trace_logging: bool = False) -> list[str]:
+def _docker_server_args(llama_argv: list[str], *, trace_logging: bool = False, reasoning_diagnostic: bool = False) -> list[str]:
     if not llama_argv or llama_argv[0] != "/app/llama-server":
         raise ValueError("expected /app/llama-server argv prefix")
     args = list(llama_argv[1:])
@@ -297,7 +375,11 @@ def _docker_server_args(llama_argv: list[str], *, trace_logging: bool = False) -
             skip = True
             continue
         cleaned.append(token)
-    if trace_logging:
+    if reasoning_diagnostic:
+        # DEBUG=5 is needed to distinguish sampler prefill acceptance from gen.
+        # Only the explicit fixed-public-case diagnostic enables this.
+        cleaned.extend(["--log-verbosity", "5"])
+    elif trace_logging:
         # llama.cpp b13409 (e2dd959de) common/arg.cpp, common/log.h: TRACE=4.
         cleaned.extend(["--log-verbosity", "4"])
     cleaned.extend(["-a", "bench", "--host", "0.0.0.0", "--port", "8080"])
@@ -330,11 +412,13 @@ def _preview_docker_run_argv(
     host_port: int,
     llama_server_argv: list[str],
     trace_logging: bool = False,
+    reasoning_diagnostic: bool = False,
 ) -> list[str]:
     return [
         "docker",
         "run",
         "-d",
+        *(["--pull", "never"] if reasoning_diagnostic else []),
         "--cpuset-cpus",
         _HOST_CPUS_ALLOWED,
         "--name",
@@ -344,7 +428,7 @@ def _preview_docker_run_argv(
         "-v",
         _MODELS_BIND,
         _DISPOSABLE_IMAGE_PINNED,
-        *_docker_server_args(llama_server_argv, trace_logging=trace_logging),
+        *_docker_server_args(llama_server_argv, trace_logging=trace_logging, reasoning_diagnostic=reasoning_diagnostic),
     ]
 
 
@@ -389,21 +473,25 @@ def prepare_per_request_reasoning_budget_token_check_dry_run(
     enable_thinking: bool = True,
     env: Mapping[str, str] | None = None,
     host_port: int = 18710,
+    trace_diagnostics: bool = False,
 ) -> dict[str, Any]:
     """1-item per-request budget observation plan (no docker, no POST; CLI budget omitted)."""
     source = os.environ if env is None else env
     question = T17E1_SAVED_VERBATIM_Q if verbatim_question is None else verbatim_question
+    if type(trace_diagnostics) is not bool or trace_diagnostics and (question!=T17E1_SAVED_VERBATIM_Q or enable_thinking is not True):
+        raise MeasurementRefusedError("trace diagnostic fixed public case only")
     token_values = (
         (reasoning_budget_tokens,)
         if reasoning_budget_tokens is not None
         else PER_REQUEST_BUDGET_TOKEN_PROBE_VALUES
     )
     llama_argv = _build_per_request_budget_check_llama_argv(env=source, enable_thinking=enable_thinking)
-    container_llama_argv = _docker_server_args(llama_argv)
+    container_llama_argv = _docker_server_args(llama_argv,reasoning_diagnostic=trace_diagnostics)
     docker_run_argv = _preview_docker_run_argv(
         container_name=_PER_REQUEST_BUDGET_CHECK_CONTAINER,
         host_port=host_port,
         llama_server_argv=llama_argv,
+        reasoning_diagnostic=trace_diagnostics,
     )
     http_probes: list[dict[str, Any]] = []
     for tokens in token_values:
@@ -426,6 +514,7 @@ def prepare_per_request_reasoning_budget_token_check_dry_run(
         "schema": _PER_REQUEST_BUDGET_CHECK_SCHEMA,
         "mode": "dry_run",
         "launch_performed": False,
+        "trace_diagnostics": trace_diagnostics,
         "live_post_performed": False,
         "live_execute_available": True,
         "lead_authorization_required_env": _LEAD_AUTH_ENV,
@@ -472,13 +561,32 @@ def orchestrate_live_per_request_reasoning_budget_token_check(
     """Bounded 1-item disposable live check (caller must enforce Lead authorization)."""
     if plan.get("schema") != _PER_REQUEST_BUDGET_CHECK_SCHEMA:
         raise ValueError("invalid per-request budget check plan")
+    trace_diagnostics=plan.get("trace_diagnostics",False)
+    if type(trace_diagnostics) is not bool:raise MeasurementRefusedError("invalid trace diagnostic mode")
+    if trace_diagnostics:
+        # Debug logs can include template content. Restrict to exact existing
+        # public exercise and canonical bodies; no arbitrary private prompts.
+        if (plan.get("verbatim_question")!=T17E1_SAVED_VERBATIM_Q or enable_thinking is not True
+                or http_post_fn is not None or plan.get("llama_server_argv")!=_build_per_request_budget_check_llama_argv(env={},enable_thinking=True)
+                or not isinstance(plan.get("http_probes"),list)
+                or not plan["http_probes"] or len(plan["http_probes"])>2
+                or any(row.get("reasoning_budget_tokens") not in PER_REQUEST_BUDGET_TOKEN_PROBE_VALUES
+                    or row.get("http_request_body")!=build_per_request_reasoning_budget_check_http_body(
+                        verbatim_question=T17E1_SAVED_VERBATIM_Q,
+                        reasoning_budget_tokens=row["reasoning_budget_tokens"],enable_thinking=True)
+                    for row in plan["http_probes"])):
+            raise MeasurementRefusedError("trace diagnostic fixed public case and native transport only")
+        try:
+            from .mimo_stage1_reasoning_observer import build_request_reasoning_diagnostic
+        except ImportError:
+            from mimo_stage1_reasoning_observer import build_request_reasoning_diagnostic
     out_dir = evidence_dir or (
         _HARNESS_ROOT
         / "evidence"
         / f"stage1_per_request_reasoning_budget_tokens_check_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     )
     out_dir.mkdir(parents=True, exist_ok=True)
-    post_fn = http_post_fn or _default_http_post
+    post_fn = _diagnostic_http_post if trace_diagnostics else http_post_fn or _default_http_post
     llama_argv = list(plan["llama_server_argv"])
     run_conditions = {
         "schema": "ai-core.stage1-per-request-reasoning-budget-tokens-live/v1",
@@ -490,6 +598,7 @@ def orchestrate_live_per_request_reasoning_budget_token_check(
         "cli_reasoning_budget_omitted": True,
         "http_probes": [row["reasoning_budget_tokens"] for row in plan["http_probes"]],
         "claimed_applied": False,
+        "trace_diagnostics": trace_diagnostics,
         "stage1_complete": False,
         "production_untouched": True,
         "forbidden_legacy_reasoning_budget": True,
@@ -502,19 +611,26 @@ def orchestrate_live_per_request_reasoning_budget_token_check(
     probe_results: list[dict[str, Any]] = []
     docker_meta: dict[str, Any] | None = None
     health_wait_s = 0.0
+    diagnostic_container_id=None
     try:
-        _docker_rm(container_name, docker_cmd_runner)
+        if trace_diagnostics:_diagnostic_require_absent(container_name,docker_cmd_runner)
+        else:_docker_rm(container_name, docker_cmd_runner)
         docker_meta = _docker_run_disposable(
             container_name=container_name,
             host_port=host_port,
             server_argv=llama_argv,
             docker_cmd_runner=docker_cmd_runner,
+            reasoning_diagnostic=trace_diagnostics,
         )
         if docker_meta["returncode"] != 0:
+            if trace_diagnostics:raise MeasurementRefusedError("diagnostic disposable launch unverified; no name-based removal")
             raise RuntimeError(f"docker run failed: {docker_meta['stderr']}")
+        if trace_diagnostics:
+            diagnostic_container_id=docker_meta.get("stdout","").strip()
+            if not re.fullmatch(r"[a-f0-9]{64}",diagnostic_container_id):raise MeasurementRefusedError("diagnostic launch identity unknown")
         host_root = f"http://127.0.0.1:{host_port}"
         api_base = f"{host_root}/v1"
-        health_wait_s = _wait_server_healthy(host_root, http_get_fn=http_get_fn)
+        health_wait_s = _wait_server_healthy(host_root, http_get_fn=http_get_fn, **({"timeout_s":60.0} if trace_diagnostics else {}))
         chat_url = f"{api_base}/chat/completions"
         for probe in plan["http_probes"]:
             body = dict(probe["http_request_body"])
@@ -522,9 +638,24 @@ def orchestrate_live_per_request_reasoning_budget_token_check(
                 raise RuntimeError("legacy reasoning_budget must not be sent")
             tokens = probe["reasoning_budget_tokens"]
             _write_json(out_dir / f"request_tokens_{tokens}.json", body)
+            if trace_diagnostics:
+                container_id=diagnostic_container_id
+                idle_before=_diagnostic_native_idle(host_root,http_get_fn)
+                trace_before=_diagnostic_log_snapshot(container_id,docker_cmd_runner)
+                if not idle_before or trace_before is None:
+                    raise MeasurementRefusedError("diagnostic pre-request idle or exact trace readback unverified; no submission")
             status, completion, http_wall = post_fn(chat_url, body, 7200.0)
             _write_json(out_dir / f"response_tokens_{tokens}.json", completion)
             observables = _extract_per_request_completion_observables(completion)
+            diagnostic=None
+            if trace_diagnostics:
+                trace_after=_diagnostic_log_snapshot(container_id,docker_cmd_runner)
+                idle_after=_diagnostic_native_idle(host_root,http_get_fn)
+                diagnostic=build_request_reasoning_diagnostic(body=body,response=completion,status=status,
+                    container_id=container_id,before=trace_before,after=trace_after,
+                    idle_before=idle_before,idle_after=idle_after,default_http_transport=True)
+                # Store only content-free source/trace observation, not raw logs.
+                _write_json(out_dir/f"reasoning_diagnostic_tokens_{tokens}.json",diagnostic)
             probe_results.append(
                 {
                     "reasoning_budget_tokens": tokens,
@@ -532,10 +663,17 @@ def orchestrate_live_per_request_reasoning_budget_token_check(
                     "http_chat_url": chat_url,
                     "http_wall_seconds": round(http_wall, 3),
                     "observables": observables,
+                    **({"reasoning_diagnostic":diagnostic} if diagnostic is not None else {}),
                 }
             )
+            if trace_diagnostics and (status!=200 or trace_after is None or not idle_after):
+                # The completed response/unknown evidence is preserved, but do
+                # not begin another independent probe after unsafe readback.
+                break
     finally:
-        _docker_rm(container_name, docker_cmd_runner)
+        if trace_diagnostics:
+            if diagnostic_container_id is not None:_diagnostic_remove_owned(diagnostic_container_id,docker_cmd_runner)
+        else:_docker_rm(container_name, docker_cmd_runner)
 
     summary = {
         "probe_count": len(probe_results),
@@ -570,6 +708,7 @@ def execute_per_request_reasoning_budget_token_check(
     http_post_fn: HttpPostFn | None = None,
     http_get_fn: Callable[[str, float], tuple[int, str]] | None = None,
     host_port: int = 18710,
+    trace_diagnostics: bool = False,
 ) -> dict[str, Any]:
     """1-item per-request reasoning_budget_tokens live check (refuses without Lead auth)."""
     source = os.environ if env is None else env
@@ -586,6 +725,7 @@ def execute_per_request_reasoning_budget_token_check(
         enable_thinking=enable_thinking,
         env=source,
         host_port=host_port,
+        trace_diagnostics=trace_diagnostics,
     )
     return orchestrate_live_per_request_reasoning_budget_token_check(
         plan,
@@ -605,6 +745,7 @@ def _docker_run_disposable(
     server_argv: list[str],
     docker_cmd_runner: DockerCmdRunner | None,
     trace_logging: bool = False,
+    reasoning_diagnostic: bool = False,
 ) -> dict[str, Any]:
     if any(token in container_name for token in _FORBIDDEN_PRODUCTION_CONTAINER_SUBSTRINGS):
         raise MeasurementRefusedError("refused: forbidden production container name")
@@ -613,6 +754,7 @@ def _docker_run_disposable(
         host_port=host_port,
         llama_server_argv=server_argv,
         trace_logging=trace_logging,
+        reasoning_diagnostic=reasoning_diagnostic,
     )
     proc = _run_docker_cmd(argv, docker_cmd_runner=docker_cmd_runner)
     return {
