@@ -553,5 +553,97 @@ class AccuracySupportHttpFakeTransportTests(unittest.TestCase):
         self.assertEqual(receipt["durable_request_checkpoints"], [])
 
 
+class AccuracySupportHttpReasoningProbeTests(unittest.TestCase):
+    """Actual loopback provider fixture; reasoning presence is not internal tokens."""
+    def setUp(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        self.responses=[]
+        self.posts=[]
+        outer=self
+        class Backend(BaseHTTPRequestHandler):
+            def log_message(self,*_):pass
+            def do_POST(self):
+                outer.posts.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                body=outer.responses.pop(0)
+                raw=json.dumps(body).encode()
+                self.send_response(200);self.send_header("Content-Type","application/json")
+                self.send_header("Content-Length",str(len(raw)));self.end_headers();self.wfile.write(raw)
+        server=ThreadingHTTPServer(("127.0.0.1",0),Backend)
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        self.addCleanup(thread.join,2);self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
+        self.endpoint=f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+        self.generate=create_accuracy_support_http_generate(self.endpoint,env={_LEAD_AUTH_ENV:"1"})
+
+    def response(self, text, *, reasoning="PRIVATE_REASONING_MARKER", finish="stop", extra=None):
+        msg={"content":text,**(extra or {})}
+        if reasoning is not None:msg["reasoning_content"]=reasoning
+        return {"choices":[{"message":msg,"finish_reason":finish}]}
+
+    def run_turn(self, question, first, *, independent=False):
+        from runtime.mimo_stage1_given_input_accuracy_support import run_bounded_two_pass
+        start=len(self.posts)
+        self.responses=[first,self.response("INDEPENDENT_ANSWER: 4\nINDEPENDENT_STATUS: PASS",reasoning=None),self.response(_VERDICT_NO,reasoning=None),self.response("4",reasoning=None)] if independent else [first,self.response(_VERDICT_NO,reasoning=None),self.response("4",reasoning=None)]
+        result=run_bounded_two_pass(question,generate=self.generate,independent_cove=independent)
+        return result.to_receipt(),self.posts[start:]
+
+    def test_valid_completed_easy_first_pass_reuses_existing_fast_path(self):
+        receipt,posts=self.run_turn("What is 2+2? Answer briefly.",self.response("4"))
+        self.assertEqual(len(posts),1)
+        self.assertTrue(receipt["self_check_skipped"])
+        self.assertTrue(receipt["first_pass_thinking_happened"])
+        self.assertEqual(receipt["reasoning_content_chars"],len("PRIVATE_REASONING_MARKER"))
+        self.assertNotIn("PRIVATE_REASONING_MARKER",json.dumps(receipt))
+
+    def test_incomplete_invalid_or_absent_reasoning_never_skips_or_reuses_stale(self):
+        q="What is 2+2? Answer briefly."
+        # Same callback across runs: only a current completed first response qualifies.
+        _,posts=self.run_turn(q,self.response("4"));self.assertEqual(len(posts),1)
+        for first in (self.response("4",reasoning=None),self.response("4",reasoning="  "),
+                      self.response("4",reasoning={"unexpected":"object"}),self.response("4",finish="length"),
+                      self.response("4",finish=None),self.response("4",extra={"tool_calls":[{}]}),
+                      self.response("4",extra={"function_call":{}}),self.response(" "),
+                      {**self.response("4"),"error":{"code":"FIXTURE"}},
+                      {"choices":[self.response("4")["choices"][0],self.response("5")["choices"][0]]}):
+            with self.subTest(first=first):
+                receipt,posts=self.run_turn(q,first)
+                self.assertGreaterEqual(len(posts),2)
+                self.assertFalse(receipt["self_check_skipped"])
+                self.assertFalse(receipt["first_pass_thinking_happened"])
+
+    def test_overflow_adjustment_never_enables_fast_path(self):
+        counts=iter([16000,120])
+        self.generate=create_accuracy_support_http_generate(
+            self.endpoint,env={_LEAD_AUTH_ENV:"1"},context_limit=16384,
+            input_token_measurement=lambda _messages:next(counts))
+        receipt,posts=self.run_turn("What is 2+2? Answer briefly.",self.response("4"))
+        self.assertEqual(len(posts),2)
+        self.assertLess(posts[0]["max_tokens"],posts[1]["max_tokens"])
+        self.assertFalse(receipt["self_check_skipped"])
+
+    def test_observation_is_consumed_once_and_reset_on_every_new_turn(self):
+        self.responses=[self.response("4"),self.response(_VERDICT_NO,reasoning="second pass")]
+        self.generate(build_first_pass_messages("What is 2+2? Answer briefly."))
+        probe=self.generate.probe_last_first_pass_thinking
+        self.assertEqual(probe(),(True,len("PRIVATE_REASONING_MARKER")))
+        self.assertIsNone(probe())
+        self.generate([{"role":"system","content":"sys"},{"role":"user","content":"Self-check pass only."}])
+        self.assertIsNone(probe())
+
+    def test_complex_question_detected_issue_and_explicit_cove_keep_verification(self):
+        for q,answer,independent in (("What was his wage on the 8th day? Answer Choices: (A) $83 (B) $92 (C) $90 (D) $97 (E) $104","(D) $97",False),
+                ("How many legs on one dog? Plain text only.","unknown",False),
+                ("What is 2+2? Answer briefly.","4",True)):
+            with self.subTest(question=q,independent=independent):
+                receipt,posts=self.run_turn(q,self.response(answer),independent=independent)
+                self.assertFalse(receipt["self_check_skipped"])
+                self.assertGreaterEqual(len(posts),3 if independent else 2)
+                self.assertTrue(receipt["first_pass_thinking_happened"])
+                if independent:
+                    self.assertTrue(receipt["cove_independence"]["used"])
+                    self.assertEqual(receipt["self_check_policy"]["reason"],"independent_cove_requested")
+                    self.assertTrue(posts[1]["messages"][-1]["content"].startswith("Independent verification pass."))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -362,6 +362,7 @@ def select_self_check_policy(
     *,
     thinking_happened: bool,
     deterministic_issue_count: int,
+    independent_cove: bool = False,
 ) -> dict[str, Any]:
     """Select the existing bounded self-check for non-trivial questions."""
     features = extract_given_input_difficulty_features(verbatim_question)
@@ -383,6 +384,13 @@ def select_self_check_policy(
         return {
             "decision": "self_check_required",
             "reason": "difficulty_or_multi_condition",
+            "difficulty_tier": features["tier"],
+            "difficulty_score": features["score"],
+        }
+    if independent_cove:
+        return {
+            "decision": "self_check_required",
+            "reason": "independent_cove_requested",
             "difficulty_tier": features["tier"],
             "difficulty_score": features["score"],
         }
@@ -1472,6 +1480,7 @@ def build_compound_reasoning_support_plan(
         verbatim_question,
         thinking_happened=thinking_happened,
         deterministic_issue_count=deterministic_issue_count,
+        independent_cove=independent_cove,
     )
     budget_plan = plan_given_input_thinking_budget(
         question_text=verbatim_question,
@@ -1650,6 +1659,7 @@ def run_bounded_two_pass(
         verbatim_question,
         thinking_happened=thinking_happened,
         deterministic_issue_count=len(det_issues),
+        independent_cove=independent_cove,
     )
     may_skip_self_check = self_check_policy["decision"] == "self_check_skipped"
 

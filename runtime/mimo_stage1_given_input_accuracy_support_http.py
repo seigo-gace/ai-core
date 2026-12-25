@@ -260,6 +260,7 @@ def create_accuracy_support_http_generate(
     capacity_observations: list[dict[str, Any]] = []
     budget_observations: list[dict[str, Any]] = []
     current_reasoning_budget = reasoning_budget_tokens
+    first_pass_thinking_observation: tuple[bool, int] | None = None
 
     def checkpoint_before_overflow_delegate(
         request_messages: list[dict[str, str]],
@@ -291,6 +292,9 @@ def create_accuracy_support_http_generate(
         })
 
     def generate(messages: list[dict[str, str]]) -> str:
+        nonlocal first_pass_thinking_observation
+        # Never allow a prior run/turn or failed transport to qualify this call.
+        first_pass_thinking_observation = None
         is_revision = any(
             str(message.get("content") or "").lstrip().startswith("Revision pass.")
             for message in messages
@@ -454,6 +458,31 @@ def create_accuracy_support_http_generate(
         )
         response = post(url, body)
         response_content = parse_chat_completion_content(response)
+        # The bounded runner already admits its fast path only for easy,
+        # mechanically clean questions with observed first-pass reasoning.
+        # Bind that existing observation to this exact completed response,
+        # not a preflight, prior turn, truncated answer, or text estimate.
+        is_first_pass = (len(messages) == 2 and messages[0].get("role") == "system"
+                         and messages[1].get("role") == "user"
+                         and str(messages[1].get("content") or "").startswith(
+                             "Answer the following verbatim question. Plain text only.\n\n"))
+        if (is_first_pass and request_messages == messages and not overflow_delegated
+                and effective_max_tokens == max_tokens and isinstance(response, dict)
+                and response.get("error") is None):
+            choices = response.get("choices")
+            if isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict):
+                choice = choices[0]
+                message = choice.get("message")
+                if (choice.get("finish_reason") == "stop" and isinstance(message, dict)
+                        and isinstance(message.get("content"), str) and message["content"].strip()
+                        and message.get("tool_calls") in (None, []) and message.get("function_call") is None):
+                    reasoning = message.get("reasoning_content")
+                    if reasoning is None:
+                        reasoning = message.get("reasoning")
+                    if isinstance(reasoning, str) and reasoning.strip():
+                        # Only presence and character length, never raw chain of
+                        # thought or a fabricated internal thinking-token count.
+                        first_pass_thinking_observation = (True, len(reasoning))
         capacity_observations.append({
             "message_kind": "revision" if is_revision else "self_check" if is_self_check else "independent_cove" if any(
                 str(message.get("content") or "").lstrip().startswith("Independent verification pass.")
@@ -495,6 +524,13 @@ def create_accuracy_support_http_generate(
             "application_claimed": False,
         })
 
+    def probe_last_first_pass_thinking() -> tuple[bool, int] | None:
+        nonlocal first_pass_thinking_observation
+        observed = first_pass_thinking_observation
+        first_pass_thinking_observation = None
+        return observed
+
+    generate.probe_last_first_pass_thinking = probe_last_first_pass_thinking  # type: ignore[attr-defined]
     generate.capacity_observations = capacity_observations  # type: ignore[attr-defined]
     generate.budget_observations = budget_observations  # type: ignore[attr-defined]
     generate.set_reasoning_budget_tokens = set_reasoning_budget_tokens  # type: ignore[attr-defined]
