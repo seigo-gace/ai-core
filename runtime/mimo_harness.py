@@ -831,7 +831,12 @@ def _validate_native_stream_result(token_count, payload, finish_reason):
     """
     if finish_reason not in ("stop", "tool_calls", "length"):
         raise HarnessError("MIMO_STREAM_TERMINAL_MISSING")
-    if type(getattr(token_count, "input_tokens", None)) is not int or token_count.input_tokens <= 0:
+    if (type(getattr(token_count, "input_tokens", None)) is not int or token_count.input_tokens <= 0
+            or type(getattr(token_count, "output_tokens", None)) is not int or token_count.output_tokens <= 0):
+        # The pinned SDK uses zero for absent completion usage. Neither
+        # absence nor an explicit zero can account for a completed visible
+        # answer or tool call. Refuse without adding an accepted turn or
+        # authorizing a length-budget retry of unaccounted output.
         raise HarnessError("MIMO_STREAM_USAGE_MISSING")
     calls = payload.get("tool_calls") or []
     if finish_reason == "length" and not calls:
@@ -843,6 +848,13 @@ def _validate_native_stream_result(token_count, payload, finish_reason):
         )
     if bool(calls) != (finish_reason in ("tool_calls", "length")):
         raise HarnessError("MIMO_STREAM_TOOL_TERMINAL_MISMATCH")
+    if finish_reason == "stop" and not calls:
+        content = payload.get("content")
+        if not isinstance(content, str) or not content.strip():
+            # Pinned MiMoCode treats a non-tool result as Idle. A stopped
+            # reasoning-only/blank response has no usable visible answer;
+            # do not allow it to look like a completed agent turn.
+            raise HarnessError("MIMO_STREAM_VISIBLE_OUTPUT_MISSING")
     def incomplete_tool_call():
         code = "MIMO_STREAM_LENGTH_EXHAUSTED" if finish_reason == "length" else "MIMO_STREAM_TOOL_INCOMPLETE"
         details = (

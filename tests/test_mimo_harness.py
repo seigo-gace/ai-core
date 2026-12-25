@@ -1244,6 +1244,61 @@ class NativeStreamTerminalRegression(unittest.TestCase):
             finally:
                 server.shutdown();server.server_close();thread.join(timeout=5)
 
+    def test_actual_sdk_rejects_unaccounted_output_and_reasoning_only_terminal(self):
+        import json
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+        from runtime.mimo_harness import _validate_native_stream_result, _call_unwrapped_query, HarnessError, _length_budget_retry_allowed
+        from mimoagent.models.openai_chat import OpenAIChatModel
+        cases=[
+            ("tool_calls",{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{}"}}]},
+             {"prompt_tokens":20,"completion_tokens":0,"total_tokens":20},"MIMO_STREAM_USAGE_MISSING"),
+            ("tool_calls",{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{}"}}]},
+             {"prompt_tokens":20,"total_tokens":20},"MIMO_STREAM_USAGE_MISSING"),
+            ("stop",{"content":"visible answer"},{"prompt_tokens":20,"completion_tokens":0,"total_tokens":20},"MIMO_STREAM_USAGE_MISSING"),
+            ("stop",{"reasoning_content":"PRIVATE_TEST_REASONING"},{"prompt_tokens":20,"completion_tokens":8,"total_tokens":28},"MIMO_STREAM_VISIBLE_OUTPUT_MISSING"),
+            ("stop",{"content":"  ","reasoning_content":"PRIVATE_TEST_REASONING"},{"prompt_tokens":20,"completion_tokens":8,"total_tokens":28},"MIMO_STREAM_VISIBLE_OUTPUT_MISSING"),
+            ("stop",{"content":"visible answer"},{"prompt_tokens":20,"completion_tokens":8,"total_tokens":28},None),
+            ("tool_calls",{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{}"}}]},
+             {"prompt_tokens":20,"completion_tokens":8,"total_tokens":28},None),
+        ]
+        class Guarded(OpenAIChatModel):
+            def _query(self,messages,**kwargs):
+                return _call_unwrapped_query(OpenAIChatModel,self,messages,kwargs)
+            def _query_streaming(self,messages,call_kwargs):
+                return _validate_native_stream_result(*super()._query_streaming(messages,call_kwargs))
+        for finish,delta,usage,error_code in cases:
+            with self.subTest(finish=finish,delta=delta,usage=usage,error=error_code):
+                calls=[]
+                class Handler(BaseHTTPRequestHandler):
+                    def do_POST(self):
+                        calls.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+                        self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
+                        def emit(choices,usage_value=None):
+                            data={'id':'fixture','object':'chat.completion.chunk','created':1,'model':'fixture','choices':choices}
+                            if usage_value is not None:data['usage']=usage_value
+                            self.wfile.write(('data: '+json.dumps(data)+'\n\n').encode())
+                        emit([{'index':0,'delta':delta,'finish_reason':None}])
+                        emit([{'index':0,'delta':{},'finish_reason':finish}]);emit([],usage)
+                        self.wfile.write(b'data: [DONE]\n\n')
+                    def log_message(self,*args):pass
+                server=HTTPServer(('127.0.0.1',0),Handler);thread=Thread(target=server.serve_forever,daemon=True);thread.start()
+                try:
+                    model=Guarded(model_name='fixture',model_kwargs={'base_url':f'http://127.0.0.1:{server.server_port}/v1','api_key':'fixture','stream':True,'max_tokens':8},max_retries=0)
+                    if error_code:
+                        with self.assertRaises(HarnessError) as failure:model.query([{'role':'user','content':'fixture'}])
+                        self.assertEqual(failure.exception.code,error_code)
+                        self.assertFalse(_length_budget_retry_allowed(failure.exception))
+                        self.assertEqual(model.token_stats.output_tokens,0)
+                    else:
+                        result=model.query([{'role':'user','content':'fixture'}])
+                        if finish=='stop':self.assertEqual(result['content'],'visible answer')
+                        else:self.assertEqual(result['tool_calls'][0]['function']['name'],'read')
+                        self.assertEqual(model.token_stats.output_tokens,8)
+                    self.assertEqual(len(calls),1)
+                finally:
+                    server.shutdown();server.server_close();thread.join(timeout=5)
+
     def test_suffix_first_preserves_earliest_complete_round(self):
         import tempfile
         from pathlib import Path
