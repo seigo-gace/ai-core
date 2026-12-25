@@ -66,6 +66,23 @@ class NativeTransportRecoveryTests(unittest.TestCase):
                     try:self.wfile.write(last);self.wfile.flush()
                     except OSError:pass
                     return
+                if mode in ('provider-error-done','provider-error-incomplete','provider-event-error-done','provider-multiline-error-done','provider-invalid-event-done'):
+                    raw=b'data: {"choices":[{"delta":{"content":"before"}}]}\n\n'
+                    if mode=='provider-event-error-done':
+                        raw+=b'event: error\ndata: {"message":"PRIVATE_PROVIDER_ERROR"}\n\n'
+                    elif mode=='provider-multiline-error-done':
+                        raw+=b'data: {"error":\r\ndata: {"message":"PRIVATE_PROVIDER_ERROR"}}\r\n\r\n'
+                    elif mode=='provider-invalid-event-done':
+                        raw+=b'data: {PRIVATE_PROVIDER_ERROR\n\n'
+                    else:
+                        raw+=b'data: {"error":{"message":"PRIVATE_PROVIDER_ERROR"}}\n\n'
+                    raw+=b'data: {"choices":[{"delta":{"content":"PRIVATE_AFTER_ERROR"}}]}\n\n'
+                    if mode!='provider-error-incomplete':raw+=b'data: [DONE]\n\n'
+                    state['busy']=mode=='provider-error-incomplete'
+                    self.send_body(raw,'text/event-stream');return
+                if mode=='multiline-ok':
+                    raw=b'data: {"choices":\r\ndata: [{"delta":{"content":"ok"}}]}\r\n\r\ndata:[DONE]\n\n'
+                    self.send_body(raw,'text/event-stream');return
                 if body.get('stream'):
                     raw=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
                     if mode!='incomplete-sse':raw+=b'data: [DONE]\n\n'
@@ -129,6 +146,50 @@ class NativeTransportRecoveryTests(unittest.TestCase):
                     self.assertEqual(code,502,raw);self.assertEqual(json.loads(raw)['error']['code'],'UPSTREAM_HTTP_FRAMING_INCOMPLETE')
                     self.assertEqual(json.loads(raw)['generation_outcome'],'UNKNOWN')
                 self.assert_reserved(state)
+
+    def test_native_explicit_provider_error_is_never_success_even_with_done(self):
+        for model in ('mimo9b','deepseek4b','qwen38','dasd4b'):
+            for mode in ('provider-error-done','provider-event-error-done','provider-multiline-error-done','provider-invalid-event-done'):
+                with self.subTest(model=model,mode=mode):
+                    self.configure(model)
+                    if model=='dasd4b':
+                        self.coord.specs[model]['native_inference_defaults']={'temperature':1.0,'top_p':1.0,'enable_thinking':True}
+                    state=self.install_provider();state['mode']=mode
+                    status,_,raw=self.call('/v1/chat/completions',self.request(True))
+                    self.assertEqual(status,200,raw)
+                    self.assertIn(b'UPSTREAM_STREAM_EVENT_INVALID' if mode=='provider-invalid-event-done' else b'UPSTREAM_STREAM_PROVIDER_ERROR',raw)
+                    self.assertNotIn(b'[DONE]',raw)
+                    self.assertNotIn(b'PRIVATE_PROVIDER_ERROR',raw)
+                    self.assertNotIn(b'PRIVATE_AFTER_ERROR',raw)
+                    self.assertNotIn(b'RECOVERY_PENDING',raw)
+                    self.assertEqual(self.coord.orphaned,set())
+                    self.assertEqual(self.coord.active[self.model],0)
+                    self.assertEqual(state['dispatches'],1)
+                    deadline=time.monotonic()+2
+                    while not self.coord.metric_samples and time.monotonic()<deadline:time.sleep(.005)
+                    self.assertFalse(self.coord.metric_samples[-1]['success'])
+
+    def test_native_multiline_json_and_done_without_space_preserve_success_wire(self):
+        self.configure('mimo9b');state=self.install_provider();state['mode']='multiline-ok'
+        status,_,raw=self.call('/v1/chat/completions',self.request(True))
+        self.assertEqual(status,200,raw)
+        self.assertEqual(raw,b'data: {"choices":\r\ndata: [{"delta":{"content":"ok"}}]}\r\n\r\ndata:[DONE]\n\n')
+        self.assertEqual(self.coord.orphaned,set())
+        self.assertEqual(state['dispatches'],1)
+        deadline=time.monotonic()+2
+        while not self.coord.metric_samples and time.monotonic()<deadline:time.sleep(.005)
+        self.assertTrue(self.coord.metric_samples[-1]['success'])
+
+    def test_native_provider_error_without_complete_terminal_preserves_unknown(self):
+        self.configure('mimo9b');state=self.install_provider();state['mode']='provider-error-incomplete'
+        status,_,raw=self.call('/v1/chat/completions',self.request(True))
+        self.assertEqual(status,200,raw)
+        self.assertIn(b'UPSTREAM_STREAM_INCOMPLETE',raw)
+        self.assertIn(b'RECOVERY_PENDING',raw)
+        self.assertNotIn(b'[DONE]',raw)
+        self.assertNotIn(b'PRIVATE_PROVIDER_ERROR',raw)
+        self.assertNotIn(b'PRIVATE_AFTER_ERROR',raw)
+        self.assert_reserved(state)
 
     def test_success_and_complete_malformed_response_do_not_false_reserve(self):
         self.configure('mimo9b');state=self.install_provider()

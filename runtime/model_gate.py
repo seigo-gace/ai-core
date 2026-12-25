@@ -3496,6 +3496,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             pending_sse_event = b''
                             stream_error = None
                             stream_failure_kind = None
+                            native_stream_failure = None
                             terminal_metrics = NativeTerminalMetrics() if guard_uncertain_generation else None
                             while True:
                                 try:
@@ -3530,21 +3531,58 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                     lines = event.replace(b'\r\n', b'\n').split(b'\n')
                                     data_lines = [line for line in lines
                                                   if line.startswith(b'data:')]
-                                    if data_lines == [b'data: [DONE]']:
+                                    # An explicit provider error is not a completed
+                                    # inference, even if the provider later emits [DONE].
+                                    # Never expose backend error details or later deltas.
+                                    # Drain the bounded transport to distinguish a known
+                                    # terminal failure from an unknown occupied slot.
+                                    if guard_uncertain_generation and any(
+                                            line.startswith(b'event:') and line[6:].strip() == b'error'
+                                            for line in lines):
+                                        native_stream_failure = native_stream_failure or 'UPSTREAM_STREAM_PROVIDER_ERROR'
+                                        terminal_metrics.invalidate()
+                                        continue
+                                    if guard_uncertain_generation:
+                                        # SSE defines one event payload from all data
+                                        # fields, joined by LF; remove at most one
+                                        # optional leading space per field. Legacy
+                                        # compatibility streams remain byte-identical.
+                                        native_data_fields = [line[5:] if line.startswith(b'data:') else b''
+                                                              for line in lines if line.startswith(b'data:') or line == b'data']
+                                        native_data = b'\n'.join(part[1:] if part.startswith(b' ') else part
+                                                                  for part in native_data_fields)
+                                        is_done = native_data == b'[DONE]'
+                                        data_payloads = [native_data] if native_data_fields else []
+                                    else:
+                                        is_done = data_lines == [b'data: [DONE]']
+                                        data_payloads = [line[5:].strip() for line in data_lines]
+                                    if is_done:
                                         done = True
                                         terminal_event = event
+                                    elif native_stream_failure:
+                                        continue
                                     else:
-                                        for line in data_lines:
+                                        for data_payload in data_payloads:
                                             try:
-                                                payload = json.loads(line[5:].strip())
+                                                payload = json.loads(data_payload)
                                             except (ValueError, TypeError):
-                                                if terminal_metrics is not None:terminal_metrics.invalidate()
+                                                if terminal_metrics is not None:
+                                                    terminal_metrics.invalidate()
+                                                    native_stream_failure = 'UPSTREAM_STREAM_EVENT_INVALID'
+                                                    break
                                                 continue
                                             if not isinstance(payload,dict):
-                                                if terminal_metrics is not None:terminal_metrics.invalidate()
+                                                if terminal_metrics is not None:
+                                                    terminal_metrics.invalidate()
+                                                    native_stream_failure = 'UPSTREAM_STREAM_EVENT_INVALID'
+                                                    break
                                                 continue
-                                            # Do not change the streaming wire or its
-                                            # terminal parser. Record only numeric facts.
+                                            if guard_uncertain_generation and payload.get('error') is not None:
+                                                native_stream_failure = 'UPSTREAM_STREAM_PROVIDER_ERROR'
+                                                terminal_metrics.invalidate()
+                                                break
+                                            # For successful events preserve wire; record
+                                            # only numeric facts, never raw model output.
                                             content, generated = observed_stream_token_kinds(payload)
                                             elapsed = int((time.monotonic()-metric_started)*1000)
                                             if content and metric_first_token_ms is None:
@@ -3567,6 +3605,8 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                                     break
                                         if stream_error:
                                             break
+                                        if native_stream_failure:
+                                            continue
                                         self.wfile.write(event)
                                         self.wfile.flush()
                                 if stream_error:
@@ -3587,6 +3627,11 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                 stream_terminal = (('\n\nevent: error\ndata: ' +
                                     json.dumps(error_payload) +
                                     '\n\n').encode('utf-8'), False)
+                            elif native_stream_failure:
+                                generation_terminal_observed = True
+                                error_payload = {'error': {'code': native_stream_failure}}
+                                stream_terminal = (('\n\nevent: error\ndata: ' +
+                                    json.dumps(error_payload) + '\n\n').encode('utf-8'), False)
                             else:
                                 generation_terminal_observed = True
                                 if terminal_metrics is not None:
