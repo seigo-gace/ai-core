@@ -86,6 +86,22 @@ class BcCombinedDryRunTests(unittest.TestCase):
         self.assertEqual(plan["verbatim_question"], T17E1_SAVED_VERBATIM_Q)
         self.assertEqual(plan["item_id"], _T17E1_ITEM_ID)
 
+    def test_adaptive_trace_dry_run_uses_same_disposable_argv_without_gold_grading(self):
+        # Synthetic transport-only input, not a Gold item or grading substitute.
+        with patch("runtime.mimo_stage1_bc_combined_runner._t17e2_gold_verbatim", return_value="Compare two conditions and explain the remaining work."), patch("runtime.mimo_stage1_bc_combined_runner._docker_run_disposable") as launch:
+            fixed = prepare_bc_combined_t17e2_dry_run(env={}, adaptive_budget=False)
+            adaptive = prepare_bc_combined_t17e2_dry_run(env={}, adaptive_budget=True)
+            launch.assert_not_called()
+        self.assertFalse(fixed["trace_logging"])
+        self.assertNotIn("--log-verbosity", fixed["docker_run_argv_preview"])
+        self.assertTrue(adaptive["trace_logging"])
+        self.assertIn("--log-verbosity", adaptive["docker_run_argv_preview"])
+        self.assertEqual(adaptive["docker_run_argv_preview"][-len(adaptive["docker_container_llama_argv"]):], adaptive["docker_container_llama_argv"])
+        self.assertFalse(adaptive["launch_performed"])
+        self.assertFalse(adaptive["live_post_performed"])
+        self.assertFalse(adaptive["claimed_applied"])
+        self.assertFalse(adaptive["stage1_complete"])
+
     def test_http_body_builder_rejects_legacy_field(self):
         messages = build_first_pass_messages("Q?")
         body = build_bc_combined_accuracy_http_request_body(messages)
@@ -202,6 +218,8 @@ class BcCombinedDryRunTests(unittest.TestCase):
         self.assertEqual(plan["reasoning_budget_tokens"], 512)
         self.assertEqual(plan["c_generate_http_body_preview"]["reasoning_budget_tokens"], 512)
         self.assertFalse(plan["claimed_applied"])
+        self.assertIn("--log-verbosity", plan["docker_run_argv_preview"])
+        self.assertIn("--log-verbosity", plan["docker_container_llama_argv"])
 
     def test_t17e2_unauthorized_refusal_receipt(self):
         refusal = unauthorized_bc_combined_t17e2_refusal_receipt(env={})

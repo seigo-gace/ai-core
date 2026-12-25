@@ -490,6 +490,7 @@ def prepare_bc_combined_t17e2_dry_run(
         container_name=_COMBINED_T17E2_CONTAINER,
         host_port=host_port,
         llama_server_argv=llama_argv,
+        trace_logging=adaptive_budget,
     )
     wire = _combined_wire_receipt(reasoning_budget_tokens=reasoning_budget_tokens)
     return {
@@ -522,7 +523,7 @@ def prepare_bc_combined_t17e2_dry_run(
         "wire_receipt": wire,
         "c_generate_http_body_preview": c_http_preview,
         "disposable_server_argv": argv_bundle["argv"],
-        "docker_container_llama_argv": _docker_server_args(argv_bundle["argv"]),
+        "docker_container_llama_argv": _docker_server_args(argv_bundle["argv"], trace_logging=adaptive_budget),
         "docker_run_argv_preview": docker_run_argv,
         "runtime": {
             **_per_request_budget_runtime_metadata(host_port=host_port),
@@ -1111,7 +1112,9 @@ def orchestrate_bc_combined_t17e2_live_two_pass(
                     "container_name": container_name,
                     "generate_call_count": len(recorder.posted_bodies),
                 },
-                single_request_container=True,
+                # The aggregate Docker log does not preserve per-request ordering or
+                # attribution across stdout/stderr; never claim attribution for multiple posts.
+                single_request_container=len(recorder.posted_bodies) == 1,
                 requested_budget_tokens=reasoning_budget_tokens,
             )
     finally:

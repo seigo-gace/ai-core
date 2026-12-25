@@ -1197,6 +1197,10 @@ class CoordinatorTests(unittest.TestCase):
         error=[]
         class SlowColdDriver(FakeDriver):
             def healthy(self, spec):
+                # Only the new cold model is waiting; the existing warm
+                # qwen3 used by this test must report its own readiness.
+                if spec['service'] != 'granite':
+                    return True
                 started.set()
                 return ready.is_set()
         driver=SlowColdDriver(('coder','qwen3'))
@@ -1258,6 +1262,23 @@ class CoordinatorTests(unittest.TestCase):
                 self.assertLessEqual(len(d.loaded),2)
 
 
+    def test_unhealthy_running_backend_cannot_acquire_or_restart(self):
+        driver = FakeDriver(('coder', 'qwen3'))
+        driver.ready = False
+        coordinator = Coordinator(specs(), driver)
+        with patch.object(coordinator, '_persist_leases', wraps=coordinator._persist_leases) as persist:
+            with self.assertRaisesRegex(AdmissionError, 'BACKEND_HEALTH_UNVERIFIED'):
+                coordinator.acquire('coder')
+            persist.assert_not_called()
+        self.assertEqual(coordinator.active['coder'], 0)
+        self.assertFalse(coordinator.orphaned)
+        self.assertFalse(coordinator.transitioning)
+        self.assertEqual(driver.ops, [])
+        driver.ready = True
+        with coordinator.lease('coder'):
+            self.assertEqual(coordinator.active['coder'], 1)
+        self.assertEqual(coordinator.active['coder'], 0)
+
     def test_same_model_rejects_parallel_inference(self):
         d=FakeDriver(('coder','qwen3'))
         c=Coordinator(specs(),d)
@@ -1283,6 +1304,53 @@ class ExistingContainerTests(unittest.TestCase):
                                                       'HostPort':'20003'}]}}
         }
         self.driver=ExistingContainerDriver(ROOT/'compose.runtime.yml')
+    def test_warm_inspect_health_status_is_admission_only_and_single_read(self):
+        self.record['State']['Running'] = True
+        for status, code in [('unhealthy', 'BACKEND_UNHEALTHY'), ('starting', 'BACKEND_HEALTH_STARTING'), ('unknown', 'BACKEND_HEALTH_UNVERIFIED')]:
+            with self.subTest(status=status):
+                self.record['State']['Health'] = {'Status':status}
+                coordinator = Coordinator({'coder': self.spec}, self.driver, max_loaded=1, max_active=1)
+                with patch.object(self.driver, '_run', return_value=json.dumps([self.record])) as inspect, patch.object(self.driver, 'healthy') as health:
+                    with self.assertRaisesRegex(AdmissionError, code):
+                        coordinator.acquire('coder')
+                    inspect.assert_called_once_with('inspect','ai-coder')
+                    health.assert_not_called()
+                self.assertEqual(coordinator.active['coder'],0)
+                with patch.object(self.driver, '_run', return_value=json.dumps([self.record])):
+                    self.assertTrue(self.driver.running(self.spec))
+        self.record['State']['Health'] = {'Status':'healthy'}
+        coordinator = Coordinator({'coder': self.spec}, self.driver, max_loaded=1,max_active=1)
+        with patch.object(self.driver,'_run',return_value=json.dumps([self.record])) as inspect, patch.object(self.driver,'healthy') as health:
+            with coordinator.lease('coder'):
+                self.assertEqual(coordinator.active['coder'], 1)
+            inspect.assert_called_once_with('inspect','ai-coder')
+            health.assert_not_called()
+
+    def test_legacy_missing_docker_health_uses_existing_private_health_check(self):
+        self.record['State']['Running'] = True
+        coordinator = Coordinator({'coder':self.spec},self.driver,max_loaded=1,max_active=1)
+        with patch.object(self.driver,'_run',return_value=json.dumps([self.record])) as inspect, patch.object(self.driver,'healthy',return_value=False) as health:
+            with self.assertRaisesRegex(AdmissionError,'BACKEND_HEALTH_UNVERIFIED'):
+                coordinator.acquire('coder')
+            inspect.assert_called_once_with('inspect','ai-coder')
+            health.assert_called_once_with(self.spec)
+        self.assertEqual(coordinator.active['coder'],0)
+
+    def test_shared_personal_missing_health_is_not_cold_start_or_legacy_fallback(self):
+        self.record['State']['Running'] = True
+        shared = {**self.spec, 'parent_cpu_shared':True}
+        self.record['HostConfig'].update(CpusetCpus='0-5', MemorySwap=self.spec['memory_limit_bytes'])
+        with patch.object(self.driver,'_run',return_value=json.dumps([self.record])) as inspect, patch.object(self.driver,'healthy') as health:
+            with self.assertRaisesRegex(AdmissionError,'BACKEND_HEALTH_UNVERIFIED'):
+                self.driver.running_for_admission(shared)
+            inspect.assert_called_once_with('inspect','ai-coder')
+            health.assert_not_called()
+        self.record['State']['Running'] = False
+        with patch.object(self.driver,'_run',return_value=json.dumps([self.record])) as inspect, patch.object(self.driver,'healthy') as health:
+            self.assertFalse(self.driver.running_for_admission(shared))
+            inspect.assert_called_once_with('inspect','ai-coder')
+            health.assert_not_called()
+
     def test_two_model_policy_never_hides_a_running_retired_backend(self):
         active={"coder":{},"qwen35":{}}
         with patch.object(self.driver,"_run",return_value="ai-coder\nai-qwen35") as inventory:
@@ -1399,6 +1467,8 @@ class GateHttpTests(unittest.TestCase):
     def setUp(self):
         self.driver=FakeDriver(('coder',))
         self.coord=Coordinator(specs(),self.driver)
+        observed = []
+        self.backend_requests = observed
         class Backend(BaseHTTPRequestHandler):
             def log_message(self,*args):
                 pass
@@ -1408,6 +1478,7 @@ class GateHttpTests(unittest.TestCase):
                 self.wfile.write(json.dumps({'default_generation_settings':{'n_ctx':8192},'total_slots':1}).encode() if self.path=='/props' else b'{}')
             def do_POST(self):
                 data=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                observed.append((self.path, data))
                 if self.path == '/v1/chat/completions/input_tokens':
                     content=data['messages'][0]['content']
                     if content=='native-failure':
@@ -1419,6 +1490,12 @@ class GateHttpTests(unittest.TestCase):
                         self.send_header('Content-Type','application/json')
                         self.end_headers()
                         self.wfile.write(b'{"object":"response.input_tokens","input_tokens":3000}')
+                        return
+                    if content=='native-malformed':
+                        self.send_response(200)
+                        self.send_header('Content-Type','application/json')
+                        self.end_headers()
+                        self.wfile.write(b'{invalid PRIVATE_BACKEND_DETAIL')
                         return
                     if content=='native-invalid':
                         self.send_response(200)
@@ -1502,6 +1579,120 @@ class GateHttpTests(unittest.TestCase):
                 return resp.status,json.load(resp)
         except error.HTTPError as exc:
             return exc.code,json.loads(exc.read())
+    def test_unhealthy_running_backend_http_rejects_before_generation(self):
+        self.driver.ready = False
+        status, response = self.req('/v1/chat/completions', {'model':'/models/coder.gguf','messages':[{'role':'user','content':'fixture'}],'max_tokens':64})
+        self.assertEqual(status,503)
+        self.assertEqual(response['error']['code'],'BACKEND_HEALTH_UNVERIFIED')
+        self.assertEqual(self.backend_requests,[])
+        self.assertEqual(self.coord.active['coder'],0)
+        self.assertEqual(self.driver.ops,[])
+
+    def test_nonstream_receipt_waits_for_existing_lease_release(self):
+        # The old handler flushed the body while the Lease was still held.
+        # Block release deterministically rather than relying on a flaky race.
+        entered, allow, received = threading.Event(), threading.Event(), threading.Event()
+        result = []
+        original = self.coord.release
+        def blocked_release(model):
+            entered.set()
+            if not allow.wait(3):
+                raise RuntimeError("TEST_RELEASE_TIMEOUT")
+            return original(model)
+        def run():
+            try:
+                result.append(self.req('/v1/chat/completions',
+                    {'model':'/models/coder.gguf','messages':[{'role':'user','content':'fixture'}],
+                     'max_tokens':64,'stream':False}))
+            finally:
+                received.set()
+        with patch.object(self.coord,'release',side_effect=blocked_release):
+            worker=threading.Thread(target=run,daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(self.coord.active['coder'],1)
+                self.assertFalse(received.wait(0.15), "HTTP response arrived before lease release")
+            finally:
+                allow.set()
+                worker.join(3)
+            self.assertFalse(worker.is_alive())
+        self.assertEqual(result[0][0],200)
+        self.assertEqual(self.coord.active['coder'],0)
+        # Zero-wait sequential client can now immediately use the same model.
+        status,_=self.req('/v1/chat/completions',
+            {'model':'/models/coder.gguf','messages':[{'role':'user','content':'fixture'}],
+             'max_tokens':64,'stream':False})
+        self.assertEqual(status,200)
+
+    def test_nonstream_release_error_cannot_emit_success(self):
+        original=self.coord.release
+        def failed_release(model):
+            original(model)
+            raise OSError("fixture lease persistence failure")
+        body={'model':'/models/coder.gguf','messages':[{'role':'user','content':'fixture'}],
+              'max_tokens':64,'stream':False}
+        with patch.object(self.coord,'release',side_effect=failed_release):
+            status,value=self.req('/v1/chat/completions',body)
+        self.assertEqual(status,503)
+        self.assertEqual(value,{'error':{'code':'UPSTREAM_UNAVAILABLE'}})
+        self.assertEqual(self.coord.active['coder'],0)
+        self.assertEqual(self.req('/v1/chat/completions',body)[0],200)
+
+    def test_sse_done_waits_for_existing_lease_release(self):
+        entered, allow, saw_chunk, saw_done = [threading.Event() for _ in range(4)]
+        original = self.coord.release
+        def blocked_release(model):
+            entered.set()
+            if not allow.wait(3):
+                raise RuntimeError("TEST_RELEASE_TIMEOUT")
+            return original(model)
+        req=request.Request(self.base+'/v1/chat/completions',
+            method='POST',data=json.dumps({'model':'/models/coder.gguf','stream':True,
+                'messages':[{'role':'user','content':'ping'}]}).encode(),
+            headers={'Authorization':'Bearer EXISTING_TEST_KEY_12345','Content-Type':'application/json'})
+        status=[]
+        def read():
+            with request.urlopen(req,timeout=3) as resp:
+                status.append(resp.status)
+                while line:=resp.readline():
+                    if b'"content":"ok"' in line:
+                        saw_chunk.set()
+                    if line.strip()==b'data: [DONE]':
+                        saw_done.set()
+        with patch.object(self.coord,'release',side_effect=blocked_release):
+            worker=threading.Thread(target=read,daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(saw_chunk.wait(1), "normal data did not stream under lease")
+                self.assertEqual(self.coord.active['coder'],1)
+                self.assertFalse(saw_done.wait(0.15), "SSE [DONE] arrived before lease release")
+            finally:
+                allow.set()
+                worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(saw_done.is_set())
+        self.assertEqual(status,[200])
+        self.assertEqual(self.coord.active['coder'],0)
+
+    def test_sse_release_failure_never_emits_done(self):
+        original=self.coord.release
+        def failed_release(model):
+            original(model)
+            raise OSError("fixture lease persistence failure")
+        req=request.Request(self.base+'/v1/chat/completions',
+            method='POST',data=json.dumps({'model':'/models/coder.gguf','stream':True,
+                'messages':[{'role':'user','content':'ping'}]}).encode(),
+            headers={'Authorization':'Bearer EXISTING_TEST_KEY_12345','Content-Type':'application/json'})
+        with patch.object(self.coord,'release',side_effect=failed_release):
+            with request.urlopen(req,timeout=3) as resp:
+                raw=resp.read()
+        self.assertIn(b'"content":"ok"',raw)
+        self.assertNotIn(b'data: [DONE]',raw)
+        self.assertNotIn(b'HTTP/1.0 503',raw)
+        self.assertEqual(self.coord.active['coder'],0)
+
     def test_student_practice_budget_uses_local_template_and_token_count(self):
         def run(content, client):
             body={'model':'/models/coder.gguf','messages':[{'role':'user','content':content}],
@@ -1592,6 +1783,63 @@ class GateHttpTests(unittest.TestCase):
         status, data = self.req('/v1/chat/completions/input_tokens', body)
         self.assertEqual(status,403)
         self.assertEqual(data['error']['code'],'MIMO_HARNESS_CLIENT_REQUIRED')
+
+    def test_mimo_preflight_rejects_invalid_requests_without_dispatch(self):
+        base = {'model':'/models/coder.gguf', 'messages':[{'role':'user','content':'native-count'}],
+                'max_tokens':512,'stream':False}
+        cases = [
+            (dict(base, model='/models/not-coder.gguf'), {}, 422, 'WRONG_MODEL_FOR_ENDPOINT'),
+            (dict(base, stream=True), {}, 422, 'MIMO_HARNESS_PREFLIGHT_INVALID'),
+            (base, {'X-AI-Core-Wait-Ms':'30001'}, 422, 'INVALID_WAIT_DEADLINE'),
+            (None, {}, 413, 'INVALID_REQUEST_SIZE'),
+            (base, {'X-AI-Core-Client':'debug-ai'}, 403, 'MIMO_HARNESS_CLIENT_REQUIRED'),
+            (base, {'X-AI-Core-Client':'untrusted-tool'}, 403, 'MIMO_HARNESS_CLIENT_REQUIRED'),
+            (base, {'Authorization':'Bearer wrong'}, 401, 'UNAUTHORIZED'),
+        ]
+        for payload, overrides, status, code in cases:
+            with self.subTest(code=code, overrides=overrides):
+                headers = {'Content-Type':'application/json','Authorization':'Bearer EXISTING_TEST_KEY_12345',
+                           'X-AI-Core-Client':'mimo-harness', **overrides}
+                req = request.Request(self.base+'/v1/chat/completions/input_tokens',
+                    data=json.dumps(payload).encode() if payload is not None else b'', headers=headers)
+                with self.assertRaises(error.HTTPError) as raised:
+                    request.urlopen(req, timeout=3)
+                self.assertEqual(raised.exception.code,status)
+                self.assertEqual(json.load(raised.exception)['error']['code'],code)
+                self.assertEqual(self.coord.active['coder'],0)
+        self.assertEqual(self.backend_requests,[])
+
+    def test_mimo_preflight_native_invalid_json_is_fail_closed(self):
+        body = {'model':'/models/coder.gguf','messages':[{'role':'user','content':'native-malformed'}],
+                'max_tokens':512,'stream':False}
+        req = request.Request(self.base+'/v1/chat/completions/input_tokens', data=json.dumps(body).encode(),
+            headers={'Content-Type':'application/json','Authorization':'Bearer EXISTING_TEST_KEY_12345',
+                     'X-AI-Core-Client':'mimo-harness'})
+        with self.assertRaises(error.HTTPError) as raised:
+            request.urlopen(req,timeout=3)
+        self.assertEqual(raised.exception.code,503)
+        result=json.load(raised.exception)
+        self.assertEqual(result['error']['code'],'LOCAL_CHAT_TOKEN_BUDGET_INVALID')
+        self.assertEqual(result['failure']['failure_kind'],'invalid_response')
+        self.assertNotIn('PRIVATE_BACKEND_DETAIL',json.dumps(result))
+        self.assertEqual(self.coord.active['coder'],0)
+        self.assertEqual([path for path,_ in self.backend_requests],['/v1/chat/completions/input_tokens'])
+
+    def test_mimo_preflight_normalizes_model_and_preserves_exact_native_options(self):
+        body = {'model':'coder//models/coder.gguf','messages':[{'role':'user','content':'native-count'}],
+                'max_tokens':512,'stream':False,'chat_template_kwargs':{'enable_thinking':True},
+                'tools':[{'type':'function','function':{'name':'read','parameters':{'type':'object'}}}],
+                'response_format':{'type':'json_object'},'reasoning_budget_tokens':128}
+        req = request.Request(self.base+'/v1/chat/completions/input_tokens', data=json.dumps(body).encode(),
+            headers={'Content-Type':'application/json','Authorization':'Bearer EXISTING_TEST_KEY_12345',
+                     'X-AI-Core-Client':'mimo-harness'})
+        with request.urlopen(req,timeout=3) as response:
+            result=json.load(response)
+        self.assertEqual(result['model'],'/models/coder.gguf')
+        self.assertEqual(result['input_tokens'],3000)
+        self.assertEqual(self.backend_requests,[('/v1/chat/completions/input_tokens',
+                                                  dict(body,model='/models/coder.gguf'))])
+        self.assertEqual(self.coord.active['coder'],0)
 
     def test_local_dq_backend_rejection_preserves_status_and_redacts_body(self):
         body = {'model':'/models/coder.gguf','messages':[{'role':'user','content':'backend-rejection'}],

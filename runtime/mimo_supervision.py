@@ -156,6 +156,7 @@ def publish_checkpoint(
             atomic_write_bytes(patch_path, patch)
         atomic_write_text(directory / status_name, status)
         digest = hashlib.sha256(patch).hexdigest()
+        status_digest = hashlib.sha256(status.encode("utf-8")).hexdigest()
         manifest = {
             "schema": "ai-core.mimo-checkpoint-manifest/v1",
             "generation": generation,
@@ -163,6 +164,7 @@ def publish_checkpoint(
             "step_index": step,
             "bytes": len(patch),
             "patch_sha256": digest,
+            "status_sha256": status_digest,
             "written_at": datetime.now(timezone.utc).isoformat(),
             "patch": patch_name,
             "status": status_name,
@@ -178,6 +180,7 @@ def publish_checkpoint(
             "patch": str(directory / patch_name),
             "status": str(directory / status_name),
             "patch_sha256": digest,
+            "status_sha256": status_digest,
             "generation": generation,
             "manifest": str(manifest_path),
             "manifest_sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),

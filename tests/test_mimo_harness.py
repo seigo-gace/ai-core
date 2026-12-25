@@ -839,6 +839,7 @@ class MimoHarnessTests(unittest.TestCase):
 
     def test_preflight_uses_native_budget_and_does_not_clamp(self):
         with patch("runtime.mimo_harness.urllib.request.urlopen", return_value=FakeResponse({
+            "object": "chat.completion.input_tokens", "model": "/models/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
             "context_tokens": 8192, "input_tokens": 4000,
             "output_tokens_available": 4160, "requested_max_tokens": 512,
             "effective_max_tokens": 512, "margin_tokens": 32,
@@ -856,9 +857,10 @@ class MimoHarnessTests(unittest.TestCase):
 
     def test_preflight_rejects_insufficient_output_instead_of_shortening(self):
         with patch("runtime.mimo_harness.urllib.request.urlopen", return_value=FakeResponse({
+            "object": "chat.completion.input_tokens", "model": "mimo",
             "context_tokens": 8192, "input_tokens": 7900,
             "output_tokens_available": 260, "requested_max_tokens": 512,
-            "effective_max_tokens": 0, "margin_tokens": 32,
+            "effective_max_tokens": 260, "margin_tokens": 32,
         })) as opened, patch("runtime.mimo_harness.json.load", side_effect=fake_json_load):
             with self.assertRaisesRegex(HarnessError, "MIMO_CONTEXT_BUDGET_EXCEEDED"):
                 preflight_budget(
@@ -869,6 +871,7 @@ class MimoHarnessTests(unittest.TestCase):
 
     def test_preflight_rejects_stale_context_configuration(self):
         with patch("runtime.mimo_harness.urllib.request.urlopen", return_value=FakeResponse({
+            "object": "chat.completion.input_tokens", "model": "mimo",
             "context_tokens": 8192, "input_tokens": 100,
             "output_tokens_available": 8060, "requested_max_tokens": 512,
             "effective_max_tokens": 512, "margin_tokens": 32,
@@ -880,6 +883,33 @@ class MimoHarnessTests(unittest.TestCase):
                     expected_context_window=16384,
                 )
         self.assertEqual(opened.call_count, 1)
+
+    def test_preflight_rejects_mismatched_identity_and_arithmetic(self):
+        base={"object":"chat.completion.input_tokens", "model":"/models/mimo.gguf",
+              "context_tokens":8192,"input_tokens":4000,"output_tokens_available":4160,
+              "requested_max_tokens":512,"effective_max_tokens":512,"margin_tokens":32}
+        variants=(dict(base,model="/models/wrong.gguf"),dict(base,object="response.input_tokens"),
+                  dict(base,input_tokens=0),dict(base,context_tokens=0),dict(base,margin_tokens=30),
+                  dict(base,requested_max_tokens=256),dict(base,output_tokens_available=9999),
+                  dict(base,effective_max_tokens=1024),dict(base,input_tokens=8100),
+                  {k:v for k,v in base.items() if k!="model"})
+        for payload in variants:
+            with self.subTest(payload=payload), patch("runtime.mimo_harness.urllib.request.urlopen",return_value=FakeResponse(payload)), patch("runtime.mimo_harness.json.load",side_effect=fake_json_load):
+                with self.assertRaisesRegex(HarnessError,"MIMO_PREFLIGHT_INVALID"):
+                    preflight_budget(base_url="http://gate/v1",api_key="x",model="/models/mimo.gguf",
+                                     messages=[],request_kwargs={"max_tokens":512})
+        with patch("runtime.mimo_harness.urllib.request.urlopen",return_value=FakeResponse(base)), patch("runtime.mimo_harness.json.load",side_effect=fake_json_load):
+            result=preflight_budget(base_url="http://gate/v1",api_key="x",model="mimo9b//models/mimo.gguf",
+                                    messages=[],request_kwargs={"max_tokens":512})
+        self.assertEqual(result,base)
+
+    def test_preflight_disallows_overriding_bound_model_or_messages(self):
+        for kwargs in ({"model":"/models/other.gguf"},{"messages":[{"role":"user","content":"other"}]}):
+            with self.subTest(kwargs=kwargs), patch("runtime.mimo_harness.urllib.request.urlopen") as opened:
+                with self.assertRaisesRegex(HarnessError,"MIMO_PREFLIGHT_BODY_BINDING_INVALID"):
+                    preflight_budget(base_url="http://gate/v1",api_key="x",model="/models/mimo.gguf",
+                        messages=[],request_kwargs={"max_tokens":512,**kwargs})
+                opened.assert_not_called()
 
     def test_candidate_checkpoint_uses_temporary_index_without_mutating_workspace(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -898,6 +928,69 @@ class MimoHarnessTests(unittest.TestCase):
             self.assertGreater(checkpoint["bytes"], 0)
             self.assertEqual(subprocess.check_output(["git", "diff", "--cached"], cwd=repo, text=True), "")
             self.assertEqual((repo / "file.txt").read_text(), "changed\n")
+
+    def _checkpoint_fixture(self, tmp):
+        repo = Path(tmp) / "repo"
+        candidate_dir = Path(tmp) / "candidate"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+        file = repo / "file.txt"
+        file.write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "add", "file.txt"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        file.write_text("changed\n", encoding="utf-8")
+        checkpoint = _snapshot_candidate_checkpoint(repo, candidate_dir, revision, 1)
+        file.write_text("base\n", encoding="utf-8")
+        candidate = _collect_candidate(repo, candidate_dir, revision)
+        self.assertEqual(candidate["bytes"], 0)
+        return repo, candidate_dir, checkpoint, candidate
+
+    def test_checkpoint_recovery_preserves_valid_unaccepted_candidate_and_status(self):
+        from runtime.mimo_harness import _recover_checkpoint_candidate
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _, checkpoint, candidate = self._checkpoint_fixture(tmp)
+            expected = Path(checkpoint["patch"]).read_bytes()
+            expected_status = Path(checkpoint["status"]).read_bytes()
+            self.assertEqual(checkpoint["status_sha256"], hashlib.sha256(expected_status).hexdigest())
+            manifest = json.loads((Path(checkpoint["status"]).parent / "step-0001.manifest.json").read_text())
+            self.assertEqual(manifest["status_sha256"], checkpoint["status_sha256"])
+            with patch("runtime.mimo_harness.shutil.copyfile", side_effect=AssertionError("non-atomic publication")):
+                recovered = _recover_checkpoint_candidate(candidate, [checkpoint])
+            self.assertEqual(Path(recovered["patch"]).read_bytes(), expected)
+            self.assertEqual(Path(recovered["status"]).read_bytes(), expected_status)
+            self.assertEqual(recovered["bytes"], len(expected))
+            self.assertEqual(recovered["patch_sha256"], hashlib.sha256(expected).hexdigest())
+            self.assertEqual(recovered["source"], "step_checkpoint")
+            self.assertEqual(recovered["checkpoint_step"], 1)
+            self.assertEqual((repo / "file.txt").read_text(encoding="utf-8"), "base\n")
+            self.assertEqual(subprocess.check_output(["git", "status", "--porcelain"], cwd=repo, text=True), "")
+
+    def test_checkpoint_recovery_rejects_tampered_patch_or_status_before_publication(self):
+        from runtime.mimo_harness import _recover_checkpoint_candidate
+        for field in ("patch", "status"):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp:
+                _, _, checkpoint, candidate = self._checkpoint_fixture(tmp)
+                Path(checkpoint[field]).write_bytes(b"tampered")
+                recovered = _recover_checkpoint_candidate(candidate, [checkpoint])
+                self.assertEqual(recovered["bytes"], 0)
+                self.assertEqual(recovered["checkpoint_reuse"]["status"], "REJECTED")
+                self.assertEqual(recovered["checkpoint_reuse"]["reason"], "MIMO_CHECKPOINT_INTEGRITY_FAILED")
+                self.assertEqual(Path(candidate["patch"]).read_bytes(), b"")
+                self.assertEqual(Path(candidate["status"]).read_bytes(), b"")
+                self.assertEqual(Path(checkpoint[field]).read_bytes(), b"tampered")
+
+    def test_checkpoint_recovery_never_replaces_nonempty_final_candidate(self):
+        from runtime.mimo_harness import _recover_checkpoint_candidate
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, directory, checkpoint, _ = self._checkpoint_fixture(tmp)
+            (repo / "file.txt").write_text("final\n", encoding="utf-8")
+            candidate = _collect_candidate(repo, directory, "HEAD")
+            expected = Path(candidate["patch"]).read_bytes()
+            self.assertEqual(_recover_checkpoint_candidate(candidate,[checkpoint]),candidate)
+            self.assertEqual(Path(candidate["patch"]).read_bytes(), expected)
 
     def test_clean_source_is_cloned_and_candidate_is_saved_separately(self):
         with tempfile.TemporaryDirectory() as source_dir, tempfile.TemporaryDirectory() as work_dir, tempfile.TemporaryDirectory() as candidate_dir:

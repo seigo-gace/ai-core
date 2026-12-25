@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import re
 import hashlib
 import math
+import json
 from pathlib import Path
 from typing import Any
 
@@ -156,19 +157,68 @@ class CapabilityCatalog:
         self.workspace = Path(workspace).resolve()
         self._entries: dict[str, Capability] = {item.name: item for item in _BUILTIN}
         self._local_metadata = {}
+        self._public_assets: dict[str, tuple[Path, dict[str, str]]] = {}
         self.collisions = []
         self._discover_local()
+
+    @staticmethod
+    def _pinned_file(base: Path, relative: str, expected: str) -> Path | None:
+        # A public skill is data, never execution authority. Only admit files
+        # named by the image's fixed, reviewed asset manifest, with exact bytes.
+        if not isinstance(relative, str) or not isinstance(expected, str):
+            return None
+        rel = Path(relative)
+        if rel.is_absolute() or ".." in rel.parts or not re.fullmatch(r"[0-9a-f]{64}", expected):
+            return None
+        try:
+            file = base / rel
+            resolved = file.resolve(strict=True)
+            if resolved != file or base not in resolved.parents or not resolved.is_file():
+                return None
+            if hashlib.sha256(resolved.read_bytes()).hexdigest() != expected:
+                return None
+            return resolved
+        except (OSError, ValueError):
+            return None
 
     def _discover_local(self) -> None:
         roots = (
             (self.workspace / ".mimocode" / "skills", "workspace SKILL.md", "workspace-unloaded"),
             (self.workspace / ".agents" / "skills", "workspace SKILL.md", "workspace-unloaded"),
             (self.workspace / "skills", "workspace SKILL.md", "workspace-unloaded"),
-            *[(root, f"Superpowers public Skill body ({SUPERPOWERS_REVISION})", SUPERPOWERS_REVISION)
-              for root in self.public_roots],
         )
         self._entries = {item.name: item for item in _BUILTIN}
+        self._public_assets = {}
         self.collisions = []
+        reserved = set()
+        # Manifest belongs to the configured public image mount, never repo input.
+        for root in self.public_roots:
+            try:
+                manifest = json.loads((root / "public-skill-sources.json").read_text(encoding="utf-8"))
+                if not isinstance(manifest, dict):
+                    continue
+            except (OSError, ValueError):
+                continue
+            for name, entry in sorted(manifest.items()):
+                if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
+                    continue
+                reserved.add(name)
+                if not isinstance(entry, dict) or not all(isinstance(entry.get(k), str) for k in ("source", "revision", "upstream")):
+                    continue
+                files = entry.get("files")
+                if not isinstance(files, dict) or "SKILL.md" not in files or len(files) > 11:
+                    continue
+                base = root / name
+                skill = self._pinned_file(base, "SKILL.md", files["SKILL.md"])
+                if skill is None:
+                    continue
+                text = skill.read_text(encoding="utf-8", errors="replace")[:8192]
+                if _frontmatter_value(text, "name") != name or name in self._entries:
+                    continue
+                source = f"{entry['source']} ({entry['revision']}); {entry['upstream']}"
+                description = _frontmatter_value(text, "description") or "Pinned public development skill."
+                self._entries[name] = Capability(name, (), description, "", source, entry["revision"], str(skill))
+                self._public_assets[name] = (base, files)
         seen = set()
         for root, source, revision in roots:
             if not root.is_dir():
@@ -176,7 +226,7 @@ class CapabilityCatalog:
             for path in sorted(root.rglob("SKILL.md"))[:64]:
                 try:
                     resolved = path.resolve(strict=True)
-                    if not any((resolved == base or base in resolved.parents) for base in (self.workspace, *self.public_roots)):
+                    if self.workspace not in resolved.parents:
                         raise ValueError("skill outside allowed roots")
                     resolved.relative_to(root.resolve(strict=True))
                     stat = resolved.stat()
@@ -193,19 +243,13 @@ class CapabilityCatalog:
                     continue
                 name = _frontmatter_value(text, "name") or resolved.parent.name
                 description = _frontmatter_value(text, "description") or "Workspace-provided development skill."
-                if name in self._entries and not source.startswith("Superpowers public"):
+                if name in self._entries or name in reserved:
                     self.collisions.append(name)
                     continue
                 self._entries[name] = Capability(
-                    name=name,
-                    aliases=(),
-                    description=description,
-                    content="",
-                    source=source,
-                    revision=revision,
-                    path=str(resolved),
+                    name=name, aliases=(), description=description, content="",
+                    source=source, revision=revision, path=str(resolved),
                 )
-
         self._local_metadata = {key: value for key, value in self._local_metadata.items() if key in seen}
 
     def summary(self) -> list[dict[str, Any]]:
@@ -297,7 +341,10 @@ class CapabilityCatalog:
             if resolved != Path(item.path).resolve():
                 return None
             raw = resolved.read_bytes()
-            version = "sha256:" + hashlib.sha256(raw).hexdigest()
+            digest = hashlib.sha256(raw).hexdigest()
+            if name in self._public_assets and self._public_assets[name][1]["SKILL.md"] != digest:
+                return None
+            version = "sha256:" + digest
             # A search result carries the pinned public/workspace discovery
             # revision. Accept that value only for the first page; later
             # pages remain bound to the content hash returned by this load.
@@ -312,6 +359,17 @@ class CapabilityCatalog:
             return None
         end = min(len(content), offset + page_chars)
         skill_files: list[str] = []
+        if name in self._public_assets:
+            base, files = self._public_assets[name]
+            for relative, expected in sorted(files.items()):
+                target = self._pinned_file(base, relative, expected)
+                if target is None:
+                    return None
+                if relative != "SKILL.md":
+                    skill_files.append(str(target))
+            return Capability(item.name, item.aliases, item.description, content[offset:end], item.source,
+                              version, str(resolved), len(content), end if end < len(content) else None,
+                              tuple(skill_files))
         try:
             base = resolved.parent
             for candidate in sorted(base.rglob("*")):

@@ -30,28 +30,30 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-try:
-    from runtime.mimo_supervision import (
+if __package__:
+    from .mimo_supervision import (
         SupervisionInterrupt,
+        atomic_write_bytes,
         atomic_write_text,
         publish_checkpoint,
         supervision_fields,
     )
-except ModuleNotFoundError:
+else:
     from mimo_supervision import (
         SupervisionInterrupt,
+        atomic_write_bytes,
         atomic_write_text,
         publish_checkpoint,
         supervision_fields,
     )
-try:
-    from runtime.mimo_public_inference import (
+if __package__:
+    from .mimo_public_inference import (
         build_stage1_inference_support_wire,
         completion_verification_guidance,
         failure_recovery_guidance,
         select_effort_profile,
     )
-except ModuleNotFoundError:
+else:
     from mimo_public_inference import (
         build_stage1_inference_support_wire,
         completion_verification_guidance,
@@ -1521,6 +1523,8 @@ def preflight_budget(
     requested = request_kwargs.get("max_tokens")
     if type(requested) is not int or requested < 1:
         raise HarnessError("MIMO_OUTPUT_BUDGET_REQUIRED")
+    if "model" in request_kwargs or "messages" in request_kwargs:
+        raise HarnessError("MIMO_PREFLIGHT_BODY_BINDING_INVALID")
     payload = {"model": model, "messages": messages, **request_kwargs}
     payload["stream"] = False
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1559,8 +1563,21 @@ def preflight_budget(
     effective = result.get("effective_max_tokens")
     input_tokens = result.get("input_tokens")
     context_tokens = result.get("context_tokens")
-    if any(type(value) is not int or value < 0 for value in (effective, input_tokens, context_tokens)):
-        raise HarnessError("MIMO_PREFLIGHT_INVALID", result)
+    available = result.get("output_tokens_available")
+    echoed_requested = result.get("requested_max_tokens")
+    margin = result.get("margin_tokens")
+    expected_model = model.removeprefix("mimo9b/") if model.startswith("mimo9b//models/") else model
+    # The established Gate returns the canonical physical ID and exact native
+    # token arithmetic. Never admit a mismatched model, partial schema or a
+    # fabricated output ceiling. No provider body is persisted on this error.
+    if (result.get("object") != "chat.completion.input_tokens"
+            or result.get("model") != expected_model
+            or any(type(value) is not int for value in
+                   (effective,input_tokens,context_tokens,available,echoed_requested,margin))
+            or input_tokens < 1 or context_tokens < 1 or margin != 32
+            or echoed_requested != requested or available != context_tokens-input_tokens-margin
+            or available < min(256, requested) or effective != min(requested, available)):
+        raise HarnessError("MIMO_PREFLIGHT_INVALID")
     if expected_context_window is not None and context_tokens != expected_context_window:
         raise HarnessError(
             "MIMO_CONTEXT_WINDOW_MISMATCH",
@@ -1783,10 +1800,58 @@ def _collect_candidate(work_repo: Path, candidate_dir: Path, revision: str) -> d
         raise HarnessError("MIMO_CANDIDATE_COLLECTION_FAILED") from error
     patch_path = candidate_dir / "candidate.patch"
     status_path = candidate_dir / "candidate.status"
-    patch_path.write_bytes(patch)
-    status_path.write_text(status, encoding="utf-8")
+    atomic_write_text(status_path, status)
+    atomic_write_bytes(patch_path, patch)
     return {"revision": revision, "patch": str(patch_path), "status": str(status_path), "bytes": len(patch),
             "patch_sha256": hashlib.sha256(patch).hexdigest()}
+
+
+
+def _recover_checkpoint_candidate(candidate: dict[str, Any], candidate_checkpoints: list[dict[str, Any]]) -> dict[str, Any]:
+    """Recover an unaccepted checkpoint only after its recorded bytes agree.
+
+    The in-memory checkpoint record was created in this run. Old saved
+    receipts are unaffected; their resume binding is checked independently.
+    Neither a successful recovery nor a clean final workspace is approval.
+    """
+    if candidate["bytes"] != 0 or not candidate_checkpoints:
+        return candidate
+    checkpoint = candidate_checkpoints[-1]
+    final_patch = Path(candidate["patch"])
+    final_status = Path(candidate["status"])
+    step = checkpoint.get("step")
+    try:
+        if type(step) is not int or step < 1:
+            raise ValueError("invalid checkpoint step")
+        directory = final_patch.parent / "checkpoints"
+        patch_path = directory / f"step-{step:04d}.patch"
+        status_path = directory / f"step-{step:04d}.status"
+        if (Path(checkpoint["patch"]).absolute() != patch_path.absolute()
+                or Path(checkpoint["status"]).absolute() != status_path.absolute()
+                or directory.is_symlink() or patch_path.is_symlink() or status_path.is_symlink()):
+            raise ValueError("invalid checkpoint path")
+        patch = patch_path.read_bytes()
+        status = status_path.read_bytes()
+        if (not patch or type(checkpoint.get("bytes")) is not int
+                or len(patch) != checkpoint["bytes"]
+                or hashlib.sha256(patch).hexdigest() != checkpoint.get("patch_sha256")
+                or hashlib.sha256(status).hexdigest() != checkpoint.get("status_sha256")):
+            raise ValueError("checkpoint digest mismatch")
+    except (OSError, ValueError, TypeError, KeyError):
+        # Preserve the final empty candidate and the suspect checkpoint as
+        # separate evidence; do not claim that recorded bytes were recovered.
+        return {**candidate, "checkpoint_reuse": {
+            "status": "REJECTED", "reason": "MIMO_CHECKPOINT_INTEGRITY_FAILED", "step": step,
+        }}
+    # Publish each artifact atomically, then return identity for the existing
+    # atomic receipt writer. A write failure cannot publish a success receipt.
+    atomic_write_bytes(final_status, status)
+    atomic_write_bytes(final_patch, patch)
+    return {**candidate,
+            "bytes": len(patch),
+            "patch_sha256": checkpoint["patch_sha256"],
+            "source": "step_checkpoint",
+            "checkpoint_step": step}
 
 
 def _rejected_stream_output_total(request_metrics: list[dict[str, Any]] | None) -> int:
@@ -1896,27 +1961,19 @@ def _register_capability_tools() -> tuple[str, ...]:
     """
     from mimoagent.tools import BaseTool, ToolException, ToolOutput
     import mimoagent.tools.mimocode as mimo_tools
-    try:
-        from mimo_capabilities import CapabilityCatalog
-    except ModuleNotFoundError:
-        from runtime.mimo_capabilities import CapabilityCatalog
-    try:
-        from mimo_capabilities import capability_search_payload
-    except ModuleNotFoundError:
-        from runtime.mimo_capabilities import capability_search_payload
-    try:
+    # Package and direct Docker/CLI mode each stay in their own import
+    # family. A previously-loaded top-level alias must not silently replace
+    # the package's catalogue, repo map, or LSP policy at tool registration.
+    if __package__:
+        from .mimo_capabilities import CapabilityCatalog, capability_search_payload
+        from .mimo_repository import build_repo_map
+        from .mimo_lsp import lookup_lsp
+        from .mimo_public_context import read_budgeted
+    else:
+        from mimo_capabilities import CapabilityCatalog, capability_search_payload
         from mimo_repository import build_repo_map
-    except ModuleNotFoundError:
-        from runtime.mimo_repository import build_repo_map
-    try:
         from mimo_lsp import lookup_lsp
-    except ModuleNotFoundError:
-        from runtime.mimo_lsp import lookup_lsp
-    try:
         from mimo_public_context import read_budgeted
-    except ModuleNotFoundError:
-        from runtime.mimo_public_context import read_budgeted
-
 
     catalog = CapabilityCatalog("/workspace", public_roots=("/app/public-skills",))
 
@@ -2886,14 +2943,12 @@ def run_task(
     capability_tools = _register_capability_tools()
     if omit_skill_tools:
         capability_tools = tuple(name for name in capability_tools if name not in ("skill_search", "skill_load"))
-    try:
+    if __package__:
+        from .mimo_public_inference import detect_tool_call_streak
+        from .mimo_capabilities import CapabilityCatalog
+    else:
         from mimo_public_inference import detect_tool_call_streak
-    except ModuleNotFoundError:
-        from runtime.mimo_public_inference import detect_tool_call_streak
-    try:
         from mimo_capabilities import CapabilityCatalog
-    except ModuleNotFoundError:
-        from runtime.mimo_capabilities import CapabilityCatalog
     capability_catalog = CapabilityCatalog("/workspace", public_roots=("/app/public-skills",))
     tool_names = _mimocode_runtime_tool_names(task, capability_tools)
     tool_specs = _mimocode_tool_specs(tool_names)
@@ -3310,18 +3365,7 @@ def run_task(
             "candidate_stability_nudge": candidate_stability_events,
         }
         receipt["candidate"] = _collect_candidate(work, candidate_dir, revision)
-        if receipt["candidate"]["bytes"] == 0 and candidate_checkpoints:
-            checkpoint = candidate_checkpoints[-1]
-            final_patch = Path(receipt["candidate"]["patch"])
-            final_status = Path(receipt["candidate"]["status"])
-            shutil.copyfile(checkpoint["patch"], final_patch)
-            shutil.copyfile(checkpoint["status"], final_status)
-            receipt["candidate"].update({
-                "bytes": checkpoint["bytes"],
-                "patch_sha256": checkpoint["patch_sha256"],
-                "source": "step_checkpoint",
-                "checkpoint_step": checkpoint["step"],
-            })
+        receipt["candidate"] = _recover_checkpoint_candidate(receipt["candidate"], candidate_checkpoints)
         receipt["candidate_checkpoints"] = candidate_checkpoints
         receipt["checkpoint_write_failures"] = checkpoint_write_failures
         receipt["wall_seconds"] = round(time.monotonic() - started, 3)

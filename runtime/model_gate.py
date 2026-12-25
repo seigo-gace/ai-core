@@ -31,10 +31,27 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import yaml
 
+if __package__:
+    from .model_lane_resources import (LANE_RESOURCE_FIELDS, inspect_identity as lane_inspect_identity,
+        snapshot as lane_resource_snapshot, interval as lane_resource_interval, validate_receipt as validate_lane_receipt)
+else:
+    from model_lane_resources import (LANE_RESOURCE_FIELDS, inspect_identity as lane_inspect_identity,
+        snapshot as lane_resource_snapshot, interval as lane_resource_interval, validate_receipt as validate_lane_receipt)
+
+try:
+    from runtime.model_context_capacity import measured_context_capacity
+except ModuleNotFoundError as error:
+    if error.name not in ("runtime", "runtime.model_context_capacity"):
+        raise
+    from model_context_capacity import measured_context_capacity
+
 DEFAULT_POLICY = Path(__file__).with_name('model-policy.yaml')
 MAX_REQUEST_BYTES = 1024 * 1024
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 BACKEND_UNIX_DIRECTORY = '/run/ai-core-backend'
+PERSONAL_NATIVE_MODELS = frozenset({'deepseek4b', 'qwen38', 'dasd4b'})
+INFERENCE_SUPPORT_MODELS = PERSONAL_NATIVE_MODELS | {'mimo9b'}
+INFERENCE_SUPPORT_SCHEMA = 'gace.ai-core.inference-support/v1'
 
 
 class UnixBackendConnection(http.client.HTTPConnection):
@@ -85,11 +102,36 @@ def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
                          json.dumps(body, ensure_ascii=False).encode("utf-8"),
                          headers={"Content-Type": "application/json"})
             response = conn.getresponse()
+            mark(upstream_status=response.status)
+            # A bounded HTTPResponse.read(amt) can return EOF early even
+            # with valid JSON. Never treat a partial/ambiguous upstream
+            # envelope as the native tokenizer or context measurement.
+            lengths = response.headers.get_all("Content-Length", [])
+            encodings = response.headers.get_all("Transfer-Encoding", [])
+            declared_length = None
+            if (len(lengths) > 1 or len(encodings) > 1
+                    or (lengths and encodings)
+                    or (encodings and encodings[0].strip().lower() != "chunked")):
+                mark(failure_kind="invalid_response_framing")
+                raise AdmissionError(503, scope + "_TOKEN_BUDGET_INVALID")
+            if lengths:
+                if not re.fullmatch(r"[0-9]{1,10}", lengths[0].strip()):
+                    mark(failure_kind="invalid_response_framing")
+                    raise AdmissionError(503, scope + "_TOKEN_BUDGET_INVALID")
+                declared_length = int(lengths[0])
+                if declared_length > MAX_RESPONSE_BYTES:
+                    mark(failure_kind="response_too_large")
+                    raise AdmissionError(503, scope + "_TOKEN_BUDGET_UNAVAILABLE")
             raw = response.read(MAX_RESPONSE_BYTES + 1)
+            if declared_length is not None and len(raw) != declared_length:
+                mark(failure_kind="invalid_response_framing")
+                raise AdmissionError(503, scope + "_TOKEN_BUDGET_INVALID")
+            if len(raw) > MAX_RESPONSE_BYTES:
+                mark(failure_kind="response_too_large")
+                raise AdmissionError(503, scope + "_TOKEN_BUDGET_UNAVAILABLE")
             if optional and response.status in (404, 405):
                 mark(fallback="apply-template-tokenize", upstream_status=response.status)
                 return None
-            mark(upstream_status=response.status)
             if response.status != 200 or len(raw) > MAX_RESPONSE_BYTES:
                 mark(failure_kind="backend_http" if response.status != 200 else "response_too_large")
                 raise AdmissionError(503, scope + "_TOKEN_BUDGET_UNAVAILABLE")
@@ -97,6 +139,7 @@ def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
                 value = json.loads(raw)
             except (ValueError, UnicodeDecodeError) as exc:
                 mark(failure_kind="invalid_response", exception_type=type(exc).__name__)
+                raise AdmissionError(503, scope + "_TOKEN_BUDGET_INVALID") from exc
             if not isinstance(value, dict):
                 mark(failure_kind="invalid_response")
                 raise AdmissionError(503, scope + "_TOKEN_BUDGET_INVALID")
@@ -110,7 +153,8 @@ def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
     props = read("GET", "/props")
     settings = props.get("default_generation_settings")
     context = settings.get("n_ctx") if isinstance(settings, dict) else None
-    if type(context) is not int or context < 1 or props.get("total_slots") != 1:
+    if (type(context) is not int or context < 1
+            or type(props.get("total_slots")) is not int or props["total_slots"] != 1):
         mark(failure_kind="context_unverified")
         raise AdmissionError(503, scope + "_CONTEXT_UNVERIFIED")
     # Preserve the adopted 8192-token context limit even if the live backend
@@ -137,16 +181,15 @@ def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
         if not isinstance(tokens, list) or not tokens or any(type(t) is not int or t < 0 for t in tokens):
             raise AdmissionError(503, scope + "_TOKEN_COUNT_INVALID")
         input_tokens = len(tokens)
-    budget = context - input_tokens - 32
-    enough = budget >= min(256, requested)
+    capacity = measured_context_capacity(context_tokens=context,
+        input_tokens=input_tokens, requested_max_tokens=requested,
+        margin_tokens=32, min_output_tokens=256)
     if diagnostic is not None:
-        diagnostic.update(context_tokens=context, input_tokens=input_tokens,
-                          requested_max_tokens=requested,
-                          effective_max_tokens=min(requested, budget) if enough else 0)
-    if not enough:
+        diagnostic.update(capacity)
+    if capacity["effective_max_tokens"] == 0:
         mark(failure_kind="context_budget")
         raise AdmissionError(422, scope + "_CONTEXT_INSUFFICIENT")
-    return context, min(requested, budget)
+    return context, capacity["effective_max_tokens"]
 
 
 
@@ -171,6 +214,20 @@ def load_policy(path):
             raise ValueError('INVALID_SERVICE_NAME')
         if not isinstance(item, dict) or not isinstance(item.get('warm'), bool):
             raise ValueError('INVALID_MODEL_POLICY:' + model)
+        if ('native_direct_api' in item and (type(item['native_direct_api']) is not bool
+                or (item['native_direct_api'] and model not in INFERENCE_SUPPORT_MODELS))):
+            raise ValueError('INVALID_NATIVE_DIRECT_POLICY:' + model)
+        if 'native_inference_defaults' in item:
+            if item.get('native_direct_api') is not True:
+                raise ValueError('INVALID_NATIVE_INFERENCE_DEFAULTS:' + model)
+            try:
+                if __package__:
+                    from .personal_inference_profile import validate_native_inference_defaults
+                else:
+                    from personal_inference_profile import validate_native_inference_defaults
+                validate_native_inference_defaults(model,item['native_inference_defaults'])
+            except (ValueError,TypeError,OverflowError) as exc:
+                raise ValueError('INVALID_NATIVE_INFERENCE_DEFAULTS:' + model) from exc
         port = item.get('gate_port')
         if type(port) is not int or not (1024 <= port <= 65535):
             raise ValueError('INVALID_GATE_PORT:' + model)
@@ -188,7 +245,40 @@ def load_policy(path):
         raise ValueError("INVALID_WARM_RESTORE_POLICY")
     if policy.get("restore_warm") and sum(x["warm"] for x in models.values())>max_loaded:
         raise ValueError("WARM_RESIDENCY_EXCEEDS_POLICY")
+    personal_resource_profile = policy.get('personal_model_resource_profile', False)
+    if type(personal_resource_profile) is not bool:
+        raise ValueError('INVALID_PERSONAL_RESOURCE_PROFILE')
+    if personal_resource_profile:
+        if __package__:
+            from .personal_inference_profile import PERSONAL_IDENTITIES
+        else:
+            from personal_inference_profile import PERSONAL_IDENTITIES
+        if max_active > 2 or any(model not in PERSONAL_IDENTITIES or
+                models[model]['gate_port'] != PERSONAL_IDENTITIES[model][1] for model in models):
+            raise ValueError('INVALID_PERSONAL_RESOURCE_PROFILE')
+    shared = policy.get('parent_cpu_shared', False)
+    if type(shared) is not bool or (shared and (
+            not personal_resource_profile or not valid_shared_personal_models(models)
+            or max_loaded != 4 or max_active > 2)):
+        raise ValueError('INVALID_SHARED_PARENT_CPU_POLICY')
+    # The existing shared-profile error remains authoritative for its
+    # own exact profile. Non-shared personal policies cannot warm DASD either.
+    if personal_resource_profile and 'dasd4b' in models and models['dasd4b']['warm'] is not False:
+        raise ValueError('DASD_ON_DEMAND_WARM_FORBIDDEN')
     return policy
+
+
+def valid_shared_personal_models(models):
+    """PR12 exact four-model serving profile, narrowed to the Round3 guard.
+
+    PR12's optional cold legacy bridge and four-active policy are deliberately
+    not enabled: the current personal 9B-exclusive/two-4B admission remains.
+    """
+    return (set(models) == {'deepseek4b', 'qwen38', 'mimo9b', 'dasd4b'}
+            and {m for m, item in models.items() if item.get('warm')} ==
+                {'deepseek4b', 'qwen38', 'mimo9b'}
+            and all(type(item.get('warm')) is bool for item in models.values())
+            and all(item.get('exclusive_inference', False) is False for item in models.values()))
 
 
 def parse_bytes(value):
@@ -246,10 +336,35 @@ def model_specs_from_compose(path, policy):
         specs[model] = {'model_id':cmd[idx+1], 'gate_port':item['gate_port'],
                         'service':model, 'memory_limit_bytes':limit_bytes,
                         'cpu_limit':cpus, 'warm':item['warm']}
+        if policy.get('parent_cpu_shared') is True:
+            # PR12 exact shared-parent profile: child CPU ceilings are not
+            # exclusive allocations. Keep all source/runtime identities and
+            # the private UDS boundary. Never activate from a request.
+            if (svc.get('cgroup_parent') != 'ai-core.slice' or svc.get('cpuset') != '0-5'
+                    or not unix):
+                raise ValueError('SHARED_CPU_BACKEND_NOT_PARENT_BOUND:' + model)
+            if parse_bytes(str(svc.get('memswap_limit') or '')) != limit_bytes:
+                raise ValueError('SHARED_CPU_SWAP_LIMIT_MISMATCH:' + model)
+            specs[model]['parent_cpu_shared'] = True
+        if item.get('native_direct_api') is True:
+            # Default off; only a registered owner policy can activate this
+            # source candidate. The client label is not a security principal.
+            if model not in INFERENCE_SUPPORT_MODELS:
+                raise ValueError('INVALID_NATIVE_DIRECT_POLICY:' + model)
+            specs[model]['native_direct_api'] = True
+            if 'native_inference_defaults' in item:
+                specs[model]['native_inference_defaults'] = dict(item['native_inference_defaults'])
         if unix:
             specs[model]['backend_socket'] = expected_socket
         else:
             specs[model]['backend_port'] = int(parts[1])
+    if policy.get('personal_model_resource_profile') is True:
+        if __package__:
+            from .personal_inference_profile import validate_personal_model_spec
+        else:
+            from personal_inference_profile import validate_personal_model_spec
+        for model, spec in specs.items():
+            validate_personal_model_spec(model, spec)
     if len({bool(v.get('backend_socket')) for v in specs.values()}) > 1:
         raise ValueError('MIXED_BACKEND_TRANSPORT')
     tcp_ports = [v['backend_port'] for v in specs.values()
@@ -297,6 +412,27 @@ def verify_parent_budget(specs, policy, *, cgroup_root=Path('/sys/fs/cgroup'),
                                 reverse=True)[:count])
     maximum_cpu = sum(sorted((x['cpu_limit'] for x in specs.values()),
                              reverse=True)[:count])
+    if policy.get('parent_cpu_shared') is True:
+        # PR12 87c2b71/3a7aae4: aggregate child ceilings are not reserved CPU;
+        # the actual six-core kernel parent quota is the limit.  Preserve the
+        # exact registered resident RAM bound and current personal active guard.
+        # A newer measured eight-core contract must be separately authorized,
+        # not inferred from this historical candidate.
+        if (policy.get('personal_model_resource_profile') is not True
+                or not valid_shared_personal_models(specs)
+                or count != 4 or type(policy.get('max_active')) is not int
+                or not 1 <= policy['max_active'] <= 2
+                or not all(s.get('parent_cpu_shared') is True for s in specs.values())
+                or int(period) <= 0 or int(quota) != 6 * int(period)
+                or mem_high > 34 * 1024**3 or mem_max > 36 * 1024**3
+                or maximum_memory > mem_high
+                or any(s['cpu_limit'] > cpu_cores for s in specs.values())):
+            raise AdmissionError(409, 'SHARED_PARENT_BUDGET_INVALID')
+        # Only the owner policy and real parent/child readbacks qualify this
+        # arithmetic.  Do not change cgroups or claim 4 simultaneous requests.
+        maximum_cpu = min(maximum_cpu, cpu_cores)
+    elif any(s.get('parent_cpu_shared') for s in specs.values()):
+        raise AdmissionError(409, 'SHARED_PARENT_BUDGET_INVALID')
     if maximum_memory > mem_max or maximum_cpu > cpu_cores + 0.01:
         raise AdmissionError(409, 'CONFIGURED_RESIDENTS_EXCEED_PARENT_BUDGET')
     return {'parent_memory_max':mem_max, 'parent_memory_high':mem_high,
@@ -381,6 +517,7 @@ class ExistingContainerDriver:
         self.timeout = timeout
         self.adapter_boots={}
         self.adapter_folder=None
+        self.lane_inspect_identities = {}
 
     def _run(self, *args):
         result = subprocess.run(['docker', *args], capture_output=True, text=True,
@@ -391,6 +528,15 @@ class ExistingContainerDriver:
 
     def assert_retired_backends_stopped(self, specs):
         """The two-model production policy must not hide legacy residents."""
+        if specs and all(s.get('parent_cpu_shared') is True for s in specs.values()):
+            # PR12 serving-only transition: no unaccounted legacy model or
+            # existing training owner may remain running beside the personal set.
+            running=set(self._run("ps","--format","{{.Names}}").splitlines())
+            if "ai-core-training-owner" in running:
+                raise AdmissionError(409,"TRAINING_OWNER_STILL_RUNNING")
+            if running & {"ai-granite","ai-qwen3","ai-ministral","ai-coder","ai-qwen35"}:
+                raise AdmissionError(409,"RETIRED_BACKEND_STILL_RUNNING")
+            return
         if set(specs) != {"coder","qwen35"}:
             return
         running=set(self._run("ps","--filter","label=com.docker.compose.project=ai-core",
@@ -420,6 +566,11 @@ class ExistingContainerDriver:
             raise AdmissionError(409, 'BACKEND_MEMORY_LIMIT_MISMATCH')
         if int(hc.get('NanoCpus') or 0) != round(spec['cpu_limit']*1_000_000_000):
             raise AdmissionError(409, 'BACKEND_CPU_LIMIT_MISMATCH')
+        if spec.get('parent_cpu_shared') is True:
+            if hc.get('CpusetCpus') != '0-5':
+                raise AdmissionError(409, 'BACKEND_CPUSET_MISMATCH')
+            if type(hc.get('MemorySwap')) is not int or hc['MemorySwap'] != spec['memory_limit_bytes']:
+                raise AdmissionError(409, 'BACKEND_MEMORY_SWAP_LIMIT_MISMATCH')
         ports = (hc.get('PortBindings') or {}).get('8080/tcp') or []
         if spec.get('backend_socket'):
             if any(value for value in (hc.get('PortBindings') or {}).values()):
@@ -441,11 +592,25 @@ class ExistingContainerDriver:
             if ('--host' not in cmd or cmd.index('--host')+1 >= len(cmd) or
                     cmd[cmd.index('--host')+1] != spec['backend_socket']):
                 raise AdmissionError(409, 'BACKEND_UNIX_LISTENER_MISMATCH')
+        # Existing verified Docker inspect is already in admission. Retain
+        # only immutable identity of the lane; no additional inspect per call.
+        self.lane_inspect_identities[spec['service']] = lane_inspect_identity(container)
         return container
 
-    def running(self, spec):
+    def lane_resource_observation(self,spec):
+        identity = self.lane_inspect_identities.get(spec['service'])
+        if identity is None:
+            return None
         try:
-            return self._inspect(spec).get('State',{}).get('Running') is True
+            parent = parent_cgroup_folder()
+        except (AdmissionError,OSError,ValueError,subprocess.TimeoutExpired):
+            return None
+        result = lane_resource_snapshot(parent,identity)
+        return result if self.lane_inspect_identities.get(spec['service']) == identity else None
+
+    def _running_state(self, spec):
+        try:
+            return self._inspect(spec).get('State',{})
         except AdmissionError:
             # A crash between Compose stop/create can leave just the target
             # absent. Only a real SWITCHING marker and a positive Docker
@@ -455,8 +620,37 @@ class ExistingContainerDriver:
                 except AdmissionError as route_error:
                     if route_error.code=="ADAPTER_SWITCH_RECOVERY_REQUIRED":
                         existing=self._run("ps","-a","--filter","name=^/ai-"+spec["service"]+"$","--format","{{.ID}}")
-                        if existing=="":return False
+                        if existing=="":return {'Running':False}
             raise
+
+    def running(self, spec):
+        # Residency is separate from admission. An unhealthy resident is
+        # still running and must not be treated as an absent/cold model.
+        return self._running_state(spec).get('Running') is True
+
+    def running_for_admission(self, spec):
+        """Use the same validated Docker inspect, not a second stale cache."""
+        state = self._running_state(spec)
+        if not isinstance(state, dict) or type(state.get('Running')) is not bool:
+            raise AdmissionError(503, 'BACKEND_STATE_UNVERIFIED')
+        if state['Running'] is False:
+            return False
+        health = state.get('Health')
+        if 'Health' in state:
+            status = health.get('Status') if isinstance(health, dict) else None
+            if status == 'healthy':
+                return True
+            if status == 'unhealthy':
+                raise AdmissionError(503, 'BACKEND_UNHEALTHY')
+            if status == 'starting':
+                raise AdmissionError(503, 'BACKEND_HEALTH_STARTING')
+            raise AdmissionError(503, 'BACKEND_HEALTH_UNVERIFIED')
+        # The older managed Compose has no Docker healthcheck. Reuse its
+        # existing private HTTP health probe rather than assume readiness.
+        # The registered shared personal profile requires Docker health.
+        if spec.get('parent_cpu_shared') is True or not self.healthy(spec):
+            raise AdmissionError(503, 'BACKEND_HEALTH_UNVERIFIED')
+        return True
 
     def _clear_stale_private_socket(self, spec):
         """Remove only an orphan Unix listener left by a stopped backend.
@@ -754,13 +948,162 @@ def validate_training_coexecution_capacity(*, owner_limit, owner_swap_limit,
     return True
 
 
+# Optional content-free telemetry is additive to the existing v1 metric journal.
+_NATIVE_METRIC_FIELDS = ('first_generation_ms', 'prompt_tokens', 'reasoning_tokens',
+                         'cached_prompt_tokens', 'backend_prefill_ms', 'backend_decode_ms')
+
+
+def _provider_metric_number(value, *, fractional=False):
+    if ((type(value) is int or (fractional and type(value) is float))
+            and 0 <= value <= 86_400_000 and math.isfinite(value)):
+        return value
+    return None
+
+
+def provider_usage_counts(payload):
+    """Individual observed counts for existing budget refusal, not metering."""
+    usage = payload.get('usage')
+    if not isinstance(usage,dict):
+        return None,None
+    return (_provider_metric_number(usage.get('prompt_tokens')),
+            _provider_metric_number(usage.get('completion_tokens')))
+
+
+def reconcile_provider_cache(metrics):
+    # Two explicit provider cache counters may corroborate, never infer one
+    # from the other or treat an inconsistent counter as physical KV proof.
+    cached=metrics.get('cached_prompt_tokens')
+    reported=metrics.get('_provider_cache_n')
+    if cached is not None and reported is not None and cached!=reported:
+        metrics['cached_prompt_tokens']=None
+    return metrics
+
+
+def observed_provider_metrics(payload):
+    """Only consistent provider-reported numbers; no inherited invalid fields."""
+    result = {}
+    if 'usage' in payload:
+        usage = payload.get('usage')
+        pt,ct = provider_usage_counts(payload)
+        token_details = usage.get('completion_tokens_details') if isinstance(usage,dict) else None
+        prompt_details = usage.get('prompt_tokens_details') if isinstance(usage,dict) else None
+        # total_tokens is optional in older providers. If explicitly supplied
+        # and contradictory, individual values cannot certify total usage.
+        if isinstance(usage,dict) and 'total_tokens' in usage:
+            total=_provider_metric_number(usage['total_tokens'])
+            if total is None or pt is None or ct is None or total!=pt+ct:
+                pt=ct=None
+        result['prompt_tokens'] = pt
+        result['output_tokens'] = ct
+        thinking = _provider_metric_number(token_details.get('reasoning_tokens')) if isinstance(token_details,dict) else None
+        result['reasoning_tokens'] = thinking if thinking is not None and ct is not None and thinking <= ct else None
+        cached = _provider_metric_number(prompt_details.get('cached_tokens')) if isinstance(prompt_details,dict) else None
+        result['cached_prompt_tokens'] = cached if cached is not None and pt is not None and cached <= pt else None
+    if 'timings' in payload:
+        timings = payload.get('timings')
+        for name,key in (('backend_prefill_ms','prompt_ms'),('backend_decode_ms','predicted_ms')):
+            result[name] = _provider_metric_number(timings.get(key),fractional=True) if isinstance(timings,dict) else None
+        # Internal comparison-only value; never added to the journal schema.
+        result['_provider_cache_n']=_provider_metric_number(timings.get('cache_n')) if isinstance(timings,dict) else None
+    return reconcile_provider_cache(result)
+
+
+class NativeTerminalMetrics:
+    """Keep only terminal provider measurements for admitted native streams.
+
+    An interim delta's usage/timings, even numeric, are not a completed
+    inference measurement. A finish chunk or an explicit usage-only chunk
+    can start the terminal accounting suffix. Later generated choices reset
+    it. An explicit invalid receipt replaces previous values with unknown.
+    This observes the existing SSE wire; no model invocation or content store.
+    """
+    def __init__(self):
+        self.values={}
+        self.terminal=False
+
+    def invalidate(self):
+        self.values.clear()
+        self.terminal=False
+
+    def observe(self,payload):
+        if 'error' in payload:
+            self.invalidate()
+            return
+        choices=payload.get('choices')
+        if isinstance(choices,list):
+            if choices:
+                if self.terminal and observed_stream_token_kinds(payload)[1]:
+                    self.invalidate()
+                if not all(isinstance(choice,dict) and choice.get('finish_reason') in
+                        ('stop','length','tool_calls','function_call','content_filter') for choice in choices):
+                    # Even a premature finish or usage-only event is superseded
+                    # if the provider resumes a choice before actual transport end.
+                    self.invalidate()
+                    return
+                self.terminal=True
+            elif 'usage' in payload:
+                self.terminal=True
+        elif 'choices' in payload:
+            self.invalidate()
+            return
+        if self.terminal:
+            self.values.update(observed_provider_metrics(payload))
+            reconcile_provider_cache(self.values)
+
+    def snapshot(self):
+        return reconcile_provider_cache(dict(self.values))
+
+
+def observed_stream_token_kinds(payload):
+    """Visible content TTFT and earliest native generated segment are distinct."""
+    content = False
+    generated = False
+    choices = payload.get('choices')
+    if not isinstance(choices,list): return content,generated
+    for choice in choices:
+        delta = choice.get('delta') if isinstance(choice,dict) else None
+        if not isinstance(delta,dict): continue
+        visible = isinstance(delta.get('content'),str) and bool(delta['content'])
+        content = content or visible
+        generated = generated or visible or any(isinstance(delta.get(key),str) and bool(delta[key])
+                                                  for key in ('reasoning_content','reasoning'))
+        calls = delta.get('tool_calls')
+        if isinstance(calls,list):
+            for call in calls:
+                if not isinstance(call,dict): continue
+                fn = call.get('function')
+                if isinstance(fn,dict) and any(isinstance(fn.get(key),str) and bool(fn[key])
+                                                 for key in ('name','arguments')):
+                    generated = True
+    return content,generated
+
+
 class Coordinator:
     """All model-specific API listeners share one lease/capacity owner."""
     def __init__(self, specs, driver, max_loaded=2, max_active=2, idle_seconds=120,
                  start_timeout=180, clock=time.monotonic,
-                 handoff_budget_check=None, restore_warm=False):
+                 handoff_budget_check=None, restore_warm=False, personal_model_resource_profile=False):
         if not (1 <= max_loaded <= len(specs) and 1 <= max_active <= max_loaded):
             raise ValueError('INVALID_ADMISSION_LIMITS')
+        if type(personal_model_resource_profile) is not bool:
+            raise ValueError('INVALID_PERSONAL_RESOURCE_PROFILE')
+        if personal_model_resource_profile:
+            if __package__:
+                from .personal_inference_profile import validate_personal_model_spec
+            else:
+                from personal_inference_profile import validate_personal_model_spec
+            if max_active > 2:
+                raise ValueError('INVALID_PERSONAL_RESOURCE_PROFILE')
+            for model, spec in specs.items():
+                validate_personal_model_spec(model, spec)
+        self.personal_model_resource_profile = personal_model_resource_profile
+        self.parent_cpu_shared = bool(specs) and all(s.get('parent_cpu_shared') is True for s in specs.values())
+        if any(s.get('parent_cpu_shared') for s in specs.values()) and (
+                not self.parent_cpu_shared or not personal_model_resource_profile
+                or not valid_shared_personal_models(specs) or max_loaded != 4):
+            raise ValueError('INVALID_SHARED_PARENT_CPU_POLICY')
+        if personal_model_resource_profile and 'dasd4b' in specs and specs['dasd4b'].get('warm') is not False:
+            raise ValueError('DASD_ON_DEMAND_WARM_FORBIDDEN')
         self.specs, self.driver = specs, driver
         self.restore_warm = restore_warm
         self.max_loaded, self.max_active = max_loaded, max_active
@@ -795,13 +1138,21 @@ class Coordinator:
         self.metric_journal_state = 'IN_MEMORY'
 
     def record_inference(self, model, elapsed_ms, success, *,
-                         first_token_ms=None, output_tokens=None):
+                         first_token_ms=None, output_tokens=None, provider_metrics=None, lane_observation=None):
         """Store numbers only, never client, prompt, answer, or headers."""
         if model not in self.specs:
             return
         sample = {'model': model, 'elapsed_ms': max(0, int(elapsed_ms)),
                   'success': bool(success), 'first_token_ms': first_token_ms,
                   'output_tokens': output_tokens}
+        provider_metrics = provider_metrics or {}
+        for field in _NATIVE_METRIC_FIELDS:
+            sample[field] = _provider_metric_number(provider_metrics.get(field),
+                            fractional=field in ('backend_prefill_ms','backend_decode_ms'))
+        # Extend the existing in-memory sample only. Old schema-v1 readers
+        # strictly reject new keys, so never persist new resource fields.
+        if success:
+            sample.update(validate_lane_receipt(lane_observation)['metrics'])
         with self.metric_lock:
             self.metric_samples.append(sample)
             self._persist_metric_samples()
@@ -826,8 +1177,8 @@ class Coordinator:
                 return
             try:
                 with os.fdopen(fd, 'rb') as stream:
-                    raw = stream.read(65537)
-                if len(raw) > 65536:
+                    raw = stream.read(262145)
+                if len(raw) > 262144:
                     raise ValueError('METRIC_FILE_TOO_LARGE')
                 payload = json.loads(raw.decode('utf-8'))
                 samples = payload['samples']
@@ -836,19 +1187,23 @@ class Coordinator:
                         not isinstance(samples, list) or len(samples) > 256):
                     raise ValueError('METRIC_SCHEMA_INVALID')
                 for sample in samples:
-                    if not isinstance(sample, dict) or set(sample) != {
-                            'model', 'elapsed_ms', 'success',
-                            'first_token_ms', 'output_tokens'}:
+                    required = {'model', 'elapsed_ms', 'success', 'first_token_ms', 'output_tokens'}
+                    if (not isinstance(sample,dict) or not required <= set(sample)
+                            or set(sample)-required-set(_NATIVE_METRIC_FIELDS)):
                         raise ValueError('METRIC_FIELDS_INVALID')
+                    for field in _NATIVE_METRIC_FIELDS:
+                        # Older same-schema observations remain UNKNOWN, not
+                        # zero or retroactively inferred from visible TTFT.
+                        sample.setdefault(field,None)
                     if (sample['model'] not in self.specs or
                             type(sample['elapsed_ms']) is not int or
                             not 0 <= sample['elapsed_ms'] <= 86_400_000 or
                             type(sample['success']) is not bool):
                         raise ValueError('METRIC_VALUES_INVALID')
-                    for field in ('first_token_ms', 'output_tokens'):
+                    for field in ('first_token_ms', 'output_tokens', *_NATIVE_METRIC_FIELDS):
                         v = sample[field]
-                        if v is not None and (type(v) is not int or
-                                              not 0 <= v <= 86_400_000):
+                        if v is not None and _provider_metric_number(v,
+                                fractional=field in ('backend_prefill_ms','backend_decode_ms')) is None:
                             raise ValueError('METRIC_VALUES_INVALID')
                 self.metric_samples.extend(samples)
             except (OSError, UnicodeError, ValueError, TypeError, KeyError):
@@ -861,7 +1216,8 @@ class Coordinator:
         # Called only under metric_lock. Atomic replace prevents partial
         # JSON when Gate is terminated, and samples never contain text.
         temp = self.metric_journal.with_suffix('.tmp')
-        payload = json.dumps({'schema': 1, 'samples': list(self.metric_samples)},
+        payload = json.dumps({'schema': 1, 'samples': [
+            {k:v for k,v in row.items() if k not in LANE_RESOURCE_FIELDS} for row in self.metric_samples]},
                              separators=(',', ':'), sort_keys=True).encode('utf-8')
         try:
             fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC |
@@ -905,8 +1261,19 @@ class Coordinator:
                              'stream_first_token_ms_p95': percentile(first, .95),
                              'effective_output_tps_p50': percentile(rates, .50),
                              'effective_output_tps_p95': percentile(rates, .95)}
+            for field in _NATIVE_METRIC_FIELDS:
+                values = [row.get(field) for row in successful if row.get(field) is not None]
+                result[model][field+'_p50'] = percentile(values,.50)
+                result[model][field+'_p95'] = percentile(values,.95)
+            lanes = [row for row in successful if all(field in row for field in LANE_RESOURCE_FIELDS)]
+            result[model]['lane_resource_observed_samples'] = len(lanes)
+            for field in LANE_RESOURCE_FIELDS:
+                values = [row[field] for row in lanes]
+                result[model][field+'_p50'] = percentile(values,.50)
+                result[model][field+'_p95'] = percentile(values,.95)
         return {'window_capacity': 256, 'window_completed': len(samples),
                 'persistence': self.metric_journal_state,
+                'lane_resource_observation_persistence':'IN_MEMORY_ONLY',
                 'model_metrics': result}
 
     def _persist_leases(self):
@@ -1061,6 +1428,16 @@ class Coordinator:
             # A model-specific caller obtains its own kernel lease.
             if model is not None and model not in self.specs:
                 raise AdmissionError(404, "UNKNOWN_MODEL")
+            if self.parent_cpu_shared and model is not None:
+                # PR12 1714697: serving-only personal models reuse the shared
+                # writer exclusion scope instead of opening a nonexistent
+                # model-specific training lock. Existing owner/intent rules
+                # remain; any pending training blocks this serving profile.
+                with model_resource_lock(self.resource_folder, scope="writer"):
+                    if pending_training_model(self.resource_folder) is not None:
+                        raise AdmissionError(429, "TRAINING_DISPATCH_PENDING")
+                    yield
+                return
             with model_resource_lock(self.resource_folder, scope=model if model is not None else "writer"):
                 # Re-read after acquiring the model lease. A reservation may
                 # have been committed while this caller waited for that lease.
@@ -1128,6 +1505,10 @@ class Coordinator:
                     for scope in TRAINING_LOCK_SCOPES:
                         with model_resource_lock(folder, initialize=True, scope=scope):
                             pass
+                guard = model_resource_lock(folder, exclusive=True, scope="writer")
+            elif self.parent_cpu_shared and scoped_training_locks_ready(folder):
+                # Serving-only cutover must not rewrite the existing lease
+                # journal while an old scoped training writer is active.
                 guard = model_resource_lock(folder, exclusive=True, scope="writer")
             else:
                 guard = contextlib.nullcontext()
@@ -1274,14 +1655,20 @@ class Coordinator:
                 response = connection.getresponse()
                 if response.status != 200:
                     return False
-                records = json.loads(response.read(65536).decode('utf-8'))
+                raw = response.read(65537)
+                declared = response.getheader('Content-Length',None)
+                # An idle-looking JSON prefix is not an independent slot
+                # observation if bounded HTTP framing is incomplete.
+                if len(raw)>65536 or (declared is not None and int(declared)!=len(raw)):
+                    return False
+                records = json.loads(raw.decode('utf-8'))
                 return (isinstance(records, list) and len(records) > 0 and
                         all(isinstance(slot, dict) and
                             type(slot.get('is_processing')) is bool and
                             not slot['is_processing'] for slot in records))
             finally:
                 connection.close()
-        except (OSError, ValueError, TypeError, TimeoutError):
+        except (OSError, ValueError, TypeError, TimeoutError, UpstreamHTTPException):
             return False
 
     def recover_orphans(self):
@@ -1292,12 +1679,12 @@ class Coordinator:
         # Do not infer idle status from /health. Require two independent
         # /slots observations; lack of a supported slots API fails closed.
         with self.lock:
-            candidates = list(self.orphaned)
+            candidates = [m for m in self.orphaned if not self.active[m]]
         for model in candidates:
             running = self.driver.running(self.specs[model])
             idle = not running or self._backend_slots_idle(model)
             with self.lock:
-                if model not in self.orphaned:
+                if model not in self.orphaned or self.active[model]:
                     continue
                 self.orphan_idle_samples[model] = (
                     self.orphan_idle_samples.get(model, 0) + 1 if idle else 0)
@@ -1352,7 +1739,8 @@ class Coordinator:
         if target in loaded:
             return evicted
         while len(loaded) >= self.max_loaded:
-            idle = [m for m in loaded if self.active[m] == 0 and m != target and m not in self.orphaned]
+            idle = [m for m in loaded if self.active[m] == 0 and m != target and m not in self.orphaned
+                    and not (self.parent_cpu_shared and self.restore_warm and self.specs[m]['warm'])]
             if not idle:
                 raise AdmissionError(429, 'ALL_RESIDENT_MODELS_LEASED')
             victim = min(idle,key=lambda m:(self.specs[m]['warm'],self.used[m] or 0,m))
@@ -1397,6 +1785,22 @@ class Coordinator:
             guard.__exit__(None, None, None)
             raise
 
+    def _assert_personal_resource_admission(self, model, *, own_transition=False):
+        # Existing Coordinator lock must be held. Keep all lifecycle,
+        # semaphore, journal and queue effects with this same owner.
+        if not self.personal_model_resource_profile:
+            return
+        if __package__:
+            from .personal_inference_profile import personal_lease_conflict
+        else:
+            from personal_inference_profile import personal_lease_conflict
+        transitioning = self.transitioning - ({model} if own_transition else set())
+        code = personal_lease_conflict(model,
+            (name for name, active in self.active.items() if active),
+            self.orphaned, transitioning)
+        if code is not None:
+            raise AdmissionError(429, code)
+
     def _acquire(self, model, *, warm_only=False):
         if model not in self.specs:
             raise AdmissionError(404, 'UNKNOWN_MODEL')
@@ -1421,7 +1825,18 @@ class Coordinator:
                 raise AdmissionError(429, 'GLOBAL_CONCURRENCY_LIMIT')
             if model in self.transitioning:
                 raise AdmissionError(429, 'MODEL_TRANSITION_BUSY')
-            if self.driver.running(spec):
+            self._assert_personal_resource_admission(model)
+            # Only this warm admission check differs from residency.
+            # Keep the existing resource/Coordinator lock, and fail before
+            # taking a lease, persisting, or entering the generation handler.
+            admission_running = getattr(self.driver, 'running_for_admission', None)
+            if callable(admission_running):
+                warm_running = admission_running(spec)
+            else:
+                warm_running = self.driver.running(spec)
+                if warm_running and not self.driver.healthy(spec):
+                    raise AdmissionError(503, 'BACKEND_HEALTH_UNVERIFIED')
+            if warm_running:
                 if not self.semaphore.acquire(blocking=False):
                     raise AdmissionError(429, 'GLOBAL_CONCURRENCY_LIMIT')
                 self.active[model] += 1
@@ -1455,6 +1870,7 @@ class Coordinator:
             else:
                 raise AdmissionError(503, 'MODEL_START_TIMEOUT')
             with self.lock:
+                self._assert_personal_resource_admission(model, own_transition=True)
                 if not self.semaphore.acquire(blocking=False):
                     raise AdmissionError(429, 'GLOBAL_CONCURRENCY_LIMIT')
                 semaphore_acquired = True
@@ -1478,6 +1894,20 @@ class Coordinator:
         finally:
             with self.lock:
                 self.transitioning.discard(model)
+
+    def reserve_uncertain_generation(self, model):
+        """Keep the existing slot reservation after ambiguous native transport.
+
+        Called inside the active lease, before releasing it. Its already
+        durable active journal count protects a crash before release. The
+        ordinary release persists the same reservation as an orphan instead
+        of advertising an idle slot. Only existing /slots recovery clears it.
+        """
+        with self.lock:
+            if self.active.get(model, 0) != 1:
+                raise RuntimeError('UNKNOWN_GENERATION_WITHOUT_LEASE')
+            self.orphaned.add(model)
+            self.orphan_idle_samples.pop(model, None)
 
     def release(self, model):
         with self.lock:
@@ -1647,10 +2077,13 @@ class Coordinator:
         # Parent CPU quota governs active inference, not the number of
         # idle-but-resident models during a short handoff.
         budget = verify_parent_budget(
-            self.specs, {'max_resident': self.max_active})
+            self.specs, {'max_resident': self.max_loaded if self.parent_cpu_shared else self.max_active,
+                         **({'max_active': self.max_active,'parent_cpu_shared':True,
+                             'personal_model_resource_profile':self.personal_model_resource_profile}
+                            if self.parent_cpu_shared else {})})
         projected = sum(sorted(
             (item['memory_limit_bytes'] for item in self.specs.values()),
-            reverse=True)[:3])
+            reverse=True)[:max(3,self.max_loaded) if self.parent_cpu_shared else 3])
         if projected > budget['parent_memory_max']:
             raise AdmissionError(409, 'HANDOFF_MEMORY_CEILING_EXCEEDED')
         # A theoretical 3-container ceiling is insufficient when other
@@ -1705,6 +2138,10 @@ class Coordinator:
         The existing ready model remains usable. A handoff reservation is
         explicitly owner-bound and short-lived; a second transition is denied.
         """
+        # Personal DASD has no speculative handoff/pre-warm route. Its only
+        # model activation is the existing admitted direct advisory/owner probe.
+        if self.personal_model_resource_profile and 'dasd4b' in (previous,target):
+            raise AdmissionError(403,'DASD_ON_DEMAND_ADVISORY_REQUIRED')
         if previous not in self.specs or target not in self.specs or previous == target:
             raise AdmissionError(422, 'INVALID_HANDOFF_MODELS')
         if not isinstance(owner, str) or not owner or len(owner) > 128:
@@ -1723,6 +2160,8 @@ class Coordinator:
             if len(loaded) > self.max_loaded:
                 raise AdmissionError(409, 'HANDOFF_RESIDENCY_NOT_READY')
             needs_start = target not in loaded
+            if needs_start:
+                self._assert_personal_resource_admission(target)
             if len(loaded) + int(needs_start) > 3:
                 raise AdmissionError(409, 'HANDOFF_CAPACITY_EXCEEDED')
             # Reserve under the mutex; the potentially slow parent cgroup
@@ -1942,6 +2381,535 @@ class Coordinator:
         raise AdmissionError(503, 'REAPER_TRANSITION_LIMIT')
 
 
+def native_direct_profile_enabled(spec, model):
+    """Existing owner policy selects this specialist API; never on by default."""
+    return model in PERSONAL_NATIVE_MODELS and spec.get('native_direct_api') is True
+
+
+def assert_personal_dasd_on_demand(coordinator, model, client, payload):
+    """Advisory/owner qualification is a native request class, not proof of difficulty.
+
+    The existing authenticated endpoint and owner policy remain authority.
+    The client and purpose labels are routing constraints, not credentials.
+    Run this before token counting or acquiring a cold model lease.
+    """
+    if model != 'dasd4b' or not coordinator.personal_model_resource_profile:
+        return
+    support=payload.get('ai_core_inference')
+    if (client != 'debug-ai'
+            or not native_direct_profile_enabled(coordinator.specs[model],model)
+            or not isinstance(support,dict)
+            or support.get('purpose') not in ('advisory','qualification')):
+        raise AdmissionError(403,'DASD_ON_DEMAND_ADVISORY_REQUIRED')
+
+
+def validate_native_owner_controls(payload):
+    """Keep a single canonical admitted output/context/identity contract.
+
+    llama.cpp b13409 server-common.cpp L1765-1772 forwards native fields
+    and lets n_predict override max_tokens. server-schema.cpp L46-70
+    also aliases max_completion_tokens and n/n_cmpl. A receipt limited to
+    max_tokens / one existing lease cannot authorize a second bound, slot,
+    weight, context-shift or template-owned thinking-tag override.
+    Preserve canonical sampling, cache_prompt, Tool/response schemas and
+    reasoning-budget/format/effort controls. No physical application claim.
+    """
+    if any(key in payload for key in ('n_predict','max_completion_tokens')):
+        raise AdmissionError(422,'NATIVE_DIRECT_OUTPUT_BUDGET_ALIAS_FORBIDDEN')
+    if ('n_cmpl' in payload or ('n' in payload and (type(payload['n']) is not int or payload['n']!=1))):
+        raise AdmissionError(422,'NATIVE_DIRECT_COMPLETION_COUNT_INVALID')
+    if any(key in payload for key in ('id_slot','slot_id','n_keep','n_discard','n_cache_reuse')):
+        raise AdmissionError(422,'NATIVE_DIRECT_CONTEXT_OVERRIDE_NOT_AUTHORIZED')
+    if 'lora' in payload:
+        raise AdmissionError(422,'ADAPTER_OVERRIDE_NOT_AUTHORIZED')
+    if any(key in payload for key in ('reasoning_budget_start_tag','reasoning_budget_end_tag','reasoning_budget_end_tags')):
+        raise AdmissionError(422,'NATIVE_DIRECT_REASONING_TAG_OVERRIDE_FORBIDDEN')
+
+
+def validate_native_direct_payload(model, payload, reserve_header):
+    """Admit a budget intent; this is not proof of backend thinking execution."""
+    validate_native_owner_controls(payload)
+    requested = payload.get('max_tokens')
+    if type(requested) is not int or requested < 1:
+        raise AdmissionError(422, 'LOCAL_CHAT_TOKEN_BUDGET_INVALID')
+    fields = [key for key in ('reasoning_budget_tokens', 'thinking_budget_tokens') if key in payload]
+    if 'reasoning_budget' in payload or len(fields) > 1:
+        raise AdmissionError(422, 'NATIVE_DIRECT_REASONING_BUDGET_INVALID')
+    if model == 'dasd4b':
+        if (payload.get('tools') or payload.get('functions')
+                or payload.get('tool_choice') not in (None, 'none')
+                or payload.get('function_call') not in (None, 'none')
+                or any(isinstance(message, dict) and (message.get('role') in ('tool','function')
+                         or message.get('tool_calls') or message.get('function_call'))
+                       for message in (payload.get('messages') if isinstance(payload.get('messages'),list) else []))):
+            raise AdmissionError(422, 'NATIVE_DIRECT_TOOLS_NOT_SUPPORTED')
+        if not fields:
+            raise AdmissionError(422, 'NATIVE_DIRECT_REASONING_BUDGET_INVALID')
+    if fields:
+        budget = payload[fields[0]]
+        if type(budget) is not int or not 0 <= budget < requested:
+            raise AdmissionError(422, 'NATIVE_DIRECT_REASONING_BUDGET_INVALID')
+        if (not isinstance(reserve_header, str) or not re.fullmatch(r'[1-9][0-9]{0,8}', reserve_header)
+                or budget + int(reserve_header) > requested):
+            raise AdmissionError(422, 'NATIVE_DIRECT_ANSWER_RESERVE_INVALID')
+    elif reserve_header is not None:
+        raise AdmissionError(422, 'NATIVE_DIRECT_ANSWER_RESERVE_INVALID')
+
+
+
+
+COVE_SCHEMA = 'gace.ai-core.independent-cove/v1'
+
+
+def bounded_mimo_phase_question(spec,model,client,payload,phase_key,purpose,prefix):
+    support = payload.get('ai_core_inference')
+    if model != 'mimo9b' or client != 'debug-ai' or spec.get('native_direct_api') is not True:
+        raise AdmissionError(403,prefix+'_NOT_ADMITTED')
+    if (not isinstance(support,dict) or support.get('purpose') != purpose
+            or support.get('budget_mode') not in (('explicit','auto') if phase_key=='ai_core_reflection' else ('explicit',))
+            or payload.get('stream',False) is not False):
+        raise AdmissionError(422,prefix+'_REQUEST_INVALID')
+    allowed = {'model','messages','max_tokens','stream','ai_core_inference',phase_key,
+        'reasoning_budget_tokens','thinking_budget_tokens','cache_prompt','chat_template_kwargs',
+        'temperature','top_p','min_p','top_k','seed','presence_penalty','frequency_penalty','repeat_penalty'}
+    if set(payload) - allowed or payload.get('cache_prompt',False) is not False:
+        raise AdmissionError(422,prefix+'_REQUEST_INVALID')
+    template = payload.get('chat_template_kwargs',{})
+    if (not isinstance(template,dict) or set(template)-{'enable_thinking'}
+            or ('enable_thinking' in template and type(template['enable_thinking']) is not bool)):
+        raise AdmissionError(422,prefix+'_REQUEST_INVALID')
+    rows = payload.get('messages')
+    if (not isinstance(rows,list) or len(rows) != 1 or not isinstance(rows[0],dict)
+            or set(rows[0]) != {'role','content'} or rows[0]['role'] != 'user'):
+        raise AdmissionError(422,prefix+'_QUESTION_REQUIRED')
+    question = rows[0]['content']
+    return question
+
+
+def validate_phase_hash(text,digest,prefix):
+    if (not isinstance(text,str) or not text.strip() or len(text) > 32768
+            or not isinstance(digest,str) or not re.fullmatch(r'[a-f0-9]{64}',digest)):
+        raise AdmissionError(422,prefix+'_BINDING_INVALID')
+    try:
+        actual = hashlib.sha256(text.encode('utf-8')).hexdigest()
+    except UnicodeEncodeError as exc:
+        raise AdmissionError(422,prefix+'_BINDING_INVALID') from exc
+    if not hmac.compare_digest(digest,actual):
+        raise AdmissionError(422,prefix+'_BINDING_MISMATCH')
+
+
+def prepare_independent_cove(spec, model, client, payload):
+    """Single explicit model-local verification call; no draft or old context on wire."""
+    support = payload.get('ai_core_inference')
+    if 'ai_core_cove' not in payload:
+        if isinstance(support,dict) and support.get('purpose') == 'independent_cove':
+            raise AdmissionError(422,'INDEPENDENT_COVE_REQUIRED')
+        return None
+    question = bounded_mimo_phase_question(spec,model,client,payload,'ai_core_cove','independent_cove','INDEPENDENT_COVE')
+    cove = payload.pop('ai_core_cove')
+    if (not isinstance(cove,dict) or set(cove) != {'schema','draft','question_sha256','draft_sha256'}
+            or cove['schema'] != COVE_SCHEMA):
+        raise AdmissionError(422,'INDEPENDENT_COVE_REQUEST_INVALID')
+    draft = cove['draft']
+    for text,digest in ((question,cove['question_sha256']),(draft,cove['draft_sha256'])):
+        validate_phase_hash(text,digest,'INDEPENDENT_COVE')
+    try:
+        try:
+            from .mimo_reasoning_support import independent_cove_prompt
+        except ImportError:
+            from mimo_reasoning_support import independent_cove_prompt
+        prompt = independent_cove_prompt(question)
+    except (ValueError,TypeError,KeyError) as exc:
+        raise AdmissionError(422,'INDEPENDENT_COVE_QUESTION_UNAVAILABLE') from exc
+    payload['messages'] = prompt
+    payload['cache_prompt'] = False
+    # The caller's draft is never in the provider payload and never in a
+    # metric/journal. The local comparison retains it only until HTTP return.
+    return {'question':question,'draft':draft,'question_sha256':cove['question_sha256'],
+        'draft_sha256':cove['draft_sha256']}
+
+
+def independent_cove_receipt(state, decoded):
+    result = {'schema':'ai-core.mimo-reasoning-support-cove-observation/v1',
+        'phase_schema':COVE_SCHEMA,'comparison_status':'NOT_EVALUATED',
+        'analysis_status':'NOT_EVALUATED_OUTPUT_MISSING',
+        'model_reported_status':None,'independent_dispatch_verified':True,
+        'gate_single_dispatch_observed':True,'physical_context_isolation_status':'UNCONFIRMED',
+        'cache_prompt_requested':False,'semantic_verified':False,'formal_acceptance_claimed':False,
+        'model_self_correction_verified':False,
+        'question_sha256':state['question_sha256'],'draft_sha256':state['draft_sha256']}
+    choices = decoded.get('choices') if isinstance(decoded,dict) else None
+    if not isinstance(choices,list) or len(choices)!=1 or not isinstance(choices[0],dict):
+        return result
+    choice = choices[0]
+    message = choice.get('message')
+    answer = message.get('content') if isinstance(message,dict) else None
+    if (not isinstance(answer,str) or not answer.strip() or choice.get('finish_reason') != 'stop'
+            or message.get('tool_calls') or message.get('function_call')):
+        return result
+    try:
+        try:
+            from .mimo_reasoning_support import audit_independent_cove
+        except ImportError:
+            from mimo_reasoning_support import audit_independent_cove
+        result.update(audit_independent_cove(state['question'],state['draft'],answer))
+        # This is only Gate-level evidence of one isolated provider request;
+        # actual backend/KV isolation and semantic correctness remain unknown.
+        result['independent_dispatch_verified'] = True
+    except (ValueError,TypeError,KeyError,OverflowError):
+        result['comparison_status'] = 'NOT_EVALUATED_HELPER_ERROR'
+        result['analysis_status'] = 'NOT_EVALUATED_HELPER_ERROR'
+    return result
+
+
+REFLECTION_SCHEMA = 'gace.ai-core.reflection/v1'
+
+
+def prepare_reflection(spec,model,client,payload):
+    support = payload.get('ai_core_inference')
+    if 'ai_core_reflection' not in payload:
+        if isinstance(support,dict) and support.get('purpose') in ('self_check','revision'):
+            raise AdmissionError(422,'REFLECTION_REQUIRED')
+        return None
+    envelope = payload.get('ai_core_reflection')
+    if not isinstance(envelope,dict) or envelope.get('phase') not in ('self_check','revision'):
+        raise AdmissionError(422,'REFLECTION_REQUEST_INVALID')
+    phase = envelope['phase']
+    question = bounded_mimo_phase_question(spec,model,client,payload,'ai_core_reflection',phase,'REFLECTION')
+    base = {'schema','phase','question_sha256','draft_sha256','draft'}
+    if envelope.get('schema') != REFLECTION_SCHEMA or not (set(envelope)==base
+            or (phase=='revision' and set(envelope)==base|{'critique','critique_sha256'})):
+        raise AdmissionError(422,'REFLECTION_REQUEST_INVALID')
+    draft,critique = envelope['draft'],envelope.get('critique')
+    validate_phase_hash(question,envelope['question_sha256'],'REFLECTION')
+    validate_phase_hash(draft,envelope['draft_sha256'],'REFLECTION')
+    if 'critique' in envelope:
+        validate_phase_hash(critique,envelope['critique_sha256'],'REFLECTION')
+    try:
+        try:
+            from .mimo_reasoning_support import prepare_reflection_prompt
+        except ImportError:
+            from mimo_reasoning_support import prepare_reflection_prompt
+        auto_tokens = payload.get('max_tokens') if support.get('budget_mode')=='auto' else None
+        if support.get('budget_mode')=='auto' and (type(auto_tokens) is not int or not 2<=auto_tokens<=999999999):
+            raise ValueError('REFLECTION_REQUEST_INVALID')
+        prompt,issue_count,critique_count,analysis = prepare_reflection_prompt(question,draft,phase,critique,
+            auto_completion_max_tokens=auto_tokens)
+    except (ValueError,TypeError,KeyError) as exc:
+        code=str(exc)
+        raise AdmissionError(422,code if re.fullmatch(r'REFLECTION_[A-Z_]{1,60}',code) else 'REFLECTION_PLAN_INVALID') from exc
+    payload.pop('ai_core_reflection')
+    payload['messages']=prompt
+    payload['cache_prompt']=False
+    return {'phase':phase,'question':question,'question_sha256':envelope['question_sha256'],
+        'draft_sha256':envelope['draft_sha256'],'critique_sha256':envelope.get('critique_sha256'),
+        'deterministic_issue_count':issue_count,'critique_issue_count':critique_count,'analysis':analysis}
+
+
+def reflection_receipt(state,decoded):
+    receipt = {'schema':'gace.ai-core.reflection-observation/v1','phase_schema':REFLECTION_SCHEMA,
+        'phase':state['phase'],'question_sha256':state['question_sha256'],'draft_sha256':state['draft_sha256'],
+        'critique_sha256':state['critique_sha256'],'deterministic_issue_count':state['deterministic_issue_count'],
+        'critique_issue_count':state['critique_issue_count'],'gate_single_dispatch_observed':True,
+        'cache_prompt_requested':False,'physical_context_isolation_status':'UNCONFIRMED',
+        'semantic_verified':False,'formal_acceptance_claimed':False,'model_self_correction_verified':False,
+        'analysis_status':'NOT_EVALUATED_OUTPUT_MISSING','model_reported_verdict':None,'candidate_issue_count':None}
+    choices=decoded.get('choices') if isinstance(decoded,dict) else None
+    if not isinstance(choices,list) or len(choices)!=1 or not isinstance(choices[0],dict):
+        return receipt
+    choice=choices[0]
+    message=choice.get('message')
+    answer=message.get('content') if isinstance(message,dict) else None
+    if not isinstance(answer,str) or not answer.strip() or choice.get('finish_reason')!='stop' or message.get('tool_calls') or message.get('function_call'):
+        return receipt
+    try:
+        try:
+            from .mimo_reasoning_support import observe_reflection_result
+        except ImportError:
+            from mimo_reasoning_support import observe_reflection_result
+        receipt.update(observe_reflection_result(state['question'],state['phase'],answer))
+    except (ValueError,TypeError,KeyError,OverflowError):
+        receipt['analysis_status']='NOT_EVALUATED_HELPER_ERROR'
+    return receipt
+
+
+CONTINUATION_PURPOSE = 'model_local_continuation'
+
+
+def prepare_model_local_continuation(spec,model,client,payload):
+    support = payload.get('ai_core_inference')
+    if 'ai_core_continuation' not in payload:
+        if isinstance(support,dict) and support.get('purpose')==CONTINUATION_PURPOSE:
+            raise AdmissionError(422,'MODEL_LOCAL_CONTINUATION_REQUIRED')
+        return None
+    if model!='mimo9b' or client!='debug-ai' or spec.get('native_direct_api') is not True:
+        raise AdmissionError(403,'MODEL_LOCAL_CONTINUATION_NOT_ADMITTED')
+    # Explicit next generation only, never auto-select a thinking ceiling
+    # from the short continuation tail in place of the original request.
+    allowed={'model','messages','max_tokens','stream','ai_core_inference','ai_core_continuation',
+        'reasoning_budget_tokens','thinking_budget_tokens','cache_prompt','chat_template_kwargs',
+        'temperature','top_p','min_p','top_k','seed','presence_penalty','frequency_penalty','repeat_penalty'}
+    template=payload.get('chat_template_kwargs',{})
+    if (not isinstance(support,dict) or support.get('purpose')!=CONTINUATION_PURPOSE
+            or support.get('budget_mode')!='explicit' or payload.get('stream',False) is not False
+            or set(payload)-allowed or payload.get('cache_prompt',False) is not False
+            or not isinstance(template,dict) or set(template)-{'enable_thinking'}
+            or ('enable_thinking' in template and type(template['enable_thinking']) is not bool)):
+        raise AdmissionError(422,'MODEL_LOCAL_CONTINUATION_REQUEST_INVALID')
+    try:
+        try:
+            from .model_local_continuation import prepare_visible_continuation
+        except ImportError:
+            from model_local_continuation import prepare_visible_continuation
+        original,projected,receipt=prepare_visible_continuation(payload.get('messages'),payload['ai_core_continuation'])
+    except (ValueError,TypeError,KeyError) as error:
+        code=str(error)
+        raise AdmissionError(422,code if re.fullmatch(r'MODEL_LOCAL_CONTINUATION_[A-Z_]{1,60}',code) else 'MODEL_LOCAL_CONTINUATION_REQUEST_INVALID') from error
+    payload.pop('ai_core_continuation')
+    payload['messages']=projected
+    payload['cache_prompt']=False
+    return {'original_messages':original,'receipt':receipt}
+
+
+def model_local_continuation_budget(spec,payload,state,diagnostic):
+    """Same authorized lease, same prepared settings; measure, never auto-compact.
+
+    An owner projection is useful only after a measured full-reserve refusal
+    and only if the exact candidate is smaller in native tokens and fits.
+    The existing Gate remains the single generation/lease owner.
+    """
+    receipt=state['receipt']
+    if receipt['mode']=='owner_projection':
+        original={**payload,'messages':state['original_messages']}
+        prior={}
+        try:
+            local_chat_token_budget(spec,original,diagnostic=prior)
+        except AdmissionError as error:
+            if error.code!='LOCAL_CHAT_CONTEXT_INSUFFICIENT':
+                raise
+        if prior.get('full_request_fits') is not False:
+            raise AdmissionError(422,'MODEL_LOCAL_CONTINUATION_PROJECTION_NOT_REQUIRED')
+        context,effective=local_chat_token_budget(spec,payload,diagnostic=diagnostic)
+        if (prior.get('context_tokens') != context or prior.get('requested_max_tokens') != diagnostic.get('requested_max_tokens')):
+            raise AdmissionError(503,'MODEL_LOCAL_CONTINUATION_CONTEXT_CHANGED')
+        if diagnostic['input_tokens']>=prior['input_tokens']:
+            raise AdmissionError(422,'MODEL_LOCAL_CONTINUATION_PROJECTION_NOT_REDUCED')
+        original_count=prior['input_tokens']
+    else:
+        context,effective=local_chat_token_budget(spec,payload,diagnostic=diagnostic)
+        original_count=diagnostic['input_tokens']
+    if effective != payload['max_tokens'] or diagnostic.get('full_request_fits') is not True:
+        raise AdmissionError(422,'LOCAL_CHAT_CONTEXT_INSUFFICIENT')
+    receipt.update({'context_tokens':context,'input_tokens_before_projection':original_count,
+        'input_tokens':diagnostic['input_tokens'],
+        'input_tokens_reduced':original_count-diagnostic['input_tokens'],
+        'requested_max_tokens':payload['max_tokens'],'effective_max_tokens':effective,
+        'full_request_fits':True,'dispatch_status':'NOT_EXECUTED'})
+    return context,effective
+
+
+def model_local_continuation_receipt(state,decoded):
+    receipt={**state['receipt'],'dispatch_status':'GENERATION_RESPONSE_OBSERVED',
+        'output_status':'UNKNOWN','gate_single_dispatch_observed':True}
+    usage=decoded.get('usage') if isinstance(decoded,dict) else None
+    observed=usage.get('prompt_tokens') if isinstance(usage,dict) else None
+    receipt['provider_prompt_tokens_alignment']=('UNKNOWN' if type(observed) is not int else
+        'MATCH' if observed==receipt['input_tokens'] else 'MISMATCH')
+    choices=decoded.get('choices') if isinstance(decoded,dict) else None
+    if not isinstance(choices,list) or len(choices)!=1 or not isinstance(choices[0],dict):
+        return receipt
+    choice=choices[0]; message=choice.get('message')
+    if not isinstance(message,dict) or message.get('tool_calls') or message.get('function_call'):
+        return receipt
+    content=message.get('content'); finish=choice.get('finish_reason')
+    if isinstance(content,str) and content.strip() and finish in ('stop','length'):
+        try:
+            receipt['visible_output_sha256']=hashlib.sha256(content.encode('utf-8')).hexdigest()
+        except UnicodeEncodeError:
+            return receipt
+        receipt['output_status']='VISIBLE_STOP' if finish=='stop' else 'VISIBLE_OUTPUT_LIMIT'
+    return receipt
+
+
+def prepare_inference_support(spec, model, client, payload, reserve_header, *, reflection_analysis=None):
+    """Prepare the actual native request, never a second inference/lease path.
+
+    The Gate's existing bearer auth is the boundary; client labels alone do not
+    confer authority. The owner must opt in for the physical model.
+    """
+    if 'ai_core_inference' not in payload:
+        return None
+    if (model not in INFERENCE_SUPPORT_MODELS or spec.get('native_direct_api') is not True
+            or not (client == 'debug-ai' or (model == 'mimo9b' and client == 'mimo-harness'))):
+        raise AdmissionError(403, 'INFERENCE_SUPPORT_NOT_ADMITTED')
+    try:
+        from .personal_inference_profile import PERSONAL_IDENTITIES, validate_personal_inference_profile, apply_native_inference_defaults
+    except ImportError:
+        from personal_inference_profile import PERSONAL_IDENTITIES, validate_personal_inference_profile, apply_native_inference_defaults
+    if payload.get('model') != PERSONAL_IDENTITIES[model][0]:
+        raise AdmissionError(422, 'PERSONAL_PROFILE_ROUTE_MISMATCH')
+    validate_native_owner_controls(payload)
+    support = payload.pop('ai_core_inference')
+    if (not isinstance(support, dict) or set(support) != {'schema','purpose','budget_mode','answer_reserve_tokens'}
+            or support['schema'] != INFERENCE_SUPPORT_SCHEMA
+            or not isinstance(support['purpose'],str) or not re.fullmatch(r'[a-z][a-z0-9_-]{0,31}',support['purpose'])
+            or support['budget_mode'] not in ('auto','explicit')):
+        raise AdmissionError(422, 'INVALID_INFERENCE_SUPPORT')
+    requested, reserve = payload.get('max_tokens'), support['answer_reserve_tokens']
+    if (type(requested) is not int or requested < 1 or type(reserve) is not int or not 0 < reserve <= requested
+            or requested > 999999999 or (reserve_header is not None and reserve_header != str(reserve))):
+        raise AdmissionError(422, 'NATIVE_DIRECT_ANSWER_RESERVE_INVALID')
+    mode = support['budget_mode']
+    try:
+        settings_source = apply_native_inference_defaults(model,spec.get('native_inference_defaults',{}),payload,support)
+    except (ValueError,TypeError,OverflowError) as exc:
+        code = str(exc)
+        raise AdmissionError(422,code if re.fullmatch(r'PERSONAL_PROFILE_[A-Z_]{1,60}',code) else 'PERSONAL_PROFILE_REQUEST_INVALID') from exc
+    fields = [key for key in ('reasoning_budget_tokens','thinking_budget_tokens') if key in payload]
+    level = None
+    analysis = None
+    budget_selection_reason = None
+    if 'cache_prompt' in payload and type(payload['cache_prompt']) is not bool:
+        raise AdmissionError(422, 'INVALID_INFERENCE_SUPPORT_CACHE')
+    if mode == 'auto':
+        if model != 'mimo9b' or fields or reserve >= requested or 'reasoning_budget' in payload:
+            raise AdmissionError(422, 'INFERENCE_SUPPORT_AUTO_UNAVAILABLE')
+        messages = payload.get('messages')
+        if not isinstance(messages, list):
+            raise AdmissionError(422, 'INFERENCE_SUPPORT_QUESTION_REQUIRED')
+        user_turns = [m.get('content') for m in messages if isinstance(m,dict) and m.get('role') == 'user']
+        if (not user_turns or not all(isinstance(turn,str) for turn in user_turns)
+                or not user_turns[-1].strip()):
+            # The text-only auto heuristic cannot assess non-text historical
+            # user requirements. Explicit caller budgeting remains available.
+            raise AdmissionError(422, 'INFERENCE_SUPPORT_QUESTION_REQUIRED')
+        try:
+            try:
+                from .mimo_reasoning_support import plan_reasoning_support
+            except ImportError:
+                from mimo_reasoning_support import plan_reasoning_support
+            # Only the heuristic projection is aggregated; preserve every
+            # original message and role for the native tokenizer/generation.
+            # The existing character/marker bound applies to the whole user
+            # history, not each turn independently. No supersession/semantic
+            # inference and no assistant/tool text elevated into user input.
+            analysis = (reflection_analysis if reflection_analysis is not None else
+                        plan_reasoning_support('\n\n'.join(user_turns),requested,wire_enabled=True))
+            plan = analysis['thinking_budget_plan']
+            if plan is None:
+                if analysis.get('analysis_status') != 'NOT_EVALUATED_INPUT_LIMIT':
+                    raise AdmissionError(422, 'INFERENCE_SUPPORT_AUTO_UNAVAILABLE')
+                # The helper's character/marker analysis bound is not the
+                # physical tokenizer limit. Preserve the entire user context,
+                # caller reserve, and bounded native maximum; make no heuristic
+                # difficulty/semantic claim. Actual capacity is measured below.
+                budget = requested-reserve
+                budget_selection_reason = 'conservative_full_caller_ceiling_input_limit'
+            else:
+                # Existing given-input heuristic only: not a general difficulty proof.
+                level = plan['difficulty']['level']
+                reserve = max(reserve,plan['answer_token_reserve'])
+                budget = min(plan['thinking_token_ceiling_estimate'], requested-reserve)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise AdmissionError(422, 'INFERENCE_SUPPORT_PLAN_INVALID') from exc
+        params = payload.get('chat_template_kwargs',{})
+        if not isinstance(params,dict) or params.get('enable_thinking',True) is not True or budget <= 0:
+            raise AdmissionError(422, 'INFERENCE_SUPPORT_PLAN_INVALID')
+        payload['chat_template_kwargs'] = {**params,'enable_thinking':True}
+        payload['reasoning_budget_tokens'] = budget
+        # Preserve the existing MiMo cache default; do not force this on other models.
+        payload.setdefault('cache_prompt',True)
+        fields = ['reasoning_budget_tokens']
+    validate_native_direct_payload(model,payload,str(reserve) if fields else None)
+    if len(fields) == 1 and fields[0] == 'thinking_budget_tokens':
+        payload['reasoning_budget_tokens'] = payload.pop(fields[0])
+    reasoning = payload.get('reasoning_budget_tokens')
+    try:
+        profile_receipt = validate_personal_inference_profile(model,support['purpose'],payload,support)
+        if model=='dasd4b' and (profile_receipt['sampling_requested']['temperature'] != 1
+                or profile_receipt['sampling_requested']['top_p'] != 1 or profile_receipt['thinking_requested'] is not True):
+            raise ValueError('PERSONAL_PROFILE_DASD_OFFICIAL_SETTINGS_REQUIRED')
+        if model=='dasd4b':
+            # Transplant Lord's existing native-only system prefix; never trim
+            # or replace the original task requirements. Both token preflight
+            # and generation use this exact prepared payload.
+            prefix='You are a helpful assistant.\n'
+            messages=payload.get('messages')
+            if not isinstance(messages,list):
+                raise ValueError('PERSONAL_PROFILE_DASD_MESSAGES_INVALID')
+            index=next((i for i,m in enumerate(messages) if isinstance(m,dict) and m.get('role')=='system'),None)
+            if index is None:
+                payload['messages']=[{'role':'system','content':prefix},*messages]
+            else:
+                content=messages[index].get('content')
+                if not isinstance(content,str):
+                    raise ValueError('PERSONAL_PROFILE_DASD_MESSAGES_INVALID')
+                if not content.startswith(prefix) and content != prefix.rstrip('\n'):
+                    payload['messages']=[*messages[:index],{**messages[index],'content':prefix+content},*messages[index+1:]]
+
+    except (ValueError, OverflowError) as exc:
+        code = str(exc)
+        raise AdmissionError(422, code if re.fullmatch(r'PERSONAL_PROFILE_[A-Z_]{1,60}',code) else 'PERSONAL_PROFILE_REQUEST_INVALID') from exc
+    return {'schema':INFERENCE_SUPPORT_SCHEMA,'gate_model':model,'model':payload['model'],
+            'purpose':support['purpose'],'budget_mode':mode,'requested_max_tokens':requested,
+            'answer_reserve_tokens':reserve,'requested_answer_reserve_tokens':support['answer_reserve_tokens'],
+            'reasoning_budget_tokens':reasoning,
+            'reasoning_budget_status':'UNCONFIRMED' if reasoning is not None else 'NOT_REQUESTED',
+            'difficulty_tier':level,'cache_prompt_requested':payload.get('cache_prompt'),
+            'weight_identity_status':'NOT_VERIFIED',
+            **profile_receipt,
+            'settings_source':settings_source,
+            **({'budget_selection_reason':budget_selection_reason} if budget_selection_reason is not None else {}),
+            **({key:analysis[key] for key in ('analysis_status','constraint_count','condition_relation_count',
+                 'self_check_required_if_no_thinking','semantic_verified')} if analysis is not None else {}),
+            **({key:analysis[key] for key in ('reallocation_reason','preserve_for_review','verified_parts','total_parts')} if reflection_analysis is not None else {})}
+
+
+def finish_inference_support(receipt, diagnostic):
+    if receipt is not None:
+        receipt.update({key:diagnostic[key] for key in ('context_tokens','input_tokens','effective_max_tokens')})
+        receipt.update({key:diagnostic[key] for key in ('margin_tokens','full_request_fits','input_reduction_required_tokens') if key in diagnostic})
+    return receipt
+
+def inference_audit_receipt(payload, decoded=None, *, streaming=False):
+    """Run the bounded existing deterministic helper on visible answer only.
+
+    Streaming headers are sent before completion; never mutate the provider SSE,
+    never call another model or claim completed CoVe from these observations.
+    """
+    receipt = {'schema':'ai-core.mimo-reasoning-support-audit/v1',
+        'audit_status':'NOT_EVALUATED_STREAM' if streaming else 'NOT_EVALUATED',
+        'semantic_verified':False,'independent_review_performed':False,
+        'model_self_correction_verified':False,'formal_acceptance_claimed':False,
+        'cove_dispatch_status':'NOT_EXECUTED'}
+    if streaming:
+        return receipt
+    messages, choices = payload.get('messages'), decoded.get('choices') if isinstance(decoded,dict) else None
+    if not isinstance(messages,list) or not isinstance(choices,list) or len(choices) != 1:
+        return receipt
+    question = next((m.get('content') for m in reversed(messages) if isinstance(m,dict) and m.get('role')=='user'),None)
+    if isinstance(choices[0],dict) and choices[0].get('finish_reason') == 'length':
+        receipt['audit_status'] = 'NOT_EVALUATED_OUTPUT_INCOMPLETE'
+        return receipt
+    message = choices[0].get('message') if isinstance(choices[0],dict) else None
+    answer = message.get('content') if isinstance(message,dict) else None
+    if not isinstance(question,str) or not isinstance(answer,str) or not answer.strip():
+        return receipt
+    try:
+        try:
+            from .mimo_reasoning_support import audit_reasoning_support
+        except ImportError:
+            from mimo_reasoning_support import audit_reasoning_support
+        metrics = observed_provider_metrics(decoded)
+        thinking = metrics.get('reasoning_tokens')
+        receipt.update(audit_reasoning_support(question,answer,thinking_observed=type(thinking) is int and thinking > 0))
+        receipt['thinking_observation_status'] = ('OBSERVED' if type(thinking) is int and thinking > 0
+            else 'ZERO_REPORTED' if thinking == 0 else 'UNKNOWN')
+    except (ValueError, TypeError, KeyError, OverflowError):
+        receipt['audit_status'] = 'NOT_EVALUATED_HELPER_ERROR'
+    return receipt
+
+
 def make_handler(coordinator, model, api_key, *, training_owner=None):
     class Handler(BaseHTTPRequestHandler):
         server_version = 'AICoreModelGate/1'
@@ -2054,6 +3022,11 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             'admission_inflight': inflight,
                             'transitioning': transitioning,
                             'recovery_pending': recovery_pending}
+                    if coordinator.parent_cpu_shared:
+                        data.update({'parent_cpu_shared': True,
+                                     'personal_model_resource_profile': coordinator.personal_model_resource_profile,
+                                     'max_active': coordinator.max_active,
+                                     'max_resident': coordinator.max_loaded})
                 except (OSError, ValueError, TypeError):
                     self._send(503, {'error': {'code': 'RESOURCE_READBACK_UNAVAILABLE'}})
                     return
@@ -2074,9 +3047,19 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                 # the same native llama.cpp tokenizer path as generation; the
                 # harness therefore never guesses from characters or spends a
                 # generation just to discover that the context is full.
-                if self.headers.get('X-AI-Core-Client') != 'mimo-harness':
+                client = self.headers.get('X-AI-Core-Client')
+                native_direct = native_direct_profile_enabled(coordinator.specs[model], model)
+                if model in PERSONAL_NATIVE_MODELS:
+                    if not native_direct or client != 'debug-ai':
+                        self._send(403, {'error': {'code': 'NATIVE_DIRECT_API_NOT_ADMITTED'}})
+                        return
+                elif client != 'mimo-harness' and not (model == 'mimo9b' and client == 'debug-ai'
+                        and coordinator.specs[model].get('native_direct_api') is True):
                     self._send(403, {'error': {'code': 'MIMO_HARNESS_CLIENT_REQUIRED'}})
                     return
+                # Validation can fail before admission; preserve an ordinary
+                # structured error rather than accessing an unbound diagnostic.
+                diagnostic = {}
                 try:
                     length = int(self.headers.get('Content-Length', '-1'))
                     if not 1 <= length <= MAX_REQUEST_BYTES:
@@ -2087,17 +3070,38 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                     target_id = coordinator.specs[model]['model_id']
                     if obj.get('model') not in (target_id, model + '/' + target_id):
                         raise AdmissionError(422, 'WRONG_MODEL_FOR_ENDPOINT')
+                    # Match the canonical model forwarded by generation; all
+                    # template, Tool schema and reasoning options stay intact.
+                    obj['model'] = target_id
+                    assert_personal_dasd_on_demand(coordinator,model,client,obj)
+                    cove_state = prepare_independent_cove(coordinator.specs[model],model,client,obj)
+                    reflection_state = prepare_reflection(coordinator.specs[model],model,client,obj)
+                    continuation_state = prepare_model_local_continuation(coordinator.specs[model],model,client,obj)
+                    support_receipt = prepare_inference_support(coordinator.specs[model], model, client, obj,
+                        self.headers.get('X-AI-Core-Answer-Reserve-Tokens'),
+                        reflection_analysis=reflection_state['analysis'] if reflection_state is not None else None)
+                    if support_receipt is None and model == 'mimo9b' and client == 'debug-ai':
+                        raise AdmissionError(403, 'INFERENCE_SUPPORT_REQUIRED')
+                    if native_direct and support_receipt is None:
+                        validate_native_direct_payload(model, obj, self.headers.get('X-AI-Core-Answer-Reserve-Tokens'))
+                    elif support_receipt is None and model=='mimo9b' and client=='mimo-harness':
+                        # Existing Harness owns its explicit continuation budget;
+                        # do not require a new reserve header, but protect the
+                        # same canonical capacity before native tokenization.
+                        validate_native_owner_controls(obj)
                     wait_raw = self.headers.get('X-AI-Core-Wait-Ms', '0')
                     if not re.fullmatch(r'[0-9]{1,5}', wait_raw) or int(wait_raw) > 30000:
                         raise AdmissionError(422, 'INVALID_WAIT_DEADLINE')
-                    diagnostic = {}
                     correlation_id = self.headers.get('X-AI-Core-Correlation-ID')
                     if isinstance(correlation_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', correlation_id):
                         diagnostic['correlation_id'] = correlation_id
                     with coordinator.lease(model, wait_seconds=int(wait_raw) / 1000,
-                                           client='mimo-harness') as spec:
-                        context, effective = local_chat_token_budget(
-                            spec, obj, diagnostic=diagnostic)
+                                           client=client) as spec:
+                        if continuation_state is not None:
+                            context,effective=model_local_continuation_budget(spec,obj,continuation_state,diagnostic)
+                        else:
+                            context, effective = local_chat_token_budget(
+                                spec, obj, diagnostic=diagnostic)
                     available = context - diagnostic['input_tokens'] - 32
                     self._send(200, {
                         'object': 'chat.completion.input_tokens',
@@ -2108,9 +3112,18 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                         'requested_max_tokens': obj['max_tokens'],
                         'effective_max_tokens': effective,
                         'margin_tokens': 32,
+                        **({'ai_core_inference':finish_inference_support(support_receipt,diagnostic)} if support_receipt is not None else {}),
+                        **({'ai_core_cove':{'schema':COVE_SCHEMA,'question_sha256':cove_state['question_sha256'],
+                             'draft_sha256':cove_state['draft_sha256'],'dispatch_status':'NOT_EXECUTED'}} if cove_state is not None else {}),
+                        **({'ai_core_reflection':{'schema':REFLECTION_SCHEMA,'phase':reflection_state['phase'],
+                             'question_sha256':reflection_state['question_sha256'],'draft_sha256':reflection_state['draft_sha256'],
+                             'critique_sha256':reflection_state['critique_sha256'],'dispatch_status':'NOT_EXECUTED'}} if reflection_state is not None else {}),
+                        **({'ai_core_continuation':continuation_state['receipt']} if continuation_state is not None else {}),
                     })
                 except AdmissionError as error:
                     payload = {'error': {'code': error.code}}
+                    if diagnostic and error.code == 'LOCAL_CHAT_CONTEXT_INSUFFICIENT':
+                        payload['token_budget'] = {key:diagnostic[key] for key in ('context_tokens','input_tokens','requested_max_tokens','effective_max_tokens') if key in diagnostic}
                     if diagnostic:
                         payload['failure'] = {key: value for key, value in diagnostic.items()
                                               if key in ('stage', 'operation', 'upstream_status',
@@ -2208,7 +3221,18 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
             metric_success = False
             metric_first_token_ms = None
             metric_output_tokens = None
+            provider_metrics = {}
+            lane_observation = None
             local_token_diagnostic = {}
+            nonstream_response = None
+            nonstream_headers_started = False
+            stream_terminal = None
+            generation_transport_started = False
+            generation_terminal_observed = False
+            generation_outcome_unknown = False
+            # This strengthens only the admitted native Personal/Harness
+            # routes. Legacy compatibility callers retain their old behavior.
+            guard_uncertain_generation = False
             try:
                 length = int(self.headers.get('Content-Length','-1'))
                 if length < 1 or length > MAX_REQUEST_BYTES:
@@ -2232,6 +3256,22 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                 if wait_ms > 30000:
                     raise AdmissionError(422, 'INVALID_WAIT_DEADLINE')
                 client = self.headers.get('X-AI-Core-Client', 'default')
+                assert_personal_dasd_on_demand(coordinator,model,client,obj)
+                native_direct = client == 'debug-ai' and native_direct_profile_enabled(coordinator.specs[model], model)
+                native_mimo = client == 'mimo-harness' and model == 'mimo9b'
+                cove_state = prepare_independent_cove(coordinator.specs[model],model,client,obj)
+                reflection_state = prepare_reflection(coordinator.specs[model],model,client,obj)
+                continuation_state = prepare_model_local_continuation(coordinator.specs[model],model,client,obj)
+                support_receipt = prepare_inference_support(coordinator.specs[model],model,client,obj,
+                    self.headers.get('X-AI-Core-Answer-Reserve-Tokens'),
+                    reflection_analysis=reflection_state['analysis'] if reflection_state is not None else None)
+                if support_receipt is not None:
+                    body = json.dumps(obj,ensure_ascii=False).encode('utf-8')
+                elif native_direct:
+                    validate_native_direct_payload(model, obj, self.headers.get('X-AI-Core-Answer-Reserve-Tokens'))
+                elif native_mimo:
+                    validate_native_owner_controls(obj)
+                guard_uncertain_generation = native_direct or native_mimo or support_receipt is not None
                 inference_identity = {}
                 expected_binding = self.headers.get('X-AI-Core-Expected-Weight-Binding')
                 if expected_binding is not None and (model not in ('qwen35','coder') or not re.fullmatch(r'[a-f0-9]{64}',expected_binding)):
@@ -2247,33 +3287,68 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                         practice_budget = student_practice_token_budget(spec, obj)
                         obj['max_tokens'] = practice_budget[1]
                         body = json.dumps(obj,ensure_ascii=False).encode('utf-8')
+                    elif native_direct or native_mimo or support_receipt is not None:
+                        # Recompute the exact body under the actual generation
+                        # lease. No silent clamp into a smaller thinking/answer
+                        # allocation when the bound physical context changed.
+                        if continuation_state is not None:
+                            local_budget=model_local_continuation_budget(spec,obj,continuation_state,local_token_diagnostic)
+                        else:
+                            local_budget = local_chat_token_budget(spec, obj, diagnostic=local_token_diagnostic)
+                        if local_budget[1] != obj['max_tokens']:
+                            raise AdmissionError(422, 'LOCAL_CHAT_CONTEXT_INSUFFICIENT')
+                        finish_inference_support(support_receipt,local_token_diagnostic)
+                        # A configured route is not verified weight bytes.
+                        inference_identity.update({'schema':'gace.ai-core.inference-weight/v1',
+                            'gate_model':model,'model_id':target_id,'status':'NOT_VERIFIED'})
                     elif (client == 'debug-ai' and model in ('qwen35','coder')
                           and type(obj.get('max_tokens')) is int and obj['max_tokens'] > 0):
                         local_budget = local_chat_token_budget(spec, obj, diagnostic=local_token_diagnostic)
                         obj['max_tokens'] = local_budget[1]
                         body = json.dumps(obj,ensure_ascii=False).encode('utf-8')
+                    lane_read = getattr(coordinator.driver,'lane_resource_observation',None)
+                    # Interval covers native generation only, excludes native
+                    # preflight and cold load. No additional Docker inspect.
+                    lane_before = lane_read(spec) if guard_uncertain_generation and callable(lane_read) else None
                     conn = backend_http_connection(spec, timeout=600, upstream=True)
                     try:
+                        # After beginning this write, a transport exception
+                        # cannot prove that the backend did not receive it.
+                        generation_transport_started = True
                         conn.request('POST','/v1/chat/completions',body=body,
                                      headers={'Content-Type':'application/json'})
                         response = conn.getresponse()
                         if obj.get('stream',False):
                             if response.status != 200 or not response.getheader('Content-Type','').lower().startswith('text/event-stream'):
                                 raise AdmissionError(502,'UPSTREAM_STREAM_CONTRACT_INVALID')
-                            # Keep the shared model lease until the upstream SSE
-                            # stream terminates (including client disconnect).
+                            declared_stream_length = response.getheader('Content-Length',None)
+                            if declared_stream_length is not None:
+                                try:
+                                    declared_stream_length = int(declared_stream_length)
+                                except (ValueError,TypeError) as error:
+                                    raise AdmissionError(502,'UPSTREAM_HTTP_FRAMING_INVALID') from error
+                                if declared_stream_length < 0:
+                                    raise AdmissionError(502,'UPSTREAM_HTTP_FRAMING_INVALID')
+                            # Keep the shared model lease for all upstream SSE
+                            # reads and nonterminal events, including disconnect.
+                            # Mark commitment before writing any HTTP headers.
+                            stream_headers_sent = True
                             self.send_response(200)
                             self.send_header('Content-Type','text/event-stream')
                             if inference_identity:
                                 self.send_header('X-AI-Core-Weight-Identity',json.dumps(inference_identity,separators=(',',':'),ensure_ascii=True))
                             if local_budget is not None:
                                 self.send_header('X-AI-Core-Local-Token-Budget',json.dumps({'context_tokens':local_budget[0],'effective_max_tokens':local_budget[1]},separators=(',',':')))
+                            if support_receipt is not None:
+                                self.send_header('X-AI-Core-Inference-Support',json.dumps(support_receipt,separators=(',',':'),ensure_ascii=True))
+                                if model == 'mimo9b':
+                                    self.send_header('X-AI-Core-Inference-Audit',json.dumps(inference_audit_receipt(obj,streaming=True),separators=(',',':'),ensure_ascii=True))
                             self.send_header('Cache-Control','no-cache')
                             self.send_header('Connection','close')
                             self.end_headers()
-                            stream_headers_sent = True
                             self.close_connection = True
-                            # Do not publish [DONE] until upstream reaches EOF.
+                            # Do not publish [DONE] until upstream reaches EOF
+                            # and the existing coordinator lease is released.
                             # An error after a terminal marker must never look
                             # like a successful OpenAI-compatible completion.
                             total = 0
@@ -2281,12 +3356,16 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             terminal_event = b''
                             pending_sse_event = b''
                             stream_error = None
+                            stream_failure_kind = None
+                            terminal_metrics = NativeTerminalMetrics() if guard_uncertain_generation else None
                             while True:
                                 try:
                                     chunk = response.read1(8192)
                                 except (OSError, TimeoutError, ValueError,
-                                        UpstreamHTTPException):
+                                        UpstreamHTTPException) as error:
                                     stream_error = 'UPSTREAM_STREAM_INTERRUPTED'
+                                    if isinstance(error,TimeoutError):
+                                        stream_failure_kind = 'UPSTREAM_TIMEOUT'
                                     break
                                 if not chunk:
                                     break
@@ -2316,21 +3395,37 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                         done = True
                                         terminal_event = event
                                     else:
-                                        if metric_first_token_ms is None:
-                                            for line in data_lines:
-                                                try:
-                                                    payload = json.loads(line[5:].strip())
-                                                    choices = payload.get('choices', [])
-                                                    token = any(isinstance(c, dict) and
-                                                        isinstance(c.get('delta'), dict) and
-                                                        bool(c['delta'].get('content'))
-                                                        for c in choices)
-                                                except (ValueError, AttributeError, TypeError):
-                                                    token = False
-                                                if token:
-                                                    metric_first_token_ms = int(
-                                                        (time.monotonic() - metric_started)*1000)
+                                        for line in data_lines:
+                                            try:
+                                                payload = json.loads(line[5:].strip())
+                                            except (ValueError, TypeError):
+                                                if terminal_metrics is not None:terminal_metrics.invalidate()
+                                                continue
+                                            if not isinstance(payload,dict):
+                                                if terminal_metrics is not None:terminal_metrics.invalidate()
+                                                continue
+                                            # Do not change the streaming wire or its
+                                            # terminal parser. Record only numeric facts.
+                                            content, generated = observed_stream_token_kinds(payload)
+                                            elapsed = int((time.monotonic()-metric_started)*1000)
+                                            if content and metric_first_token_ms is None:
+                                                metric_first_token_ms = elapsed
+                                            if generated and 'first_generation_ms' not in provider_metrics:
+                                                provider_metrics['first_generation_ms'] = elapsed
+                                            if terminal_metrics is not None:
+                                                terminal_metrics.observe(payload)
+                                            else:
+                                                provider_metrics.update(observed_provider_metrics(payload))
+                                            if support_receipt is not None and local_budget is not None:
+                                                # Budget refusal must retain independent raw count
+                                                # checks even if total/cached metrics contradict.
+                                                observed_prompt,observed_output=provider_usage_counts(payload)
+                                                if ((type(observed_prompt) is int and observed_prompt + local_budget[1] + 32 > local_budget[0])
+                                                        or (type(observed_output) is int and observed_output > local_budget[1])):
+                                                    stream_error = 'LOCAL_CHAT_TOKEN_USAGE_MISMATCH'
                                                     break
+                                        if stream_error:
+                                            break
                                         self.wfile.write(event)
                                         self.wfile.flush()
                                 if stream_error:
@@ -2338,19 +3433,24 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                 if done and pending_sse_event.strip():
                                     stream_error = 'UPSTREAM_STREAM_AFTER_DONE'
                                     break
+                            if (declared_stream_length is not None and total != declared_stream_length
+                                    and stream_error is None):
+                                stream_error = 'UPSTREAM_STREAM_INCOMPLETE'
                             if stream_error or not done or pending_sse_event.strip():
                                 code = stream_error or 'UPSTREAM_STREAM_INCOMPLETE'
-                                self.wfile.write(('\n\nevent: error\ndata: ' +
-                                    json.dumps({'error': {'code': code}}) +
-                                    '\n\n').encode('utf-8'))
+                                error_payload = {'error': {'code': code}}
+                                if guard_uncertain_generation:
+                                    error_payload.update(generation_outcome='UNKNOWN',backend_slot_status='RECOVERY_PENDING')
+                                    if stream_failure_kind is not None:
+                                        error_payload['transport_failure_kind']=stream_failure_kind
+                                stream_terminal = (('\n\nevent: error\ndata: ' +
+                                    json.dumps(error_payload) +
+                                    '\n\n').encode('utf-8'), False)
                             else:
-                                self.wfile.write(terminal_event)
-                            # A socket flush must succeed before counting a
-                            # completed stream. A disconnected client is not
-                            # an accepted response.
-                            self.wfile.flush()
-                            if not stream_error and done and not pending_sse_event.strip():
-                                metric_success = response.status == 200
+                                generation_terminal_observed = True
+                                if terminal_metrics is not None:
+                                    provider_metrics.update(terminal_metrics.snapshot())
+                                stream_terminal = (terminal_event, True)
                         else:
                             # An invalid upstream framing header is a backend
                             # protocol failure, never a bad client request.
@@ -2367,6 +3467,12 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             upstream = response.read(MAX_RESPONSE_BYTES+1)
                             if len(upstream) > MAX_RESPONSE_BYTES:
                                 raise AdmissionError(502,'UPSTREAM_RESPONSE_TOO_LARGE')
+                            # HTTPResponse.read(amt) may return EOF early without
+                            # raising IncompleteRead. Valid JSON alone cannot
+                            # prove a terminal response when framing was cut.
+                            if declared_length is not None and len(upstream) != declared_length:
+                                raise AdmissionError(502,'UPSTREAM_HTTP_FRAMING_INCOMPLETE')
+                            generation_terminal_observed = True
                             # Do not turn a backend's malformed or truncated
                             # body into a successful OpenAI-compatible reply.
                             # Validate while the lease is still held, before
@@ -2393,34 +3499,95 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                 ct = usage.get('completion_tokens') if isinstance(usage,dict) else None
                                 context, limit = practice_budget if practice_budget is not None else local_budget
                                 if (type(pt) is not int or type(ct) is not int or pt < 1 or ct < 1
-                                        or pt + limit > context or ct > limit):
+                                        or pt + limit + (32 if support_receipt is not None else 0) > context or ct > limit):
                                     raise AdmissionError(502,'STUDENT_PRACTICE_TOKEN_USAGE_MISMATCH' if practice_budget is not None else 'LOCAL_CHAT_TOKEN_USAGE_MISMATCH')
                             # Local DQ needs to distinguish a backend rejection from a
                             # Gate admission/validation failure without exposing raw
                             # backend diagnostics or treating a rejection as retryable.
-                            if (client == 'debug-ai' and model in ('qwen35','coder')
+                            if ((native_direct or native_mimo or support_receipt is not None or (client == 'debug-ai' and model in ('qwen35','coder')))
                                     and 400 <= response.status <= 599):
                                 raise AdmissionError(response.status,'LOCAL_CHAT_UPSTREAM_REJECTED')
-                            self.send_response(response.status)
-                            self.send_header('Content-Type','application/json')
+                            cove_receipt = (independent_cove_receipt(cove_state,decoded) if response.status == 200
+                                and cove_state is not None else None)
+                            audit_receipt = (inference_audit_receipt(obj,decoded) if response.status == 200
+                                and support_receipt is not None and model == 'mimo9b' and cove_state is None and reflection_state is None and continuation_state is None else None)
+                            reflection_report = (reflection_receipt(reflection_state,decoded) if response.status==200
+                                and reflection_state is not None else None)
+                            continuation_report = (model_local_continuation_receipt(continuation_state,decoded) if response.status==200
+                                and continuation_state is not None else None)
+                            # Buffer the fully validated, bounded result while the
+                            # inference lease still binds the backend identity.
+                            # Publish the terminal response only after upstream
+                            # closes and Coordinator releases the actual slot.
+                            # Otherwise a zero-wait sequential client can observe
+                            # success yet race the preceding request's lease.
+                            headers = [('Content-Type','application/json')]
                             if response.status == 200 and inference_identity:
-                                self.send_header('X-AI-Core-Weight-Identity',json.dumps(inference_identity,separators=(',',':'),ensure_ascii=True))
+                                headers.append(('X-AI-Core-Weight-Identity',json.dumps(inference_identity,separators=(',',':'),ensure_ascii=True)))
                             if response.status == 200 and local_budget is not None:
-                                self.send_header('X-AI-Core-Local-Token-Budget',json.dumps({'context_tokens':local_budget[0],'effective_max_tokens':local_budget[1]},separators=(',',':')))
-                            self.send_header('Content-Length',str(len(upstream)))
-                            self.end_headers()
-                            self.wfile.write(upstream)
-                            metric_success = response.status == 200
-                            usage = decoded.get('usage', {})
-                            if isinstance(usage, dict):
-                                ct = usage.get('completion_tokens')
-                                if type(ct) is int and ct >= 0:
-                                    metric_output_tokens = ct
+                                headers.append(('X-AI-Core-Local-Token-Budget',json.dumps({'context_tokens':local_budget[0],'effective_max_tokens':local_budget[1]},separators=(',',':'))))
+                            if response.status == 200 and support_receipt is not None:
+                                headers.append(('X-AI-Core-Inference-Support',json.dumps(support_receipt,separators=(',',':'),ensure_ascii=True)))
+                            if audit_receipt is not None:
+                                headers.append(('X-AI-Core-Inference-Audit',json.dumps(audit_receipt,separators=(',',':'),ensure_ascii=True)))
+                            if cove_receipt is not None:
+                                headers.append(('X-AI-Core-Inference-Cove',json.dumps(cove_receipt,separators=(',',':'),ensure_ascii=True)))
+                            if reflection_report is not None:
+                                headers.append(('X-AI-Core-Inference-Reflection',json.dumps(reflection_report,separators=(',',':'),ensure_ascii=True)))
+                            if continuation_report is not None:
+                                headers.append(('X-AI-Core-Inference-Continuation',json.dumps(continuation_report,separators=(',',':'),ensure_ascii=True)))
+                            headers.append(('Content-Length',str(len(upstream))))
+                            provider_metrics.update(observed_provider_metrics(decoded))
+                            nonstream_response = (response.status, headers, upstream)
                     finally:
-                        conn.close()
+                        try:
+                            conn.close()
+                        finally:
+                            if guard_uncertain_generation and generation_terminal_observed:
+                                success = ((nonstream_response is not None and nonstream_response[0]==200)
+                                           or (stream_terminal is not None and stream_terminal[1]))
+                                if success:
+                                    lane_after = lane_read(spec) if lane_before is not None else None
+                                    lane_observation = lane_resource_interval(lane_before,lane_after)
+                                    # Nonstream complete receipt is available
+                                    # before response publication. Streaming
+                                    # headers already sent; use existing
+                                    # in-memory metrics only, no SSE mutation.
+                                    if nonstream_response is not None:
+                                        nonstream_response[1].append(('X-AI-Core-Lane-Resources',json.dumps(
+                                            lane_observation,separators=(',',':'))))
+                            if (guard_uncertain_generation and generation_transport_started
+                                    and not generation_terminal_observed):
+                                # A disconnected transport is not a verified
+                                # backend cancel. Reuse existing durable recovery
+                                # before this lease can advertise free capacity.
+                                coordinator.reserve_uncertain_generation(model)
+                                generation_outcome_unknown = True
+                # The with block has closed the upstream and released the
+                # existing lease. No second inference or automatic retry.
+                # SSE chunks streamed while the lease was held, but terminal
+                # success must not race release either. On release failure the
+                # existing exception path closes the stream without [DONE].
+                if stream_terminal is not None:
+                    raw, success = stream_terminal
+                    self.wfile.write(raw)
+                    self.wfile.flush()
+                    metric_success = success
+                elif nonstream_response is not None:
+                    status, headers, raw = nonstream_response
+                    nonstream_headers_started = True
+                    self.send_response(status)
+                    for key, value in headers:
+                        self.send_header(key,value)
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    self.wfile.flush()
+                    metric_success = status == 200
             except AdmissionError as error:
-                if not locals().get('stream_headers_sent', False):
+                if not locals().get('stream_headers_sent', False) and not nonstream_headers_started:
                     payload = {'error': {'code': error.code}}
+                    if generation_outcome_unknown:
+                        payload.update(generation_outcome='UNKNOWN',backend_slot_status='RECOVERY_PENDING')
                     if local_token_diagnostic and error.code in ('LOCAL_CHAT_CONTEXT_INSUFFICIENT', 'LOCAL_CHAT_UPSTREAM_REJECTED'):
                         # Exact local counts only; never expose backend text or request content.
                         payload['token_budget'] = {key: value for key, value in local_token_diagnostic.items()
@@ -2438,23 +3605,32 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                 else:
                     self.close_connection = True
             except (ValueError,UnicodeDecodeError):
-                if not locals().get('stream_headers_sent', False):
-                    self._send(400,{'error':{'code':'BAD_REQUEST'}})
+                if not locals().get('stream_headers_sent', False) and not nonstream_headers_started:
+                    payload={'error':{'code':'BAD_REQUEST'}}
+                    if generation_outcome_unknown:
+                        payload={'error':{'code':'UPSTREAM_UNAVAILABLE'},'generation_outcome':'UNKNOWN','backend_slot_status':'RECOVERY_PENDING'}
+                    self._send(503 if generation_outcome_unknown else 400,payload)
                 else:
                     self.close_connection = True
-            except (OSError,TimeoutError,subprocess.TimeoutExpired,UpstreamHTTPException):
-                # An upstream HTTP protocol disconnect is an unavailable backend,
-                # not an unhandled handler failure. The lease exits in finally.
+            except (OSError,TimeoutError,subprocess.TimeoutExpired,UpstreamHTTPException) as error:
+                # The lease exits in finally; an ambiguous native write keeps
+                # the existing orphan reservation until /slots verifies idle.
                 # HTTP headers cannot be sent twice after SSE has started.
-                if not locals().get('stream_headers_sent', False):
-                    self._send(503,{'error':{'code':'UPSTREAM_UNAVAILABLE'}})
+                if not locals().get('stream_headers_sent', False) and not nonstream_headers_started:
+                    payload={'error':{'code':'UPSTREAM_UNAVAILABLE'}}
+                    if generation_outcome_unknown:
+                        payload.update(generation_outcome='UNKNOWN',backend_slot_status='RECOVERY_PENDING')
+                        if isinstance(error,TimeoutError):
+                            payload['transport_failure_kind']='UPSTREAM_TIMEOUT'
+                    self._send(503,payload)
                 else:
                     self.close_connection = True
             finally:
                 coordinator.record_inference(
                     metric_model, int((time.monotonic()-metric_started)*1000),
                     metric_success, first_token_ms=metric_first_token_ms,
-                    output_tokens=metric_output_tokens)
+                    output_tokens=provider_metrics.get('output_tokens',metric_output_tokens),
+                    provider_metrics=provider_metrics,lane_observation=lane_observation)
     return Handler
 
 
@@ -2595,7 +3771,8 @@ def main(argv=None, *, training_owner=None, teacher_paid_owner=None):
     coordinator = Coordinator(specs,driver,max_loaded=policy['max_resident'],
                               max_active=policy['max_active'],
                               idle_seconds=policy['idle_seconds'],
-                              restore_warm=policy.get('restore_warm',False))
+                              restore_warm=policy.get('restore_warm',False),
+                              personal_model_resource_profile=policy.get('personal_model_resource_profile', False))
     print('MODEL_GATE_MODE=EXCLUSIVE_RESIDENCY')
     if training_owner is None:
         if __package__:

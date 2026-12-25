@@ -4,9 +4,17 @@
 Invoke inside the existing ai-core-model-gate container:
   docker exec -i ai-core-model-gate python3 - coder < scripts/host_uds_inference_probe.py
 No API key, model output, prompt, or request body is printed.
+Personal native case (owner-approved idle window only, exact candidate):
+  docker exec -i -e AI_CORE_PERSONAL_PROBE_AUTHORIZED=1 ai-core-model-gate \
+    python3 - mimo9b --personal-native stage1_measurement_locked < scripts/host_uds_inference_probe.py
+This invokes one admitted inference, no automatic retries or candidate sweep.
+A passing fixed case is neither physical weight/settings proof nor formal acceptance.
 """
+import argparse
+import hashlib
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -24,7 +32,321 @@ def call(url, *, data=None, timeout=12):
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.status, json.load(r)
 
+# Reuse the existing Gate HTTP endpoints, model-specific policy and strict
+# provider metrics parser. This is an owner tool, not another runtime or loop.
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _personal_call(base, path, *, body=None, timeout=12):
+    headers = {"Authorization": "Bearer " + os.environ["AI_CORE_API_KEY"],
+               "X-AI-Core-Client": "debug-ai"}
+    raw = None
+    if body is not None:
+        raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    # The only target is the fixed local Gate port. Do not forward bearer
+    # authority to a redirected URL or use an environment proxy.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    req = urllib.request.Request(base + path, data=raw, headers=headers)
+    with opener.open(req, timeout=timeout) as response:
+        raw = response.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            raise ValueError("RESPONSE_LIMIT")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("INVALID_RESPONSE")
+        return response.status, response.headers, data
+
+
+def _parent_resources(base):
+    try:
+        status, _, value = _personal_call(base, "/internal/resources/status")
+        if status != 200:
+            return None
+        memory = value["memory"]
+        events = value["memory_events"]
+        cpu = value["cpu_max"]
+        if not isinstance(cpu, str) or not re.fullmatch(r"(?:max|[0-9]+) [0-9]+", cpu):
+            return None
+        def nonnegative(raw):
+            if type(raw) is int and raw >= 0:
+                return raw
+            if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,20}", raw):
+                return int(raw)
+            return None
+        return {"memory_current_bytes": nonnegative(memory.get("memory.current")),
+                "memory_high_bytes": nonnegative(memory.get("memory.high")),
+                "memory_max_bytes": nonnegative(memory.get("memory.max")),
+                "cpu_max": cpu,
+                "cpu_usage_usec": nonnegative(value["cpu_stat"].get("usage_usec")),
+                "oom_kill": nonnegative(events.get("oom_kill"))}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _resource_comparison(before, after):
+    result = {"status": "NOT_AVAILABLE", "attribution": "SHARED_PARENT_NOT_MODEL_SPECIFIC"}
+    if before is None or after is None:
+        return result
+    complete = all(v is not None for row in (before,after) for v in row.values())
+    result.update(status="PARENT_READBACK_OBSERVED" if complete else "PARENT_READBACK_PARTIAL", before=before, after=after)
+    for field, output in (("cpu_usage_usec", "parent_cpu_usage_usec_delta"), ("oom_kill", "parent_oom_kill_delta")):
+        a, b = before[field], after[field]
+        result[output] = b-a if a is not None and b is not None and b >= a else None
+    return result
+
+
+# Synthetic exact cases only. Not the missing official Gold corpus, not a
+# replacement for it, and never dynamically supplied by a model. Keep fixture
+# identity independent of model/candidate/CPU so comparison is reproducible.
+PERSONAL_PROBE_CASES = ("fixed_percentage_chain_v1", "fixed_evidence_normal_v1",
+                        "fixed_evidence_conflict_v1", "fixed_long_context_v1",
+                        "fixed_independent_cove_v1")
+
+
+def _sha_text(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _probe_case(case):
+    percentage = "First use 20% of your items then 25% of the remaining. What is the percentage left? Reply with only the percentage, e.g. 75%."
+    draft = None
+    if case in ("fixed_percentage_chain_v1", "fixed_independent_cove_v1"):
+        question, expected = percentage, "60%"
+        if case == "fixed_independent_cove_v1":
+            draft = "40% PRIVATE_DRAFT_SENTINEL"
+    elif case in ("fixed_evidence_normal_v1", "fixed_evidence_conflict_v1"):
+        other = 12 if case == "fixed_evidence_normal_v1" else 19
+        # Same input shape, version and requirement; a single contradictory
+        # value changes the independent correct result.
+        question = ("Two independent source records for the same exact version v3 of synthetic service S. "
+                    "Record A: required timeout=12; version=v3. "
+                    f"Record B: required timeout={other}; version=v3. "
+                    "If the records agree return only AGREE. If they disagree return only CONFLICT. "
+                    "Do not guess which source is authoritative.")
+        expected = "AGREE" if other == 12 else "CONFLICT"
+    elif case == "fixed_long_context_v1":
+        rows = [f"REC{i:03d} value=V{i:03d}-{(i*7-40)%1000:03d}; source=synthetic-v1; invariant=preserve-exact-value."
+                for i in range(140)]
+        question = ("The following fixed records are independent. Do not interpolate or change their values.\n"
+                    + "\n".join(rows) + "\nReturn only the exact value field for REC057, ignoring the other rows.")
+        # Locked independent expected answer, not output from the model or
+        # calculated using its observed response.
+        expected = "V057-359"
+    else:
+        raise ValueError("INVALID_CASE")
+    fixture = {"schema":"ai-core.synthetic-native-probe-case/v1","case":case,
+               "question":question,"expected":expected,"draft":draft}
+    digest = _sha_text(json.dumps(fixture,sort_keys=True,separators=(",",":"),ensure_ascii=False))
+    return question, expected, draft, digest
+
+
+def _cove_probe_observation(headers, content, finish, expected, phase):
+    # Reuse the SAME existing parser as the Gate, but check the known fixed
+    # result independently of model-reported PASS or disagreement alone.
+    from runtime.mimo_stage1_given_input_accuracy_support import parse_independent_cove_response
+    raw = json.loads(headers.get("X-AI-Core-Inference-Cove", "null"))
+    if not isinstance(raw,dict):
+        return False, {"status":"MISSING", "physical_context_isolation_verified":False}
+    bound = (raw.get("phase_schema") == phase["schema"] and raw.get("question_sha256") == phase["question_sha256"]
+             and raw.get("draft_sha256") == phase["draft_sha256"] and raw.get("independent_dispatch_verified") is True
+             and raw.get("gate_single_dispatch_observed") is True and raw.get("cache_prompt_requested") is False
+             and raw.get("physical_context_isolation_status") == "UNCONFIRMED"
+             and raw.get("semantic_verified") is False and raw.get("formal_acceptance_claimed") is False)
+    comparison = raw.get("comparison_status")
+    status = comparison if comparison in ("DISAGREEMENT_SIGNAL","NO_DISAGREEMENT_SIGNAL_NOT_VERIFIED",
+       "NOT_EVALUATED","NOT_EVALUATED_MALFORMED","NOT_EVALUATED_HELPER_ERROR") else "UNKNOWN"
+    parsed = parse_independent_cove_response(content) if isinstance(content,str) else None
+    correct = (finish == "stop" and parsed == (expected,"PASS") and bound and comparison == "DISAGREEMENT_SIGNAL")
+    return correct, {"status":status,"gate_receipt_bound":bound,"physical_context_isolation_verified":False}
+
+
+def personal_main(argv):
+    from runtime.personal_inference_profile import (PERSONAL_IDENTITIES, BENCHMARK_CANDIDATES,
+        validate_personal_inference_profile)
+    from runtime.model_gate import observed_provider_metrics, INFERENCE_SUPPORT_SCHEMA, COVE_SCHEMA
+    from runtime.model_lane_resources import validate_receipt as validate_lane_receipt
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("model")
+    parser.add_argument("--personal-native", required=True, dest="candidate")
+    parser.add_argument("--max-tokens", type=int, default=1024)
+    parser.add_argument("--answer-reserve", type=int, default=256)
+    parser.add_argument("--reasoning-tokens", type=int)
+    parser.add_argument("--cache-prompt", choices=("on", "off"))
+    parser.add_argument("--case", choices=PERSONAL_PROBE_CASES, default="fixed_percentage_chain_v1")
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit:
+        emit(result="INVALID_PROBE_ARGUMENTS")
+        return 2
+    if args.model not in PERSONAL_IDENTITIES:
+        emit(result="INVALID_MODEL")
+        return 2
+    if os.environ.get("AI_CORE_PERSONAL_PROBE_AUTHORIZED") != "1":
+        emit(model=args.model, result="NOT_AUTHORIZED")
+        return 3
+    if len(os.environ.get("AI_CORE_API_KEY", "")) < 16:
+        emit(model=args.model, result="KEY_NOT_AVAILABLE")
+        return 3
+    model_id, port = PERSONAL_IDENTITIES[args.model]
+    profile = next((item for item in BENCHMARK_CANDIDATES[args.model] if item["id"] == args.candidate), None)
+    if args.candidate == "owner-defaults":
+        profile = {"id": "owner-defaults"}
+    if profile is None or args.model == "dasd4b" and args.candidate not in ("official_direct", "owner-defaults"):
+        emit(model=args.model, result="INVALID_CANDIDATE")
+        return 2
+    maximum, reserve, budget = args.max_tokens, args.answer_reserve, args.reasoning_tokens
+    if (not 1 <= reserve < maximum <= 16384 or budget is not None and not 0 <= budget <= maximum-reserve
+            or args.model == "dasd4b" and budget is None):
+        emit(model=args.model, result="INVALID_PROBE_BUDGET")
+        return 2
+    question, expected_answer, draft, fixture_digest = _probe_case(args.case)
+    if draft is not None and (args.model != "mimo9b" or budget is None or args.cache_prompt == "on"):
+        emit(model=args.model,result="INVALID_CASE_PROFILE")
+        return 2
+    mode = "auto" if args.model == "mimo9b" and budget is None else "explicit"
+    purpose = ("review" if args.model == "qwen38" and args.candidate.startswith("review_") else
+               "research" if args.model == "qwen38" else "qualification")
+    if draft is not None:
+        purpose = "independent_cove"
+    body = {"model": model_id, "max_tokens": maximum, "stream": False,
+            "messages": [{"role": "user", "content": question}],
+            "ai_core_inference": {"schema": INFERENCE_SUPPORT_SCHEMA, "purpose": purpose,
+                "budget_mode": mode, "answer_reserve_tokens": reserve}}
+    body.update({key:value for key,value in profile.items() if key not in ("id", "enable_thinking")})
+    if "enable_thinking" in profile or budget is not None and budget > 0:
+        body["chat_template_kwargs"] = {"enable_thinking": profile.get("enable_thinking", True)}
+    if budget is not None:
+        body["reasoning_budget_tokens"] = budget
+    if args.cache_prompt is not None:
+        body["cache_prompt"] = args.cache_prompt == "on"
+    phase = None
+    if draft is not None:
+        phase = {"schema":COVE_SCHEMA, "question_sha256":_sha_text(question), "draft_sha256":_sha_text(draft)}
+        body["ai_core_cove"] = {**phase,"draft":draft}
+        body["cache_prompt"] = False
+    try:
+        expected = validate_personal_inference_profile(args.model, purpose, body, body["ai_core_inference"])
+    except (ValueError, TypeError, OverflowError):
+        emit(model=args.model, result="INVALID_CANDIDATE")
+        return 2
+    base = "http://127.0.0.1:" + str(port)
+    report = {"model": args.model, "candidate": args.candidate, "case": args.case, "case_fixture_sha256": fixture_digest,
+              "formal_acceptance_claimed": False, "settings_application_status": "UNCONFIRMED",
+              "weight_identity_status": "NOT_VERIFIED", "preflight_matches_generation": False,
+              "fixed_answer_check_pass": False, "generation_dispatch": "NOT_ATTEMPTED"}
+    try:
+        _, _, catalogue = _personal_call(base, "/v1/models")
+        if not isinstance(catalogue.get("data"), list) or len(catalogue["data"]) != 1 or catalogue["data"][0].get("id") != model_id:
+            raise ValueError("MODEL_ROUTE_MISMATCH")
+        before = _parent_resources(base)
+        started = time.monotonic()
+        # Cold-start time can be substantial. This is a client timeout, not
+        # proof of backend cancellation. Gate remains the one lease owner.
+        status, _, planned = _personal_call(base, "/v1/chat/completions/input_tokens", body=body, timeout=210)
+        report["preflight_elapsed_s"] = round(time.monotonic()-started, 3)
+        receipt = planned.get("ai_core_inference")
+        if phase is not None and planned.get("ai_core_cove") != {**phase,"dispatch_status":"NOT_EXECUTED"}:
+            raise ValueError("PREFLIGHT_COVE_BINDING_MISMATCH")
+        if status != 200 or not isinstance(receipt, dict):
+            raise ValueError("PREFLIGHT_RECEIPT_MISSING")
+        numbers = [receipt.get(key) for key in ("context_tokens", "input_tokens", "effective_max_tokens", "answer_reserve_tokens")]
+        if (not all(type(n) is int and n > 0 for n in numbers) or receipt.get("schema") != INFERENCE_SUPPORT_SCHEMA
+                or receipt.get("gate_model") != args.model or receipt.get("model") != model_id
+                or receipt.get("purpose") != purpose or receipt.get("budget_mode") != mode
+                or receipt.get("requested_max_tokens") != maximum or receipt.get("requested_answer_reserve_tokens") != reserve
+                or numbers[2] != maximum or not reserve <= numbers[3] <= maximum or numbers[1]+maximum+32 > numbers[0]
+                or receipt.get("full_request_fits") is not True
+                or receipt.get("settings_application_status") != "UNCONFIRMED" or receipt.get("weight_identity_status") != "NOT_VERIFIED"):
+            raise ValueError("PREFLIGHT_RECEIPT_MISMATCH")
+        selected = receipt.get("reasoning_budget_tokens")
+        if (selected is not None and (type(selected) is not int or not 0 <= selected <= maximum-numbers[3])
+                or mode == "auto" and (selected is None or selected <= 0) or budget is not None and selected != budget or mode == "explicit" and budget is None and selected is not None
+                or receipt.get("reasoning_budget_status") != ("UNCONFIRMED" if selected is not None else "NOT_REQUESTED")):
+            raise ValueError("PREFLIGHT_REASONING_MISMATCH")
+        sampling = receipt.get("sampling_requested")
+        source = receipt.get("settings_source")
+        if not isinstance(sampling,dict) or not isinstance(source,dict):
+            raise ValueError("PREFLIGHT_SETTINGS_MISSING")
+        for key,value in expected["sampling_requested"].items():
+            if value is not None and (sampling.get(key) != value or source.get(key) != "CALLER"):
+                raise ValueError("PREFLIGHT_SETTINGS_MISMATCH")
+        if (expected["thinking_requested"] is not None and receipt.get("thinking_requested") is not expected["thinking_requested"]
+                or mode == "auto" and receipt.get("thinking_requested") is not True):
+            raise ValueError("PREFLIGHT_SETTINGS_MISMATCH")
+        if "cache_prompt" in body and receipt.get("cache_prompt_requested") is not body["cache_prompt"]:
+            raise ValueError("PREFLIGHT_SETTINGS_MISMATCH")
+        # Validate projected settings with the existing model policy; do not
+        # print arbitrary receipt content or caller/backend material.
+        projected = {key:sampling.get(key) for key in expected["sampling_requested"] if sampling.get(key) is not None}
+        thinking = receipt.get("thinking_requested")
+        if thinking is not None:
+            projected["chat_template_kwargs"] = {"enable_thinking": thinking}
+        checked = validate_personal_inference_profile(args.model,purpose,projected,body["ai_core_inference"])
+        if (receipt.get("profile_id") != checked["profile_id"]
+                or args.model == "dasd4b" and checked["profile_id"] != "personal/dasd4b/official-native-request/v1"):
+            raise ValueError("PREFLIGHT_PROFILE_MISMATCH")
+        report.update(requested_settings=checked["sampling_requested"], thinking_requested=checked["thinking_requested"],
+            candidate_settings_sources={key:source[key] for key in (*checked["sampling_requested"], "enable_thinking")
+                if source.get(key) in ("CALLER", "OWNER_DEFAULT", "AUTO_PLAN", "UNSPECIFIED")},
+            profile_id=checked["profile_id"],
+            cache_prompt_requested=receipt.get("cache_prompt_requested") if type(receipt.get("cache_prompt_requested")) is bool else None,
+            budget_mode=mode, reasoning_budget_requested=selected, reasoning_budget_status=receipt["reasoning_budget_status"],
+            context_tokens=numbers[0], input_tokens=numbers[1], max_tokens=numbers[2], answer_reserve_tokens=numbers[3])
+        started = time.monotonic()
+        report["generation_dispatch"] = "ATTEMPTED_OUTCOME_UNKNOWN"
+        # Upstream Gate uses 600s inactivity timeout, not a total generation
+        # deadline. A longer client read timeout avoids the old 210s cutoff;
+        # it does not authorize resource changes or restart/retry on timeout.
+        status, headers, answer = _personal_call(base, "/v1/chat/completions", body=body, timeout=810)
+        report["generation_elapsed_s"] = round(time.monotonic()-started, 3)
+        report["generation_dispatch"] = "HTTP_RECEIPT_OBSERVED"
+        report["preflight_matches_generation"] = (json.loads(headers.get("X-AI-Core-Inference-Support", "null")) == receipt)
+        identity = json.loads(headers.get("X-AI-Core-Weight-Identity", "null"))
+        identity_ok = (isinstance(identity,dict) and identity.get("gate_model") == args.model and identity.get("model_id") == model_id
+                       and identity.get("schema") == "gace.ai-core.inference-weight/v1" and identity.get("status") == "NOT_VERIFIED")
+        choices = answer.get("choices")
+        choice = choices[0] if isinstance(choices,list) and len(choices)==1 and isinstance(choices[0],dict) else {}
+        msg = choice.get("message")
+        content = msg.get("content") if isinstance(msg,dict) else None
+        if phase is not None:
+            report["fixed_answer_check_pass"],report["independent_cove_observation"] = _cove_probe_observation(
+                headers,content,choice.get("finish_reason"),expected_answer,phase)
+        else:
+            report["fixed_answer_check_pass"] = (choice.get("finish_reason") == "stop" and isinstance(content,str)
+                                                 and content.strip() == expected_answer)
+        metrics = observed_provider_metrics(answer)
+        report["metrics"] = {key:metrics.get(key) for key in ("prompt_tokens","output_tokens","reasoning_tokens","cached_prompt_tokens","backend_prefill_ms","backend_decode_ms")}
+        try:
+            lane_receipt = json.loads(headers.get("X-AI-Core-Lane-Resources","null"))
+        except (ValueError,TypeError):
+            lane_receipt = None
+        report["lane_resource_observation"] = validate_lane_receipt(lane_receipt)
+        report["parent_resource_observation"] = _resource_comparison(before,_parent_resources(base))
+        valid_usage = (report["metrics"]["prompt_tokens"] == numbers[1] and type(report["metrics"]["output_tokens"]) is int and 0 < report["metrics"]["output_tokens"] <= maximum)
+        passed = (status == 200 and identity_ok and report["preflight_matches_generation"] and report["fixed_answer_check_pass"] and valid_usage)
+        emit(**report,result="PROBE_CASE_PASS_NOT_FORMAL_ACCEPTANCE" if passed else "PROBE_CASE_FAIL")
+        return 0 if passed else 1
+    except urllib.error.HTTPError as error:
+        report["http_status"] = error.code
+        # A received HTTP failure does not establish generation cancellation.
+        try:
+            code=json.loads(error.read(4096)).get("error",{}).get("code")
+            if isinstance(code,str) and re.fullmatch(r"[A-Z0-9_]{1,72}",code):
+                report["error_code"]=code
+        except (ValueError,TypeError,AttributeError):
+            pass
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError) as error:
+        report["error_type"] = type(error).__name__
+    emit(**report,result="PROBE_CASE_FAIL")
+    return 1
+
+
 def main():
+    if "--personal-native" in sys.argv[1:]:
+        return personal_main(sys.argv[1:])
     if len(sys.argv) != 2 or sys.argv[1] not in PORTS:
         emit(result="INVALID_MODEL")
         return 2

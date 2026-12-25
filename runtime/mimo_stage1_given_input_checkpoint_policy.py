@@ -26,6 +26,8 @@ from runtime.mimo_stage1_given_input_continuation import (
     prepare_given_input_native_compact_continuation,
 )
 from runtime.mimo_stage2_disposable_gate import read_upstream_input_tokens
+from runtime.model_context_capacity import maximum_input_tokens, required_context_reserve
+from runtime.model_local_continuation import append_continuation_tail as _append_continuation_tail
 
 _POLICY_SCHEMA = "ai-core.mimo-stage1-given-input-checkpoint-policy/v1"
 _HARNESS_ROOT = Path(__file__).resolve().parents[1]
@@ -93,9 +95,7 @@ def answer_reserve_tokens(
     continuation_max_tokens: int = _DEFAULT_CONTINUATION_MAX_TOKENS,
     compaction_buffer: int = _DEFAULT_COMPACTION_BUFFER,
 ) -> int:
-    if continuation_max_tokens < 1 or compaction_buffer < 1:
-        raise ValueError("invalid continuation or compaction buffer")
-    return continuation_max_tokens + compaction_buffer
+    return required_context_reserve(continuation_max_tokens, compaction_buffer)
 
 
 def max_input_tokens_for_context(
@@ -104,11 +104,7 @@ def max_input_tokens_for_context(
     continuation_max_tokens: int = _DEFAULT_CONTINUATION_MAX_TOKENS,
     compaction_buffer: int = _DEFAULT_COMPACTION_BUFFER,
 ) -> int:
-    reserve = answer_reserve_tokens(
-        continuation_max_tokens=continuation_max_tokens,
-        compaction_buffer=compaction_buffer,
-    )
-    budget = context_window - reserve
+    budget = maximum_input_tokens(context_window, continuation_max_tokens, compaction_buffer)
     if budget < 1:
         raise ValueError("context window too small for answer reserve")
     return budget
@@ -282,13 +278,6 @@ def decide_compaction(
     if compact_backend == "native":
         return "compact_native"
     return "compact_local"
-
-
-def _append_continuation_tail(messages: list[dict[str, Any]], tail: str) -> list[dict[str, Any]]:
-    projected = [dict(message) for message in messages]
-    if not (projected and projected[-1].get("role") == "user" and projected[-1].get("content") == tail):
-        projected.append({"role": "user", "content": tail})
-    return projected
 
 
 def _record_post_compaction_capacity(

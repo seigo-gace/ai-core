@@ -22,6 +22,7 @@ COPY runtime/mimo_capabilities.py /app/runtime/mimo_capabilities.py
 COPY runtime/mimo_repository.py /app/runtime/mimo_repository.py
 COPY runtime/mimo_public_context.py /app/runtime/mimo_public_context.py
 COPY runtime/mimo_public_inference.py /app/runtime/mimo_public_inference.py
+COPY runtime/mimo_given_input_difficulty.py /app/runtime/mimo_given_input_difficulty.py
 COPY runtime/vendor/skills /app/public-skills
 COPY runtime/vendor/LICENSE /app/public-skills/LICENSE
 COPY runtime/vendor/spec-kit-LICENSE /app/public-skills/SPEC_KIT_LICENSE

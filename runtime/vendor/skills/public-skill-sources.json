@@ -1,0 +1,61 @@
+{
+  "brainstorming": {
+    "files": {
+      "SKILL.md": "76fc1645fc9f1d0945e523808d7cbcc4df5edc03dfa6b634f52bc20d7f7733d3"
+    },
+    "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+    "source": "Superpowers public Skill body",
+    "upstream": "https://github.com/obra/superpowers"
+  },
+  "react-component-performance": {
+    "files": {
+      "SKILL.md": "4d563bd4beca0c67ac85984fc5e05178532307d167c2accfdfc724d7548669de",
+      "references/examples.md": "5d1cef41aefaaa18c1be616080ce5489027a6123d76d5821b6c5ef43edcb7dc1"
+    },
+    "revision": "05ba982bfeb0d77d3c97d4542b0ee15034d05f84",
+    "source": "Dimillian Skills public Skill body",
+    "upstream": "https://github.com/Dimillian/Skills"
+  },
+  "specification-first": {
+    "files": {
+      "SKILL.md": "d1a91f0112bf0ebf788f22efc9d902ca5cfcf8c3f383281659ff321ffd44b709",
+      "templates/spec-template.md": "c46cd36dcf75ae7049a3b21936d6e067a3eef2eb89d4484062bae7760229ac98"
+    },
+    "revision": "425e9b14305d3e19547f36b9371c849c96fe6a74",
+    "source": "GitHub Spec Kit local adapter",
+    "upstream": "https://github.com/github/spec-kit"
+  },
+  "systematic-debugging": {
+    "files": {
+      "SKILL.md": "4dde5f76c1be1fa303299b7396dfe628ea91ed46e77287886894192647ef7ea8"
+    },
+    "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+    "source": "Superpowers public Skill body",
+    "upstream": "https://github.com/obra/superpowers"
+  },
+  "test-driven-development": {
+    "files": {
+      "SKILL.md": "64b03fce4aee5a97a93160cea8111f3ba13a17b7c001db4bd5836d67fd10705d",
+      "writing-good-tests.md": "2eee7aba4772f8bd9fff96f8c6be9a18fef26c48c15fcd94910f2199e1daf9d6"
+    },
+    "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+    "source": "Superpowers public Skill body",
+    "upstream": "https://github.com/obra/superpowers"
+  },
+  "verification-before-completion": {
+    "files": {
+      "SKILL.md": "2befe7fc55bcadaa3d97dd9e8efeb633d2561c0ebe74c5a8b17c4d9e7e4520b3"
+    },
+    "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+    "source": "Superpowers public Skill body",
+    "upstream": "https://github.com/obra/superpowers"
+  },
+  "writing-plans": {
+    "files": {
+      "SKILL.md": "8b9dc99f47da6f61983203fe4dc0f47d4ca7bdb75bfe81964b2ccbf3b32e3b3b"
+    },
+    "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+    "source": "Superpowers public Skill body",
+    "upstream": "https://github.com/obra/superpowers"
+  }
+}

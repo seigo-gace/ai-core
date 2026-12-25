@@ -562,21 +562,13 @@ class LockedSixteenS12RegressionTests(unittest.TestCase):
 class SelfCheckParsingTests(unittest.TestCase):
     def test_self_check_focuses_on_unverified_constraints(self):
         q = 'Take the last letters of each words in "Lino Mariel" and concatenate them. Answer yes or no.'
-        states = [
-            {
-                "constraint_index": 0,
-                "status": "VERIFIED",
-                "reasoning_reduction_eligible": True,
-            },
-            {
-                "constraint_index": 1,
-                "status": "UNVERIFIED",
-                "reasoning_reduction_eligible": False,
-            },
-        ]
+        # Use actual question-bound classifier evidence rather than a naked
+        # index that does not prove which constraint was solved.
+        states = classify_constraint_verification_states(q, "ol")
+        self.assertTrue(any(s["reasoning_reduction_eligible"] for s in states))
         messages = build_self_check_messages(
             q,
-            "ol. Yes.",
+            "ol",
             constraint_states=states,
         )
         prompt = messages[-1]["content"]

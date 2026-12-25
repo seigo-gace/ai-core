@@ -1,0 +1,190 @@
+"""Real local HTTP provider fixture, not actual model/physical cancel evidence."""
+import http.client
+import json
+from pathlib import Path
+import socket
+import struct
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler
+from unittest.mock import patch
+
+import test_inference_support_gate as fixture
+from test_model_gate import FakeDriver
+from runtime.model_gate import AdmissionError, Coordinator
+
+
+class NativeTransportRecoveryTests(unittest.TestCase):
+    setUp=fixture.InferenceSupportGateTests.setUp
+    tearDown=fixture.InferenceSupportGateTests.tearDown
+    configure=fixture.InferenceSupportGateTests.configure
+    body=fixture.InferenceSupportGateTests.body
+    support=fixture.InferenceSupportGateTests.support
+    call=fixture.InferenceSupportGateTests.call
+
+    def install_provider(self):
+        state={'mode':'ok','busy':False,'slot_reads':0,'dispatches':0,
+               'first_written':threading.Event(),'continue':threading.Event()}
+        class Backend(BaseHTTPRequestHandler):
+            def log_message(self,*_): pass
+            def send_body(self,raw,ctype='application/json',length=None):
+                self.send_response(200); self.send_header('Content-Type',ctype)
+                self.send_header('Content-Length',str(len(raw) if length is None else length)); self.end_headers()
+                self.wfile.write(raw); self.wfile.flush()
+            def do_GET(self):
+                if self.path=='/props':
+                    self.send_body(b'{"default_generation_settings":{"n_ctx":8192},"total_slots":1}')
+                elif self.path=='/slots':
+                    state['slot_reads']+=1
+                    if state['mode']=='slots-disconnect':
+                        self.connection.shutdown(socket.SHUT_RDWR); return
+                    if state['mode']=='slots-invalid':
+                        self.send_body(b'{}'); return
+                    raw=json.dumps([{'is_processing':state['busy']}]).encode()
+                    self.send_body(raw,length=len(raw)+12 if state['mode']=='slots-short' else None)
+                else:self.send_error(404)
+            def do_POST(self):
+                body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                mode=state['mode']
+                if self.path=='/v1/chat/completions/input_tokens':
+                    if mode=='count-failure':self.send_error(503); return
+                    self.send_body(b'{"input_tokens":3000}');return
+                state['dispatches']+=1
+                if mode=='disconnect':
+                    state['busy']=True
+                    self.connection.shutdown(socket.SHUT_RDWR);return
+                if mode=='client-disconnect':
+                    state['busy']=True
+                    first=b'data: {"choices":[{"delta":{"content":"first"}}]}\n\n'
+                    last=b'data: {"choices":[{"delta":{"content":"last"}}]}\n\ndata: [DONE]\n\n'
+                    self.send_response(200);self.send_header('Content-Type','text/event-stream')
+                    self.send_header('Content-Length',str(len(first)+len(last)));self.end_headers()
+                    self.wfile.write(first);self.wfile.flush();state['first_written'].set()
+                    state['continue'].wait(3)
+                    try:self.wfile.write(last);self.wfile.flush()
+                    except OSError:pass
+                    return
+                if body.get('stream'):
+                    raw=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+                    if mode!='incomplete-sse':raw+=b'data: [DONE]\n\n'
+                    state['busy']=mode!='ok'
+                    self.send_body(raw,'text/event-stream',length=len(raw)+12 if mode=='short-sse' else None); return
+                raw=json.dumps({'choices':[{'message':{'content':'ok'},'finish_reason':'stop'}],
+                                'usage':{'prompt_tokens':3000,'completion_tokens':8}}).encode()
+                if mode=='malformed-full':raw=b'{bad json'
+                state['busy']=mode=='short-json'
+                self.send_body(raw,length=len(raw)+20 if mode=='short-json' else None)
+        self.fixture.backend.RequestHandlerClass=Backend
+        return state
+
+    def request(self,stream=False):
+        return self.body(ai_core_inference=self.support(),reasoning_budget_tokens=128,stream=stream)
+
+    def assert_reserved(self, state, *, count=1):
+        self.assertEqual(self.coord.active[self.model],0)
+        self.assertEqual(self.coord.orphaned,{self.model})
+        status,_,raw=self.call('/v1/chat/completions',self.request())
+        self.assertEqual(status,503,raw)
+        self.assertEqual(json.loads(raw)['error']['code'],'ORPHANED_LEASE_RECOVERY_PENDING')
+        self.assertEqual(state['dispatches'],count)
+
+    def test_disconnect_keeps_durable_reservation_and_only_two_idle_samples_recover(self):
+        self.configure('mimo9b');state=self.install_provider();state['mode']='disconnect'
+        with tempfile.TemporaryDirectory() as folder:
+            self.coord.configure_recovery(folder)
+            code,_,raw=self.call('/v1/chat/completions',self.request())
+            self.assertEqual(code,503,raw);data=json.loads(raw)
+            self.assertEqual(data['error']['code'],'UPSTREAM_UNAVAILABLE')
+            self.assertEqual(data['generation_outcome'],'UNKNOWN')
+            self.assertEqual(data['backend_slot_status'],'RECOVERY_PENDING')
+            self.assert_reserved(state)
+            journal=Path(folder)/'active-leases.json'
+            self.assertEqual(json.loads(journal.read_text())['active'][self.model],1)
+            restarted=Coordinator(self.coord.specs,self.coord.driver,max_loaded=1,max_active=1)
+            restarted.configure_recovery(folder)
+            self.assertEqual(restarted.orphaned,{self.model})
+            self.coord.recover_orphans();self.assertEqual(self.coord.orphaned,{self.model})
+            state.update(mode='ok',busy=False)
+            self.coord.recover_orphans();self.assertEqual(self.coord.orphaned,{self.model})
+            state['mode']='slots-invalid';self.coord.recover_orphans();self.assertEqual(self.coord.orphan_idle_samples[self.model],0)
+            state['mode']='slots-disconnect';self.coord.recover_orphans();self.assertEqual(self.coord.orphaned,{self.model})
+            state['mode']='slots-short';self.coord.recover_orphans();self.assertEqual(self.coord.orphan_idle_samples[self.model],0);self.assertEqual(self.coord.orphaned,{self.model})
+            state['mode']='ok';self.coord.recover_orphans();self.assertEqual(self.coord.orphaned,{self.model})
+            self.coord.recover_orphans();self.assertEqual(self.coord.orphaned,set())
+            self.assertEqual(json.loads(journal.read_text())['active'][self.model],0)
+            code,_,raw=self.call('/v1/chat/completions',self.request());self.assertEqual(code,200,raw)
+            self.assertEqual(state['dispatches'],2)
+
+    def test_short_valid_json_and_short_done_sse_are_not_terminal(self):
+        for mode,stream in [('short-json',False),('short-sse',True),('incomplete-sse',True)]:
+            with self.subTest(mode=mode):
+                self.configure('mimo9b');state=self.install_provider();state['mode']=mode
+                code,_,raw=self.call('/v1/chat/completions',self.request(stream))
+                if stream:
+                    self.assertEqual(code,200,raw);self.assertNotIn(b'data: [DONE]',raw)
+                    self.assertIn(b'UPSTREAM_STREAM_INCOMPLETE',raw);self.assertIn(b'"generation_outcome": "UNKNOWN"',raw)
+                else:
+                    self.assertEqual(code,502,raw);self.assertEqual(json.loads(raw)['error']['code'],'UPSTREAM_HTTP_FRAMING_INCOMPLETE')
+                    self.assertEqual(json.loads(raw)['generation_outcome'],'UNKNOWN')
+                self.assert_reserved(state)
+
+    def test_success_and_complete_malformed_response_do_not_false_reserve(self):
+        self.configure('mimo9b');state=self.install_provider()
+        for mode,stream,status in [('ok',False,200),('ok',True,200),('malformed-full',False,502),('ok',False,200)]:
+            state['mode']=mode
+            code,_,raw=self.call('/v1/chat/completions',self.request(stream))
+            self.assertEqual(code,status,raw);self.assertEqual(self.coord.orphaned,set())
+            self.assertEqual(self.coord.active[self.model],0)
+            self.assertNotIn(b'generation_outcome',raw)
+        self.assertEqual(state['dispatches'],4)
+
+    def test_count_failure_is_not_generation_and_timeout_is_unknown(self):
+        self.configure('mimo9b');state=self.install_provider();state['mode']='count-failure'
+        code,_,raw=self.call('/v1/chat/completions',self.request())
+        self.assertEqual(code,503,raw);self.assertEqual(self.coord.orphaned,set());self.assertEqual(state['dispatches'],0)
+        state['mode']='ok'
+        with patch('runtime.model_gate.UpstreamConnection') as connection:
+            connection.return_value.getresponse.side_effect=TimeoutError('test timeout, not physical 600 seconds')
+            code,_,raw=self.call('/v1/chat/completions',self.request())
+        self.assertEqual(code,503,raw);data=json.loads(raw)
+        self.assertEqual(data['generation_outcome'],'UNKNOWN');self.assertEqual(data['transport_failure_kind'],'UPSTREAM_TIMEOUT')
+        self.assert_reserved(state,count=0)
+
+    def test_client_disconnect_mid_stream_is_not_verified_backend_cancel(self):
+        self.configure('mimo9b');state=self.install_provider();state['mode']='client-disconnect'
+        raw=json.dumps(self.request(True)).encode()
+        sock=socket.create_connection(('127.0.0.1',self.fixture.gate.server_port),timeout=3)
+        try:
+            sock.sendall(b'POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer EXISTING_TEST_KEY_12345\r\nX-AI-Core-Client: debug-ai\r\nContent-Type: application/json\r\nContent-Length: '+str(len(raw)).encode()+b'\r\n\r\n'+raw)
+            data=b''
+            while b'"first"' not in data:data+=sock.recv(8192)
+            self.assertTrue(state['first_written'].wait(2));self.assertEqual(self.coord.active[self.model],1)
+            # Force local peer reset; backend will still write a later chunk.
+            sock.setsockopt(socket.SOL_SOCKET,socket.SO_LINGER,struct.pack('ii',1,0));sock.close()
+            time.sleep(.05);state['continue'].set()
+            deadline=time.monotonic()+3
+            while self.coord.active[self.model] and time.monotonic()<deadline:time.sleep(.01)
+            self.assert_reserved(state)
+        finally:
+            state['continue'].set();sock.close()
+
+    def test_reservation_transition_skips_active_sampling_and_preserves_global_capacity_on_release_error(self):
+        self.configure('mimo9b');state=self.install_provider()
+        other=dict(self.coord.specs[self.model],service='qwen38',model_id='/models/other.gguf')
+        self.coord=Coordinator({self.model:self.coord.specs[self.model],'qwen38':other},
+            FakeDriver((self.model,'qwen38')),max_loaded=2,max_active=1)
+        with tempfile.TemporaryDirectory() as folder:
+            # Same existing journal and active lease; do not create a new lifecycle owner.
+            self.coord.configure_recovery(folder)
+            self.coord.acquire(self.model);self.coord.reserve_uncertain_generation(self.model)
+            self.coord.recover_orphans();self.assertEqual(state['slot_reads'],0)
+            self.assertEqual(self.coord.orphaned,{self.model})
+            with patch.object(self.coord,'_persist_leases',side_effect=AdmissionError(503,'LEASE_JOURNAL_WRITE_FAILED')):
+                with self.assertRaisesRegex(AdmissionError,'LEASE_JOURNAL_WRITE_FAILED'):self.coord.release(self.model)
+            self.assertEqual(self.coord.active[self.model],0);self.assertEqual(self.coord.orphaned,{self.model})
+            self.assertEqual(json.loads((Path(folder)/'active-leases.json').read_text())['active'][self.model],1)
+            with self.assertRaisesRegex(AdmissionError,'ORPHANED_LEASE_RECOVERY_PENDING'):self.coord.acquire(self.model)
+            # Another model cannot consume the globally reserved last slot.
+            with self.assertRaisesRegex(AdmissionError,'GLOBAL_CONCURRENCY_LIMIT'):self.coord.acquire('qwen38')

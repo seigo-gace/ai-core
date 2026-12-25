@@ -7,27 +7,42 @@ Superpowers verification-before-completion systematic checking for plain text.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from runtime.mimo_public_inference import (
-    SUPERPOWERS_REVISION,
-    completion_verification_guidance,
-)
-from runtime.mimo_given_input_difficulty import (
-    extract_given_input_difficulty_features,
-    plan_given_input_thinking_budget,
-    reallocate_given_input_thinking_budget,
-)
-from runtime.mimo_stage1_given_input_checkpoint_policy import (
-    max_input_tokens_for_context,
-    stage1_checkpoint_policy_rules,
-)
-from runtime.mimo_stage1_deterministic_verifier import (
-    verify_question_visible_action_constraints,
-    verify_question_visible_numeric_constraints,
-)
+# The existing constraint/difficulty/audit functions are also imported by the
+# stdlib-only Model Gate. They must not load the experimental gold-lock,
+# checkpoint I/O, or optional mimoagent/filelock dependency at import time.
+# Keep the established checkpoint helpers for the compound experiment below.
+if __package__:
+    from runtime.mimo_public_inference import (
+        SUPERPOWERS_REVISION,
+        completion_verification_guidance,
+    )
+    from runtime.mimo_given_input_difficulty import (
+        extract_given_input_difficulty_features,
+        plan_given_input_thinking_budget,
+        reallocate_given_input_thinking_budget,
+    )
+    from runtime.mimo_stage1_deterministic_verifier import (
+        verify_question_visible_action_constraints,
+        verify_question_visible_numeric_constraints,
+    )
+else:
+    from mimo_public_inference import (  # type: ignore[no-redef]
+        SUPERPOWERS_REVISION,
+        completion_verification_guidance,
+    )
+    from mimo_given_input_difficulty import (  # type: ignore[no-redef]
+        extract_given_input_difficulty_features,
+        plan_given_input_thinking_budget,
+        reallocate_given_input_thinking_budget,
+    )
+    from mimo_stage1_deterministic_verifier import (  # type: ignore[no-redef]
+        verify_question_visible_action_constraints,
+        verify_question_visible_numeric_constraints,
+    )
 
 _SCHEMA = "ai-core.mimo-stage1-given-input-accuracy-support/v1"
 _MAX_REVISION_PASSES = 1
@@ -639,13 +654,23 @@ def build_self_check_messages(
     independent_verification: str | None = None,
     constraint_states: Sequence[Mapping[str, Any]] | None = None,
 ) -> list[dict[str, str]]:
-    constraints = extract_explicit_constraints(verbatim_question)
+    # The verifier's indices refer to the canonical constraint list, not
+    # overlapping raw extractor spans.  A mismatched/stale index must never
+    # remove a different unresolved condition from the model's checklist.
+    constraints = canonicalize_explicit_constraints(
+        extract_explicit_constraints(verbatim_question)
+    )
     verified_for_reduction = {
-        int(state["constraint_index"])
+        state["constraint_index"]
         for state in (constraint_states or [])
-        if state.get("status") == "VERIFIED"
+        if isinstance(state, Mapping)
+        and state.get("status") == "VERIFIED"
         and state.get("reasoning_reduction_eligible") is True
-        and isinstance(state.get("constraint_index"), int)
+        and state.get("verification_class") == "deterministic_solution"
+        and type(state.get("constraint_index")) is int
+        and 0 <= state["constraint_index"] < len(constraints)
+        and state.get("kind") == constraints[state["constraint_index"]].kind
+        and state.get("source_span") == constraints[state["constraint_index"]].source_span
     }
     remaining_constraints = [
         constraint
@@ -678,9 +703,9 @@ def build_self_check_messages(
             "content": (
                 "Self-check pass only. Do not rewrite the full answer yet.\n\n"
                 "VERBATIM QUESTION:\n"
-                f"{verbatim_question.strip()}\n\n"
+                f"{verbatim_question}\n\n"
                 "FIRST-PASS ANSWER:\n"
-                f"{first_answer.strip()}\n\n"
+                f"{first_answer}\n\n"
                 f"{independent_block}"
                 "EXPLICIT CONSTRAINT CHECKLIST (from the question text only):\n"
                 f"{checklist}\n\n"
@@ -730,15 +755,25 @@ def build_independent_cove_messages(verbatim_question: str) -> list[dict[str, st
                 "Solve the following verbatim question independently and concisely. Return only:\n"
                 "INDEPENDENT_ANSWER: <short answer>\n"
                 "INDEPENDENT_STATUS: PASS\n\n"
-                f"VERBATIM QUESTION:\n{verbatim_question.strip()}"
+                f"VERBATIM QUESTION:\n{verbatim_question}"
             ),
         },
     ]
 
 
+def parse_independent_cove_response(text: str) -> tuple[str, str] | None:
+    """Parse exactly the requested independent answer/status pair in memory."""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    if len(lines) != 2:
+        return None
+    answer = re.fullmatch(r"(?i)INDEPENDENT_ANSWER\s*:\s*(\S.*)", lines[0])
+    status = re.fullmatch(r"(?i)INDEPENDENT_STATUS\s*:\s*(PASS|FAIL|UNKNOWN)", lines[1])
+    return (answer.group(1).strip(), status.group(1).upper()) if answer and status else None
+
+
 def parse_independent_cove_status(text: str) -> str:
-    match = re.search(r"(?im)^\s*INDEPENDENT_STATUS\s*:\s*(PASS|FAIL|UNKNOWN)\s*$", text or "")
-    return match.group(1).upper() if match else "UNKNOWN"
+    parsed = parse_independent_cove_response(text)
+    return parsed[1] if parsed else "UNKNOWN"
 
 
 def _cove_answer_signature(question: str, answer: str) -> tuple[str, str] | None:
@@ -774,11 +809,10 @@ def cove_independent_answer_disagrees(
     first_answer: str,
     independent_output: str,
 ) -> bool:
-    independent_match = re.search(
-        r"(?is)\bINDEPENDENT_ANSWER\s*:\s*(.*?)(?:\n\s*INDEPENDENT_STATUS\s*:|$)",
-        independent_output or "",
-    )
-    independent_answer = independent_match.group(1).strip() if independent_match else independent_output
+    parsed = parse_independent_cove_response(independent_output)
+    if parsed is None:
+        return False
+    independent_answer = parsed[0]
     first_signature = _cove_answer_signature(question, first_answer)
     independent_signature = _cove_answer_signature(question, independent_answer)
     return bool(
@@ -804,9 +838,9 @@ def build_revision_messages(
             "content": (
                 "Revision pass. The first-pass answer contradicted explicit question constraints.\n\n"
                 "VERBATIM QUESTION:\n"
-                f"{verbatim_question.strip()}\n\n"
+                f"{verbatim_question}\n\n"
                 "FIRST-PASS ANSWER:\n"
-                f"{first_answer.strip()}\n\n"
+                f"{first_answer}\n\n"
                 "CONTRADICTIONS TO RESOLVE:\n"
                 f"{issue_lines}\n\n"
                 "LOCAL REPAIR (Self-Debug adaptation): repair only the criticized step(s), "
@@ -1270,7 +1304,12 @@ def verified_constraint_count(states: Sequence[Mapping[str, Any]]) -> int:
 
 def parse_self_check_verdict(self_check_text: str) -> tuple[bool, list[ContradictionIssue]]:
     text = (self_check_text or "").strip()
-    if _VERDICT_YES in text:
+    # The model is instructed to return one verdict line. Prose quotations,
+    # duplicate markers or competing verdicts are not a verified clean check.
+    verdicts = re.findall(
+        r"(?im)^[ \t]*VERDICT[ \t]*:[ \t]*(.*)$", text
+    )
+    if len(verdicts) == 1 and verdicts[0].strip().upper() == "CONTRADICTION_FOUND":
         issues: list[ContradictionIssue] = []
         for line in text.splitlines():
             if line.strip().startswith("-") and "CONTRADICTS" in line.upper():
@@ -1288,13 +1327,13 @@ def parse_self_check_verdict(self_check_text: str) -> tuple[bool, list[Contradic
                 )
             )
         return True, issues
-    if _VERDICT_NO in text:
+    if len(verdicts) == 1 and verdicts[0].strip().upper() == "NO_CONTRADICTION":
         return False, []
     return True, [
         ContradictionIssue(
             code="self_check_verdict_missing",
             detail=(
-                "Self-check response omitted the required VERDICT line; "
+                "Self-check response omitted or made the required VERDICT line ambiguous; "
                 "treat as UNKNOWN and require contradiction review before accepting."
             ),
         )
@@ -1310,33 +1349,36 @@ def parse_self_check_diagnostics(self_check_text: str) -> dict[str, Any]:
     )
     critique_found = bool(critique_matches)
     step_count = len(critique_matches)
-    question_matches = {
-        int(item): value.strip()
-        for item, value in re.findall(r"(?im)^\s*VERIFY_Q\[(\d+)\]\s*:\s*(.+)$", text)
-    }
-    answer_matches = {
-        int(item): value.strip()
-        for item, value in re.findall(r"(?im)^\s*VERIFY_A\[(\d+)\]\s*:\s*(.+)$", text)
-    }
-    status_matches = {
-        int(item): value.upper()
-        for item, value in re.findall(
-            r"(?im)^\s*VERIFY_STATUS\[(\d+)\]\s*=\s*(PASS|FAIL|UNKNOWN)\s*$",
-            text,
-        )
-    }
+    def collect_markers(pattern: str) -> dict[str, list[str]]:
+        records: dict[str, list[str]] = {}
+        for item, value in re.findall(pattern, text):
+            records.setdefault(item, []).append(value.strip())
+        return records
+
+    question_matches = collect_markers(r"(?im)^[ \t]*VERIFY_Q\[(\d+)\][ \t]*:[ \t]*(.*)$")
+    answer_matches = collect_markers(r"(?im)^[ \t]*VERIFY_A\[(\d+)\][ \t]*:[ \t]*(.*)$")
+    status_matches = collect_markers(
+        r"(?im)^[ \t]*VERIFY_STATUS\[(\d+)\][ \t]*=[ \t]*(.*)$"
+    )
     all_ids = set(question_matches) | set(answer_matches) | set(status_matches)
     valid_ids = {
         item
         for item in question_matches.keys() & answer_matches.keys() & status_matches.keys()
-        if 1 <= item <= 3 and question_matches[item] and answer_matches[item]
+        if item in {"1", "2", "3"}
+        and len(question_matches[item]) == len(answer_matches[item]) == len(status_matches[item]) == 1
+        and question_matches[item][0] and answer_matches[item][0]
+        and status_matches[item][0].upper() in {"PASS", "FAIL", "UNKNOWN"}
     }
     malformed_count = len(all_ids - valid_ids)
     question_count = len(valid_ids)
-    failure_count = sum(1 for item in valid_ids if status_matches[item] == "FAIL")
-    unknown_count = sum(1 for item in valid_ids if status_matches[item] == "UNKNOWN")
+    failure_count = sum(1 for item in valid_ids if status_matches[item][0].upper() == "FAIL")
+    unknown_count = sum(1 for item in valid_ids if status_matches[item][0].upper() == "UNKNOWN")
+    repair_rows = [row.strip() for row in re.findall(
+        r"(?im)^[ \t]*LOCAL_REPAIR[ \t]*:[ \t]*(.*)$", text
+    )]
     local_repair_requested = bool(
-        re.search(r"(?im)^\s*LOCAL_REPAIR\s*:\s*(?!NONE\b).+", text)
+        len(repair_rows) == 1 and repair_rows[0]
+        and not re.match(r"(?i)^NONE\b", repair_rows[0])
     )
     return {
         "critique_found": critique_found,
@@ -1349,9 +1391,16 @@ def parse_self_check_diagnostics(self_check_text: str) -> dict[str, Any]:
     }
 
 
-def extract_condition_relations(verbatim_question: str) -> list[dict[str, Any]]:
-    """Build question-visible dependency edges without solving or inferring gold."""
-    constraints = extract_explicit_constraints(verbatim_question)
+def extract_condition_relations(
+    verbatim_question: str, *, extracted_constraints: Sequence[ExplicitConstraint] | None = None,
+) -> list[dict[str, Any]]:
+    """Build question-visible dependency edges without solving or inferring gold.
+
+    The pure Gate facade may pass the exact extraction it already made from
+    this question so the same regex analysis is not run twice.
+    """
+    constraints = (extract_explicit_constraints(verbatim_question)
+                   if extracted_constraints is None else extracted_constraints)
     ordered = next(
         (constraint for constraint in constraints if constraint.kind == "ordered_state_transitions"),
         None,
@@ -1450,6 +1499,12 @@ def build_compound_reasoning_support_plan(
         context_action = "bounded_restore_then_native_compaction_candidate"
     else:
         context_action = "verbatim_question_plus_existing_kv_reuse"
+    # Historical compound experiment only; the Gate calls the pure helpers
+    # without importing this checkpoint/gold-lock dependency closure.
+    from runtime.mimo_stage1_given_input_checkpoint_policy import (
+        max_input_tokens_for_context,
+        stage1_checkpoint_policy_rules,
+    )
     checkpoint_rules = stage1_checkpoint_policy_rules()
     if context_tokens is None or context_limit is None:
         checkpoint_decision = "unobserved_pending_existing_policy"

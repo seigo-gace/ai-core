@@ -348,8 +348,18 @@ def build_stage1_inference_support_wire(
                 "per_request_tokens_wire_env": _ENV_PER_REQUEST_BUDGET_TOKENS_WIRE,
                 "claimed_applied": False,
                 "short_probe_http_not_rejected": _SHORT_PROBE_HTTP_NOT_REJECTED,
-                "short_probe_semantics": "http_not_rejected; not proof of enforcement or extraction",
+                # The saved HTTP probe sent the rejected legacy name, not
+                # the canonical field. Source reachability is a separate fact.
+                "short_probe_semantics": "http_not_rejected for legacy field; not proof of enforcement or extraction",
+                "short_probe_request_field": "reasoning_budget",
+                "short_probe_canonical_field_tested": False,
                 "short_probe_evidence": _SHORT_PROBE_EVIDENCE,
+                "source_reachability": {
+                    "commit": "e2dd959de",
+                    "path": "tools/server/server-common.cpp",
+                    "lines": "1737-1751",
+                    "conditional_on": "thinking_end_tags_nonempty",
+                },
                 "application_status": _REASONING_BUDGET_APPLICATION_STATUS,
                 "mechanism_evidence": _REASONING_BUDGET_MECHANISM_EVIDENCE,
                 "t17e1_mechanism_narrowing": "wrong field reasoning_budget; not proof tokens ignored",

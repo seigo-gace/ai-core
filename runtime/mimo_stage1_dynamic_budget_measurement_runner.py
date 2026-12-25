@@ -274,7 +274,16 @@ def _docker_rm(container_name: str, docker_cmd_runner: DockerCmdRunner | None) -
     _run_docker_cmd(["docker", "rm", "-f", container_name], docker_cmd_runner=docker_cmd_runner)
 
 
-def _docker_server_args(llama_argv: list[str]) -> list[str]:
+def _docker_logs(container_name: str, docker_cmd_runner: DockerCmdRunner | None) -> str:
+    """Collect only transient trace input via the existing guarded Docker runner."""
+    proc = _run_docker_cmd(["docker", "logs", container_name], docker_cmd_runner=docker_cmd_runner)
+    if proc.returncode != 0:
+        raise RuntimeError("disposable Docker trace collection failed")
+    # Docker preserves stdout/stderr separately here; no raw log is persisted.
+    return "\n".join(value for value in (proc.stdout, proc.stderr) if value)
+
+
+def _docker_server_args(llama_argv: list[str], *, trace_logging: bool = False) -> list[str]:
     if not llama_argv or llama_argv[0] != "/app/llama-server":
         raise ValueError("expected /app/llama-server argv prefix")
     args = list(llama_argv[1:])
@@ -288,6 +297,9 @@ def _docker_server_args(llama_argv: list[str]) -> list[str]:
             skip = True
             continue
         cleaned.append(token)
+    if trace_logging:
+        # llama.cpp b13409 (e2dd959de) common/arg.cpp, common/log.h: TRACE=4.
+        cleaned.extend(["--log-verbosity", "4"])
     cleaned.extend(["-a", "bench", "--host", "0.0.0.0", "--port", "8080"])
     return cleaned
 
@@ -317,6 +329,7 @@ def _preview_docker_run_argv(
     container_name: str,
     host_port: int,
     llama_server_argv: list[str],
+    trace_logging: bool = False,
 ) -> list[str]:
     return [
         "docker",
@@ -331,7 +344,7 @@ def _preview_docker_run_argv(
         "-v",
         _MODELS_BIND,
         _DISPOSABLE_IMAGE_PINNED,
-        *_docker_server_args(llama_server_argv),
+        *_docker_server_args(llama_server_argv, trace_logging=trace_logging),
     ]
 
 
@@ -591,24 +604,16 @@ def _docker_run_disposable(
     host_port: int,
     server_argv: list[str],
     docker_cmd_runner: DockerCmdRunner | None,
+    trace_logging: bool = False,
 ) -> dict[str, Any]:
     if any(token in container_name for token in _FORBIDDEN_PRODUCTION_CONTAINER_SUBSTRINGS):
         raise MeasurementRefusedError("refused: forbidden production container name")
-    argv = [
-        "docker",
-        "run",
-        "-d",
-        "--cpuset-cpus",
-        _HOST_CPUS_ALLOWED,
-        "--name",
-        container_name,
-        "-p",
-        f"127.0.0.1:{host_port}:8080",
-        "-v",
-        _MODELS_BIND,
-        _DISPOSABLE_IMAGE_PINNED,
-        *_docker_server_args(server_argv),
-    ]
+    argv = _preview_docker_run_argv(
+        container_name=container_name,
+        host_port=host_port,
+        llama_server_argv=server_argv,
+        trace_logging=trace_logging,
+    )
     proc = _run_docker_cmd(argv, docker_cmd_runner=docker_cmd_runner)
     return {
         "argv": argv,

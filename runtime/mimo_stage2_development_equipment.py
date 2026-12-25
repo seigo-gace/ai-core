@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from runtime.mimo_capabilities import SUPERPOWERS_REVISION
+from runtime.mimo_capabilities import CapabilityCatalog, SUPERPOWERS_REVISION
 
 _EQUIPMENT_CLASS = "STAGE2_DEVELOPMENT_EQUIPMENT"
 _RECEIPT_SCHEMA = "ai-core.mimo-stage2-development-equipment-receipt/v1"
@@ -128,10 +128,12 @@ def _inventory_harness_tools() -> list[dict[str, Any]]:
 
 def _inventory_vendored_skills() -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
+    catalog = CapabilityCatalog(_HARNESS_ROOT, public_roots=(_VENDOR_SKILLS_ROOT,))
     for slug in _EXPECTED_VENDORED_SKILL_SLUGS:
         skill_dir = _VENDOR_SKILLS_ROOT / slug
         skill_md = skill_dir / "SKILL.md"
-        present = not _absent(skill_md)
+        loaded = catalog.load(slug)
+        present = loaded is not None and loaded.path == str(skill_md.resolve())
         ancillary: list[str] = []
         if skill_dir.is_dir():
             for path in sorted(skill_dir.rglob("*")):
@@ -145,13 +147,16 @@ def _inventory_vendored_skills() -> list[dict[str, Any]]:
                 "skill_md_path": str(skill_md.resolve()) if present else str(skill_md),
                 "vendor_root": str(_VENDOR_SKILLS_ROOT),
                 "public_image_mount_hint": "/app/public-skills",
-                "superpowers_revision_pinned": SUPERPOWERS_REVISION,
+                "superpowers_revision_pinned": SUPERPOWERS_REVISION if slug != "specification-first" else None,
+                "public_source": loaded.source if present else None,
+                "content_revision": loaded.revision if present else None,
+                "source_bytes_verified": present,
                 "ancillary_files": ancillary,
                 "status": "PRESENT" if present else "ABSENT",
                 "reuse_decision": "REUSE_EXISTING" if present else "ABSENT",
                 "notes": (
-                    "Vendored MIT Superpowers body; exposed via skill_search/skill_load catalog "
-                    "when mounted at public-skills in harness image."
+                    "Pinned public asset/adapter; exact body and manifest references checked by the existing catalog. "
+                    "No physical model invocation is claimed."
                 ),
             }
         )
@@ -162,6 +167,15 @@ def inventory_stage2_development_equipment() -> dict[str, Any]:
     """Build equipment receipt; does not mutate runtime or claim Stage 2 done."""
     tools = _inventory_harness_tools()
     skills = _inventory_vendored_skills()
+    optional_catalog = CapabilityCatalog(_HARNESS_ROOT, public_roots=(_VENDOR_SKILLS_ROOT,))
+    optional_asset = optional_catalog.load("react-component-performance")
+    optional_assets = [{
+        "skill_slug": "react-component-performance",
+        "status": "SOURCE_VERIFIED" if optional_asset is not None else "UNAVAILABLE",
+        "source": optional_asset.source if optional_asset is not None else None,
+        "content_revision": optional_asset.revision if optional_asset is not None else None,
+        "physical_model_invocation": "NOT_VERIFIED",
+    }]
     absent: list[str] = []
     for row in tools:
         if row["status"] == "ABSENT":
@@ -189,6 +203,7 @@ def inventory_stage2_development_equipment() -> dict[str, Any]:
         "reuse_policy": "existing_assets_only_no_new_kb_loop_or_framework",
         "harness_tools": tools,
         "vendored_skills": skills,
+        "optional_asset_observations": optional_assets,
         "counts": {
             "harness_tools_expected": len(_EXPECTED_HARNESS_TOOLS),
             "harness_tools_present": tool_present,

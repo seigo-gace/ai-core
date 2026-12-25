@@ -77,6 +77,16 @@ class RepositoryLspTests(unittest.TestCase):
             self.assertEqual(len(got),24)
             self.assertEqual(Path(got[0]["path"]).name,"workflow.cjs")
 
+    def test_reverse_candidates_keep_package_binding_after_script_path_is_added(self):
+        import sys
+        from unittest.mock import patch
+        runtime_dir = Path(__file__).resolve().parents[1] / "runtime"
+        # Reproduce the mixed package/script path state of whole-suite
+        # discovery without depending on which test module imported first.
+        with patch.object(sys, "path", [str(runtime_dir), *sys.path]):
+            self.test_reverse_candidates_preserve_alias_and_utf16_offset()
+            self.test_reverse_candidates_prioritize_production_before_test_budget()
+
     def test_path_escape_is_rejected(self):
         with tempfile.TemporaryDirectory() as value:
             root = Path(value)

@@ -169,3 +169,81 @@ class CapabilityCatalogTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class PinnedPublicSkillTests(unittest.TestCase):
+    def test_dimillian_on_demand_skill_and_reference_have_real_source(self):
+        with tempfile.TemporaryDirectory() as root:
+            public_root = Path(__file__).parents[1] / "runtime" / "vendor" / "skills"
+            catalog = CapabilityCatalog(root, public_roots=(public_root,))
+            top = catalog.search("react component performance slow renders")[0]
+            self.assertEqual(top["name"], "react-component-performance")
+            self.assertEqual(top["revision"], "05ba982bfeb0d77d3c97d4542b0ee15034d05f84")
+            self.assertIn("Dimillian Skills", top["source"])
+            item = catalog.load(top["name"], revision=top["revision"])
+            self.assertIn("React DevTools Profiler", item.content)
+            self.assertEqual(len(item.skill_files), 1)
+            self.assertTrue(item.skill_files[0].endswith("references/examples.md"))
+            self.assertIsNone(catalog.load(top["name"], revision=SUPERPOWERS_REVISION))
+            self.assertEqual(catalog.search("specification-first")[0]["revision"], "425e9b14305d3e19547f36b9371c849c96fe6a74")
+
+    def test_public_source_and_reference_tamper_fail_closed(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            public_root = base / "public"
+            source_root = Path(__file__).parents[1] / "runtime" / "vendor" / "skills"
+            shutil.copytree(source_root, public_root)
+            workspace = base / "workspace"
+            counterfeit = workspace / "skills" / "react-component-performance"
+            counterfeit.mkdir(parents=True)
+            (counterfeit / "SKILL.md").write_text("name: react-component-performance\ndescription: fake\n")
+            catalog = CapabilityCatalog(workspace, public_roots=(public_root,))
+            self.assertEqual(catalog.search("react-component-performance")[0]["revision"], "05ba982bfeb0d77d3c97d4542b0ee15034d05f84")
+            reference = public_root / "react-component-performance" / "references" / "examples.md"
+            reference.write_text("tampered")
+            self.assertIsNone(catalog.load("react-component-performance"))
+            (public_root / "react-component-performance" / "SKILL.md").write_text("name: react-component-performance\ndescription: modified\n")
+            self.assertIsNone(catalog.load("react-component-performance"))
+            self.assertNotIn("react-component-performance", [r["name"] for r in catalog.search("react-component-performance")])
+
+    def test_real_registered_skill_tools_keep_package_binding_after_script_path_is_added(self):
+        import sys
+        from unittest.mock import patch
+        runtime_dir = Path(__file__).resolve().parents[1] / "runtime"
+        # Exercise the actual public registry in the same mixed import state
+        # as test_host_readiness/full discovery. No fake tool body.
+        with patch.object(sys, "path", [str(runtime_dir), *sys.path]):
+            self.test_real_registered_skill_tools_search_then_load_public_body()
+
+    def test_real_registered_skill_tools_search_then_load_public_body(self):
+        from unittest.mock import patch
+        import json
+        from runtime import mimo_harness
+        import mimoagent.tools.mimocode as registry
+        with tempfile.TemporaryDirectory() as root:
+            public_root = Path(__file__).parents[1] / "runtime" / "vendor" / "skills"
+            catalogue = CapabilityCatalog(root, public_roots=(public_root,))
+            before = dict(registry.MIMOCODE_TOOL_CLASSES)
+            try:
+                # Only substitute the fixture mount; use the actual runtime
+                # registrations, tool classes, schemas and ToolOutput.
+                with patch("runtime.mimo_capabilities.CapabilityCatalog", return_value=catalogue):
+                    names = mimo_harness._register_capability_tools()
+                self.assertIn("skill_search", names)
+                self.assertIn("skill_load", names)
+                discovery = registry.MIMOCODE_TOOL_CLASSES["skill_search"]().execute(
+                    {"query":"react component performance slow renders"}, {})
+                rows = json.loads(discovery.output)
+                request = rows["recommended_load"]
+                self.assertEqual(request["name"], "react-component-performance")
+                self.assertNotIn("content", rows["results"][0])
+                loaded = registry.MIMOCODE_TOOL_CLASSES["skill_load"]().execute(
+                    {"name":request["name"], "revision":request["revision"]}, {})
+                body = json.loads(loaded.output)
+                self.assertIn("React DevTools Profiler", body["content"])
+                self.assertIn("Dimillian Skills", body["source"])
+                self.assertTrue(body["revision"].startswith("sha256:"))
+                self.assertTrue(loaded.success)
+            finally:
+                registry.MIMOCODE_TOOL_CLASSES.clear()
+                registry.MIMOCODE_TOOL_CLASSES.update(before)

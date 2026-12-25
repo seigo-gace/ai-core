@@ -12,6 +12,9 @@ from runtime.mimo_stage1_dynamic_budget_measurement_runner import (
     _B13409_IMAGE_DIGEST,
     _DISPOSABLE_IMAGE_PINNED,
     _HOST_CPUS_ALLOWED,
+    _docker_logs,
+    _docker_run_disposable,
+    _preview_docker_run_argv,
     _LEAD_AUTH_ENV,
     build_measurement_http_request_body,
     build_verbatim_only_chat_messages,
@@ -27,6 +30,36 @@ from runtime.mimo_stage1_given_input_disposable_wire import DEFAULT_GIVEN_INPUT_
 
 
 class DynamicBudgetMeasurementRunnerTests(unittest.TestCase):
+    def test_trace_preview_and_run_match_via_injected_runner(self):
+        plan = prepare_per_request_reasoning_budget_token_check_dry_run(env={})
+        argv = plan["disposable_server_argv"]
+        seen = []
+        def runner(command, **kwargs):
+            seen.append(command)
+            return subprocess.CompletedProcess(command, 0, "cid", "")
+        for enabled in (False, True):
+            preview = _preview_docker_run_argv(container_name="mimo-bench-test", host_port=18423, llama_server_argv=argv, trace_logging=enabled)
+            receipt = _docker_run_disposable(container_name="mimo-bench-test", host_port=18423, server_argv=argv, docker_cmd_runner=runner, trace_logging=enabled)
+            self.assertEqual(receipt["argv"], preview)
+            self.assertEqual(seen[-1], preview)
+            self.assertEqual("--log-verbosity" in preview, enabled)
+            self.assertNotIn("--reasoning-budget", preview)
+            if enabled:
+                self.assertEqual(preview[preview.index("--log-verbosity")+1], "4")
+
+    def test_docker_logs_use_guarded_runner_and_fail_closed(self):
+        seen = []
+        def runner(command, **kwargs):
+            seen.append(command)
+            return subprocess.CompletedProcess(command, 0, "stdout trace", "stderr trace")
+        self.assertEqual(_docker_logs("mimo-bench-test", runner), "stdout trace\nstderr trace")
+        self.assertEqual(seen, [["docker", "logs", "mimo-bench-test"]])
+        with self.assertRaises(MeasurementRefusedError):
+            _docker_logs("ai-mimo9b", runner)
+        self.assertEqual(len(seen), 1)
+        with self.assertRaisesRegex(RuntimeError, "trace collection failed"):
+            _docker_logs("mimo-bench-test", lambda command, **kw: subprocess.CompletedProcess(command, 1, "", "raw error"))
+
     def test_default_planning_max_tokens_is_1024(self):
         self.assertEqual(DEFAULT_GIVEN_INPUT_PLANNING_MAX_TOKENS, 1024)
         gold_path = Path(

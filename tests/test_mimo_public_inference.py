@@ -91,8 +91,10 @@ class PublicInferenceSupportWireTests(unittest.TestCase):
         self.assertEqual(receipt["server_cli_budget_intent"], -1)
         self.assertEqual(
             receipt["public_basis"]["reasoning_budget"]["application_status"],
-            "cli_only_until_per_request_tokens_verified",
+            "request_field_reachability_verified_application_unverified",
         )
+        self.assertFalse(receipt["public_basis"]["reasoning_budget"]["claimed_applied"])
+        self.assertNotIn("reasoning_budget_tokens", request)
 
     def test_reasoning_budget_omitted_by_default(self):
         request, receipt = build_stage1_inference_support_wire(enable_thinking=True)
@@ -101,7 +103,31 @@ class PublicInferenceSupportWireTests(unittest.TestCase):
         budget_meta = receipt["public_basis"]["reasoning_budget"]
         self.assertTrue(budget_meta["short_probe_http_not_rejected"])
         self.assertFalse(budget_meta["claimed_applied"])
-        self.assertEqual(budget_meta["application_status"], "cli_only_until_per_request_tokens_verified")
+        self.assertEqual(budget_meta["application_status"], "request_field_reachability_verified_application_unverified")
+        self.assertFalse(budget_meta["per_request_tokens_wire_enabled"])
+
+    def test_reasoning_reachability_distinguishes_source_from_legacy_probe(self):
+        # The tracked probe used the rejected legacy JSON field; its HTTP 200
+        # is not canonical field enforcement. Verify the receipt describes it.
+        root = Path(__file__).resolve().parents[1]
+        probe_dir = root / "evidence/stage1_per_request_probe_20261219T000000Z"
+        body = json.loads((probe_dir / "reasoning_budget_32_request.json").read_text())
+        summary = json.loads((probe_dir / "probe_summary.json").read_text())
+        self.assertIn("reasoning_budget", body)
+        self.assertNotIn("reasoning_budget_tokens", body)
+        self.assertEqual(summary["reasoning_budget_per_request_applied"],
+                         "unknown_requires_thinking_item_mechanism_check")
+        _, receipt = build_stage1_inference_support_wire(enable_thinking=True, env={})
+        meta = receipt["public_basis"]["reasoning_budget"]
+        self.assertEqual(meta["short_probe_request_field"], "reasoning_budget")
+        self.assertFalse(meta["short_probe_canonical_field_tested"])
+        self.assertEqual(meta["source_reachability"], {
+            "commit": "e2dd959de",
+            "path": "tools/server/server-common.cpp",
+            "lines": "1737-1751",
+            "conditional_on": "thinking_end_tags_nonempty",
+        })
+        self.assertFalse(meta["claimed_applied"])
 
     def test_reasoning_budget_tokens_sent_when_wire_env_set(self):
         request, receipt = build_stage1_inference_support_wire(

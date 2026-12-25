@@ -100,10 +100,12 @@ def _location_key(item: dict[str, Any]) -> tuple[Any, Any, Any]:
 
 def _annotate_reference_kinds(root: Path, rows: list[dict[str, Any]], definitions: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Classify LSP-bound references without claiming runtime dispatch."""
-    try:
+    # Resolve siblings according to this module's actual entrypoint, not
+    # whichever import name an earlier caller happened to add to sys.path.
+    if __package__:
+        from .mimo_repository import _mask_js_noncode, _NAMED_IMPORT
+    else:
         from mimo_repository import _mask_js_noncode, _NAMED_IMPORT
-    except ModuleNotFoundError:
-        from runtime.mimo_repository import _mask_js_noncode, _NAMED_IMPORT
     keys = {_location_key(x) for x in definitions}
     cache: dict[str, tuple[str, str, list[tuple[int, int]]]] = {}
     out = []
@@ -141,20 +143,37 @@ def _annotate_reference_kinds(root: Path, rows: list[dict[str, Any]], definition
 
 def _reverse_candidates(root: Path, target: Path, symbol: str | None, coverage: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Use existing bounded import-bound candidates; never promote a lexical hit."""
-    if not symbol or not re.fullmatch(r"[A-Za-z_$][\w$]*", symbol):
+    def mark_unknown(reason: str) -> None:
         if coverage is not None:
-            coverage.update(incomplete=True, unknown=True, reason="REVERSE_SYMBOL_UNAVAILABLE")
+            coverage.update(incomplete=True, unknown=True)
+            coverage.setdefault("reason", reason)
+
+    if not symbol or not re.fullmatch(r"[A-Za-z_$][\w$]*", symbol):
+        mark_unknown("REVERSE_SYMBOL_UNAVAILABLE")
         return []
-    try:
-        from mimo_repository import build_repo_map
-    except ModuleNotFoundError:
-        from runtime.mimo_repository import build_repo_map
+    if __package__:
+        from .mimo_repository import build_repo_map, MAX_SYMBOL_REFERENCES
+    else:
+        from mimo_repository import build_repo_map, MAX_SYMBOL_REFERENCES
     try:
         repo = build_repo_map(root, query=symbol, max_chars=24000)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        if coverage is not None:
-            coverage.update(incomplete=True, unknown=True, reason="REVERSE_REPO_MAP_UNAVAILABLE")
+        mark_unknown("REVERSE_REPO_MAP_UNAVAILABLE")
         return []
+    references = repo.get("symbol_references") if isinstance(repo, dict) else None
+    # A completed LSP check of every returned candidate is not proof that
+    # the bounded RepoMap supplied every candidate. Keep partial observations
+    # but carry uncertainty even when none survive the output projection.
+    if isinstance(repo, dict) and repo.get("truncated") is True:
+        mark_unknown("REVERSE_REPO_MAP_TRUNCATED")
+    if not isinstance(references, list):
+        mark_unknown("REVERSE_REPO_MAP_UNAVAILABLE")
+        return []
+    if len(references) >= MAX_SYMBOL_REFERENCES:
+        mark_unknown("REVERSE_REPO_MAP_TRUNCATED")
+    if any(not isinstance(row, dict) for row in references):
+        mark_unknown("REVERSE_CANDIDATE_UNAVAILABLE")
+        references = [row for row in references if isinstance(row, dict)]
     relative = target.relative_to(root).as_posix()
     out: list[dict[str, Any]] = []
     cache: dict[Path, tuple[str, list[str]]] = {}
@@ -166,23 +185,38 @@ def _reverse_candidates(root: Path, target: Path, symbol: str | None, coverage: 
         path = Path(source)
         test = any(part in {"test", "tests", "__tests__"} for part in path.parts)
         test = test or ".test." in path.name or ".spec." in path.name
-        return (test, source, row.get("line") or 0, row.get("column") or 0)
-    for row in sorted(repo.get("symbol_references", []), key=priority):
+        line = row.get("line")
+        column = row.get("column")
+        return (test, source, line if type(line) is int else 0, column if type(column) is int else 0)
+    for row in sorted(references, key=priority):
         if (row.get("symbol") != symbol or row.get("target") != relative
                 or row.get("reference_kind") != "call_syntax_candidate"
                 or row.get("binding_resolution") not in {"direct_import_syntax", "direct_require_member_syntax"}):
             continue
-        source = (root / row["source"]).resolve()
-        if source == target or not _inside(root, source) or not source.is_file():
+        try:
+            raw_source = row.get("source")
+            if not isinstance(raw_source, str) or not raw_source:
+                mark_unknown("REVERSE_CANDIDATE_UNAVAILABLE")
+                continue
+            source = (root / raw_source).resolve()
+            if source == target:
+                continue
+            if not _inside(root, source) or not source.is_file():
+                mark_unknown("REVERSE_CANDIDATE_UNAVAILABLE")
+                continue
+            if source not in cache:
+                raw = source.read_text(encoding="utf-8", errors="replace")
+                cache[source] = (raw, raw.splitlines(keepends=True))
+        except (OSError, ValueError, RuntimeError):
+            mark_unknown("REVERSE_CANDIDATE_UNAVAILABLE")
             continue
-        if source not in cache:
-            raw = source.read_text(encoding="utf-8", errors="replace")
-            cache[source] = (raw, raw.splitlines(keepends=True))
         raw, lines = cache[source]
         line, col, name = row.get("line"), row.get("column"), row.get("local_name")
-        if type(line) is not int or type(col) is not int or not isinstance(name, str) or not (1 <= line <= len(lines)) or col < 1:
+        if type(line) is not int or type(col) is not int or not isinstance(name, str) or not name or not (1 <= line <= len(lines)) or col < 1:
+            mark_unknown("REVERSE_CANDIDATE_UNAVAILABLE")
             continue
         if lines[line-1][col-1:col-1+len(name)] != name:
+            mark_unknown("REVERSE_CANDIDATE_UNAVAILABLE")
             continue
         start = len(lines[line-1][:col-1].encode("utf-16-le")) // 2
         end = start + len(name.encode("utf-16-le")) // 2
@@ -190,6 +224,7 @@ def _reverse_candidates(root: Path, target: Path, symbol: str | None, coverage: 
         out.append({"path":str(source),"symbol":name,"offset":offset,
                     "range":{"start":{"line":line-1,"character":start},"end":{"line":line-1,"character":end}}})
         if len(out) >= 24:
+            mark_unknown("REVERSE_CANDIDATE_LIMIT_REACHED")
             break
     return out
 
