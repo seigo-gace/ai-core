@@ -124,6 +124,60 @@ class NativeTerminalMetricTests(unittest.TestCase):
         status,_,raw=self.call('/v1/chat/completions',self.request());self.assertEqual(status,200,raw)
         self.assert_unknown(self.sample())
 
+    def test_conflicting_completed_usage_is_not_speed_or_cache_evidence(self):
+        for model in ('mimo9b','deepseek4b','qwen38','dasd4b'):
+            with self.subTest(model=model):
+                self.configure(model)
+                if model=='dasd4b':self.coord.specs[model]['native_inference_defaults']={'temperature':1.0,'top_p':1.0,'enable_thinking':True}
+                self.provider([PARTIAL,stop(usage=usage(),timings={'cache_n':100,'prompt_n':2900,'predicted_n':20,'prompt_ms':5,'predicted_ms':6}),
+                    {'choices':[],'usage':usage(pt=3001,ct=21,reasoning=8)},
+                    {'choices':[],'usage':usage()}])
+                status,_,raw=self.call('/v1/chat/completions',dict(self.request(),cache_prompt=True))
+                self.assertEqual(status,200,raw);self.assertIn(b'[DONE]',raw)
+                row=self.sample();self.assertTrue(row['success']) # transport only
+                for key in ('prompt_tokens','output_tokens','reasoning_tokens','cached_prompt_tokens'):
+                    self.assertIsNone(row[key],key)
+                self.assertEqual(row['native_cache_observation']['status'],'CONTRADICTORY')
+                self.assertIsNone(self.coord.metrics_snapshot()['model_metrics'][model]['effective_output_tps_p50'])
+                self.assertEqual(self.coord.active[model],0)
+                self.assertEqual([p for p,_ in self.fixture.backend_requests],['/v1/chat/completions/input_tokens','/v1/chat/completions'])
+
+    def test_conflicting_terminal_timing_counters_cannot_be_rehabilitated(self):
+        self.configure('mimo9b')
+        first={'cache_n':100,'prompt_n':2900,'predicted_n':20,'prompt_ms':5,'predicted_ms':6}
+        changed={**first,'cache_n':101,'prompt_n':2899,'predicted_n':21,'prompt_ms':7,'predicted_ms':8}
+        self.provider([PARTIAL,stop(usage=usage(),timings=first),{'choices':[],'timings':changed},{'choices':[],'timings':first}])
+        status,_,raw=self.call('/v1/chat/completions',dict(self.request(),cache_prompt=True))
+        self.assertEqual(status,200,raw);self.assertIn(b'[DONE]',raw)
+        row=self.sample();self.assertTrue(row['success'])
+        self.assertIsNone(row['backend_prefill_ms']);self.assertIsNone(row['backend_decode_ms'])
+        self.assertEqual(row['output_tokens'],20) # independently consistent usage
+        cache=row['native_cache_observation'];self.assertEqual(cache['status'],'CONTRADICTORY')
+        self.assertIsNone(cache['provider_prefill_processed_tokens']);self.assertIsNone(cache['provider_timing_output_tokens'])
+
+    def test_field_local_conflicts_preserve_independent_confirmed_metrics(self):
+        timings={'cache_n':100,'prompt_n':2900,'predicted_n':20,'prompt_ms':5,'predicted_ms':6}
+        for changed,unknown,known in (
+                (usage(ct=21),('output_tokens','reasoning_tokens'),{'prompt_tokens':3000,'backend_prefill_ms':5,'backend_decode_ms':6}),
+                (usage(reasoning=8),('reasoning_tokens',),{'prompt_tokens':3000,'output_tokens':20,'cached_prompt_tokens':100,'backend_prefill_ms':5,'backend_decode_ms':6})):
+            with self.subTest(changed=changed):
+                self.configure('mimo9b');self.provider([PARTIAL,stop(usage=usage(),timings=timings),{'choices':[],'usage':changed}])
+                status,_,raw=self.call('/v1/chat/completions',dict(self.request(),cache_prompt=True))
+                self.assertEqual(status,200,raw);self.assertIn(b'[DONE]',raw)
+                row=self.sample();self.assertTrue(row['success'])
+                for key in unknown:self.assertIsNone(row[key],key)
+                for key,value in known.items():self.assertEqual(row[key],value,key)
+
+    def test_identical_terminal_duplicates_and_generation_reset_remain_measurable(self):
+        final={'cache_n':100,'prompt_n':2900,'predicted_n':20,'prompt_ms':5,'predicted_ms':6}
+        for events in ([PARTIAL,stop(usage=usage(),timings=final),{'choices':[],'usage':usage(),'timings':final}],
+                       [stop(usage=usage(ct=10),timings={**final,'predicted_n':10}),{'choices':[],'usage':usage(ct=11)},delta('late'),stop(usage=usage(),timings=final)]):
+            self.configure('mimo9b');self.provider(events)
+            status,_,raw=self.call('/v1/chat/completions',dict(self.request(),cache_prompt=True))
+            self.assertEqual(status,200,raw);self.assertIn(b'[DONE]',raw)
+            row=self.sample();self.assertEqual(row['output_tokens'],20);self.assertEqual(row['prompt_tokens'],3000)
+            self.assertEqual(row['backend_decode_ms'],6);self.assertEqual(row['native_cache_observation']['status'],'CONSISTENT_REPORTED')
+
     def test_invalid_total_must_not_hide_reported_budget_overrun(self):
         self.configure('mimo9b');bad=usage(pt=8000);bad['total_tokens']=1
         self.provider([stop(usage=bad)])

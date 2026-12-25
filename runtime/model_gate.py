@@ -1097,7 +1097,8 @@ def native_cache_observation(cache_prompt_requested, preflight_input_tokens, met
     elif request is False and cache_count==0:policy='OFF_ZERO_REPORTED'
     elif request is True and cache_count is not None:policy='ON_REUSE_REPORTED' if cache_count>0 else 'ON_ZERO_REPORTED'
     else:policy='UNKNOWN'
-    contradiction=cache_conflict or policy=='OFF_POSITIVE_REPORTED' or 'MISMATCH' in (alignment,partition,decoded)
+    contradiction=(cache_conflict or policy=='OFF_POSITIVE_REPORTED' or 'MISMATCH' in (alignment,partition,decoded)
+                   or metrics.get('_provider_terminal_accounting_conflict') is True)
     complete=(not contradiction and alignment==partition==decoded=='MATCH' and cache_count is not None
               and request is not None and ct is not None and ct>0)
     return {'schema':NATIVE_CACHE_OBSERVATION_SCHEMA,'status':'CONTRADICTORY' if contradiction else 'CONSISTENT_REPORTED' if complete else 'INCOMPLETE',
@@ -1123,9 +1124,13 @@ class NativeTerminalMetrics:
     def __init__(self):
         self.values={}
         self.terminal=False
+        self.reported={}
+        self.conflicting=set()
 
     def invalidate(self):
         self.values.clear()
+        self.reported.clear()
+        self.conflicting.clear()
         self.terminal=False
 
     def observe(self,payload):
@@ -1150,7 +1155,33 @@ class NativeTerminalMetrics:
             self.invalidate()
             return
         if self.terminal:
-            self.values.update(observed_provider_metrics(payload))
+            observed=observed_provider_metrics(payload)
+            # Once generation has stopped, later terminal receipts can fill
+            # missing fields or duplicate equal counters, but contradictory
+            # explicit numeric reports cannot certify a measured rate. Keep
+            # the conflict sticky until actual subsequent generation resets
+            # this terminal suffix. Do not compare cumulative interim usage.
+            fields=('prompt_tokens','output_tokens','reasoning_tokens',
+                    'backend_prefill_ms','backend_decode_ms','_provider_usage_cache_n',
+                    '_provider_cache_n','_provider_prompt_n','_provider_predicted_n')
+            for key in fields:
+                value=observed.get(key)
+                if value is not None:
+                    if key in self.reported and self.reported[key]!=value:
+                        self.conflicting.add(key)
+                    self.reported[key]=value
+            self.values.update(observed)
+            for key in self.conflicting:
+                self.values[key]=None
+            if 'prompt_tokens' in self.conflicting:
+                self.values['cached_prompt_tokens']=None
+            if 'output_tokens' in self.conflicting:
+                self.values['reasoning_tokens']=None
+            if self.conflicting.intersection(('_provider_usage_cache_n','_provider_cache_n')):
+                self.values['_provider_cache_counter_conflict']=True
+                self.values['cached_prompt_tokens']=None
+            if self.conflicting.intersection(('prompt_tokens','output_tokens','_provider_prompt_n','_provider_predicted_n')):
+                self.values['_provider_terminal_accounting_conflict']=True
             reconcile_provider_cache(self.values)
 
     def snapshot(self):
