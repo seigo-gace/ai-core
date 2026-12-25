@@ -183,13 +183,9 @@ def make_qwen_runtime(*,checkpoint,revision,manifest_sha256,fence,max_prompt_tok
     """Formal base loader: read exact checkpoint, tokenizer and actual tensors.
     Resource admission must precede this function. No real load in tests.
     """
-    import torch
-    from transformers import AutoTokenizer,Qwen3_5ForCausalLM
+    # Reject invalid identity/config/checkpoints before importing heavyweight
+    # framework modules; tokenizer-only bundles are never admissible weights.
     check(model_id in (MODEL,CODER_MODEL),"EVAL_RUNTIME_MODEL_IDENTITY_MISMATCH")
-    model_class=Qwen3_5ForCausalLM
-    if model_id==CODER_MODEL:
-        from transformers import Qwen2ForCausalLM
-        model_class=Qwen2ForCausalLM
     root=Path(checkpoint);manifest_path=root.with_name(root.name+".manifest.json")
     check(file_hash(manifest_path)==manifest_sha256,"EVAL_BASE_MANIFEST_MISMATCH")
     manifest=json.loads(manifest_path.read_bytes())
@@ -201,6 +197,14 @@ def make_qwen_runtime(*,checkpoint,revision,manifest_sha256,fence,max_prompt_tok
     check(type(context) is int and type(max_prompt_tokens) is int and type(max_new_tokens) is int and
           max_prompt_tokens>0 and max_new_tokens>0 and max_prompt_tokens+max_new_tokens<=context,
           "EVAL_APPROVED_CONTEXT_INVALID")
+    fence()
+    import torch
+    from transformers import AutoTokenizer
+    if model_id==CODER_MODEL:
+        from transformers import Qwen2ForCausalLM as model_class
+    else:
+        from transformers import Qwen3_5ForCausalLM as model_class
+    fence()
     torch.set_num_threads(cpu_threads)
     tokenizer=AutoTokenizer.from_pretrained(root,local_files_only=True,trust_remote_code=False)
     def load_base():
