@@ -13,6 +13,7 @@ A passing fixed case is neither physical weight/settings proof nor formal accept
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -163,6 +164,60 @@ def _cove_probe_observation(headers, content, finish, expected, phase):
     return correct, {"status":status,"gate_receipt_bound":bound,"physical_context_isolation_verified":False}
 
 
+def native_case_optimization_observation(requested, metrics, generation_elapsed_s, *, case_qualified):
+    """Compare existing terminal provider counts, not requested settings alone.
+
+    A reported overrun disqualifies this case for optimization, never erases
+    its independently checked answer or proves why budget control failed.
+    Missing/zero positive reasoning counts cannot prove native application.
+    Rate fields count total completion tokens (including reported reasoning),
+    not just visible answer tokens. Wall includes transport/queue/cold effects.
+    """
+    reported = metrics.get("reasoning_tokens")
+    if type(reported) is not int or reported < 0:
+        reported = None
+    if requested is None:
+        reasoning_status = "NOT_REQUESTED"
+    elif reported is None:
+        reasoning_status = "NOT_OBSERVED"
+    elif reported > requested:
+        reasoning_status = "REPORTED_OVER_REQUESTED_BOUND"
+    elif requested > 0 and reported == 0:
+        reasoning_status = "REPORTED_ZERO_POSITIVE_REQUEST_NOT_EXERCISED"
+    else:
+        reasoning_status = "REPORTED_WITHIN_REQUESTED_BOUND_NOT_PROOF"
+
+    tokens = metrics.get("output_tokens")
+    def rate(seconds):
+        if type(tokens) is not int or tokens <= 0 or type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
+            return None
+        value = tokens / seconds
+        return round(value, 3) if math.isfinite(value) else None
+    decode = metrics.get("backend_decode_ms")
+    decode_rate = rate(decode / 1000) if type(decode) in (int, float) else None
+    wall_rate = rate(generation_elapsed_s)
+    prefill = metrics.get("backend_prefill_ms")
+    prefill_observed = type(prefill) in (int, float) and math.isfinite(prefill) and prefill >= 0
+
+    if reasoning_status == "REPORTED_OVER_REQUESTED_BOUND":
+        status = "REPORTED_REASONING_OVERRUN"
+    elif not case_qualified:
+        status = "CASE_NOT_QUALIFIED"
+    elif reasoning_status in ("NOT_OBSERVED", "REPORTED_ZERO_POSITIVE_REQUEST_NOT_EXERCISED"):
+        status = "INCOMPLETE_REASONING_OBSERVATION"
+    elif decode_rate is None or wall_rate is None or not prefill_observed:
+        status = "INCOMPLETE_SPEED_OBSERVATION"
+    else:
+        status = "CASE_OBSERVATION_COMPARABLE_NOT_ADOPTED"
+    return {"schema":"ai-core.personal-native-optimization-observation/v1",
+            "status":status,
+            "reasoning_budget":{"requested_tokens":requested,"reported_tokens":reported,
+                                "status":reasoning_status,"control_application_status":"UNCONFIRMED"},
+            "provider_decode_tokens_per_s":decode_rate,
+            "generation_wall_tokens_per_s":wall_rate,
+            "performance_adopted":False}
+
+
 def personal_main(argv, *, call_fn=None, emit_fn=None):
     # Optional finite owner benchmark instrumentation; the standalone CLI
     # still uses the exact existing authenticated loopback transport.
@@ -305,7 +360,8 @@ def personal_main(argv, *, call_fn=None, emit_fn=None):
         # deadline. A longer client read timeout avoids the old 210s cutoff;
         # it does not authorize resource changes or restart/retry on timeout.
         status, headers, answer = call_fn(base, "/v1/chat/completions", body=body, timeout=810)
-        report["generation_elapsed_s"] = round(time.monotonic()-started, 3)
+        generation_elapsed_s = time.monotonic()-started
+        report["generation_elapsed_s"] = round(generation_elapsed_s, 3)
         report["generation_dispatch"] = "HTTP_RECEIPT_OBSERVED"
         report["preflight_matches_generation"] = (json.loads(headers.get("X-AI-Core-Inference-Support", "null")) == receipt)
         identity = json.loads(headers.get("X-AI-Core-Weight-Identity", "null"))
@@ -330,7 +386,14 @@ def personal_main(argv, *, call_fn=None, emit_fn=None):
         report["lane_resource_observation"] = validate_lane_receipt(lane_receipt)
         report["parent_resource_observation"] = _resource_comparison(before,_parent_resources(base, call_fn=call_fn))
         valid_usage = (report["metrics"]["prompt_tokens"] == numbers[1] and type(report["metrics"]["output_tokens"]) is int and 0 < report["metrics"]["output_tokens"] <= maximum)
-        passed = (status == 200 and identity_ok and report["preflight_matches_generation"] and report["fixed_answer_check_pass"] and valid_usage)
+        case_qualified = (status == 200 and identity_ok and report["preflight_matches_generation"] and report["fixed_answer_check_pass"] and valid_usage)
+        optimization = native_case_optimization_observation(selected, report["metrics"], generation_elapsed_s,
+                                                            case_qualified=case_qualified)
+        report["optimization_observation"] = optimization
+        # The answer check is separate from applicability of the requested
+        # budget. Incomplete metering is not a fabricated wrong answer; an
+        # explicit observed overrun cannot count as a qualified tuning case.
+        passed = case_qualified and optimization["status"] != "REPORTED_REASONING_OVERRUN"
         emit_fn(**report,result="PROBE_CASE_PASS_NOT_FORMAL_ACCEPTANCE" if passed else "PROBE_CASE_FAIL")
         return 0 if passed else 1
     except urllib.error.HTTPError as error:

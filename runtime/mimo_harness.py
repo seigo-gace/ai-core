@@ -1078,6 +1078,67 @@ def _archive_index_message(records: list[dict[str, Any]], archive_dir: Path, ind
             + "replacement for current source. Read the original file after edits.")
 
 
+def _admit_local_compaction_projection(messages, records, archive_dir, admit, *, max_user_tokens):
+    """Measure the final public local projection once, including its retrieval anchor.
+
+    No caller messages, counters or index bookkeeping are committed here. An
+    existing Gate generation lease still independently measures its own wire.
+    Archive files are immutable and may be prepared before admission, but a
+    rejected candidate never becomes the conversation or a retained index.
+    """
+    projected, public_receipt = _mimocode_local_compaction_projection(
+        messages, max_user_tokens=max_user_tokens)
+    pending_indexes = {}
+    anchor = (_archive_index_message(records, archive_dir, pending_indexes)
+              if records else None)
+    candidate = ([*projected, {"role": "user", "content": anchor}]
+                 if anchor is not None else projected)
+    result = admit(candidate)
+    if (not isinstance(result, dict)
+            or type(result.get("input_tokens")) is not int or result["input_tokens"] < 1
+            or type(result.get("effective_max_tokens")) is not int
+            or type(result.get("requested_max_tokens")) is not int or result["requested_max_tokens"] < 1
+            or result["effective_max_tokens"] != result["requested_max_tokens"]):
+        raise HarnessError("MIMO_PREFLIGHT_INVALID")
+    return candidate, result, public_receipt, pending_indexes, anchor
+
+
+def _commit_admitted_local_compaction(agent, prepared, indexes, *, require_reduction_from=None):
+    """Commit only the exact admitted messages; preserve public anchor logging."""
+    candidate, result, public_receipt, pending_indexes, anchor = prepared
+    if require_reduction_from is not None:
+        if type(require_reduction_from) is not int or require_reduction_from < 1:
+            raise HarnessError("MIMO_PREFLIGHT_INVALID")
+        if result["input_tokens"] >= require_reduction_from:
+            return None
+    original, count = agent.messages, getattr(agent, "_compact_count", 0)
+    try:
+        if anchor is not None:
+            # Pinned mimoagent BaseAgent.add_message appends this precise
+            # role/content object and retains existing conversation logging.
+            agent.messages = candidate[:-1]
+            agent.add_message("user", anchor)
+        else:
+            agent.messages = candidate
+        if agent.messages != candidate:
+            raise HarnessError("MIMO_LOCAL_COMPACTION_BODY_CHANGED")
+        agent._compact_count = count + 1
+    except Exception:
+        agent.messages = original
+        agent._compact_count = count
+        raise
+    indexes.update(pending_indexes)
+    return result, public_receipt
+
+
+def _local_compaction_fallback_allowed(error):
+    # A known capacity refusal or absent public deterministic primitive can
+    # use the established model-summary fallback. Unknown transport, malformed
+    # measurement and archive-integrity errors never trigger another model call.
+    return (_is_compaction_retryable(error.code)
+            or error.code == "MIMO_PUBLIC_LOCAL_COMPACTION_UNAVAILABLE")
+
+
 def _model_token_snapshot(model: Any) -> dict[str, int | None]:
     stats = getattr(model, "token_stats", None)
     return {key: value if type(value) is int and value >= 0 else None
@@ -2700,21 +2761,21 @@ def run_task(
                     # the current workspace and exact observations recoverable.
                     original = list(agent_ref.messages)
                     try:
-                        local_projection, local_receipt = _mimocode_local_compaction_projection(
-                            original, max_user_tokens=min(4096, max(256, context_window // 4)))
-                        local_result = admit(local_projection)
+                        prepared = _admit_local_compaction_projection(
+                            original, [*paged_read_observations, *last_archived],
+                            observation_archive, admit,
+                            max_user_tokens=min(4096, max(256, context_window // 4)))
                     except HarnessError as local_error:
                         request_metrics.append({"status": "preflight_error",
                                                 "phase": "local_compaction",
                                                 "error_code": local_error.code,
                                                 "admission": _admission_details(local_error)})
+                        if not _local_compaction_fallback_allowed(local_error):
+                            raise
                     else:
-                        agent_ref.messages = local_projection
-                        agent_ref._compact_count = getattr(agent_ref, "_compact_count", 0) + 1
+                        local_result, local_receipt = _commit_admitted_local_compaction(
+                            agent_ref, prepared, paged_indexes)
                         paged_read_observations.extend(last_archived)
-                        if paged_read_observations:
-                            agent_ref.add_message("user", _archive_index_message(
-                                paged_read_observations, observation_archive, paged_indexes))
                         messages = agent_ref.messages
                         result = local_result
                         result["phase"] = "tool_turn_after_local_compact"
@@ -2765,54 +2826,68 @@ def run_task(
                     original_messages = list(agent_ref.messages)
                     auto_compaction_history = history_marker
                     before = getattr(agent_ref, "_compact_count", 0)
+                    local_prepared = None
                     try:
                         try:
-                            local_projection, local_receipt = _mimocode_local_compaction_projection(
-                                original_messages, max_user_tokens=min(4096, max(256, context_window // 4)))
-                            local_result = admit(local_projection)
-                        except HarnessError:
+                            local_prepared = _admit_local_compaction_projection(
+                                original_messages, paged_read_observations, observation_archive,
+                                admit, max_user_tokens=min(4096, max(256, context_window // 4)))
+                        except HarnessError as local_error:
+                            if not _local_compaction_fallback_allowed(local_error):
+                                raise
                             agent_ref._do_compact()
-                        else:
-                            agent_ref.messages = local_projection
-                            agent_ref._compact_count = getattr(agent_ref, "_compact_count", 0) + 1
-                            if paged_read_observations:
-                                agent_ref.add_message("user", _archive_index_message(
-                                    paged_read_observations, observation_archive, paged_indexes))
                     except Exception as error:
                         agent_ref.messages = original_messages
                         adaptive_context_events.append({"status": "failed", "input_tokens": input_tokens,
                                                          "error_code": getattr(error, "code", type(error).__name__)})
                     else:
-                        if getattr(agent_ref, "_compact_count", 0) <= before:
+                        compact_result = None
+                        if local_prepared is not None:
+                            # Measure the final body (including retained index)
+                            # once. No speculative counter/message mutation or
+                            # duplicate read-only preflight of the same body.
+                            measured = local_prepared[1]
+                            after_input = measured["input_tokens"]
+                            committed = _commit_admitted_local_compaction(
+                                agent_ref, local_prepared, paged_indexes,
+                                require_reduction_from=input_tokens)
+                            if committed is not None:
+                                compact_result, local_receipt = committed
+                                compact_result["public_compaction"] = local_receipt
+                            else:
+                                adaptive_context_events.append({"status": "no_reduction",
+                                    "input_tokens": input_tokens, "input_tokens_after": after_input})
+                        elif getattr(agent_ref, "_compact_count", 0) <= before:
                             agent_ref.messages = original_messages
                             adaptive_context_events.append({"status": "no_change", "input_tokens": input_tokens})
                         else:
-                            compact_messages = agent_ref.messages
+                            # Public model-generated summary is a different
+                            # body, requiring its own native preflight.
                             try:
-                                compact_result = admit(compact_messages)
+                                candidate_result = admit(agent_ref.messages)
                             except HarnessError as compact_error:
                                 agent_ref.messages = original_messages
                                 adaptive_context_events.append({"status": "rejected", "input_tokens": input_tokens,
-                                                                 "error_code": compact_error.code,
-                                                                 "admission": _admission_details(compact_error)})
+                                                                 "error_code": compact_error.code})
                             else:
-                                after_input = compact_result.get("input_tokens")
+                                after_input = candidate_result.get("input_tokens")
                                 if type(after_input) is not int or after_input >= input_tokens:
                                     agent_ref.messages = original_messages
                                     adaptive_context_events.append({"status": "no_reduction",
-                                                                     "input_tokens": input_tokens,
-                                                                     "input_tokens_after": after_input})
+                                        "input_tokens": input_tokens, "input_tokens_after": after_input})
                                 else:
-                                    auto_compactions += 1
-                                    messages = compact_messages
-                                    result = compact_result
-                                    result["phase"] = "tool_turn_after_auto_compact"
-                                    adaptive_context_events.append({"status": "compacted",
-                                                                     "input_tokens_before": input_tokens,
-                                                                     "input_tokens_after": after_input,
-                                                                     "trigger_tokens": dynamic_compaction_threshold,
-                                                                     "output_budget": current_output_budget,
-                                                                     "compactions": auto_compactions})
+                                    compact_result = candidate_result
+                        if compact_result is not None:
+                            auto_compactions += 1
+                            messages = agent_ref.messages
+                            result = compact_result
+                            result["phase"] = "tool_turn_after_auto_compact"
+                            adaptive_context_events.append({"status": "compacted",
+                                "input_tokens_before": input_tokens,
+                                "input_tokens_after": result["input_tokens"],
+                                "trigger_tokens": dynamic_compaction_threshold,
+                                "output_budget": current_output_budget,
+                                "compactions": auto_compactions})
             token_before = _model_token_snapshot(self)
             result.setdefault("phase", "compaction" if is_compaction else "tool_turn")
             preflights.append(result)

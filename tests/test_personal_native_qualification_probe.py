@@ -21,7 +21,7 @@ class PersonalNativeQualificationProbeTests(unittest.TestCase):
     configure = fixtures.InferenceSupportGateTests.configure
 
     def invoke(self, model, candidate, *, authorized=True, finish='stop', answer='60%', usage=None,
-               different_count=False, enabled=True, extra=(), owner_defaults=None, omit_resource=False):
+               different_count=False, enabled=True, extra=(), owner_defaults=None, omit_resource=False, omit_timings=False):
         self.configure(model, enabled)
         if owner_defaults is not None:
             self.coord.specs[model]["native_inference_defaults"] = owner_defaults
@@ -40,8 +40,9 @@ class PersonalNativeQualificationProbeTests(unittest.TestCase):
                     count=3000+int(different_count and len(observed)>1)
                     output={'input_tokens':count}
                 else:
-                    output={'choices':[{'message':{'content':answer},'finish_reason':finish}],
-                            'usage':actual_usage,'timings':{'prompt_ms':10.5,'predicted_ms':40.0,'cache_n':100}}
+                    output={'choices':[{'message':{'content':answer},'finish_reason':finish}], 'usage':actual_usage}
+                    if not omit_timings:
+                        output['timings']={'prompt_ms':10.5,'predicted_ms':40.0,'cache_n':100}
                 raw=json.dumps(output).encode(); self.send_response(200)
                 self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(raw))); self.end_headers(); self.wfile.write(raw)
         self.fixture.backend.RequestHandlerClass=Backend
@@ -222,3 +223,63 @@ class PersonalNativeQualificationProbeTests(unittest.TestCase):
             self.assertNotEqual(code,0,report)
             self.assertIn(report['result'],('INVALID_CASE_PROFILE','NOT_AUTHORIZED'))
             self.assertEqual(self.fixture.backend_requests,[])
+
+    def test_budget_calibration_same_task_distinguishes_correct_answer_from_reported_overrun(self):
+        cases={'deepseek4b':'design_candidate_low','qwen38':'research_candidate','dasd4b':'official_direct'}
+        usage={'prompt_tokens':3000,'completion_tokens':20,'total_tokens':3020,
+               'prompt_tokens_details':{'cached_tokens':100},'completion_tokens_details':{'reasoning_tokens':10}}
+        for model,candidate in cases.items():
+            with self.subTest(model=model):
+                results=[]
+                for limit in (8,64):
+                    code,report=self.invoke(model,candidate,usage=usage,extra=('--reasoning-tokens',str(limit),'--cache-prompt','off'))
+                    results.append((code,report))
+                    self.assertTrue(report['fixed_answer_check_pass'])
+                    self.assertTrue(report['preflight_matches_generation'])
+                    if limit == 8: self.assertNotEqual(code,0,report)
+                    observed=report['optimization_observation']
+                    self.assertEqual(observed['reasoning_budget']['requested_tokens'],limit)
+                    self.assertEqual(observed['reasoning_budget']['reported_tokens'],10)
+                    self.assertEqual(observed['reasoning_budget']['control_application_status'],'UNCONFIRMED')
+                    self.assertFalse(observed['performance_adopted'])
+                    self.assertEqual(observed['provider_decode_tokens_per_s'],500.0)
+                    self.assertEqual(sum(p=='/v1/chat/completions' for p,_ in self.fixture.backend_requests),1)
+                low,high=results
+                self.assertEqual(low[1]['case_fixture_sha256'],high[1]['case_fixture_sha256'])
+                self.assertNotEqual(low[0],0)
+                self.assertEqual(low[1]['optimization_observation']['status'],'REPORTED_REASONING_OVERRUN')
+                self.assertEqual(low[1]['optimization_observation']['reasoning_budget']['status'],'REPORTED_OVER_REQUESTED_BOUND')
+                self.assertEqual(high[0],0)
+                self.assertEqual(high[1]['optimization_observation']['status'],'CASE_OBSERVATION_COMPARABLE_NOT_ADOPTED')
+                self.assertEqual(high[1]['optimization_observation']['reasoning_budget']['status'],'REPORTED_WITHIN_REQUESTED_BOUND_NOT_PROOF')
+
+    def test_budget_calibration_missing_and_zero_reasoning_never_prove_control(self):
+        for observed,expected in ((None,'NOT_OBSERVED'),(0,'REPORTED_ZERO_POSITIVE_REQUEST_NOT_EXERCISED')):
+            with self.subTest(reported=observed):
+                usage={'prompt_tokens':3000,'completion_tokens':20,'total_tokens':3020}
+                if observed is not None:usage['completion_tokens_details']={'reasoning_tokens':observed}
+                code,report=self.invoke('dasd4b','official_direct',usage=usage,extra=('--reasoning-tokens','64'))
+                self.assertEqual(code,0,report)
+                self.assertTrue(report['fixed_answer_check_pass'])
+                assessment=report['optimization_observation']
+                self.assertEqual(assessment['status'],'INCOMPLETE_REASONING_OBSERVATION')
+                self.assertEqual(assessment['reasoning_budget']['status'],expected)
+                self.assertEqual(assessment['reasoning_budget']['reported_tokens'],observed)
+                self.assertEqual(assessment['reasoning_budget']['control_application_status'],'UNCONFIRMED')
+                self.assertFalse(assessment['performance_adopted'])
+
+    def test_calibration_does_not_invent_native_speed_or_promote_wrong_answer(self):
+        code,report=self.invoke('qwen38','research_candidate',extra=('--reasoning-tokens','64'),omit_timings=True)
+        self.assertEqual(code,0,report)
+        self.assertTrue(report['fixed_answer_check_pass'])
+        self.assertEqual(report['optimization_observation']['status'],'INCOMPLETE_SPEED_OBSERVATION')
+        self.assertIsNone(report['optimization_observation']['provider_decode_tokens_per_s'])
+        self.assertGreater(report['optimization_observation']['generation_wall_tokens_per_s'],0)
+        code,report=self.invoke('deepseek4b','design_candidate_low',answer='40%',extra=('--reasoning-tokens','64'))
+        self.assertNotEqual(code,0,report)
+        self.assertFalse(report['fixed_answer_check_pass'])
+        self.assertEqual(report['optimization_observation']['status'],'CASE_NOT_QUALIFIED')
+        code,report=self.invoke('deepseek4b','design_candidate_low')
+        self.assertEqual(code,0,report)
+        self.assertEqual(report['optimization_observation']['status'],'CASE_OBSERVATION_COMPARABLE_NOT_ADOPTED')
+        self.assertEqual(report['optimization_observation']['reasoning_budget']['status'],'NOT_REQUESTED')
