@@ -18,7 +18,7 @@ from test_model_gate import FakeDriver
 
 
 class SmallConcurrencyProbeTests(unittest.TestCase):
-    def run_fixture(self, cohort, *, bad=False, omit_metrics=False, authorized=True):
+    def run_fixture(self, cohort, *, bad=False, omit_metrics=False, authorized=True, message_extra=None):
         observations = {"processing":0,"peak":0,"calls":0}
         lock=threading.Lock()
         class Backend(BaseHTTPRequestHandler):
@@ -47,7 +47,7 @@ class SmallConcurrencyProbeTests(unittest.TestCase):
                         observations["peak"]=max(observations["peak"],observations["processing"])
                     try:
                         time.sleep(.13)
-                        value={"choices":[{"finish_reason":"stop","message":{"content":"40%" if bad else "60%"}}],
+                        value={"choices":[{"finish_reason":"stop","message":{"content":"40%" if bad else "60%",**(message_extra or {})}}],
                                "usage":{"prompt_tokens":3000,"completion_tokens":20}}
                         if not omit_metrics:
                             value["timings"]={"prompt_ms":10,"predicted_ms":100}
@@ -130,6 +130,15 @@ class SmallConcurrencyProbeTests(unittest.TestCase):
         self.assertTrue(all(r["decode_tokens_per_s"] is None for r in result["results"]))
         self.assertEqual(result["kv_physical_usage"],"UNKNOWN_NOT_MEASURED_BY_EXISTING_GATE")
 
+    def test_heterogeneous_plain_answer_plus_tool_is_not_quality_pass(self):
+        for extra in ({"tool_calls":[{"id":"fixture-tool"}]},{"function_call":{"name":"fixture"}}):
+            with self.subTest(extra=extra):
+                result,obs=self.run_fixture(2,message_extra=extra)
+                self.assertEqual(obs["calls"],4)
+                self.assertEqual(result["quality_pass_count"],0)
+                self.assertIsNone(result["comparable_complete_output_tokens_per_s"])
+                self.assertTrue(all(r["report"]["fixed_answer_check_pass"] is False for r in result["results"]))
+
     def test_missing_decode_timing_is_not_invented_even_when_quality_passes(self):
         result,obs=self.run_fixture(2,omit_metrics=True)
         self.assertEqual(obs["calls"],4)
@@ -164,7 +173,7 @@ class SmallConcurrencyProbeTests(unittest.TestCase):
                 batch.disposable_slot_observation(props,altered,4,4096)
 
 class DisposableSlotHttpTests(unittest.TestCase):
-    def run_disposable_fixture(self, *, usage_extra=None, timings_extra=None):
+    def run_disposable_fixture(self, *, usage_extra=None, timings_extra=None, message_extra=None, response_extra=None):
         import urllib.request
         from scripts import host_small_disposable_slot_probe as native
         active=set()
@@ -195,9 +204,9 @@ class DisposableSlotHttpTests(unittest.TestCase):
                     observed["peak"]=max(observed["peak"],len(active))
                 try:
                     time.sleep(.15)
-                    self.reply({"choices":[{"finish_reason":"stop","message":{"content":"60%"}}],
+                    self.reply({"choices":[{"finish_reason":"stop","message":{"content":"60%",**(message_extra or {})}}],
                                 "usage":{"prompt_tokens":300,"completion_tokens":20,**(usage_extra or {})},
-                                "timings":{"prompt_ms":5,"predicted_ms":100,**(timings_extra or {})}})
+                                "timings":{"prompt_ms":5,"predicted_ms":100,**(timings_extra or {})},**(response_extra or {})})
                 finally:
                     with lock:active.remove(free)
         server=ThreadingHTTPServer(("127.0.0.1",0),Backend)
@@ -229,6 +238,27 @@ class DisposableSlotHttpTests(unittest.TestCase):
             self.assertEqual(row["native_cache_observation"]["status"],"INCOMPLETE")
             self.assertEqual(row["native_cache_observation"]["cache_intent_status"],"UNKNOWN")
             self.assertFalse(row["native_cache_observation"]["physical_cache_verified"])
+
+    def test_disposable_rejects_explicit_error_or_tool_with_correct_visible_text(self):
+        for kwargs in ({"response_extra":{"error":{"message":"FIXTURE_PRIVATE_ERROR"}}},
+                       {"message_extra":{"tool_calls":[{"id":"fixture-tool"}]}},
+                       {"message_extra":{"function_call":{"name":"fixture"}}}):
+            with self.subTest(kwargs=kwargs):
+                result=self.run_disposable_fixture(**kwargs)
+                self.assertEqual(result["result"],"PARTIAL_OR_UNQUALIFIED")
+                self.assertIsNone(result["comparable_complete_output_tokens_per_s"])
+                self.assertTrue(all(r["quality_pass"] is False and r["result"]=="FAIL" for r in result["results"]))
+                self.assertNotIn("FIXTURE_PRIVATE_ERROR",json.dumps(result))
+
+    def test_disposable_reported_reasoning_overrun_never_qualifies_same_quality(self):
+        result=self.run_disposable_fixture(usage_extra={"completion_tokens":700,"completion_tokens_details":{"reasoning_tokens":650}})
+        self.assertEqual(result["result"],"PARTIAL_OR_UNQUALIFIED")
+        self.assertIsNone(result["comparable_complete_output_tokens_per_s"])
+        for row in result["results"]:
+            self.assertTrue(row["quality_pass"]) # visible answer remains independently correct
+            self.assertEqual(row["result"],"FAIL")
+            self.assertEqual(row["optimization_observation"]["status"],"REPORTED_REASONING_OVERRUN")
+            self.assertFalse(row["optimization_observation"]["performance_adopted"])
 
     def test_cache_off_positive_provider_counter_disqualifies_slot_comparison(self):
         for usage,timing in (({"prompt_tokens_details":{"cached_tokens":7}},{}),({}, {"cache_n":7}),

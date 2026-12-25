@@ -144,6 +144,21 @@ def _probe_case(case):
     return question, expected, draft, digest
 
 
+def fixed_case_visible_choice(answer):
+    """A plain fixed oracle cannot accept an error or a side-effecting choice."""
+    if not isinstance(answer,dict) or answer.get("error") is not None:
+        return {}
+    choices=answer.get("choices")
+    if not isinstance(choices,list) or len(choices)!=1 or not isinstance(choices[0],dict):
+        return {}
+    choice=choices[0]
+    message=choice.get("message")
+    if (not isinstance(message,dict) or not isinstance(message.get("content"),str)
+            or message.get("tool_calls") not in (None,[]) or message.get("function_call") is not None):
+        return {}
+    return choice
+
+
 def _cove_probe_observation(headers, content, finish, expected, phase):
     # Reuse the SAME existing parser as the Gate, but check the known fixed
     # result independently of model-reported PASS or disagreement alone.
@@ -367,8 +382,7 @@ def personal_main(argv, *, call_fn=None, emit_fn=None):
         identity = json.loads(headers.get("X-AI-Core-Weight-Identity", "null"))
         identity_ok = (isinstance(identity,dict) and identity.get("gate_model") == args.model and identity.get("model_id") == model_id
                        and identity.get("schema") == "gace.ai-core.inference-weight/v1" and identity.get("status") == "NOT_VERIFIED")
-        choices = answer.get("choices")
-        choice = choices[0] if isinstance(choices,list) and len(choices)==1 and isinstance(choices[0],dict) else {}
+        choice = fixed_case_visible_choice(answer)
         msg = choice.get("message")
         content = msg.get("content") if isinstance(msg,dict) else None
         if phase is not None:

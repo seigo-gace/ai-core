@@ -85,8 +85,7 @@ def run_slots(n, case, model, context, owner_fence_sha, physical_identity_sha, *
         started=time.monotonic()
         try:
             response=send("/v1/chat/completions",body,timeout=810)
-            choices=response.get("choices")
-            choice=choices[0] if isinstance(choices,list) and len(choices)==1 and isinstance(choices[0],dict) else {}
+            choice=probe.fixed_case_visible_choice(response)
             msg=choice.get("message")
             match=(choice.get("finish_reason")=="stop" and isinstance(msg,dict)
                    and isinstance(msg.get("content"),str) and msg["content"].strip()==expected)
@@ -95,9 +94,18 @@ def run_slots(n, case, model, context, owner_fence_sha, physical_identity_sha, *
             output=metrics.get("output_tokens")
             valid_usage=(type(output) is int and 0<output<=body["max_tokens"] and metrics.get("prompt_tokens")==input_count)
             decode=metrics.get("backend_decode_ms")
-            return {"job_id":job_id,"elapsed_s":time.monotonic()-started,
-                    "result":"PASS" if match and valid_usage and cache_observation["status"]!="CONTRADICTORY" else "FAIL",
+            elapsed=time.monotonic()-started
+            case_qualified=match and valid_usage and cache_observation["status"]!="CONTRADICTORY"
+            optimization=probe.native_case_optimization_observation(
+                body["reasoning_budget_tokens"],metrics,elapsed,case_qualified=case_qualified)
+            # The same fixed-case quality/optimization contract as the Gate
+            # cohort: a reported overrun is not proof of internal application,
+            # but it cannot qualify a comparison under the requested bound.
+            passed=case_qualified and optimization["status"]!="REPORTED_REASONING_OVERRUN"
+            return {"job_id":job_id,"elapsed_s":elapsed,
+                    "result":"PASS" if passed else "FAIL",
                     "native_cache_observation":cache_observation,
+                    "optimization_observation":optimization,
                     "quality_pass":match,"metrics":{k:metrics.get(k) for k in ("prompt_tokens","output_tokens","reasoning_tokens","cached_prompt_tokens","backend_prefill_ms","backend_decode_ms")},
                     "decode_tokens_per_s":output*1000/decode if type(output) is int and output>0 and _finite(decode) and decode>0 else None,
                     "dispatch_terminal":"HTTP_RECEIPT_OBSERVED"}
