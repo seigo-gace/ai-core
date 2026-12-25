@@ -66,8 +66,10 @@ class NativeTransportRecoveryTests(unittest.TestCase):
                     try:self.wfile.write(last);self.wfile.flush()
                     except OSError:pass
                     return
-                if mode in ('provider-error-done','provider-error-incomplete','provider-event-error-done','provider-multiline-error-done','provider-invalid-event-done'):
+                if mode in ('provider-error-done','provider-error-incomplete','provider-event-error-done','provider-multiline-error-done','provider-invalid-event-done','provider-error-after-done','provider-error-short-done'):
                     raw=b'data: {"choices":[{"delta":{"content":"before"}}]}\n\n'
+                    if mode=='provider-error-after-done':
+                        raw+=b'data: [DONE]\n\n'
                     if mode=='provider-event-error-done':
                         raw+=b'event: error\ndata: {"message":"PRIVATE_PROVIDER_ERROR"}\n\n'
                     elif mode=='provider-multiline-error-done':
@@ -78,8 +80,8 @@ class NativeTransportRecoveryTests(unittest.TestCase):
                         raw+=b'data: {"error":{"message":"PRIVATE_PROVIDER_ERROR"}}\n\n'
                     raw+=b'data: {"choices":[{"delta":{"content":"PRIVATE_AFTER_ERROR"}}]}\n\n'
                     if mode!='provider-error-incomplete':raw+=b'data: [DONE]\n\n'
-                    state['busy']=mode=='provider-error-incomplete'
-                    self.send_body(raw,'text/event-stream');return
+                    state['busy']=mode in ('provider-error-incomplete','provider-error-after-done','provider-error-short-done')
+                    self.send_body(raw,'text/event-stream',length=len(raw)+16 if mode=='provider-error-short-done' else None);return
                 if mode=='multiline-ok':
                     raw=b'data: {"choices":\r\ndata: [{"delta":{"content":"ok"}}]}\r\n\r\ndata:[DONE]\n\n'
                     self.send_body(raw,'text/event-stream');return
@@ -157,7 +159,9 @@ class NativeTransportRecoveryTests(unittest.TestCase):
                     state=self.install_provider();state['mode']=mode
                     status,_,raw=self.call('/v1/chat/completions',self.request(True))
                     self.assertEqual(status,200,raw)
-                    self.assertIn(b'UPSTREAM_STREAM_EVENT_INVALID' if mode=='provider-invalid-event-done' else b'UPSTREAM_STREAM_PROVIDER_ERROR',raw)
+                    code='UPSTREAM_STREAM_EVENT_INVALID' if mode=='provider-invalid-event-done' else 'UPSTREAM_STREAM_PROVIDER_ERROR'
+                    terminal=json.loads([line[5:] for line in raw.splitlines() if line.startswith(b'data:')][-1])
+                    self.assertEqual(terminal,{'error':{'code':code},'generation_outcome':'FAILED','gate_lease_status':'RELEASED'})
                     self.assertNotIn(b'[DONE]',raw)
                     self.assertNotIn(b'PRIVATE_PROVIDER_ERROR',raw)
                     self.assertNotIn(b'PRIVATE_AFTER_ERROR',raw)
@@ -181,15 +185,36 @@ class NativeTransportRecoveryTests(unittest.TestCase):
         self.assertTrue(self.coord.metric_samples[-1]['success'])
 
     def test_native_provider_error_without_complete_terminal_preserves_unknown(self):
-        self.configure('mimo9b');state=self.install_provider();state['mode']='provider-error-incomplete'
-        status,_,raw=self.call('/v1/chat/completions',self.request(True))
-        self.assertEqual(status,200,raw)
-        self.assertIn(b'UPSTREAM_STREAM_INCOMPLETE',raw)
-        self.assertIn(b'RECOVERY_PENDING',raw)
-        self.assertNotIn(b'[DONE]',raw)
-        self.assertNotIn(b'PRIVATE_PROVIDER_ERROR',raw)
-        self.assertNotIn(b'PRIVATE_AFTER_ERROR',raw)
-        self.assert_reserved(state)
+        for mode,code in (('provider-error-incomplete','UPSTREAM_STREAM_INCOMPLETE'),('provider-error-short-done','UPSTREAM_STREAM_INCOMPLETE'),('provider-error-after-done','UPSTREAM_STREAM_AFTER_DONE')):
+            with self.subTest(mode=mode):
+                self.configure('mimo9b');state=self.install_provider();state['mode']=mode
+                status,_,raw=self.call('/v1/chat/completions',self.request(True))
+                self.assertEqual(status,200,raw)
+                terminal=json.loads([line[5:] for line in raw.splitlines() if line.startswith(b'data:')][-1])
+                self.assertEqual(terminal,{'error':{'code':code},'generation_outcome':'UNKNOWN','backend_slot_status':'RECOVERY_PENDING'})
+                self.assertNotIn(b'[DONE]',raw)
+                self.assertNotIn(b'PRIVATE_PROVIDER_ERROR',raw)
+                self.assertNotIn(b'PRIVATE_AFTER_ERROR',raw)
+                self.assert_reserved(state)
+
+    def test_complete_provider_error_release_failure_cannot_claim_released(self):
+        self.configure('mimo9b');state=self.install_provider();state['mode']='provider-error-done'
+        with tempfile.TemporaryDirectory() as folder:
+            self.coord.configure_recovery(folder)
+            persist=self.coord._persist_leases
+            def fail_release():
+                if state['dispatches'] and self.coord.active[self.model]==0:
+                    raise AdmissionError(503,'LEASE_JOURNAL_WRITE_FAILED')
+                return persist()
+            with patch.object(self.coord,'_persist_leases',side_effect=fail_release):
+                status,_,raw=self.call('/v1/chat/completions',self.request(True))
+            self.assertEqual(status,200,raw)
+            self.assertIn(b'"before"',raw)
+            self.assertNotIn(b'gate_lease_status',raw)
+            self.assertNotIn(b'UPSTREAM_STREAM_PROVIDER_ERROR',raw)
+            self.assertNotIn(b'[DONE]',raw)
+            self.assertEqual(state['dispatches'],1)
+            self.assertEqual(json.loads((Path(folder)/'active-leases.json').read_text())['active'][self.model],1)
 
     def test_success_and_complete_malformed_response_do_not_false_reserve(self):
         self.configure('mimo9b');state=self.install_provider()

@@ -3366,6 +3366,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
             nonstream_response = None
             nonstream_headers_started = False
             stream_terminal = None
+            terminal_native_failure_code = None
             generation_transport_started = False
             generation_terminal_observed = False
             generation_outcome_unknown = False
@@ -3629,9 +3630,10 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                     '\n\n').encode('utf-8'), False)
                             elif native_stream_failure:
                                 generation_terminal_observed = True
-                                error_payload = {'error': {'code': native_stream_failure}}
-                                stream_terminal = (('\n\nevent: error\ndata: ' +
-                                    json.dumps(error_payload) + '\n\n').encode('utf-8'), False)
+                                # The transport is terminal, but the Gate lease
+                                # is still held. Defer the release receipt until
+                                # the existing coordinator context exits normally.
+                                terminal_native_failure_code = native_stream_failure
                             else:
                                 generation_terminal_observed = True
                                 if terminal_metrics is not None:
@@ -3766,6 +3768,15 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                 # SSE chunks streamed while the lease was held, but terminal
                 # success must not race release either. On release failure the
                 # existing exception path closes the stream without [DONE].
+                if terminal_native_failure_code is not None:
+                    # A known failed stream accepted no final output; this
+                    # receipt proves only Gate lease release, not physical
+                    # backend idleness, cancellation or permission to retry.
+                    error_payload = {'error': {'code': terminal_native_failure_code},
+                                     'generation_outcome': 'FAILED',
+                                     'gate_lease_status': 'RELEASED'}
+                    stream_terminal = (('\n\nevent: error\ndata: ' +
+                        json.dumps(error_payload) + '\n\n').encode('utf-8'), False)
                 if stream_terminal is not None:
                     raw, success = stream_terminal
                     self.wfile.write(raw)
