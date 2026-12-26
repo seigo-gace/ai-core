@@ -2453,6 +2453,12 @@ def main(argv=None):
     parser=argparse.ArgumentParser(description="Existing AI Core formal training worker")
     group=parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--generation",type=int)
+    group.add_argument("--retire-failed-writer",type=int,
+                       help="Owner-local nontraining retirement; preserves FAILED")
+    group.add_argument("--verify-failed-writer-retirement",type=int,
+                       help="Owner-local read-only retirement receipt verification")
+    parser.add_argument("--expected-writer-sha256",
+                        help="Exact original FAILED journal bytes digest")
     group.add_argument("--reconcile-run")
     group.add_argument("--prepare-run")
     parser.add_argument("--decision",action="store_true",help="Prepare a distinct decision-only job through the existing owner")
@@ -2483,6 +2489,25 @@ def main(argv=None):
     require(not args.decision or args.prepare_run is not None,"DECISION_JOB_SCOPE_INVALID",422)
     folder=os.environ.get("AI_CORE_TRAINING_STATE_DIR")
     require(bool(folder),"TRAINING_FORMAL_STATE_DIR_REQUIRED",503)
+    retirement=args.retire_failed_writer if args.retire_failed_writer is not None else args.verify_failed_writer_retirement
+    if retirement is not None:
+        # Existing owner CLI only. Never enter model/optimizer/teacher paths.
+        allowed={"retire_failed_writer","verify_failed_writer_retirement","expected_writer_sha256"}
+        require(type(retirement) is int and retirement>0 and sha(args.expected_writer_sha256)
+                and all(value is None or value is False for k,value in vars(args).items() if k not in allowed),
+                "TRAINING_FAILED_RETIREMENT_CLI_INVALID",422)
+        if __package__:
+            from .training_job import retire_failed_writer,read_failed_writer_retirement
+        else:
+            from training_job import retire_failed_writer,read_failed_writer_retirement
+        fn=retire_failed_writer if args.retire_failed_writer is not None else read_failed_writer_retirement
+        result=fn(Path(folder),expected_generation=retirement,expected_writer_sha256=args.expected_writer_sha256)
+        require(isinstance(result,dict) and sha(result.get("receipt_sha256")),
+                "TRAINING_FAILED_RETIREMENT_RECEIPT_INVALID",503)
+        print(json.dumps({"status":"FAILED_RETIREMENT_VERIFIED","receipt_sha256":result["receipt_sha256"]},
+                         sort_keys=True),flush=True)
+        return 0
+    require(args.expected_writer_sha256 is None,"TRAINING_FAILED_RETIREMENT_CLI_INVALID",422)
     selected_action=(args.return_case_teacher or args.case_teacher_evaluation_input or args.case_teacher_feedback_input or args.dispatch_case_teacher_recoach)
     from re import fullmatch
     require(args.case_teacher_effect_id is None or (selected_action and fullmatch(r"case-teacher-[a-f0-9]{64}",args.case_teacher_effect_id)),

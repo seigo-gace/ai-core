@@ -104,6 +104,124 @@ class FormalJobTests(unittest.TestCase):
         log.chmod(0o600)
         (self.root/"model-resource-v1.lock").touch(mode=0o600)
         return req
+    def make_failed_retirement(self):
+        import hashlib,os
+        from runtime.training_writer import write_record
+        from runtime.model_gate import model_resource_lock
+        self.make_prelease_failure()
+        # This separate fixture represents the actual prior worker having
+        # entered and failed, not the prelease failure case above.
+        log=self.root/"training-owner-worker-0.log"
+        log.write_text("fixture terminal failure after writer entry\n")
+        st=(self.root/"model-resource-v1.lock").stat()
+        journal={"schema":"gace.ai-core.training-writer/v2","epoch":1,"generation":1,
+            "writer_id":"writer1","run_id":"run1","model":"qwen35","binding_sha256":self.job["binding_sha256"],
+            "gate_instance":"gate1","state":"FAILED","process_id":2147483647,
+            "lock_device":st.st_dev,"lock_inode":st.st_ino,"completed_runs":{}}
+        write_record(self.root/"training-writer-v1.json",journal)
+        raw=(self.root/"training-writer-v1.json").read_bytes()
+        args={"expected_generation":1,"expected_writer_sha256":hashlib.sha256(raw).hexdigest()}
+        self.addCleanup(patch.stopall)
+        patch.object(j,"run_paths",return_value=(self.root/"output",self.root/"output.lock")).start()
+        with model_resource_lock(self.root,exclusive=True) as fd:
+            binding=j._failed_retirement_snapshot(self.root,1,args["expected_writer_sha256"],fd)
+        evidence={"schema":"gace.ai-core.failed-writer-terminal-evidence/v1","binding_digest":j.owner_digest(binding),
+            "artifact_state":"ABSENT_VERIFIED",
+            "worker_exit":{"status":"ORIGINAL_OWNER_EXIT_VERIFIED","spawn_sha256":binding["spawn_sha256"],
+                           "worker_log_sha256":binding["worker_log_sha256"],"exit_receipt_sha256":"1"*64},
+            "external_effects":{"status":"RECONCILED_NO_PENDING_EFFECTS","packet_digest":binding["packet_digest"],
+                                "rights_receipt_sha256":binding["rights_receipt_sha256"],"reconciliation_sha256":"2"*64}}
+        approvals=self.root/"training-owner"/"approvals"
+        ep=approvals/"failed-writer-retirement-1.evidence.json"
+        ap=approvals/"failed-writer-retirement-1.approval.json"
+        j.reserve_intent(ep,evidence)
+        approval={"schema":"gace.ai-core.failed-writer-retirement-approval/v1","scope":j.FAILED_RETIREMENT_SCOPE,
+            "binding_digest":j.owner_digest(binding),"evidence_sha256":hashlib.sha256(ep.read_bytes()).hexdigest(),
+            "decision_sha256":"3"*64,"expires_at":int(time.time())+60}
+        j.reserve_intent(ap,approval)
+        return args,raw,ep,ap
+
+    def test_failed_retirement_immutable_nontraining_and_readback(self):
+        args,raw,ep,ap=self.make_failed_retirement()
+        before={p:p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        with patch("runtime.training_owner.ProcessDispatcher.__call__",side_effect=AssertionError("must not dispatch")):
+            result=j.retire_failed_writer(self.root,**args)
+            self.assertEqual(result["state"],"RETIRED_FAILED_FOR_MAINTENANCE")
+            self.assertEqual(j.read_failed_writer_retirement(self.root,**args),result)
+            self.assertEqual(j.retire_failed_writer(self.root,**args),result)
+        self.assertTrue(all(p.read_bytes()==v for p,v in before.items()))
+        self.assertEqual((self.root/"training-writer-v1.json").read_bytes(),raw)
+        self.assertEqual(j.read_record(self.root/"training-writer-v1.json")["state"],"FAILED")
+        self.assertEqual(j.read_record(self.root/"training-writer-v1.json")["completed_runs"],{})
+        self.assertEqual(set(p for p in self.root.rglob("*") if p.is_file())-set(before),
+            {ep.with_name("failed-writer-retirement-1.json")})
+
+    def test_failed_retirement_missing_or_changed_approval_fails_closed(self):
+        args,raw,ep,ap=self.make_failed_retirement()
+        ap.unlink()
+        with self.assertRaisesRegex(AdmissionError,"OWNER_PROOF_REQUIRED"):
+            j.retire_failed_writer(self.root,**args)
+        self.assertFalse(ep.with_name("failed-writer-retirement-1.json").exists())
+        self.assertEqual((self.root/"training-writer-v1.json").read_bytes(),raw)
+
+    def test_failed_retirement_unknown_external_effect_refused(self):
+        args,raw,ep,ap=self.make_failed_retirement()
+        value=j.read_intent(ep);value["external_effects"]["status"]="UNKNOWN"
+        ep.unlink();j.reserve_intent(ep,value)
+        with self.assertRaisesRegex(AdmissionError,"TERMINAL_EVIDENCE_INVALID"):
+            j.retire_failed_writer(self.root,**args)
+        self.assertFalse(ep.with_name("failed-writer-retirement-1.json").exists())
+
+    def test_failed_retirement_rejects_pending_or_artifact_or_changed_writer(self):
+        args,raw,ep,ap=self.make_failed_retirement()
+        current=self.root/"training-dispatch-1.json";j.reserve_intent(current,{"fixture":True})
+        with self.assertRaisesRegex(AdmissionError,"PENDING_INTENT"):
+            j.retire_failed_writer(self.root,**args)
+        current.unlink()
+        checkpoint=self.root/"output.optimizer";checkpoint.mkdir()
+        with self.assertRaisesRegex(AdmissionError,"ARTIFACT_PRESENT"):
+            j.retire_failed_writer(self.root,**args)
+        checkpoint.rmdir()
+        with self.assertRaisesRegex(AdmissionError,"WRITER_MISMATCH"):
+            j.retire_failed_writer(self.root,**{**args,"expected_writer_sha256":"9"*64})
+        self.assertFalse(ep.with_name("failed-writer-retirement-1.json").exists())
+
+    def test_failed_retirement_lock_contention_and_tampered_original(self):
+        from runtime.model_gate import model_resource_lock
+        args,raw,ep,ap=self.make_failed_retirement()
+        with model_resource_lock(self.root):
+            with self.assertRaisesRegex(AdmissionError,"LEASE_BUSY"):
+                j.retire_failed_writer(self.root,**args)
+        j.retire_failed_writer(self.root,**args)
+        (self.root/"training-owner-worker-0.log").write_text("changed")
+        with self.assertRaisesRegex(AdmissionError,"TERMINAL_EVIDENCE_INVALID"):
+            j.read_failed_writer_retirement(self.root,**args)
+
+    def test_failed_retirement_expired_new_approval_and_forged_receipt_refused(self):
+        args,raw,ep,ap=self.make_failed_retirement()
+        approval=j.read_intent(ap);approval["expires_at"]=1
+        ap.unlink();j.reserve_intent(ap,approval)
+        with self.assertRaisesRegex(AdmissionError,"APPROVAL_EXPIRED"):
+            j.retire_failed_writer(self.root,**args)
+        # Existing immutable record cannot be passed as an invented success.
+        path=ep.with_name("failed-writer-retirement-1.json")
+        j.reserve_intent(path,{"schema":j.FAILED_RETIREMENT_SCHEMA,"state":"RETIRED_FAILED_FOR_MAINTENANCE"})
+        with self.assertRaisesRegex(AdmissionError,"RECEIPT_INVALID"):
+            j.read_failed_writer_retirement(self.root,**args)
+        self.assertEqual((self.root/"training-writer-v1.json").read_bytes(),raw)
+
+    def test_failed_retirement_independent_exit_proof_must_bind_original_spawn(self):
+        args,raw,ep,ap=self.make_failed_retirement()
+        import hashlib
+        evidence=j.read_intent(ep);evidence["worker_exit"]["spawn_sha256"]="9"*64
+        ep.unlink();j.reserve_intent(ep,evidence)
+        approval=j.read_intent(ap);approval["evidence_sha256"]=hashlib.sha256(ep.read_bytes()).hexdigest()
+        ap.unlink();j.reserve_intent(ap,approval)
+        with self.assertRaisesRegex(AdmissionError,"TERMINAL_EVIDENCE_INVALID"):
+            j.retire_failed_writer(self.root,**args)
+        self.assertFalse(ep.with_name("failed-writer-retirement-1.json").exists())
+        self.assertEqual((self.root/"training-writer-v1.json").read_bytes(),raw)
+
     def test_known_prelease_failure_retired_once_and_old_approval_denied(self):
         from runtime.training_owner import PrivateApprovalReader
         req=self.make_prelease_failure()
