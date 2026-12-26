@@ -317,6 +317,43 @@ class InferenceSupportGateTests(unittest.TestCase):
         self.assertEqual(status,200,raw)
         self.assertNotIn('top_p',self.fixture.backend_requests[-1][1])
 
+    def test_dasd_native_ceiling_owner_budget_matches_previous_wire(self):
+        self.configure('dasd4b')
+        self.coord.specs['dasd4b']['native_inference_defaults']={'temperature':1.0,'top_p':1.0,'enable_thinking':True}
+        body=self.body(max_tokens=4096,ai_core_inference=self.support('native_ceiling',768))
+        old=dict(body,ai_core_inference=self.support('explicit',768),reasoning_budget_tokens=3328)
+        status,headers,raw=self.call('/v1/chat/completions',dict(old,stream=True))
+        self.assertEqual(status,200,raw)
+        original=[(p,v) for p,v in self.fixture.backend_requests]
+        self.fixture.backend_requests.clear()
+        status,_,raw=self.call('/v1/chat/completions/input_tokens',body)
+        self.assertEqual(status,200,raw)
+        planned=json.loads(raw)['ai_core_inference']
+        status,headers,raw=self.call('/v1/chat/completions',dict(body,stream=True))
+        self.assertEqual(status,200,raw)
+        actual=json.loads(headers['X-AI-Core-Inference-Support'])
+        self.assertEqual(actual,planned)
+        self.assertEqual(actual['reasoning_budget_tokens'],3328)
+        self.assertEqual(actual['answer_reserve_tokens'],768)
+        self.assertEqual(actual['budget_mode'],'native_ceiling')
+        self.assertEqual(actual['reasoning_budget_status'],'UNCONFIRMED')
+        self.assertEqual(actual['settings_application_status'],'UNCONFIRMED')
+        self.assertEqual(self.fixture.backend_requests[-len(original):],original)
+        self.assertEqual(self.coord.active['dasd4b'],0)
+        self.fixture.backend_requests.clear()
+        for bad in (dict(body,reasoning_budget_tokens=3328),dict(body,thinking_budget_tokens=3328),
+                    dict(body,ai_core_inference=self.support('native_ceiling',256)),
+                    dict(body,max_tokens=768),dict(body,ai_core_inference=dict(self.support('native_ceiling',768),purpose='qualification')),
+                    dict(body,tools=[{"type":"function","function":{"name":"not_allowed"}}]),
+                    dict(body,chat_template_kwargs={"enable_thinking":False})):
+            status,_,raw=self.call('/v1/chat/completions',bad)
+            self.assertEqual(status,422,raw)
+            self.assertEqual(self.fixture.backend_requests,[])
+        self.configure('mimo9b')
+        status,_,raw=self.call('/v1/chat/completions',self.body(max_tokens=4096,ai_core_inference=self.support('native_ceiling',768)))
+        self.assertEqual(status,422,raw)
+        self.assertEqual(self.fixture.backend_requests,[])
+
     def test_dasd_requires_official_native_selected_settings(self):
         self.configure('dasd4b')
         body=self.body(ai_core_inference=self.support(),reasoning_budget_tokens=128)

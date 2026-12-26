@@ -2928,7 +2928,7 @@ def prepare_inference_support(spec, model, client, payload, reserve_header, *, r
     if (not isinstance(support, dict) or set(support) != {'schema','purpose','budget_mode','answer_reserve_tokens'}
             or support['schema'] != INFERENCE_SUPPORT_SCHEMA
             or not isinstance(support['purpose'],str) or not re.fullmatch(r'[a-z][a-z0-9_-]{0,31}',support['purpose'])
-            or support['budget_mode'] not in ('auto','explicit')):
+            or support['budget_mode'] not in ('auto','explicit','native_ceiling')):
         raise AdmissionError(422, 'INVALID_INFERENCE_SUPPORT')
     requested, reserve = payload.get('max_tokens'), support['answer_reserve_tokens']
     if (type(requested) is not int or requested < 1 or type(reserve) is not int or not 0 < reserve <= requested
@@ -2946,6 +2946,14 @@ def prepare_inference_support(spec, model, client, payload, reserve_header, *, r
     budget_selection_reason = None
     if 'cache_prompt' in payload and type(payload['cache_prompt']) is not bool:
         raise AdmissionError(422, 'INVALID_INFERENCE_SUPPORT_CACHE')
+    if mode == 'native_ceiling':
+        # DASD advisory uses the source-evidenced previous native full
+        # allocation, but Core, not Lord, selects the physical ceiling.
+        # The owner retains max_tokens and the exact answer reserve as intent.
+        if model != 'dasd4b' or support['purpose'] != 'advisory' or client != 'debug-ai' or fields or reserve != 768 or requested <= reserve or 'reasoning_budget' in payload:
+            raise AdmissionError(422, 'INFERENCE_SUPPORT_NATIVE_CEILING_UNAVAILABLE')
+        payload['reasoning_budget_tokens'] = requested - reserve
+        fields = ['reasoning_budget_tokens']
     if mode == 'auto':
         if model != 'mimo9b' or fields or reserve >= requested or 'reasoning_budget' in payload:
             raise AdmissionError(422, 'INFERENCE_SUPPORT_AUTO_UNAVAILABLE')

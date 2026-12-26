@@ -146,6 +146,8 @@ def validate_personal_inference_profile(model, purpose, payload, support):
         _fail("PERSONAL_PROFILE_THINKING_CONFLICT")
     # The Gate owns alias and answer-reserve arithmetic.  This check does
     # not derive physical support from the model's public architecture.
+    if support.get("budget_mode") == "native_ceiling" and (model != "dasd4b" or purpose != "advisory"):
+        _fail("PERSONAL_PROFILE_NATIVE_CEILING_UNQUALIFIED")
     if support.get("budget_mode") == "auto" and model != "mimo9b":
         _fail("PERSONAL_PROFILE_AUTO_UNQUALIFIED")
     official = (model == "dasd4b" and sampling["temperature"] == 1
