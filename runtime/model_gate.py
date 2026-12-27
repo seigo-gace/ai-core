@@ -105,7 +105,7 @@ def backend_http_connection(spec, *, timeout=3, upstream=False):
 
 
 def strict_provider_json(raw):
-    """One unambiguous JSON value for native capacity and generation evidence."""
+    """One unambiguous JSON value for native request and response evidence."""
     def unique_object(pairs):
         value = {}
         for key, item in pairs:
@@ -3599,7 +3599,10 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                     length = int(self.headers.get('Content-Length', '-1'))
                     if not 1 <= length <= MAX_REQUEST_BYTES:
                         raise AdmissionError(413, 'INVALID_REQUEST_SIZE')
-                    obj = json.loads(self.rfile.read(length).decode('utf-8'))
+                    # This endpoint is already restricted to admitted native
+                    # callers. Never allow duplicate caller fields to silently
+                    # choose a different budget, phase, or original binding.
+                    obj = strict_provider_json(self.rfile.read(length).decode('utf-8'))
                     if not isinstance(obj, dict) or obj.get('stream', False) is not False:
                         raise AdmissionError(422, 'MIMO_HARNESS_PREFLIGHT_INVALID')
                     target_id = coordinator.specs[model]['model_id']
@@ -3804,7 +3807,15 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                 length = int(self.headers.get('Content-Length','-1'))
                 if length < 1 or length > MAX_REQUEST_BYTES:
                     raise AdmissionError(413,'INVALID_REQUEST_SIZE')
-                obj = json.loads(self.rfile.read(length).decode('utf-8'))
+                client = self.headers.get('X-AI-Core-Client', 'default')
+                # Match the existing native generation ownership routes. Parse
+                # their exact request once, with the same JSON ambiguity guard
+                # used for provider receipts. Legacy callers remain unchanged.
+                native_request = ((model == 'mimo9b' and client == 'mimo-harness')
+                    or (client == 'debug-ai' and model in INFERENCE_SUPPORT_MODELS
+                        and coordinator.specs[model].get('native_direct_api') is True))
+                parse_request = strict_provider_json if native_request else json.loads
+                obj = parse_request(self.rfile.read(length).decode('utf-8'))
                 if not isinstance(obj,dict) or not isinstance(obj.get('stream',False),bool):
                     raise AdmissionError(422,'INVALID_STREAM_FLAG')
                 target_id = coordinator.specs[model]['model_id']
@@ -3822,7 +3833,6 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                 wait_ms = int(wait_raw)
                 if wait_ms > 30000:
                     raise AdmissionError(422, 'INVALID_WAIT_DEADLINE')
-                client = self.headers.get('X-AI-Core-Client', 'default')
                 resident_receipt=resident_only_qualification_request(coordinator.specs[model],model,client,obj,self.headers.get('X-AI-Core-Resident-Only'),wait_ms,preflight=False)
                 assert_personal_dasd_on_demand(coordinator,model,client,obj)
                 # In the owner-enabled personal resource profile the specialist
