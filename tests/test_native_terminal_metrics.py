@@ -94,6 +94,51 @@ class NativeTerminalMetricTests(unittest.TestCase):
         self.assertEqual(sample['backend_prefill_ms'],12.25);self.assertEqual(sample['backend_decode_ms'],34.5)
         self.assertIsNotNone(self.coord.metrics_snapshot()['model_metrics']['mimo9b']['effective_output_tps_p50'])
 
+    def test_null_error_is_a_valid_native_terminal_measurement_all_models(self):
+        final={'cache_n':100,'prompt_n':2900,'predicted_n':20,'prompt_ms':5,'predicted_ms':6}
+        for model in ('mimo9b','deepseek4b','qwen38','dasd4b'):
+            with self.subTest(model=model):
+                self.configure(model)
+                if model=='dasd4b':
+                    self.coord.specs[model]['native_inference_defaults']={'temperature':1.0,'top_p':1.0,'enable_thinking':True}
+                self.provider([PARTIAL,stop(error=None,usage=usage(),timings=final),{'error':None,'choices':[]}])
+                status,_,raw=self.call('/v1/chat/completions',dict(self.request(),cache_prompt=True))
+                self.assertEqual(status,200,raw);self.assertIn(b'[DONE]',raw)
+                self.assertIn(b'"error": null',raw)
+                row=self.sample()
+                self.assertTrue(row['success'])
+                for key,value in (('prompt_tokens',3000),('output_tokens',20),('reasoning_tokens',7),
+                    ('cached_prompt_tokens',100),('backend_prefill_ms',5),('backend_decode_ms',6)):
+                    self.assertEqual(row[key],value,key)
+                self.assertEqual(row['native_cache_observation']['status'],'CONSISTENT_REPORTED')
+                self.assertIsNotNone(self.coord.metrics_snapshot()['model_metrics'][model]['effective_output_tps_p50'])
+                self.assertEqual([x for x,_ in self.fixture.backend_requests].count('/v1/chat/completions'),1)
+                self.assertEqual(self.coord.active[model],0)
+                self.assertEqual(self.coord.orphaned,set())
+
+    def test_null_error_marker_does_not_erase_terminal_accounting_conflict(self):
+        final={'cache_n':100,'prompt_n':2900,'predicted_n':20,'prompt_ms':5,'predicted_ms':6}
+        for model in ('mimo9b','deepseek4b','qwen38','dasd4b'):
+            with self.subTest(model=model):
+                self.configure(model)
+                if model=='dasd4b':
+                    self.coord.specs[model]['native_inference_defaults']={'temperature':1.0,'top_p':1.0,'enable_thinking':True}
+                self.provider([PARTIAL,stop(usage=usage(),timings=final),
+                    {'choices':[],'usage':usage(ct=21),'timings':{**final,'predicted_n':21}},
+                    {'error':None,'choices':[]},
+                    {'choices':[],'usage':usage(),'timings':final}])
+                status,_,raw=self.call('/v1/chat/completions',dict(self.request(),cache_prompt=True))
+                self.assertEqual(status,200,raw);self.assertIn(b'[DONE]',raw)
+                row=self.sample()
+                self.assertTrue(row['success'])
+                self.assertIsNone(row['output_tokens'])
+                self.assertIsNone(row['reasoning_tokens'])
+                self.assertEqual(row['native_cache_observation']['status'],'CONTRADICTORY')
+                self.assertIsNone(self.coord.metrics_snapshot()['model_metrics'][model]['effective_output_tps_p50'])
+                self.assertEqual([x for x,_ in self.fixture.backend_requests].count('/v1/chat/completions'),1)
+                self.assertEqual(self.coord.active[model],0)
+                self.assertEqual(self.coord.orphaned,set())
+
     def test_conflicting_counts_and_cache_are_unknown_not_observed_success(self):
         self.configure('qwen38');bad=usage();bad['total_tokens']=1
         self.provider([PARTIAL,stop(usage=bad,timings={'cache_n':100,'prompt_ms':9,'predicted_ms':10})])
@@ -141,6 +186,48 @@ class NativeTerminalMetricTests(unittest.TestCase):
                 self.assertIsNone(self.coord.metrics_snapshot()['model_metrics'][model]['effective_output_tps_p50'])
                 self.assertEqual(self.coord.active[model],0)
                 self.assertEqual([p for p,_ in self.fixture.backend_requests],['/v1/chat/completions/input_tokens','/v1/chat/completions'])
+
+    def test_numeric_total_contradiction_is_sticky_for_same_terminal_suffix(self):
+        final={'cache_n':100,'prompt_n':2900,'predicted_n':20,'prompt_ms':5,'predicted_ms':6}
+        bad=usage();bad['total_tokens']=3021
+        for model in ('mimo9b','deepseek4b','qwen38','dasd4b'):
+            for preceding_good in (False,True):
+                with self.subTest(model=model,preceding_good=preceding_good):
+                    self.configure(model)
+                    if model=='dasd4b':self.coord.specs[model]['native_inference_defaults']={'temperature':1.0,'top_p':1.0,'enable_thinking':True}
+                    events=[PARTIAL,stop(usage=usage() if preceding_good else bad,timings=final)]
+                    if preceding_good:events.append({'choices':[],'usage':bad})
+                    events.append({'choices':[],'usage':usage(),'timings':final})
+                    self.provider(events)
+                    status,_,raw=self.call('/v1/chat/completions',dict(self.request(),cache_prompt=True))
+                    self.assertEqual(status,200,raw);self.assertIn(b'[DONE]',raw)
+                    row=self.sample();self.assertTrue(row['success'])
+                    for field in ('prompt_tokens','output_tokens','reasoning_tokens','cached_prompt_tokens'):
+                        self.assertIsNone(row[field],field)
+                    self.assertEqual(row['backend_prefill_ms'],5);self.assertEqual(row['backend_decode_ms'],6)
+                    self.assertEqual(row['native_cache_observation']['status'],'CONTRADICTORY')
+                    self.assertIsNone(row['native_cache_observation']['matched_cached_tokens'])
+                    self.assertIsNone(self.coord.metrics_snapshot()['model_metrics'][model]['effective_output_tps_p50'])
+                    self.assertEqual([p for p,_ in self.fixture.backend_requests],['/v1/chat/completions/input_tokens','/v1/chat/completions'])
+                    self.assertEqual(self.coord.active[model],0);self.assertEqual(self.coord.orphaned,set())
+
+    def test_numeric_total_nonstream_contradiction_and_new_generation_reset(self):
+        final={'cache_n':100,'prompt_n':2900,'predicted_n':20,'prompt_ms':5,'predicted_ms':6}
+        bad=usage();bad['total_tokens']=3021
+        self.configure('deepseek4b')
+        self.provider([],{'choices':[{'message':{'content':'ok'},'finish_reason':'stop'}],'usage':bad,'timings':final})
+        status,headers,raw=self.call('/v1/chat/completions',dict(self.request(False),cache_prompt=True))
+        self.assertEqual(status,200,raw)
+        observation=json.loads(headers['X-AI-Core-Native-Cache'])
+        self.assertEqual(observation['status'],'CONTRADICTORY')
+        self.assertIsNone(observation['matched_cached_tokens'])
+        self.assertEqual(self.sample()['native_cache_observation'],observation)
+        self.configure('mimo9b')
+        self.provider([stop(usage=bad,timings=final),delta('late'),stop(usage=usage(),timings=final)])
+        status,_,raw=self.call('/v1/chat/completions',dict(self.request(),cache_prompt=True))
+        self.assertEqual(status,200,raw);self.assertIn(b'[DONE]',raw)
+        row=self.sample();self.assertEqual(row['output_tokens'],20)
+        self.assertEqual(row['native_cache_observation']['status'],'CONSISTENT_REPORTED')
 
     def test_conflicting_terminal_timing_counters_cannot_be_rehabilitated(self):
         self.configure('mimo9b')
@@ -280,3 +367,38 @@ class NativeTerminalMetricTests(unittest.TestCase):
             self.assertNotIn('_provider_cache_n',saved)
             self.assertNotIn('native_cache_observation',saved)
             self.coord.configure_metrics(folder);self.assert_unknown(self.coord.metric_samples[-1])
+
+    def test_reloaded_and_live_impossible_usage_and_timing_stay_unknown(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder:
+            self.configure('mimo9b');self.coord.configure_metrics(folder)
+            self.coord.record_inference('mimo9b',100,True,first_token_ms=30,output_tokens=10,provider_metrics={
+                'first_generation_ms':20,'prompt_tokens':100,'reasoning_tokens':5,'cached_prompt_tokens':6,
+                'backend_prefill_ms':12.5,'backend_decode_ms':20.0})
+            journal=Path(folder)/'inference-metrics-v1.json'
+            good=json.loads(journal.read_text())['samples'][0]
+            bad={**good,'first_token_ms':150,'first_generation_ms':180,'reasoning_tokens':11,'cached_prompt_tokens':101}
+            orphan={**good,'prompt_tokens':None,'output_tokens':None,'reasoning_tokens':2,'cached_prompt_tokens':1}
+            order={**good,'first_token_ms':30,'first_generation_ms':40}
+            payload={'schema':1,'samples':[good,bad,orphan,order]}
+            journal.write_text(json.dumps(payload));old_bytes=journal.read_bytes()
+            self.coord.configure_metrics(folder)
+            rows=list(self.coord.metric_samples)
+            self.assertEqual(len(rows),4);self.assertEqual(rows[0],good)
+            self.assertEqual(journal.read_bytes(),old_bytes) # no history rewrite on recovery
+            for k in ('first_generation_ms','first_token_ms','reasoning_tokens','cached_prompt_tokens'):
+                self.assertIsNone(rows[1][k],k)
+            self.assertEqual(rows[1]['output_tokens'],10);self.assertEqual(rows[1]['prompt_tokens'],100)
+            self.assertIsNone(rows[2]['reasoning_tokens']);self.assertIsNone(rows[2]['cached_prompt_tokens'])
+            self.assertIsNone(rows[3]['first_generation_ms']);self.assertIsNone(rows[3]['first_token_ms'])
+            summary=self.coord.metrics_snapshot()['model_metrics']['mimo9b']
+            self.assertEqual(summary['first_generation_ms_p95'],20)
+            self.assertEqual(summary['stream_first_token_ms_p95'],30)
+            self.assertEqual(summary['reasoning_tokens_p95'],5);self.assertEqual(summary['cached_prompt_tokens_p95'],6)
+            self.coord.record_inference('mimo9b',100,True,first_token_ms=150,output_tokens=10,provider_metrics={
+                'first_generation_ms':180,'prompt_tokens':100,'reasoning_tokens':11,'cached_prompt_tokens':101})
+            last=self.coord.metric_samples[-1]
+            for k in ('first_generation_ms','first_token_ms','reasoning_tokens','cached_prompt_tokens'):
+                self.assertIsNone(last[k],k)
+            self.assertEqual(last['output_tokens'],10);self.assertEqual(last['prompt_tokens'],100)

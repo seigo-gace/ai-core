@@ -68,6 +68,7 @@ def resource_sample(obj):
             or type(queued) is not int or queued < 0 or type(inflight) is not int or inflight < 0):
         raise ValueError("OWNER_QUEUE_UNVERIFIED")
     values = dict(active=active.copy(), queued=queued, inflight=inflight,
+                  cpuset_cpus_effective=obj.get("cpuset_cpus_effective"),
                   transitioning=transition.copy(), recovery_pending=orphan.copy(),
                   memory_current=_num(mem.get("memory.current")),
                   memory_high=_num(mem.get("memory.high")), memory_max=_num(mem.get("memory.max")),
@@ -86,6 +87,7 @@ def _resources_valid(obj, cohort):
     parts = cpu.split() if isinstance(cpu,str) else []
     if (len(parts) != 2 or not all(p.isdecimal() for p in parts) or int(parts[1]) <= 0
             or int(parts[0]) != 8*int(parts[1])
+            or obj.get("cpuset_cpus_effective") != "0-7"
             or obj.get("shared_parent_profile") != "contabo-personal-8c-v1"
             or obj.get("personal_model_resource_profile") is not True
             or obj.get("parent_cpu_shared") is not True

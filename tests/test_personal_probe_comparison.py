@@ -26,6 +26,24 @@ class ComparisonTests(unittest.TestCase):
            'models':{m:{'weight_sha256':'c'*64,'backend_image_sha256':'d'*64,
                         'effective_settings_sha256':'e'*64,'template_sha256':'f'*64,
                         'execution_settings_sha256':'1'*64} for m in target}}
+    def test_live_effective_cpu_set_contradiction_cannot_be_overridden_by_owner_binding(self):
+        bad=copy.deepcopy(self.two)
+        bad['parent_observation']['after']['cpuset_cpus_effective']='0-11'
+        value=compare.evaluate(self.one,bad,left_binding=self.bundle(self.one),right_binding=self.bundle(bad))
+        self.assertFalse(value['right']['quality_complete'])
+        self.assertIsNone(value['comparison']['jobs_per_s_ratio'])
+        self.assertEqual(value['right']['cpuset_observation'],'CPUSET_READBACK_CONTRADICTS_FORMAL')
+        raw={'parent_resource_observation':{'before':{'cpu_max':'800000 100000','cpuset_cpus_effective':'0-7'},
+            'after':{'cpu_max':'800000 100000','cpuset_cpus_effective':'1-8'}}}
+        self.assertEqual(compare.native_cpu_observation(raw),'NATIVE_CPU_READBACK_CONTRADICTS_FORMAL')
+        # Older reports intentionally have no direct CPU set observation;
+        # retain descriptive quality, not an invented kernel readback.
+        legacy=copy.deepcopy(self.one)
+        for phase in ('before','after'):legacy['parent_observation'][phase].pop('cpuset_cpus_effective',None)
+        summary=compare.summarize(legacy)
+        self.assertTrue(summary['quality_complete'])
+        self.assertEqual(summary['cpuset_observation'],'CPUSET_UNKNOWN_NEEDS_OWNER_READBACK')
+
     def test_actual_fixture_same_workload_quality_pass_without_physical_ratio(self):
         value=compare.evaluate(self.one,self.two)
         self.assertTrue(value['requested_workload_match'])
@@ -114,3 +132,42 @@ class ComparisonTests(unittest.TestCase):
         v=compare.evaluate(self.one,self.one,left_binding=self.bundle(self.one),right_binding=self.bundle(self.one))
         self.assertIn("SAME_REPORT_NOT_INDEPENDENT_OBSERVATIONS",v['comparison']['reasons'])
         self.assertIsNone(v['comparison']['jobs_per_s_ratio'])
+
+    def test_equal_malformed_provenance_never_qualifies_comparison(self):
+        # Actual Gate/HTTP reports from both existing cohort fixtures, with
+        # one identical invalid receipt field mutation. Bindings are synthetic
+        # shape fixtures, not independently verified physical owner evidence.
+        for kind in ("missing_source", "unknown_source", "wrong_profile", "unknown_candidate",
+                     "wrong_caller_source", "wrong_candidate_sampling", "wrong_qwen_purpose"):
+            with self.subTest(kind=kind):
+                left=copy.deepcopy(self.one);right=copy.deepcopy(self.two)
+                for report in (left,right):
+                    for job in report["results"]:
+                        r=job["report"]
+                        if kind=="missing_source":r["candidate_settings_sources"].pop("temperature")
+                        elif kind=="unknown_source":r["candidate_settings_sources"]["temperature"]="UNKNOWN"
+                        elif kind=="wrong_profile":r["profile_id"]="unbound-profile"
+                        elif kind=="unknown_candidate":r["candidate"]="unbound-candidate"
+                        elif kind=="wrong_caller_source":r["candidate_settings_sources"]["temperature"]="OWNER_DEFAULT"
+                        elif kind=="wrong_candidate_sampling":r["requested_settings"]["temperature"]=.99
+                        elif kind=="wrong_qwen_purpose" and r["model"]=="qwen38":r["profile_id"]="personal/qwen38/review-request/v1"
+                result=compare.evaluate(left,right,left_binding=self.bundle(left),right_binding=self.bundle(right))
+                self.assertFalse(result["left"]["quality_complete"],result)
+                self.assertFalse(result["right"]["quality_complete"],result)
+                self.assertIsNone(result["comparison"]["jobs_per_s_ratio"])
+                self.assertFalse(result["formal_acceptance_claimed"])
+
+    def test_existing_qwen_research_and_review_receipts_remain_qualified(self):
+        import test_personal_native_qualification_probe as native
+        fixture=native.PersonalNativeQualificationProbeTests()
+        fixture.setUp()
+        try:
+            for candidate,variant in (("research_candidate","research-request"),("review_presence_0","review-request")):
+                code,report=fixture.invoke("qwen38",candidate)
+                self.assertEqual(code,0,report)
+                self.assertEqual(report["profile_id"],"personal/qwen38/"+variant+"/v1")
+                result=compare.evaluate(report,report)
+                self.assertTrue(result["left"]["quality_complete"],result)
+                self.assertIsNone(result["comparison"]["jobs_per_s_ratio"])
+                self.assertFalse(result["formal_acceptance_claimed"])
+        finally:fixture.tearDown()

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from scripts import host_uds_inference_probe as probe
 from scripts import host_small_concurrency_probe as cohort_probe
-from runtime.personal_inference_profile import PERSONAL_IDENTITIES, validate_personal_inference_profile
+from runtime.personal_inference_profile import PERSONAL_IDENTITIES, BENCHMARK_CANDIDATES, validate_personal_inference_profile
 from runtime.model_gate import native_cache_observation
 
 SCHEMA = "gace.ai-core.personal-probe-comparison/v1"
@@ -154,6 +154,22 @@ def _request_complete(request, legacy):
     if not isinstance(sampling,dict) or set(numeric)!=set(sampling) or not isinstance(sources,dict):return False
     if any(v is not None and (type(v) not in (int,float) or not math.isfinite(v)) for v in sampling.values()):return False
     if not all(isinstance(request.get(k),str) and request[k] for k in ("candidate","profile_id")):return False
+    # The existing native probe produces a complete request/source map.
+    # Equal malformed maps are not independent evidence of the same policy.
+    if set(sources)!=set(numeric)|{"enable_thinking"}:return False
+    selected={**sampling,"enable_thinking":request.get("thinking_requested")}
+    for key,value in selected.items():
+        source=sources[key]
+        if source not in ("CALLER","OWNER_DEFAULT","AUTO_PLAN","UNSPECIFIED"):return False
+        if (source=="UNSPECIFIED") != (value is None):return False
+        if source=="AUTO_PLAN" and (key!="enable_thinking" or request.get("budget_mode")!="auto" or value is not True):return False
+    model=request.get("model");candidate=request["candidate"]
+    if not isinstance(model,str) or model not in PERSONAL_IDENTITIES:return False
+    profile=next((p for p in BENCHMARK_CANDIDATES.get(model,()) if p["id"]==candidate),None)
+    if candidate=="owner-defaults":profile={"id":"owner-defaults"}
+    if profile is None or model=="dasd4b" and candidate not in ("official_direct","owner-defaults"):return False
+    for key,value in profile.items():
+        if key!="id" and (selected.get(key)!=value or sources.get(key)!="CALLER"):return False
     if request.get("thinking_requested") is not None and type(request["thinking_requested"]) is not bool:return False
     if request.get("cache_prompt_requested") is not None and type(request["cache_prompt_requested"]) is not bool:return False
     if request.get("budget_mode") not in ("auto","explicit"):return False
@@ -169,8 +185,15 @@ def _request_complete(request, legacy):
         payload["chat_template_kwargs"]={"enable_thinking":request["thinking_requested"]}
     if request["cache_prompt_requested"] is not None:payload["cache_prompt"]=request["cache_prompt_requested"]
     if budget is not None:payload["reasoning_budget_tokens"]=budget
-    try:validate_personal_inference_profile(request["model"],"qualification",payload,{"budget_mode":request["budget_mode"]})
+    # Preserve the producer's existing Qwen research/review roles. The
+    # profile is a requested role label, not proof the backend applied it.
+    purpose=("review" if model=="qwen38" and candidate.startswith("review_") else
+             "research" if model=="qwen38" else "qualification")
+    try:
+        checked=validate_personal_inference_profile(model,purpose,payload,{"budget_mode":request["budget_mode"]})
     except (ValueError,TypeError,OverflowError):return False
+    if request["profile_id"]!=checked["profile_id"]:return False
+    if model=="dasd4b" and checked["profile_id"]!="personal/dasd4b/official-native-request/v1":return False
     return True
 
 
@@ -207,8 +230,24 @@ def _job(raw, model, job_id, *, legacy=False, exit_code=None):
             "quality_case_pass":bool(quality),"observed":observed}
 
 
+def cpuset_observation(parent):
+    # Live kernel evidence wins over asserted external resource metadata.
+    # Missing historical fields are UNKNOWN, never invented or treated as
+    # a contradictory physical observation.
+    if not isinstance(parent,dict):return "CPUSET_UNKNOWN_NEEDS_OWNER_READBACK"
+    values=[]
+    for row in (parent.get("before"),parent.get("after")):
+        value=row.get("cpuset_cpus_effective") if isinstance(row,dict) else None
+        if value is not None and value!="0-7":return "CPUSET_READBACK_CONTRADICTS_FORMAL"
+        values.append(value)
+    return ("CPUSET_0_7_READBACK_NOT_OWNER_VERIFIED" if values==["0-7","0-7"]
+        else "CPUSET_UNKNOWN_NEEDS_OWNER_READBACK")
+
+
 def native_cpu_observation(raw):
     parent=raw.get("parent_resource_observation")
+    if cpuset_observation(parent)=="CPUSET_READBACK_CONTRADICTS_FORMAL":
+        return "NATIVE_CPU_READBACK_CONTRADICTS_FORMAL"
     if not isinstance(parent,dict):return "CPU_UNKNOWN_NEEDS_OWNER_READBACK"
     rows=[parent.get("before"),parent.get("after")]
     quotas=[]
@@ -230,8 +269,10 @@ def _cpu(raw, kind):
         n=integer(raw.get("actual_parent_cpu_percent"),positive=True)
         return "LEGACY_CPU600_NOT_FORMAL" if n==600 else "LEGACY_REPORTED_CPU_NOT_FORMAL"
     if kind=="SMALL_COHORT" and raw.get("schema")==cohort_probe.SCHEMA:
-        # Existing producer validates quota800 on every successful readback,
-        # but does not export observed cpuset/weight/physical owner proof.
+        # Existing producer validates quota800; explicit contradictory live
+        # CPU set evidence must not be overridden by an external binding.
+        if cpuset_observation(raw.get("parent_observation"))=="CPUSET_READBACK_CONTRADICTS_FORMAL":
+            return "COHORT_CPUSET_READBACK_CONTRADICTS_FORMAL"
         return "CPU800_COHORT_PROBE_ASSERTION_NOT_OWNER_VERIFIED"
     return native_cpu_observation(raw)
 
@@ -246,7 +287,7 @@ def _parent_delta(parent, published_field):
 
 
 def _cohort_resource_readback(owner):
-    if not isinstance(owner,dict):return False
+    if not isinstance(owner,dict) or cpuset_observation(owner)=="CPUSET_READBACK_CONTRADICTS_FORMAL":return False
     before,after=owner.get("before"),owner.get("after")
     for row in (before,after):
         if not isinstance(row,dict):return False
@@ -333,7 +374,7 @@ def summarize(raw):
     output=sum(outputs) if jobs and all(n is not None for n in outputs) else None
     if kind=="SMALL_COHORT" and raw.get("successful_output_tokens")!=output:complete=False
     return {"kind":kind,"cohort":count,"jobs":jobs,"quality_complete":bool(complete),
-        "cpu_observation":_cpu(raw,kind),"gate_source_sha256":expected_source if valid_hash(expected_source) else None,
+        "cpu_observation":_cpu(raw,kind),"cpuset_observation":cpuset_observation(raw.get("parent_observation") if kind=="SMALL_COHORT" else raw.get("parent_resource_observation")),"gate_source_sha256":expected_source if valid_hash(expected_source) else None,
         "owner_fence_receipt_sha256":fence if valid_hash(fence) else None,"resident_before":residency,
         "cohort_resource_readback_consistent":resource_observed,
         "observed_wall_s":wall,
@@ -356,7 +397,8 @@ def owner_binding(binding, report_sha, summary):
     if summary["kind"]=="SMALL_COHORT" and (not summary["cohort_resource_readback_consistent"]
             or not valid_hash(summary["owner_fence_receipt_sha256"])
             or binding.get("owner_fence_receipt_sha256")!=summary["owner_fence_receipt_sha256"]):return False
-    if summary["kind"]=="LEGACY_ORDINARY" or summary["cpu_observation"]=="NATIVE_CPU_READBACK_CONTRADICTS_FORMAL":return False
+    if (summary["kind"]=="LEGACY_ORDINARY" or summary["cpu_observation"]=="NATIVE_CPU_READBACK_CONTRADICTS_FORMAL"
+            or summary.get("cpuset_observation")=="CPUSET_READBACK_CONTRADICTS_FORMAL"):return False
     # Actual CPU600 ordinary/native contradiction is never overridden by
     # an asserted external CPU800 owner binding.
     resources=binding.get("resource")

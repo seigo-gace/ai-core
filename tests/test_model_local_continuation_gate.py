@@ -34,7 +34,7 @@ class ModelLocalContinuationGateTests(unittest.TestCase):
         return self.body(messages=rows,ai_core_inference=dict(self.support(),purpose='model_local_continuation'),
                          ai_core_continuation=extension,reasoning_budget_tokens=128)
 
-    def mock_provider(self,*,original_count=3000,projected_count=3000,finish='stop',bad_count=False,usage_count=None,usage_cached=None,timing_cached=None,short_generation=False):
+    def mock_provider(self,*,original_count=3000,projected_count=3000,finish='stop',bad_count=False,usage_count=None,usage_total="omitted",usage_cached=None,timing_cached=None,timing_prompt=None,timing_output=None,short_generation=False,fallback_arms=()):
         observed=self.fixture.backend_requests
         coord=self.coord
         model=self.model
@@ -46,19 +46,31 @@ class ModelLocalContinuationGateTests(unittest.TestCase):
             def do_POST(self):
                 value=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                 observed.append((self.path,value))
-                orig='OLD_VISIBLE_SENTINEL' in value['messages'][2]['content']
+                orig=(value.get('content')=='rendered-original' if self.path=='/tokenize'
+                      else 'OLD_VISIBLE_SENTINEL' in value['messages'][2]['content'])
+                arm='original' if orig else 'projected'
                 count=original_count if orig else projected_count
                 if coord.active[model]!=1:
                     self.send_response(503); self.end_headers(); return
                 if self.path=='/v1/chat/completions/input_tokens':
                     if bad_count:
                         self.send_response(503); self.end_headers(); return
+                    if arm in fallback_arms:
+                        raw=b'{}'
+                        self.send_response(404);self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw);return
                     output={'input_tokens':count}
+                elif self.path=='/apply-template':
+                    output={'prompt':'rendered-'+arm}
+                elif self.path=='/tokenize':
+                    output={'tokens':[1]*count}
                 else:
                     output={'choices':[{'message':{'content':'VISIBLE_RESPONSE'},'finish_reason':finish}],
                             'usage':{'prompt_tokens':count if usage_count is None else usage_count,'completion_tokens':20}}
+                    if usage_total!="omitted":output["usage"]["total_tokens"]=usage_total
                     if usage_cached is not None:output['usage']['prompt_tokens_details']={'cached_tokens':usage_cached}
                     if timing_cached is not None:output['timings']={'cache_n':timing_cached,'prompt_n':count-timing_cached,'predicted_n':20}
+                    if timing_prompt is not None:output.setdefault('timings',{})['prompt_n']=timing_prompt
+                    if timing_output is not None:output.setdefault('timings',{})['predicted_n']=timing_output
                 raw=json.dumps(output).encode()
                 length=len(raw)+16 if short_generation and self.path=='/v1/chat/completions' else len(raw)
                 self.send_response(200); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(length)); self.end_headers(); self.wfile.write(raw)
@@ -120,6 +132,44 @@ class ModelLocalContinuationGateTests(unittest.TestCase):
             for protected in (0,1,3,4): self.assertEqual(wire[protected],body['messages'][protected])
             self.assertEqual(wire[2]['content'],body['ai_core_continuation']['replacements'][0]['replacement'])
         self.assertEqual(self.fixture.backend_requests[-1][1],self.fixture.backend_requests[-2][1])
+
+    def test_projection_rejects_mismatched_native_and_fallback_counts(self):
+        # Two exact counts from different API counting paths cannot establish
+        # one comparable reduction. No dispatch or repeated inference on drift.
+        for arms in (('original',),('projected',)):
+            for route in ('/v1/chat/completions/input_tokens','/v1/chat/completions'):
+                with self.subTest(arms=arms,route=route):
+                    self.configure('mimo9b')
+                    self.mock_provider(original_count=8000,projected_count=3000,fallback_arms=arms)
+                    body=self.phase(True)
+                    status,headers,raw=self.call(route,body)
+                    self.assertEqual(status,503,raw)
+                    self.assertEqual(json.loads(raw)['error']['code'],'MODEL_LOCAL_CONTINUATION_COUNT_METHOD_CHANGED')
+                    self.assertNotIn('X-AI-Core-Inference-Continuation',headers)
+                    self.assertNotIn('ai_core_continuation',json.loads(raw))
+                    paths=[p for p,_ in self.fixture.backend_requests]
+                    expected=['/v1/chat/completions/input_tokens','/apply-template','/tokenize'] if arms==('original',) else ['/v1/chat/completions/input_tokens']
+                    expected+=['/v1/chat/completions/input_tokens'] if arms==('original',) else ['/v1/chat/completions/input_tokens','/apply-template','/tokenize']
+                    self.assertEqual(paths,expected)
+                    self.assertEqual(self.coord.active['mimo9b'],0)
+                    self.assertEqual(self.coord.orphaned,set())
+
+    def test_projection_comparable_old_provider_fallback_remains_usable(self):
+        self.configure('mimo9b')
+        self.mock_provider(original_count=8000,projected_count=3000,fallback_arms=('original','projected'))
+        status,headers,raw=self.call('/v1/chat/completions',self.phase(True))
+        self.assertEqual(status,200,raw)
+        receipt=json.loads(headers['X-AI-Core-Inference-Continuation'])
+        self.assertEqual(receipt['input_tokens_before_projection'],8000)
+        self.assertEqual(receipt['input_tokens'],3000)
+        self.assertEqual(receipt['input_tokens_reduced'],5000)
+        self.assertEqual(receipt['provider_prompt_tokens_alignment'],'MATCH')
+        self.assertIs(receipt['semantic_verified'],False)
+        self.assertIs(receipt['physical_resume_verified'],False)
+        self.assertEqual([p for p,_ in self.fixture.backend_requests],
+            ['/v1/chat/completions/input_tokens','/apply-template','/tokenize']*2+['/v1/chat/completions'])
+        self.assertEqual(self.coord.active['mimo9b'],0)
+        self.assertEqual(self.coord.orphaned,set())
 
     def test_original_fit_and_still_overflow_fail_before_generation(self):
         self.configure('mimo9b'); body=self.phase(True)
@@ -224,3 +274,85 @@ class ModelLocalContinuationGateTests(unittest.TestCase):
         receipt=json.loads(h['X-AI-Core-Inference-Continuation'])
         self.assertEqual(receipt['provider_prompt_tokens_alignment'],'MISMATCH')
         self.assertIs(receipt['semantic_verified'],False)
+
+    def test_explicit_total_accounting_contradiction_never_admits_continuation(self):
+        for projection in (False,True):
+            for total in (0,3021,3019,True,None,"3020"):
+                with self.subTest(projection=projection,total=total):
+                    self.configure('mimo9b')
+                    self.mock_provider(original_count=8000 if projection else 3000,projected_count=3000,usage_total=total)
+                    status,headers,raw=self.call('/v1/chat/completions',self.phase(projection))
+                    self.assertEqual(status,502,raw)
+                    self.assertEqual(json.loads(raw),{'error':{'code':'MODEL_LOCAL_CONTINUATION_TOKEN_ACCOUNTING_CONTRADICTION'}})
+                    self.assertNotIn('X-AI-Core-Inference-Continuation',headers)
+                    self.assertNotIn(b'VISIBLE_RESPONSE',raw)
+                    self.assertEqual(self.coord.orphaned,set());self.assertEqual(self.coord.active['mimo9b'],0)
+                    self.assertEqual([p for p,_ in self.fixture.backend_requests],['/v1/chat/completions/input_tokens']*(2 if projection else 1)+['/v1/chat/completions'])
+
+    def test_omitted_or_coherent_total_preserves_existing_continuation(self):
+        for total in ("omitted",3020):
+            with self.subTest(total=total):
+                self.configure('mimo9b');self.mock_provider(usage_total=total)
+                status,headers,raw=self.call('/v1/chat/completions',self.phase())
+                self.assertEqual(status,200,raw)
+                receipt=json.loads(headers['X-AI-Core-Inference-Continuation'])
+                self.assertEqual(receipt['provider_prompt_tokens_alignment'],'MATCH')
+                self.assertEqual(receipt['output_status'],'VISIBLE_STOP')
+                self.assertFalse(receipt['semantic_verified']);self.assertFalse(receipt['physical_resume_verified'])
+
+
+    def test_explicit_provider_partition_or_decode_conflict_cannot_admit_visible_continuation(self):
+        cases=({'timing_output':19},{'usage_cached':0,'timing_cached':0,'timing_prompt':2999},
+               {'usage_cached':0,'timing_cached':0,'timing_prompt':0})
+        for projection in (False,True):
+            for options in cases:
+                with self.subTest(projection=projection,options=options):
+                    self.configure('mimo9b')
+                    self.mock_provider(original_count=8000 if projection else 3000,projected_count=3000,**options)
+                    body=self.phase(projection)
+                    status,headers,raw=self.call('/v1/chat/completions',body)
+                    self.assertEqual(status,502,raw)
+                    self.assertEqual(json.loads(raw),{'error':{'code':'MODEL_LOCAL_CONTINUATION_NATIVE_ACCOUNTING_CONTRADICTION'}})
+                    self.assertNotIn('X-AI-Core-Inference-Continuation',headers)
+                    self.assertNotIn(b'VISIBLE_RESPONSE',raw)
+                    self.assertEqual(self.coord.active['mimo9b'],0)
+                    self.assertEqual(self.coord.orphaned,set())
+                    self.assertEqual(self.coord.driver.ops,[])
+                    self.assertEqual([p for p,_ in self.fixture.backend_requests],
+                      ['/v1/chat/completions/input_tokens']*(2 if projection else 1)+['/v1/chat/completions'])
+
+    def test_incomplete_or_coherent_native_partition_and_decode_remain_visible_nonproof(self):
+        for options in ({'timing_prompt':3000},{'timing_output':20},
+                        {'usage_cached':0,'timing_cached':0,'timing_prompt':3000,'timing_output':20}):
+            with self.subTest(options=options):
+                self.configure('mimo9b');self.mock_provider(**options)
+                status,headers,raw=self.call('/v1/chat/completions',self.phase())
+                self.assertEqual(status,200,raw)
+                receipt=json.loads(headers['X-AI-Core-Inference-Continuation'])
+                self.assertEqual(receipt['output_status'],'VISIBLE_STOP')
+                self.assertIs(receipt['physical_resume_verified'],False)
+                self.assertIs(receipt['semantic_verified'],False)
+
+    def test_truncated_native_accounting_conflict_stays_unknown_not_known_refusal(self):
+        self.configure('mimo9b');self.mock_provider(timing_output=19,short_generation=True)
+        status,headers,raw=self.call('/v1/chat/completions',self.phase())
+        self.assertEqual(status,502,raw)
+        self.assertEqual(json.loads(raw),{'error':{'code':'UPSTREAM_HTTP_FRAMING_INCOMPLETE'},
+            'generation_outcome':'UNKNOWN','backend_slot_status':'RECOVERY_PENDING'})
+        self.assertNotIn('X-AI-Core-Inference-Continuation',headers)
+        self.assertEqual(self.coord.orphaned,{'mimo9b'})
+        self.assertEqual(self.coord.active['mimo9b'],0)
+        self.assertEqual([p for p,_ in self.fixture.backend_requests],['/v1/chat/completions/input_tokens','/v1/chat/completions'])
+
+    def test_ordinary_native_request_still_observes_timing_conflict_without_continuation_refusal(self):
+        self.configure('mimo9b');self.mock_provider(timing_output=19)
+        body=self.phase()
+        body.pop('ai_core_continuation')
+        body['ai_core_inference']['purpose']='qualification'
+        status,headers,raw=self.call('/v1/chat/completions',body)
+        self.assertEqual(status,200,raw)
+        self.assertNotIn('X-AI-Core-Inference-Continuation',headers)
+        cache=json.loads(headers['X-AI-Core-Native-Cache'])
+        self.assertEqual(cache['decode_counter_status'],'MISMATCH')
+        self.assertEqual(cache['status'],'CONTRADICTORY')
+        self.assertEqual(self.coord.active['mimo9b'],0)

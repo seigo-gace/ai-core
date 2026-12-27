@@ -89,6 +89,36 @@ class NativeDirectApiTests(unittest.TestCase):
                 self.assertEqual(self.fixture.backend_requests[-1][1],dict(body,stream=True))
                 self.assertEqual(self.coord.active[model],0)
 
+    def test_specialist_bare_native_rejects_untyped_thinking_before_dispatch(self):
+        for model in ('deepseek4b','qwen38','dasd4b'):
+            self.configure(model)
+            for template in (None, [], {'enable_thinking':'false'}, {'enable_thinking':0}):
+                for route in ('/v1/chat/completions/input_tokens','/v1/chat/completions'):
+                    with self.subTest(model=model,template=template,route=route):
+                        status,_,raw=self.call(route,self.body(reasoning_budget_tokens=128,chat_template_kwargs=template),
+                            **{'X-AI-Core-Answer-Reserve-Tokens':'256'})
+                        self.assertEqual(status,422,raw)
+                        self.assertEqual(json.loads(raw)['error']['code'],'PERSONAL_PROFILE_THINKING_INVALID')
+            self.assertEqual(self.fixture.backend_requests,[])
+            self.assertEqual(self.coord.active[model],0)
+
+    def test_specialist_bare_native_preserves_explicit_valid_thinking_wire(self):
+        for model in ('deepseek4b','qwen38','dasd4b'):
+            self.configure(model)
+            for thinking,budget in ((True,128),(False,0)) if model!='dasd4b' else ((True,128),):
+                with self.subTest(model=model,thinking=thinking):
+                    self.fixture.backend_requests.clear()
+                    body=self.body(reasoning_budget_tokens=budget,chat_template_kwargs={'enable_thinking':thinking})
+                    headers={'X-AI-Core-Answer-Reserve-Tokens':'256'}
+                    status,_,raw=self.call('/v1/chat/completions/input_tokens',body,**headers)
+                    self.assertEqual(status,200,raw)
+                    status,_,raw=self.call('/v1/chat/completions',body,**headers)
+                    self.assertEqual(status,200,raw)
+                    self.assertEqual([p for p,_ in self.fixture.backend_requests],
+                        ['/v1/chat/completions/input_tokens','/v1/chat/completions/input_tokens','/v1/chat/completions'])
+                    self.assertEqual(self.fixture.backend_requests[-1][1],body)
+                    self.assertEqual(self.coord.active[model],0)
+
     def test_default_off_and_wrong_client_never_admit_specialist_preflight(self):
         self.configure('deepseek4b',False)
         status,_,_=self.call('/v1/chat/completions/input_tokens',self.body())
@@ -145,3 +175,68 @@ class NativeDirectApiTests(unittest.TestCase):
                     self.assertEqual(json.loads(raw)['error']['code'],code)
         self.assertEqual(self.fixture.backend_requests,[])
         self.assertEqual(self.coord.active['dasd4b'],0)
+
+class FormalSpecialistRouteParityTests(unittest.TestCase):
+    setUp=NativeDirectApiTests.setUp
+    tearDown=NativeDirectApiTests.tearDown
+    call=NativeDirectApiTests.call
+
+    def configure(self,model,enabled=True,formal=True):
+        from runtime.personal_inference_profile import PERSONAL_IDENTITIES
+        item=dict(specs()['coder'],service=model,model_id=PERSONAL_IDENTITIES[model][0],
+                  gate_port=PERSONAL_IDENTITIES[model][1],warm=False,
+                  backend_port=self.fixture.backend.server_address[1])
+        if enabled:item['native_direct_api']=True
+        self.driver=FakeDriver()
+        self.coord=Coordinator({model:item},self.driver,max_loaded=1,max_active=1,personal_model_resource_profile=formal)
+        self.fixture.gate.RequestHandlerClass=make_handler(self.coord,model,'EXISTING_TEST_KEY_12345')
+        self.fixture.backend_requests.clear()
+        return {'model':item['model_id'],'messages':[{'role':'user','content':'native-count'}],
+                'max_tokens':512,'stream':False}
+
+    def test_formal_specialist_generation_cannot_bypass_native_preflight_route(self):
+        for model in ('deepseek4b','qwen38'):
+            for enabled,client in ((True,'default'),(True,'mimo-harness'),(True,'untrusted-tool'),(False,'debug-ai')):
+                with self.subTest(model=model,enabled=enabled,client=client):
+                    body=self.configure(model,enabled)
+                    for route in ('/v1/chat/completions/input_tokens','/v1/chat/completions'):
+                        status,_,raw=self.call(route,body,**{'X-AI-Core-Client':client})
+                        self.assertEqual(status,403,raw)
+                        self.assertEqual(json.loads(raw),{'error':{'code':'NATIVE_DIRECT_API_NOT_ADMITTED'}})
+                    self.assertEqual(self.fixture.backend_requests,[])
+                    self.assertEqual(self.driver.ops,[])
+                    self.assertEqual(self.coord.active[model],0)
+
+    def test_formal_specialist_existing_debug_ai_and_legacy_nonpersonal_unchanged(self):
+        for model in ('deepseek4b','qwen38'):
+            with self.subTest(model=model):
+                body=self.configure(model)
+                status,_,raw=self.call('/v1/chat/completions/input_tokens',body)
+                self.assertEqual(status,200,raw)
+                status,h,raw=self.call('/v1/chat/completions',body)
+                self.assertEqual(status,200,raw)
+                self.assertEqual(json.loads(h['X-AI-Core-Local-Token-Budget'])['effective_max_tokens'],512)
+                self.assertEqual(json.loads(h['X-AI-Core-Weight-Identity'])['status'],'NOT_VERIFIED')
+                self.assertEqual([p for p,_ in self.fixture.backend_requests],['/v1/chat/completions/input_tokens']*2+['/v1/chat/completions'])
+                self.assertEqual(self.coord.active[model],0)
+                body=self.configure(model,formal=False)
+                status,h,raw=self.call('/v1/chat/completions',body,**{'X-AI-Core-Client':'default'})
+                self.assertEqual(status,200,raw)
+                self.assertNotIn('X-AI-Core-Local-Token-Budget',h)
+                self.assertEqual([p for p,_ in self.fixture.backend_requests],['/v1/chat/completions'])
+
+    def test_formal_specialist_missing_client_header_rejected_before_lease(self):
+        for model in ('deepseek4b','qwen38'):
+            with self.subTest(model=model):
+                body=self.configure(model)
+                for route in ('/v1/chat/completions/input_tokens','/v1/chat/completions'):
+                    req=request.Request(self.fixture.base+route,data=json.dumps(body).encode(),
+                       headers={'Authorization':'Bearer EXISTING_TEST_KEY_12345','Content-Type':'application/json'})
+                    with self.assertRaises(error.HTTPError) as caught:
+                        request.urlopen(req,timeout=3)
+                    self.assertEqual(caught.exception.code,403)
+                    self.assertEqual(json.loads(caught.exception.read()),{'error':{'code':'NATIVE_DIRECT_API_NOT_ADMITTED'}})
+                self.assertEqual(self.fixture.backend_requests,[])
+                self.assertEqual(self.driver.ops,[])
+                self.assertEqual(self.coord.active[model],0)
+

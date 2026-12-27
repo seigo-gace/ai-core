@@ -1,6 +1,8 @@
 """Actual HTTP common endpoint support receipt and rejection (fixture, not live model)."""
 import json
+import hashlib
 import unittest
+from http.server import BaseHTTPRequestHandler
 import test_personal_native_gate as fixtures
 
 class InferenceSupportGateTests(unittest.TestCase):
@@ -391,3 +393,156 @@ class InferenceSupportGateTests(unittest.TestCase):
         code,_,raw=self.call('/v1/chat/completions',body)
         self.assertEqual(code,200,raw)
         self.assertEqual(self.fixture.backend_requests[-1][1]['messages'][0]['content'],body['messages'][0]['content'])
+
+    def test_common_exact_budget_refusal_reports_native_reduction_before_generation(self):
+        for model in ('mimo9b','deepseek4b','qwen38','dasd4b'):
+            for requested in (7000,8192):
+                with self.subTest(model=model,requested=requested):
+                    self.configure(model)
+                    if model=='dasd4b':
+                        self.coord.specs[model]['native_inference_defaults']={'temperature':1.0,'top_p':1.0,'enable_thinking':True}
+                    body=self.body(max_tokens=requested,ai_core_inference=self.support('explicit'),reasoning_budget_tokens=128)
+                    counts=2000 if model=='dasd4b' else 3000
+                    available=8192-counts-32
+                    expected={'context_tokens':8192,'input_tokens':counts,'requested_max_tokens':requested,
+                              'effective_max_tokens':available}
+                    for route in ('/v1/chat/completions/input_tokens','/v1/chat/completions'):
+                        self.fixture.backend_requests.clear()
+                        status,headers,raw=self.call(route,body)
+                        self.assertEqual(status,422,raw)
+                        data=json.loads(raw)
+                        self.assertEqual(data['error'],{'code':'LOCAL_CHAT_CONTEXT_INSUFFICIENT'})
+                        self.assertEqual(data['token_budget'],expected)
+                        self.assertEqual(data['context_capacity'],{**expected,'output_tokens_available':available,
+                            'margin_tokens':32,'max_input_tokens_for_full_request':8192-requested-32,
+                            'full_request_fits':False,'input_reduction_required_tokens':requested-available})
+                        self.assertNotIn('context_refusal',data)
+                        self.assertLessEqual(len(raw),1024)
+                        header=headers['X-AI-Core-Context-Refusal']
+                        self.assertLessEqual(len(header.encode('ascii')),1024)
+                        refusal=json.loads(header)
+                        self.assertEqual(refusal['schema'],'gace.ai-core.context-refusal/v1')
+                        self.assertEqual(refusal['gate_model'],model)
+                        self.assertEqual(refusal['model'],body['model'])
+                        self.assertEqual(refusal['requested_max_tokens'],requested)
+                        self.assertEqual(refusal['effective_max_tokens'],available)
+                        self.assertEqual(refusal['answer_reserve_tokens'],256)
+                        self.assertEqual(refusal['reasoning_budget_tokens'],128)
+                        self.assertEqual(refusal['input_count_method'],'APPLY_TEMPLATE_TOKENIZE' if model=='dasd4b' else 'NATIVE_CHAT_INPUT_TOKENS')
+                        self.assertEqual(refusal['prepared_request_sha256'],hashlib.sha256(json.dumps(self.fixture.backend_requests[0][1],ensure_ascii=False).encode()).hexdigest())
+                        self.assertEqual(refusal['generation_dispatch_status'],'NOT_EXECUTED')
+                        self.assertIs(refusal['generation_authorized'],False)
+                        self.assertNotIn('ai_core_inference',data)
+                        self.assertNotIn('X-AI-Core-Inference-Support',headers)
+                        self.assertNotIn('generation_outcome',data)
+                        self.assertNotIn('/v1/chat/completions',[p for p,_ in self.fixture.backend_requests])
+                        self.assertEqual(self.coord.active[model],0)
+                        self.assertEqual(self.coord.orphaned,set())
+
+    def test_common_refusal_binds_actual_prepared_wire_and_budget_without_generation(self):
+        # Mixed real chat message roles and actual tool schema; provider/token
+        # measurement is synthetic, with the real HTTP Gate and lease.
+        for input_count, fallback in ((4362,False),(5915,True)):
+            self.configure('mimo9b')
+            requests=[]
+            class Backend(BaseHTTPRequestHandler):
+                def log_message(self,*_):pass
+                def do_GET(self):self.reply(200,{'default_generation_settings':{'n_ctx':8192},'total_slots':1})
+                def do_POST(self):
+                    raw=self.rfile.read(int(self.headers['Content-Length']))
+                    requests.append((self.path,raw))
+                    if self.path=='/v1/chat/completions/input_tokens':
+                        self.reply(404,{'error':'old counter'}) if fallback else self.reply(200,{'input_tokens':input_count})
+                    elif self.path=='/apply-template':self.reply(200,{'prompt':'actual synthetic rendered template'})
+                    elif self.path=='/tokenize':self.reply(200,{'tokens':list(range(input_count))})
+                    else:raise AssertionError('refused capacity must never generate')
+                def reply(self,status,body):
+                    raw=json.dumps(body).encode()
+                    self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
+            self.fixture.backend.RequestHandlerClass=Backend
+            body=self.body(max_tokens=4096,ai_core_inference=dict(self.support('auto',256),purpose='code_scout'),
+                messages=[{'role':'system','content':'Respect original evidence.'},{'role':'user','content':'Return exactly the requested source fact. 原要求 sentinel-private.'},
+                    {'role':'assistant','tool_calls':[{'id':'call_1','type':'function','function':{'name':'source_read','arguments':'{"path":"a.py"}'}}]},
+                    {'role':'tool','tool_call_id':'call_1','content':'Saved exact tool observation.'}],
+                tools=[{'type':'function','function':{'name':'source_read','parameters':{'type':'object','properties':{'path':{'type':'string'}}}}}])
+            for endpoint in ('/v1/chat/completions/input_tokens','/v1/chat/completions'):
+                with self.subTest(input_count=input_count,fallback=fallback,endpoint=endpoint):
+                    requests.clear()
+                    sent={**body,'stream':endpoint=='/v1/chat/completions'}
+                    status,headers,raw=self.call(endpoint,sent)
+                    self.assertEqual(status,422,raw)
+                    response=json.loads(raw);capacity=response['context_capacity']
+                    self.assertEqual(capacity['input_tokens'],input_count)
+                    self.assertEqual(capacity['effective_max_tokens'],8192-input_count-32)
+                    self.assertFalse(capacity['full_request_fits'])
+                    paths=[p for p,_ in requests]
+                    self.assertEqual(paths,['/v1/chat/completions/input_tokens','/apply-template','/tokenize'] if fallback else ['/v1/chat/completions/input_tokens'])
+                    prepared=json.loads(requests[0][1])
+                    self.assertEqual(prepared['messages'],body['messages'])
+                    self.assertEqual(prepared['tools'],body['tools'])
+                    self.assertNotIn('ai_core_inference',prepared)
+                    if fallback:self.assertEqual(requests[0][1],requests[1][1])
+                    self.assertNotIn('context_refusal',response)
+                    self.assertLessEqual(len(raw),1024)
+                    header=headers['X-AI-Core-Context-Refusal']
+                    self.assertLessEqual(len(header.encode('ascii')),1024)
+                    receipt=json.loads(header)
+                    self.assertEqual(receipt,{'schema':'gace.ai-core.context-refusal/v1','gate_model':'mimo9b','model':body['model'],
+                        'purpose':'code_scout','budget_mode':'auto','prepared_request_sha256':hashlib.sha256(requests[0][1]).hexdigest(),
+                        'input_count_method':'APPLY_TEMPLATE_TOKENIZE' if fallback else 'NATIVE_CHAT_INPUT_TOKENS',
+                        'requested_max_tokens':4096,'effective_max_tokens':8192-input_count-32,
+                        'requested_answer_reserve_tokens':256,'answer_reserve_tokens':819,
+                        'reasoning_budget_tokens':prepared['reasoning_budget_tokens'],'reasoning_budget_status':'UNCONFIRMED',
+                        'generation_dispatch_status':'NOT_EXECUTED','generation_authorized':False,'semantic_verified':False})
+                    self.assertNotIn(b'sentinel-private',raw)
+                    self.assertNotIn('sentinel-private',header)
+                    self.assertNotIn(b'Saved exact tool observation',raw)
+                    self.assertNotIn('Saved exact tool observation',header)
+                    self.assertNotIn('generation_outcome',response)
+                    self.assertEqual(self.coord.active['mimo9b'],0)
+                    self.assertEqual(self.coord.orphaned,set())
+
+    def test_refusal_receipt_never_claims_not_executed_after_upstream_dispatch_or_unknown_count(self):
+        self.configure('mimo9b');calls=[];mode=['reject_generation']
+        class Backend(BaseHTTPRequestHandler):
+            def log_message(self,*_):pass
+            def do_GET(self):self.reply(200,{'default_generation_settings':{'n_ctx':8192},'total_slots':1})
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']));calls.append(self.path)
+                if self.path=='/v1/chat/completions/input_tokens':
+                    self.reply(503,{'error':'unknown count'}) if mode[0]=='unknown_count' else self.reply(200,{'input_tokens':3000})
+                else:self.reply(422,{'error':{'code':'synthetic provider rejection'}})
+            def reply(self,status,value):
+                raw=json.dumps(value).encode()
+                self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
+        self.fixture.backend.RequestHandlerClass=Backend
+        for current,expected_code,status,paths in (
+            ('reject_generation','LOCAL_CHAT_UPSTREAM_REJECTED',422,['/v1/chat/completions/input_tokens','/v1/chat/completions']),
+            ('unknown_count','LOCAL_CHAT_TOKEN_BUDGET_UNAVAILABLE',503,['/v1/chat/completions/input_tokens'])):
+            mode[0]=current;calls.clear()
+            code,headers,raw=self.call('/v1/chat/completions',self.body(ai_core_inference=self.support('auto')))
+            self.assertEqual(code,status,raw);data=json.loads(raw)
+            self.assertEqual(data['error']['code'],expected_code)
+            self.assertNotIn('context_refusal',data)
+            self.assertNotIn('X-AI-Core-Context-Refusal',headers)
+            self.assertEqual(calls,paths)
+            self.assertEqual(self.coord.active['mimo9b'],0)
+
+    def test_bare_harness_and_specialist_partial_preflight_diagnostic_unchanged(self):
+        for model,client in (('mimo9b','mimo-harness'),('qwen38','debug-ai')):
+            self.configure(model)
+            body=self.body(max_tokens=7000)
+            status,headers,raw=self.call('/v1/chat/completions/input_tokens',body,**{'X-AI-Core-Client':client})
+            self.assertEqual(status,200,raw)
+            self.assertEqual(json.loads(raw)['effective_max_tokens'],5160)
+            self.assertNotIn('context_capacity',json.loads(raw))
+            self.assertNotIn('context_refusal',json.loads(raw))
+            self.assertNotIn('X-AI-Core-Context-Refusal',headers)
+            status,headers,raw=self.call('/v1/chat/completions',body,**{'X-AI-Core-Client':client})
+            self.assertEqual(status,422,raw)
+            self.assertEqual(json.loads(raw)['token_budget']['effective_max_tokens'],5160)
+            self.assertNotIn('context_capacity',json.loads(raw))
+            self.assertNotIn('context_refusal',json.loads(raw))
+            self.assertNotIn('X-AI-Core-Context-Refusal',headers)
+            self.assertEqual(self.coord.active[model],0)
+            self.assertNotIn('/v1/chat/completions',[p for p,_ in self.fixture.backend_requests])

@@ -52,6 +52,22 @@ class NativeTransportRecoveryTests(unittest.TestCase):
                     if mode=='count-failure':self.send_error(503); return
                     self.send_body(b'{"input_tokens":3000}');return
                 state['dispatches']+=1
+                if mode.startswith('http-rejection'):
+                    raw=b'{"error":{"message":"PRIVATE_REJECTION","type":"invalid_request_error"}}'
+                    status=422
+                    if mode=='http-rejection-null':raw=b'{"error":null}'
+                    elif mode=='http-rejection-mixed':raw=b'{"error":{"message":"PRIVATE_REJECTION"},"choices":[]}'
+                    elif mode=='http-rejection-usage':raw=b'{"error":{"message":"PRIVATE_REJECTION"},"usage":{}}'
+                    elif mode=='http-rejection-duplicate-json':raw=b'{"error":{"message":"PRIVATE_REJECTION"},"error":{"message":"again"}}'
+                    elif mode=='http-rejection-malformed':raw=b'{"error":'
+                    elif mode=='http-rejection-server':status=503
+                    state['busy']=mode!='http-rejection'
+                    self.send_response(status)
+                    self.send_header('Content-Type','text/plain' if mode=='http-rejection-content-type' else 'application/json')
+                    self.send_header('Content-Length',str(len(raw)+12 if mode=='http-rejection-short' else len(raw)))
+                    if mode=='http-rejection-duplicate-length':self.send_header('Content-Length',str(len(raw)))
+                    if mode=='http-rejection-te':self.send_header('Transfer-Encoding','chunked')
+                    self.end_headers();self.wfile.write(raw);self.wfile.flush();return
                 if mode=='disconnect':
                     state['busy']=True
                     self.connection.shutdown(socket.SHUT_RDWR);return
@@ -82,6 +98,20 @@ class NativeTransportRecoveryTests(unittest.TestCase):
                     if mode!='provider-error-incomplete':raw+=b'data: [DONE]\n\n'
                     state['busy']=mode in ('provider-error-incomplete','provider-error-after-done','provider-error-short-done')
                     self.send_body(raw,'text/event-stream',length=len(raw)+16 if mode=='provider-error-short-done' else None);return
+                if mode.startswith('ambiguous-sse-'):
+                    case=mode.removeprefix('ambiguous-sse-').removesuffix('-short')
+                    invalid={
+                        'error':b'{"error":{"message":"PRIVATE_DUPLICATE_ERROR"},"error":null,"choices":[{"delta":{"content":"PRIVATE_AMBIGUOUS"}}]}',
+                        'choices':b'{"choices":[{"delta":{"content":"prior"}}],"choices":[{"delta":{"content":"PRIVATE_AMBIGUOUS"}}]}',
+                        'usage':b'{"choices":[],"usage":{"prompt_tokens":7000,"prompt_tokens":3000,"completion_tokens":8}}',
+                        'cache':b'{"choices":[],"usage":{"prompt_tokens":3000,"completion_tokens":8,"prompt_tokens_details":{"cached_tokens":3000,"cached_tokens":0}}}',
+                        'nan':b'{"choices":[{"delta":{"content":"PRIVATE_AMBIGUOUS"}}],"timings":{"prompt_ms":NaN}}',
+                        'valid':b'{"error":null,"choices":[{"delta":{"content":"ok"}}]}',
+                    }[case]
+                    raw=b'data: {"choices":[{"delta":{"content":"before"}}]}\n\n'+b'data: '+invalid+b'\n\n'
+                    raw+=b'data: {"choices":[{"delta":{"content":"after"}}]}\n\ndata: [DONE]\n\n'
+                    state['busy']=mode.endswith('-short')
+                    self.send_body(raw,'text/event-stream',length=len(raw)+12 if state['busy'] else None);return
                 if mode=='multiline-ok':
                     raw=b'data: {"choices":\r\ndata: [{"delta":{"content":"ok"}}]}\r\n\r\ndata:[DONE]\n\n'
                     self.send_body(raw,'text/event-stream');return
@@ -101,6 +131,24 @@ class NativeTransportRecoveryTests(unittest.TestCase):
                     if mode!='sse-index-incomplete':raw+=b'data: [DONE]\n\n'
                     state['busy']=mode in ('sse-index-incomplete','sse-index-short')
                     self.send_body(raw,'text/event-stream',length=len(raw)+12 if mode=='sse-index-short' else None);return
+                if mode.startswith('choice-contract-'):
+                    case=mode.removeprefix('choice-contract-').removesuffix('-short')
+                    choice={'index':0,'delta':{'content':'PRIVATE_INVALID_CHOICE'}} if body.get('stream') else {'index':0,'message':{'content':'PRIVATE_INVALID_CHOICE'},'finish_reason':'stop'}
+                    choices=[choice]
+                    if case=='foreign':choice['index']=1
+                    elif case=='bool':choice['index']=True
+                    elif case=='string':choice['index']='0'
+                    elif case=='nondict':choices=[None]
+                    elif case=='object':choices=choice
+                    elif case=='null':choices=None
+                    elif case=='missing-index':choice.pop('index')
+                    event={'choices':choices,'usage':{'prompt_tokens':3000,'completion_tokens':8}}
+                    state['busy']=mode.endswith('-short')
+                    raw=json.dumps(event).encode()
+                    if body.get('stream'):
+                        raw=b'data: {"choices":[{"delta":{"content":"before"}}]}\n\n'+b'data: '+raw+b'\n\ndata: [DONE]\n\n'
+                    self.send_body(raw,'text/event-stream' if body.get('stream') else 'application/json',
+                        length=len(raw)+12 if state['busy'] else None);return
                 if body.get('stream'):
                     raw=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
                     if mode!='incomplete-sse':raw+=b'data: [DONE]\n\n'
@@ -116,8 +164,17 @@ class NativeTransportRecoveryTests(unittest.TestCase):
                     completion['choices'][0]['index']=0
                     completion['choices'].append({'index':1,'message':{'content':'PRIVATE_EXTRA_CHOICE'},'finish_reason':'stop'})
                 raw=json.dumps(completion).encode()
+                if mode.startswith('ambiguous-json-'):
+                    case=mode.removeprefix('ambiguous-json-').removesuffix('-short')
+                    raw={
+                        'error':b'{"error":{"message":"PRIVATE_DUPLICATE_ERROR"},"error":null,"choices":[{"message":{"content":"PRIVATE_AMBIGUOUS"}}],"usage":{"prompt_tokens":3000,"completion_tokens":8}}',
+                        'choices':b'{"choices":[{"message":{"content":"prior"}}],"choices":[{"message":{"content":"PRIVATE_AMBIGUOUS"}}],"usage":{"prompt_tokens":3000,"completion_tokens":8}}',
+                        'usage':b'{"choices":[{"message":{"content":"PRIVATE_AMBIGUOUS"}}],"usage":{"prompt_tokens":7000,"prompt_tokens":3000,"completion_tokens":8}}',
+                        'cache':b'{"choices":[{"message":{"content":"PRIVATE_AMBIGUOUS"}}],"usage":{"prompt_tokens":3000,"completion_tokens":8,"prompt_tokens_details":{"cached_tokens":3000,"cached_tokens":0}}}',
+                        'nan':b'{"choices":[{"message":{"content":"PRIVATE_AMBIGUOUS"}}],"usage":{"prompt_tokens":3000,"completion_tokens":8},"timings":{"prompt_ms":NaN}}',
+                    }[case]
                 if mode=='malformed-full':raw=b'{bad json'
-                state['busy']=mode in ('short-json','mixed-json-error-short','multiple-choices-short')
+                state['busy']=mode in ('short-json','mixed-json-error-short','multiple-choices-short') or mode.startswith('ambiguous-json-') and mode.endswith('-short')
                 self.send_body(raw,length=len(raw)+20 if state['busy'] else None)
         self.fixture.backend.RequestHandlerClass=Backend
         return state
@@ -172,6 +229,47 @@ class NativeTransportRecoveryTests(unittest.TestCase):
                     self.assertEqual(code,502,raw);self.assertEqual(json.loads(raw)['error']['code'],'UPSTREAM_HTTP_FRAMING_INCOMPLETE')
                     self.assertEqual(json.loads(raw)['generation_outcome'],'UNKNOWN')
                 self.assert_reserved(state)
+
+    def test_native_bounded_explicit_http_rejection_stream_has_terminal_transport_parity(self):
+        for model in ('mimo9b','deepseek4b','qwen38','dasd4b'):
+            for streaming in (False,True):
+                with self.subTest(model=model,streaming=streaming):
+                    self.configure(model)
+                    if model=='dasd4b':
+                        self.coord.specs[model]['native_inference_defaults']={'temperature':1.0,'top_p':1.0,'enable_thinking':True}
+                    state=self.install_provider();state['mode']='http-rejection'
+                    with tempfile.TemporaryDirectory() as folder:
+                        self.coord.configure_recovery(folder)
+                        status,_,raw=self.call('/v1/chat/completions',self.request(streaming))
+                        self.assertEqual(status,502 if streaming else 422,raw)
+                        response=json.loads(raw)
+                        self.assertEqual(response['error']['code'],'UPSTREAM_STREAM_CONTRACT_INVALID' if streaming else 'LOCAL_CHAT_UPSTREAM_REJECTED')
+                        self.assertNotIn('generation_outcome',response) # no retry/idle certainty
+                        self.assertNotIn('gate_lease_status',response)
+                        self.assertNotIn(b'PRIVATE_REJECTION',raw)
+                        self.assertEqual(self.coord.orphaned,set())
+                        self.assertEqual(self.coord.active[self.model],0)
+                        self.assertEqual(json.loads((Path(folder)/'active-leases.json').read_text())['active'][self.model],0)
+                        self.assertEqual(state['dispatches'],1)
+                        self.assertEqual(state['slot_reads'],0)
+                        self.assertEqual(self.coord.driver.ops,[])
+
+    def test_native_http_rejection_ambiguous_or_aborted_preserves_existing_unknown(self):
+        for mode in ('http-rejection-short','http-rejection-duplicate-length','http-rejection-te',
+                     'http-rejection-content-type','http-rejection-null','http-rejection-mixed',
+                     'http-rejection-usage','http-rejection-duplicate-json','http-rejection-malformed','http-rejection-server'):
+            with self.subTest(mode=mode):
+                self.configure('mimo9b');state=self.install_provider();state['mode']=mode
+                with tempfile.TemporaryDirectory() as folder:
+                    self.coord.configure_recovery(folder)
+                    status,_,raw=self.call('/v1/chat/completions',self.request(True))
+                    self.assertEqual(status,502,raw)
+                    self.assertEqual(json.loads(raw),{'error':{'code':'UPSTREAM_STREAM_CONTRACT_INVALID'},
+                        'generation_outcome':'UNKNOWN','backend_slot_status':'RECOVERY_PENDING'})
+                    self.assertNotIn(b'PRIVATE_REJECTION',raw)
+                    self.assert_reserved(state)
+                    self.assertEqual(json.loads((Path(folder)/'active-leases.json').read_text())['active'][self.model],1)
+                    self.assertEqual(self.coord.driver.ops,[])
 
     def test_native_explicit_provider_error_is_never_success_even_with_done(self):
         for model in ('mimo9b','deepseek4b','qwen38','dasd4b'):
@@ -317,6 +415,115 @@ class NativeTransportRecoveryTests(unittest.TestCase):
                 self.assertEqual(status,502,raw)
                 self.assertEqual(json.loads(raw),{'error':{'code':'UPSTREAM_COMPLETION_CONTRACT_INVALID'}})
                 self.assertEqual(self.coord.orphaned,set());self.assertEqual(state['dispatches'],1)
+
+    def test_native_ambiguous_generation_json_rejected_all_models(self):
+        for model in ('mimo9b','deepseek4b','qwen38','dasd4b'):
+            for stream in (False,True):
+                for case in ('error','choices','usage','cache','nan'):
+                    with self.subTest(model=model,stream=stream,case=case):
+                        self.configure(model)
+                        if model=='dasd4b':
+                            self.coord.specs[model]['native_inference_defaults']={'temperature':1.0,'top_p':1.0,'enable_thinking':True}
+                        state=self.install_provider()
+                        state['mode']='ambiguous-'+('sse-' if stream else 'json-')+case
+                        status,headers,raw=self.call('/v1/chat/completions',self.request(stream))
+                        if stream:
+                            self.assertEqual(status,200,raw)
+                            self.assertNotIn(b'[DONE]',raw)
+                            terminal=json.loads([line[5:] for line in raw.splitlines() if line.startswith(b'data:')][-1])
+                            self.assertEqual(terminal,{'error':{'code':'UPSTREAM_STREAM_EVENT_INVALID'},'generation_outcome':'FAILED','gate_lease_status':'RELEASED'})
+                            self.assertIn(b'"before"',raw)
+                            self.assertNotIn(b'"after"',raw)
+                            self.assertNotIn(b'[DONE]',raw)
+                        else:
+                            self.assertEqual(status,502,raw)
+                            self.assertEqual(json.loads(raw),{'error':{'code':'UPSTREAM_JSON_CONTRACT_INVALID'}})
+                            self.assertNotIn('X-AI-Core-Inference-Support',headers)
+                            self.assertNotIn('X-AI-Core-Native-Cache',headers)
+                        self.assertNotIn(b'PRIVATE_',raw)
+                        self.assertEqual(self.coord.orphaned,set())
+                        self.assertEqual(self.coord.active[model],0)
+                        self.assertEqual(state['dispatches'],1)
+                        deadline=time.monotonic()+2
+                        while not self.coord.metric_samples and time.monotonic()<deadline:time.sleep(.005)
+                        self.assertFalse(self.coord.metric_samples[-1]['success'])
+
+    def test_ambiguous_generation_incomplete_preserves_unknown(self):
+        for stream in (False,True):
+            with self.subTest(stream=stream):
+                self.configure('mimo9b')
+                state=self.install_provider()
+                state['mode']='ambiguous-'+('sse-' if stream else 'json-')+'error-short'
+                status,_,raw=self.call('/v1/chat/completions',self.request(stream))
+                if stream:
+                    self.assertEqual(status,200,raw)
+                    terminal=json.loads([line[5:] for line in raw.splitlines() if line.startswith(b'data:')][-1])
+                    self.assertEqual(terminal['error']['code'],'UPSTREAM_STREAM_INCOMPLETE')
+                    self.assertNotIn(b'[DONE]',raw)
+                else:
+                    self.assertEqual(status,502,raw)
+                    terminal=json.loads(raw)
+                    self.assertEqual(terminal['error']['code'],'UPSTREAM_HTTP_FRAMING_INCOMPLETE')
+                self.assertEqual(terminal['generation_outcome'],'UNKNOWN')
+                self.assertEqual(terminal['backend_slot_status'],'RECOVERY_PENDING')
+                self.assertNotIn(b'PRIVATE_',raw)
+                self.assert_reserved(state)
+
+    def test_valid_native_null_error_absent_usage_stream_and_legacy_wire(self):
+        self.configure('mimo9b');state=self.install_provider();state['mode']='ambiguous-sse-valid'
+        status,_,raw=self.call('/v1/chat/completions',self.request(True))
+        self.assertEqual(status,200,raw)
+        self.assertIn(b'"error":null',raw)
+        self.assertIn(b'[DONE]',raw)
+        self.assertEqual(state['dispatches'],1)
+        self.assertEqual(self.coord.orphaned,set())
+        for stream in (False,True):
+            self.configure('mimo9b');state=self.install_provider()
+            state['mode']='ambiguous-'+('sse-' if stream else 'json-')+'choices'
+            status,_,raw=self.call('/v1/chat/completions',self.body(stream=stream),**{'X-AI-Core-Client':'default'})
+            self.assertEqual(status,200,raw)
+            self.assertIn(b'PRIVATE_AMBIGUOUS',raw)
+            self.assertEqual(state['dispatches'],1)
+
+    def test_native_explicit_completion_identity_and_shape(self):
+        for model in ('deepseek4b','qwen38','dasd4b','mimo9b'):
+            for stream in (False,True):
+                for case in ('foreign','bool','string','nondict','object','null','zero','missing-index'):
+                    with self.subTest(model=model,stream=stream,case=case):
+                        self.configure(model)
+                        if model=='dasd4b':
+                            self.coord.specs[model]['native_inference_defaults']={'temperature':1.0,'top_p':1.0,'enable_thinking':True}
+                        state=self.install_provider();state['mode']='choice-contract-'+case
+                        status,headers,raw=self.call('/v1/chat/completions',self.request(stream))
+                        if case in ('zero','missing-index'):
+                            self.assertEqual(status,200,raw)
+                            if stream:self.assertIn(b'[DONE]',raw)
+                        elif stream:
+                            self.assertEqual(status,200,raw)
+                            self.assertNotIn(b'[DONE]',raw)
+                            self.assertNotIn(b'PRIVATE_INVALID_CHOICE',raw)
+                            terminal=json.loads([line[5:] for line in raw.splitlines() if line.startswith(b'data:')][-1])
+                            self.assertEqual(terminal,{'error':{'code':'UPSTREAM_STREAM_EVENT_INVALID'},'generation_outcome':'FAILED','gate_lease_status':'RELEASED'})
+                        else:
+                            self.assertEqual(status,502,raw)
+                            self.assertEqual(json.loads(raw),{'error':{'code':'UPSTREAM_COMPLETION_CONTRACT_INVALID'}})
+                            self.assertNotIn('X-AI-Core-Inference-Support',headers)
+                            self.assertNotIn(b'PRIVATE_INVALID_CHOICE',raw)
+                        self.assertEqual(state['dispatches'],1)
+                        self.assertEqual(self.coord.active[model],0)
+                        self.assertEqual(self.coord.orphaned,set())
+
+    def test_native_explicit_completion_identity_short_preserves_unknown(self):
+        for stream in (False,True):
+            with self.subTest(stream=stream):
+                self.configure('deepseek4b');state=self.install_provider();state['mode']='choice-contract-foreign-short'
+                status,_,raw=self.call('/v1/chat/completions',self.request(stream))
+                self.assertEqual(status,200 if stream else 502,raw)
+                terminal=json.loads([line[5:] for line in raw.splitlines() if line.startswith(b'data:')][-1]) if stream else json.loads(raw)
+                self.assertEqual(terminal,{'error':{'code':'UPSTREAM_STREAM_INCOMPLETE' if stream else 'UPSTREAM_HTTP_FRAMING_INCOMPLETE'},'generation_outcome':'UNKNOWN','backend_slot_status':'RECOVERY_PENDING'})
+                self.assertNotIn(b'[DONE]',raw)
+                self.assertNotIn(b'PRIVATE_INVALID_CHOICE',raw)
+                self.assert_reserved(state)
 
     def test_native_single_choice_contract_rejects_multiple_complete_choices(self):
         # Every native route admits one completion, with or without explicit n=1.

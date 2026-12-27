@@ -18,7 +18,7 @@ from test_model_gate import FakeDriver
 
 
 class SmallConcurrencyProbeTests(unittest.TestCase):
-    def run_fixture(self, cohort, *, bad=False, omit_metrics=False, authorized=True, message_extra=None):
+    def run_fixture(self, cohort, *, bad=False, omit_metrics=False, authorized=True, message_extra=None, cpuset="0-7"):
         observations = {"processing":0,"peak":0,"calls":0}
         lock=threading.Lock()
         class Backend(BaseHTTPRequestHandler):
@@ -81,6 +81,8 @@ class SmallConcurrencyProbeTests(unittest.TestCase):
                     "cpu.max":"800000 100000","cpu.stat":"usage_usec 12345\n",
                     "memory.events":"oom_kill 0\noom 0\nmax 0\nhigh 0\n"}.items():
                     (root/name).write_text(value)
+                if cpuset is not None:
+                    (root/"cpuset.cpus.effective").write_text(cpuset)
                 env={"AI_CORE_API_KEY":"EXISTING_TEST_KEY_12345",
                      "AI_CORE_PERSONAL_PROBE_AUTHORIZED":"1",
                      batch.AUTH:"1" if authorized else "0"}
@@ -88,6 +90,11 @@ class SmallConcurrencyProbeTests(unittest.TestCase):
                 with patch("runtime.model_gate.parent_cgroup_folder",return_value=root),patch.dict(os.environ,env):
                     if not authorized:
                         with self.assertRaisesRegex(ValueError,"OWNER_BENCHMARK_NOT_AUTHORIZED"):
+                            batch.run_cohort(cohort,"fixed_percentage_chain_v1","qwen38",sha,"1"*64,call_fn=call,poll_s=.02)
+                        self.assertEqual(observations["calls"],0)
+                        return None,observations
+                    if cpuset!="0-7":
+                        with self.assertRaisesRegex(ValueError,"OWNER_CPU8_BENCHMARK_POLICY_UNVERIFIED"):
                             batch.run_cohort(cohort,"fixed_percentage_chain_v1","qwen38",sha,"1"*64,call_fn=call,poll_s=.02)
                         self.assertEqual(observations["calls"],0)
                         return None,observations
@@ -157,6 +164,12 @@ class SmallConcurrencyProbeTests(unittest.TestCase):
         self.assertEqual(report["observed_unambiguous_generation_overlap_max"],0)
         self.assertEqual(report["observed_generation_job_ids"],[])
         self.assertTrue(report["same_model_or_phase_ambiguity"])
+
+    def test_cpu_quota_alone_does_not_prove_reserved_cpu_set(self):
+        for cpuset in ("0-11","1-8",None):
+            with self.subTest(cpuset=cpuset):
+                _,obs=self.run_fixture(1,cpuset=cpuset)
+                self.assertEqual(obs["calls"],0)
 
     def test_unapproved_never_dispatches(self):
         self.run_fixture(1,authorized=False)

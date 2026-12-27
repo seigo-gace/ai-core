@@ -40,13 +40,16 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _personal_call(base, path, *, body=None, timeout=12):
+def _personal_call(base, path, *, body=None, timeout=12, resident_only=False):
     headers = {"Authorization": "Bearer " + os.environ["AI_CORE_API_KEY"],
                "X-AI-Core-Client": "debug-ai"}
     raw = None
     if body is not None:
         raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
         headers["Content-Type"] = "application/json"
+        if resident_only:
+            headers["X-AI-Core-Resident-Only"] = "1"
+            headers["X-AI-Core-Wait-Ms"] = "0"
     # The only target is the fixed local Gate port. Do not forward bearer
     # authority to a redirected URL or use an environment proxy.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
@@ -77,7 +80,10 @@ def _parent_resources(base, *, call_fn=None):
             if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,20}", raw):
                 return int(raw)
             return None
-        return {"memory_current_bytes": nonnegative(memory.get("memory.current")),
+        cpus=value.get("cpuset_cpus_effective")
+        cpus=cpus if isinstance(cpus,str) and re.fullmatch(r"[0-9,-]{1,256}",cpus) else None
+        return {"cpuset_cpus_effective":cpus,
+                "memory_current_bytes": nonnegative(memory.get("memory.current")),
                 "memory_high_bytes": nonnegative(memory.get("memory.high")),
                 "memory_max_bytes": nonnegative(memory.get("memory.max")),
                 "cpu_max": cpu,
@@ -91,7 +97,9 @@ def _resource_comparison(before, after):
     result = {"status": "NOT_AVAILABLE", "attribution": "SHARED_PARENT_NOT_MODEL_SPECIFIC"}
     if before is None or after is None:
         return result
-    complete = all(v is not None for row in (before,after) for v in row.values())
+    # Effective cpuset is additive; old receivers without the field retain
+    # their prior resource-readback completeness, while the cpuset stays unknown.
+    complete = all(v is not None for row in (before,after) for k,v in row.items() if k!="cpuset_cpus_effective")
     result.update(status="PARENT_READBACK_OBSERVED" if complete else "PARENT_READBACK_PARTIAL", before=before, after=after)
     for field, output in (("cpu_usage_usec", "parent_cpu_usage_usec_delta"), ("oom_kill", "parent_oom_kill_delta")):
         a, b = before[field], after[field]
@@ -233,6 +241,29 @@ def native_case_optimization_observation(requested, metrics, generation_elapsed_
             "performance_adopted":False}
 
 
+RESIDENT_ONLY_SCHEMA = "gace.ai-core.resident-only-qualification/v1"
+
+
+def _resident_source_and_case(call_fn, base, model, source_sha, case_sha):
+    # The old Gate can ignore an unknown header. A matching source AND an
+    # authenticated opt-in capability projection must precede every POST.
+    status, _, observation=call_fn(base,"/internal/source/status")
+    if (status != 200 or not isinstance(observation,dict)
+            or observation.get("gate_model")!=model
+            or observation.get("source_sha256")!=source_sha
+            or observation.get("resident_only_qualification")!={
+                "schema":RESIDENT_ONLY_SCHEMA,"request_sha256":case_sha,"stream":False}
+            or observation["resident_only_qualification"]["stream"] is not False):
+        raise ValueError("RESIDENT_ONLY_SOURCE_OR_CASE_UNVERIFIED")
+
+
+def _resident_receipt(case_sha, observed):
+    return (isinstance(observed,dict) and observed=={
+        "schema":RESIDENT_ONLY_SCHEMA,"request_sha256":case_sha,
+        "status":"RESIDENT_LEASE_ADMITTED","dispatch_lifecycle":"NO_COLD_START_OR_EVICTION",
+        "external_exclusion":"NOT_ATTESTED","weight_identity":"NOT_VERIFIED"})
+
+
 def personal_main(argv, *, call_fn=None, emit_fn=None):
     # Optional finite owner benchmark instrumentation; the standalone CLI
     # still uses the exact existing authenticated loopback transport.
@@ -250,10 +281,18 @@ def personal_main(argv, *, call_fn=None, emit_fn=None):
     parser.add_argument("--reasoning-tokens", type=int)
     parser.add_argument("--cache-prompt", choices=("on", "off"))
     parser.add_argument("--case", choices=PERSONAL_PROBE_CASES, default="fixed_percentage_chain_v1")
+    parser.add_argument("--resident-only",action="store_true")
+    parser.add_argument("--resident-only-source-sha256")
+    parser.add_argument("--resident-only-case-sha256")
     try:
         args = parser.parse_args(argv)
     except SystemExit:
         emit_fn(result="INVALID_PROBE_ARGUMENTS")
+        return 2
+    if (args.resident_only and (not all(isinstance(v,str) and re.fullmatch(r'[a-f0-9]{64}',v) for v in (args.resident_only_source_sha256,args.resident_only_case_sha256))
+            or args.case=="fixed_independent_cove_v1")
+            or not args.resident_only and (args.resident_only_source_sha256 is not None or args.resident_only_case_sha256 is not None)):
+        emit_fn(result="INVALID_RESIDENT_ONLY_APPROVAL")
         return 2
     if args.model not in PERSONAL_IDENTITIES:
         emit_fn(result="INVALID_MODEL")
@@ -285,6 +324,8 @@ def personal_main(argv, *, call_fn=None, emit_fn=None):
                "research" if args.model == "qwen38" else "qualification")
     if draft is not None:
         purpose = "independent_cove"
+    if args.resident_only:
+        purpose = "qualification"
     body = {"model": model_id, "max_tokens": maximum, "stream": False,
             "messages": [{"role": "user", "content": question}],
             "ai_core_inference": {"schema": INFERENCE_SUPPORT_SCHEMA, "purpose": purpose,
@@ -311,6 +352,22 @@ def personal_main(argv, *, call_fn=None, emit_fn=None):
               "formal_acceptance_claimed": False, "settings_application_status": "UNCONFIRMED",
               "weight_identity_status": "NOT_VERIFIED", "preflight_matches_generation": False,
               "fixed_answer_check_pass": False, "generation_dispatch": "NOT_ATTEMPTED"}
+    resident_args={}
+    if args.resident_only:
+        # Same exact canonical digest function as the Gate. If the executing
+        # local runtime is too old, fail before sending even a preflight.
+        try:
+            from runtime.model_gate import resident_only_case_digest
+            if resident_only_case_digest(body)!=args.resident_only_case_sha256:
+                raise ValueError("CASE_BINDING")
+        except (ImportError,ValueError,TypeError,UnicodeEncodeError):
+            emit_fn(**report,result="RESIDENT_ONLY_CASE_UNVERIFIED")
+            return 2
+        report["resident_only"]={"source_sha256":args.resident_only_source_sha256,
+            "request_sha256":args.resident_only_case_sha256,"source_and_case_verified":False,
+            "generation_source_and_case_verified":False,"preflight_admission_verified":False,
+            "generation_admission_verified":False,"external_exclusion":"NOT_ATTESTED"}
+        resident_args={"resident_only":True}
     try:
         _, _, catalogue = call_fn(base, "/v1/models")
         if not isinstance(catalogue.get("data"), list) or len(catalogue["data"]) != 1 or catalogue["data"][0].get("id") != model_id:
@@ -319,7 +376,14 @@ def personal_main(argv, *, call_fn=None, emit_fn=None):
         started = time.monotonic()
         # Cold-start time can be substantial. This is a client timeout, not
         # proof of backend cancellation. Gate remains the one lease owner.
-        status, _, planned = call_fn(base, "/v1/chat/completions/input_tokens", body=body, timeout=210)
+        if args.resident_only:
+            _resident_source_and_case(call_fn,base,args.model,args.resident_only_source_sha256,args.resident_only_case_sha256)
+            report["resident_only"]["source_and_case_verified"]=True
+        status, _, planned = call_fn(base, "/v1/chat/completions/input_tokens", body=body, timeout=210,**resident_args)
+        if args.resident_only:
+            if status!=200 or not _resident_receipt(args.resident_only_case_sha256,planned.get("ai_core_resident_only")):
+                raise ValueError("RESIDENT_ONLY_PREFLIGHT_RECEIPT_UNVERIFIED")
+            report["resident_only"]["preflight_admission_verified"]=True
         report["preflight_elapsed_s"] = round(time.monotonic()-started, 3)
         receipt = planned.get("ai_core_inference")
         if phase is not None and planned.get("ai_core_cove") != {**phase,"dispatch_status":"NOT_EXECUTED"}:
@@ -369,15 +433,22 @@ def personal_main(argv, *, call_fn=None, emit_fn=None):
             cache_prompt_requested=receipt.get("cache_prompt_requested") if type(receipt.get("cache_prompt_requested")) is bool else None,
             budget_mode=mode, reasoning_budget_requested=selected, reasoning_budget_status=receipt["reasoning_budget_status"],
             context_tokens=numbers[0], input_tokens=numbers[1], max_tokens=numbers[2], answer_reserve_tokens=numbers[3])
+        if args.resident_only:
+            _resident_source_and_case(call_fn,base,args.model,args.resident_only_source_sha256,args.resident_only_case_sha256)
+            report["resident_only"]["generation_source_and_case_verified"]=True
         started = time.monotonic()
         report["generation_dispatch"] = "ATTEMPTED_OUTCOME_UNKNOWN"
         # Upstream Gate uses 600s inactivity timeout, not a total generation
         # deadline. A longer client read timeout avoids the old 210s cutoff;
         # it does not authorize resource changes or restart/retry on timeout.
-        status, headers, answer = call_fn(base, "/v1/chat/completions", body=body, timeout=810)
+        status, headers, answer = call_fn(base, "/v1/chat/completions", body=body, timeout=810,**resident_args)
         generation_elapsed_s = time.monotonic()-started
         report["generation_elapsed_s"] = round(generation_elapsed_s, 3)
         report["generation_dispatch"] = "HTTP_RECEIPT_OBSERVED"
+        if args.resident_only:
+            if not _resident_receipt(args.resident_only_case_sha256,json.loads(headers.get("X-AI-Core-Resident-Only","null"))):
+                raise ValueError("RESIDENT_ONLY_GENERATION_RECEIPT_UNVERIFIED")
+            report["resident_only"]["generation_admission_verified"]=True
         report["preflight_matches_generation"] = (json.loads(headers.get("X-AI-Core-Inference-Support", "null")) == receipt)
         identity = json.loads(headers.get("X-AI-Core-Weight-Identity", "null"))
         identity_ok = (isinstance(identity,dict) and identity.get("gate_model") == args.model and identity.get("model_id") == model_id
@@ -435,6 +506,9 @@ def personal_main(argv, *, call_fn=None, emit_fn=None):
             pass
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError) as error:
         report["error_type"] = type(error).__name__
+        if args.resident_only and isinstance(error,ValueError) and str(error) in (
+             "RESIDENT_ONLY_SOURCE_OR_CASE_UNVERIFIED","RESIDENT_ONLY_PREFLIGHT_RECEIPT_UNVERIFIED","RESIDENT_ONLY_GENERATION_RECEIPT_UNVERIFIED"):
+            report["error_code"]=str(error)
     emit_fn(**report,result="PROBE_CASE_FAIL")
     return 1
 
