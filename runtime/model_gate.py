@@ -3390,6 +3390,34 @@ def inference_audit_receipt(payload, decoded=None, *, streaming=False):
     return receipt
 
 
+def scout_correlation_header(headers, model, client, support_receipt):
+    # Correlation is caller-supplied diagnostic data, not identity or authority.
+    # Only the existing bearer-authenticated, owner-admitted Scout route may
+    # emit it. Malformed, duplicate or foreign headers do not affect admission.
+    if (model != 'mimo9b' or client != 'mimo-harness'
+            or support_receipt is None or support_receipt.get('purpose') != 'code_scout'):
+        return None
+    values = headers.get_all('X-AI-Core-Scout-Correlation') or []
+    return values[0] if len(values) == 1 and re.fullmatch(r'[a-f0-9]{64}', values[0]) else None
+
+
+def log_scout_correlation(correlation, attempt, event, started, **fields):
+    if correlation is None:
+        return
+    # Existing service stderr only. No request/response text, IDs from the
+    # provider, credentials, paths or exception messages. An opaque caller
+    # correlation may repeat; the local attempt discriminator is diagnostic.
+    try:
+        record = {'schema':'gace.ai-core.scout-correlation/v1', 'correlation':correlation,
+                  'attempt':attempt, 'event':event, 'elapsed_ms':int((time.monotonic()-started)*1000),
+                  **fields}
+        sys.stderr.write('AI_CORE_SCOUT_CORRELATION '+json.dumps(record,separators=(',',':'))+'\n')
+        sys.stderr.flush()
+    except Exception:
+        # Observation unavailable is not permission to alter the inference.
+        pass
+
+
 def make_handler(coordinator, model, api_key, *, training_owner=None):
     class Handler(BaseHTTPRequestHandler):
         server_version = 'AICoreModelGate/1'
@@ -3763,6 +3791,12 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
             generation_outcome_unknown = False
             generation_timeout_error = None
             generation_timeout_phase = None
+            scout_correlation = None
+            scout_attempt = None
+            scout_http_status = None
+            scout_response_write_completed = False
+            scout_terminal_error = None
+            scout_timeout_phase = None
             # This strengthens only the admitted native Personal/Harness
             # routes. Legacy compatibility callers retain their old behavior.
             guard_uncertain_generation = False
@@ -3819,7 +3853,15 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                 expected_binding = self.headers.get('X-AI-Core-Expected-Weight-Binding')
                 if expected_binding is not None and (model not in ('qwen35','coder') or not re.fullmatch(r'[a-f0-9]{64}',expected_binding)):
                     raise AdmissionError(422,'INVALID_EXPECTED_WEIGHT_BINDING')
+                scout_correlation = scout_correlation_header(self.headers,model,client,support_receipt)
+                if scout_correlation is not None:
+                    try:
+                        scout_attempt = secrets.token_hex(16)
+                    except Exception:
+                        scout_correlation = None
+                log_scout_correlation(scout_correlation,scout_attempt,'REQUEST_VALIDATED',metric_started,stream=obj.get('stream',False))
                 with coordinator.lease(model, wait_seconds=wait_ms / 1000, client=client, inference_identity=inference_identity,**({'resident_only':True} if resident_receipt is not None else {})) as spec:
+                    log_scout_correlation(scout_correlation,scout_attempt,'LEASE_ENTERED',metric_started)
                     if expected_binding is not None and inference_identity.get('binding_digest') != expected_binding:
                         raise AdmissionError(409,'INFERENCE_WEIGHT_BINDING_MISMATCH')
                     practice_budget = None
@@ -3858,6 +3900,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                         # After beginning this write, a transport exception
                         # cannot prove that the backend did not receive it.
                         generation_transport_started = True
+                        log_scout_correlation(scout_correlation,scout_attempt,'BACKEND_DISPATCH_ATTEMPTED',metric_started)
                         try:
                             conn.request('POST','/v1/chat/completions',body=body,
                                          headers={'Content-Type':'application/json'})
@@ -3874,6 +3917,8 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             generation_timeout_error = error
                             generation_timeout_phase = 'RESPONSE_HEADERS'
                             raise
+                        log_scout_correlation(scout_correlation,scout_attempt,'BACKEND_HEADERS_OBSERVED',metric_started,
+                                              status=response.status)
                         if obj.get('stream',False):
                             if response.status != 200 or not response.getheader('Content-Type','').lower().startswith('text/event-stream'):
                                 # An explicit complete native 4xx error is
@@ -3895,6 +3940,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             # reads and nonterminal events, including disconnect.
                             # Mark commitment before writing any HTTP headers.
                             stream_headers_sent = True
+                            scout_http_status = 200
                             self.send_response(200)
                             self.send_header('Content-Type','text/event-stream')
                             if inference_identity:
@@ -4066,6 +4112,9 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                 stream_error = 'UPSTREAM_STREAM_INCOMPLETE'
                             if stream_error or not done or pending_sse_event.strip():
                                 code = stream_error or 'UPSTREAM_STREAM_INCOMPLETE'
+                                scout_terminal_error = code
+                                if stream_failure_kind == 'UPSTREAM_TIMEOUT':
+                                    scout_timeout_phase = 'SSE_BODY'
                                 error_payload = {'error': {'code': code}}
                                 if guard_uncertain_generation:
                                     error_payload.update(generation_outcome='UNKNOWN',backend_slot_status='RECOVERY_PENDING')
@@ -4263,6 +4312,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                     # A known failed stream accepted no final output; this
                     # receipt proves only Gate lease release, not physical
                     # backend idleness, cancellation or permission to retry.
+                    scout_terminal_error = terminal_native_failure_code
                     error_payload = {'error': {'code': terminal_native_failure_code},
                                      'generation_outcome': 'FAILED',
                                      'gate_lease_status': 'RELEASED'}
@@ -4272,18 +4322,22 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                     raw, success = stream_terminal
                     self.wfile.write(raw)
                     self.wfile.flush()
+                    scout_response_write_completed = True
                     metric_success = success
                 elif nonstream_response is not None:
                     status, headers, raw = nonstream_response
                     nonstream_headers_started = True
+                    scout_http_status = status
                     self.send_response(status)
                     for key, value in headers:
                         self.send_header(key,value)
                     self.end_headers()
                     self.wfile.write(raw)
                     self.wfile.flush()
+                    scout_response_write_completed = True
                     metric_success = status == 200
             except AdmissionError as error:
+                scout_terminal_error = 'ADMISSION_ERROR'
                 if not locals().get('stream_headers_sent', False) and not nonstream_headers_started:
                     payload = {'error': {'code': error.code}}
                     refusal_headers = ()
@@ -4308,18 +4362,26 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                         payload['failure'] = {key: value for key, value in local_token_diagnostic.items()
                                               if key in ('stage', 'operation', 'upstream_status',
                                                          'failure_kind', 'exception_type', 'fallback') and value is not None}
+                    scout_http_status = error.status
                     self._send(error.status,payload,headers=refusal_headers)
+                    scout_response_write_completed = True
                 else:
                     self.close_connection = True
             except (ValueError,UnicodeDecodeError):
+                scout_terminal_error = 'VALUE_ERROR'
                 if not locals().get('stream_headers_sent', False) and not nonstream_headers_started:
                     payload={'error':{'code':'BAD_REQUEST'}}
                     if generation_outcome_unknown:
                         payload={'error':{'code':'UPSTREAM_UNAVAILABLE'},'generation_outcome':'UNKNOWN','backend_slot_status':'RECOVERY_PENDING'}
-                    self._send(503 if generation_outcome_unknown else 400,payload)
+                    scout_http_status = 503 if generation_outcome_unknown else 400
+                    self._send(scout_http_status,payload)
+                    scout_response_write_completed = True
                 else:
                     self.close_connection = True
             except (OSError,TimeoutError,subprocess.TimeoutExpired,UpstreamHTTPException) as error:
+                scout_terminal_error = 'TRANSPORT_ERROR'
+                if error is generation_timeout_error:
+                    scout_timeout_phase = generation_timeout_phase
                 # The lease exits in finally; an ambiguous native write keeps
                 # the existing orphan reservation until /slots verifies idle.
                 # HTTP headers cannot be sent twice after SSE has started.
@@ -4334,10 +4396,21 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             # not inherit that observation.
                             if error is generation_timeout_error:
                                 payload['transport_failure_phase']=generation_timeout_phase
+                    scout_http_status = 503
                     self._send(503,payload)
+                    scout_response_write_completed = True
                 else:
                     self.close_connection = True
             finally:
+                log_scout_correlation(scout_correlation,scout_attempt,'FINAL',metric_started,
+                    backend_transport=('TERMINAL_OBSERVED' if generation_terminal_observed else
+                        'OUTCOME_UNKNOWN' if generation_transport_started else 'NOT_ATTEMPTED'),
+                    recovery_reserved=generation_outcome_unknown,
+                    response_status_attempted=scout_http_status,
+                    response_write_completed=scout_response_write_completed,
+                    metric_success=metric_success,
+                    terminal_error=scout_terminal_error,
+                    timeout_phase=scout_timeout_phase)
                 coordinator.record_inference(
                     metric_model, int((time.monotonic()-metric_started)*1000),
                     metric_success, first_token_ms=metric_first_token_ms,
