@@ -2812,6 +2812,13 @@ def validate_native_direct_payload(model, payload, reserve_header, *, harness_ow
         budget = payload[fields[0]]
         if type(budget) is not int or not 0 <= budget < requested:
             raise AdmissionError(422, 'NATIVE_DIRECT_REASONING_BUDGET_INVALID')
+        # DASD's existing native thinking-only contract cannot admit a zero
+        # reasoning ceiling. b13409 common/reasoning-budget.cpp L89-92 and
+        # L245-247 immediately force the end when the budget is zero and the
+        # template has reasoning tags. This is intent validation, not proof
+        # of native application or a minimum quality/tuning recommendation.
+        if model == 'dasd4b' and budget == 0:
+            raise AdmissionError(422, 'PERSONAL_PROFILE_DASD_THINKING_REQUIRED')
         # A caller explicitly disabling thinking cannot request a positive
         # reasoning ceiling. The existing personal support profile already
         # rejects this contradiction; apply the same fact to the bare path.

@@ -27,6 +27,40 @@ class Tests(unittest.TestCase):
    self.denied(self.body(ai_core_inference=self.support(),reasoning_budget_tokens=128,reasoning_effort=effort))
    self.denied(self.body(max_tokens=1024,ai_core_inference=self.support('native_ceiling',768),reasoning_effort=effort))
    self.assertEqual(driver.ops,[])
+ def test_dasd_zero_native_reasoning_forces_immediate_end_and_must_not_be_admitted(self):
+  # b13409 budget=0 forces the reasoning end when tags apply. The native
+  # DASD thinking-only owner contract cannot admit this contradictory intent.
+  # Actual application is not claimed by this scripted provider fixture.
+  for field in ('reasoning_budget_tokens','thinking_budget_tokens'):
+   for formal in (True,False):
+    with self.subTest(field=field,formal=formal):
+     self.configure('dasd4b');self.coord.specs[self.model]['native_inference_defaults']={'temperature':1.0,'top_p':1.0,'enable_thinking':True}
+     if formal:
+      driver=self.cold();options={'ai_core_inference':self.support()};headers={}
+     else:
+      options={'temperature':1.0,'top_p':1.0,'chat_template_kwargs':{'enable_thinking':True}};headers={'X-AI-Core-Answer-Reserve-Tokens':'256'}
+     for route in ('/v1/chat/completions/input_tokens','/v1/chat/completions'):
+      with self.subTest(route=route):
+       self.fixture.backend_requests.clear();status,_,raw=self.call(route,self.body(**options,**{field:0}),**headers)
+       self.assertEqual(status,422,raw);self.assertEqual(json.loads(raw)['error']['code'],'PERSONAL_PROFILE_DASD_THINKING_REQUIRED')
+       self.assertEqual(self.fixture.backend_requests,[]);self.assertEqual(self.coord.active[self.model],0)
+     if formal:self.assertEqual(driver.ops,[])
+ def test_dasd_positive_native_reasoning_and_explicit_zero_for_other_models_remain(self):
+  for field in ('reasoning_budget_tokens','thinking_budget_tokens'):
+   self.configure('dasd4b');self.coord.specs[self.model]['native_inference_defaults']={'temperature':1.0,'top_p':1.0,'enable_thinking':True}
+   for body in (self.body(ai_core_inference=self.support(),**{field:1}),self.body(max_tokens=1024,ai_core_inference=self.support('native_ceiling',768))):
+    for route in ('/v1/chat/completions/input_tokens','/v1/chat/completions'):
+     status,_,raw=self.call(route,body);self.assertEqual(status,200,raw)
+    self.assertEqual(self.fixture.backend_requests[-1][1]['reasoning_budget_tokens'],1 if field in body else 256)
+   self.configure('dasd4b',False)
+   body=self.body(**{field:0});status,_,raw=self.call('/v1/chat/completions',body,**{'X-AI-Core-Client':'default'})
+   self.assertEqual(status,200,raw);self.assertEqual(self.fixture.backend_requests[-1][1],body)
+  for model in ('deepseek4b','qwen38','mimo9b'):
+   self.configure(model)
+   body=self.body(ai_core_inference=self.support(),reasoning_budget_tokens=0,chat_template_kwargs={'enable_thinking':False})
+   for route in ('/v1/chat/completions/input_tokens','/v1/chat/completions'):
+    status,_,raw=self.call(route,body);self.assertEqual(status,200,raw)
+   self.assertEqual(self.fixture.backend_requests[-1][1]['reasoning_budget_tokens'],0)
  def test_other_specialists_true_or_positive_reasoning_cannot_be_overridden(self):
   for model in ('deepseek4b','qwen38'):
    for effort in ('none','off'):
