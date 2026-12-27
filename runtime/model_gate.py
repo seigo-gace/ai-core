@@ -1169,8 +1169,21 @@ def observed_provider_metrics(payload):
             pt=ct=None
         result['prompt_tokens'] = pt
         result['output_tokens'] = ct
-        thinking = _provider_metric_number(token_details.get('reasoning_tokens')) if isinstance(token_details,dict) else None
-        result['reasoning_tokens'] = thinking if thinking is not None and ct is not None and thinking <= ct else None
+        # The standard native completion detail and the existing client
+        # compatibility alias are two observations of the same count. Treat
+        # missing fields as unknown, but never certify an explicit malformed,
+        # contradictory or impossible count from either alias.
+        reasoning_reports=[]
+        if isinstance(usage,dict) and 'thinking_tokens' in usage:
+            reasoning_reports.append(_provider_metric_number(usage['thinking_tokens']))
+        if isinstance(token_details,dict) and 'reasoning_tokens' in token_details:
+            reasoning_reports.append(_provider_metric_number(token_details['reasoning_tokens']))
+        if reasoning_reports and any(v is None or v!=reasoning_reports[0] or ct is not None and v>ct
+                                     for v in reasoning_reports):
+            result['_provider_reasoning_counter_conflict']=True
+            result['reasoning_tokens']=None
+        else:
+            result['reasoning_tokens']=reasoning_reports[0] if reasoning_reports and ct is not None else None
         cached = _provider_metric_number(prompt_details.get('cached_tokens')) if isinstance(prompt_details,dict) else None
         result['_provider_usage_cache_n']=cached
         result['cached_prompt_tokens'] = cached if cached is not None and pt is not None and cached <= pt else None
@@ -1284,6 +1297,8 @@ class NativeTerminalMetrics:
             # A subsequent actual generated choice resets the suffix normally.
             if observed.get('_provider_terminal_accounting_conflict') is True:
                 self.conflicting.update(('prompt_tokens','output_tokens'))
+            if observed.get('_provider_reasoning_counter_conflict') is True:
+                self.conflicting.add('reasoning_tokens')
             # Once generation has stopped, later terminal receipts can fill
             # missing fields or duplicate equal counters, but contradictory
             # explicit numeric reports cannot certify a measured rate. Keep

@@ -255,6 +255,46 @@ class NativeTerminalMetricTests(unittest.TestCase):
                 for key in unknown:self.assertIsNone(row[key],key)
                 for key,value in known.items():self.assertEqual(row[key],value,key)
 
+    def test_native_reasoning_aliases_agree_or_remain_unobserved(self):
+        timings={'cache_n':100,'prompt_n':2900,'predicted_n':20,'prompt_ms':5,'predicted_ms':6}
+        for model in ('mimo9b','deepseek4b','qwen38','dasd4b'):
+            for stream in (True,False):
+                for mode,expected in (('legacy',7),('agree',7),('conflict',None),('invalid',None),('missing',None)):
+                    with self.subTest(model=model,stream=stream,mode=mode):
+                        self.configure(model)
+                        if model=='dasd4b':self.coord.specs[model]['native_inference_defaults']={'temperature':1.0,'top_p':1.0,'enable_thinking':True}
+                        report=usage()
+                        if mode in ('legacy','missing'):report.pop('completion_tokens_details')
+                        if mode!='missing':report['thinking_tokens']=7 if mode in ('legacy','agree') else 8 if mode=='conflict' else '7'
+                        events=[PARTIAL,stop(usage=report,timings=timings)]
+                        body={'choices':[{'message':{'content':'ok'},'finish_reason':'stop'}],'usage':report,'timings':timings}
+                        self.provider(events,body)
+                        status,_,raw=self.call('/v1/chat/completions',dict(self.request(stream),cache_prompt=True))
+                        self.assertEqual(status,200,raw)
+                        if stream:self.assertIn(b'[DONE]',raw)
+                        row=self.sample();self.assertTrue(row['success'])
+                        self.assertEqual(row['reasoning_tokens'],expected)
+                        self.assertEqual(row['prompt_tokens'],3000);self.assertEqual(row['output_tokens'],20)
+                        self.assertEqual(row['native_cache_observation']['status'],'CONSISTENT_REPORTED')
+                        self.assertEqual(self.coord.active[model],0)
+                        self.assertEqual([p for p,_ in self.fixture.backend_requests],['/v1/chat/completions/input_tokens','/v1/chat/completions'])
+
+    def test_explicit_reasoning_alias_conflict_cannot_be_rehabilitated_in_terminal_suffix(self):
+        timings={'cache_n':100,'prompt_n':2900,'predicted_n':20,'prompt_ms':5,'predicted_ms':6}
+        for model in ('mimo9b','deepseek4b','qwen38','dasd4b'):
+            for invalid in (8,'7'):
+                with self.subTest(model=model,invalid=invalid):
+                    self.configure(model)
+                    if model=='dasd4b':self.coord.specs[model]['native_inference_defaults']={'temperature':1.0,'top_p':1.0,'enable_thinking':True}
+                    good=usage();bad=usage(thinking_tokens=invalid)
+                    self.provider([PARTIAL,stop(usage=good,timings=timings),{'choices':[],'usage':bad},{'choices':[],'usage':good}])
+                    status,_,raw=self.call('/v1/chat/completions',dict(self.request(),cache_prompt=True))
+                    self.assertEqual(status,200,raw);self.assertIn(b'[DONE]',raw)
+                    row=self.sample();self.assertTrue(row['success']);self.assertIsNone(row['reasoning_tokens'])
+                    self.assertEqual(row['output_tokens'],20);self.assertEqual(row['cached_prompt_tokens'],100)
+                    self.assertEqual(row['native_cache_observation']['status'],'CONSISTENT_REPORTED')
+                    self.assertEqual(self.coord.active[model],0);self.assertEqual(self.coord.orphaned,set())
+
     def test_identical_terminal_duplicates_and_generation_reset_remain_measurable(self):
         final={'cache_n':100,'prompt_n':2900,'predicted_n':20,'prompt_ms':5,'predicted_ms':6}
         for events in ([PARTIAL,stop(usage=usage(),timings=final),{'choices':[],'usage':usage(),'timings':final}],
