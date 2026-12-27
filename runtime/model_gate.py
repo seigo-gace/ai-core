@@ -3754,6 +3754,8 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
             generation_transport_started = False
             generation_terminal_observed = False
             generation_outcome_unknown = False
+            generation_timeout_error = None
+            generation_timeout_phase = None
             # This strengthens only the admitted native Personal/Harness
             # routes. Legacy compatibility callers retain their old behavior.
             guard_uncertain_generation = False
@@ -3849,9 +3851,22 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                         # After beginning this write, a transport exception
                         # cannot prove that the backend did not receive it.
                         generation_transport_started = True
-                        conn.request('POST','/v1/chat/completions',body=body,
-                                     headers={'Content-Type':'application/json'})
-                        response = conn.getresponse()
+                        try:
+                            conn.request('POST','/v1/chat/completions',body=body,
+                                         headers={'Content-Type':'application/json'})
+                        except TimeoutError as error:
+                            # request() can include connect and send. This is
+                            # only the observed transport call, not proof of
+                            # prefill, model execution or non-dispatch.
+                            generation_timeout_error = error
+                            generation_timeout_phase = 'REQUEST_DISPATCH'
+                            raise
+                        try:
+                            response = conn.getresponse()
+                        except TimeoutError as error:
+                            generation_timeout_error = error
+                            generation_timeout_phase = 'RESPONSE_HEADERS'
+                            raise
                         if obj.get('stream',False):
                             if response.status != 200 or not response.getheader('Content-Type','').lower().startswith('text/event-stream'):
                                 # An explicit complete native 4xx error is
@@ -4039,6 +4054,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                     error_payload.update(generation_outcome='UNKNOWN',backend_slot_status='RECOVERY_PENDING')
                                     if stream_failure_kind is not None:
                                         error_payload['transport_failure_kind']=stream_failure_kind
+                                        error_payload['transport_failure_phase']='SSE_BODY'
                                 stream_terminal = (('\n\nevent: error\ndata: ' +
                                     json.dumps(error_payload) +
                                     '\n\n').encode('utf-8'), False)
@@ -4068,7 +4084,12 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                     raise AdmissionError(502,'UPSTREAM_HTTP_FRAMING_INVALID')
                                 if declared_length > MAX_RESPONSE_BYTES:
                                     raise AdmissionError(502,'UPSTREAM_RESPONSE_TOO_LARGE')
-                            upstream = response.read(MAX_RESPONSE_BYTES+1)
+                            try:
+                                upstream = response.read(MAX_RESPONSE_BYTES+1)
+                            except TimeoutError as error:
+                                generation_timeout_error = error
+                                generation_timeout_phase = 'RESPONSE_BODY'
+                                raise
                             if len(upstream) > MAX_RESPONSE_BYTES:
                                 raise AdmissionError(502,'UPSTREAM_RESPONSE_TOO_LARGE')
                             # HTTPResponse.read(amt) may return EOF early without
@@ -4291,6 +4312,11 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                         payload.update(generation_outcome='UNKNOWN',backend_slot_status='RECOVERY_PENDING')
                         if isinstance(error,TimeoutError):
                             payload['transport_failure_kind']='UPSTREAM_TIMEOUT'
+                            # Only the exact failed transport operation may
+                            # name a phase. A later close/lease exception must
+                            # not inherit that observation.
+                            if error is generation_timeout_error:
+                                payload['transport_failure_phase']=generation_timeout_phase
                     self._send(503,payload)
                 else:
                     self.close_connection = True

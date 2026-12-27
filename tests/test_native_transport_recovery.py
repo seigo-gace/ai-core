@@ -622,6 +622,46 @@ class NativeTransportRecoveryTests(unittest.TestCase):
         self.assertEqual(data['generation_outcome'],'UNKNOWN');self.assertEqual(data['transport_failure_kind'],'UPSTREAM_TIMEOUT')
         self.assert_reserved(state,count=0)
 
+    def test_uncertain_native_timeout_reports_only_observed_transport_phase(self):
+        # Real HTTP Gate + actual preflight; inject a timeout at each exact
+        # upstream transport operation without waiting 600s or running a model.
+        for method,stream,phase in [('request',False,'REQUEST_DISPATCH'),
+                ('getresponse',False,'RESPONSE_HEADERS'),('read',False,'RESPONSE_BODY'),
+                ('read1',True,'SSE_BODY')]:
+            with self.subTest(phase=phase):
+                self.configure('mimo9b');state=self.install_provider()
+                with patch('runtime.model_gate.UpstreamConnection') as connection:
+                    conn=connection.return_value;response=conn.getresponse.return_value
+                    response.status=200
+                    response.getheader.side_effect=lambda key,default=None: ('text/event-stream' if stream else 'application/json') if key.lower()=='content-type' else default
+                    failed=conn if method in ('request','getresponse') else response
+                    getattr(failed,method).side_effect=TimeoutError('PRIVATE_TEST_TIMEOUT')
+                    code,_,raw=self.call('/v1/chat/completions',self.request(stream))
+                if stream:
+                    self.assertEqual(code,200,raw)
+                    self.assertNotIn(b'[DONE]',raw)
+                    data=json.loads(next(line[6:] for line in raw.splitlines() if line.startswith(b'data: ')))
+                    self.assertEqual(data['error']['code'],'UPSTREAM_STREAM_INTERRUPTED')
+                else:
+                    self.assertEqual(code,503,raw);data=json.loads(raw)
+                    self.assertEqual(data['error']['code'],'UPSTREAM_UNAVAILABLE')
+                self.assertEqual(data['generation_outcome'],'UNKNOWN')
+                self.assertEqual(data['backend_slot_status'],'RECOVERY_PENDING')
+                self.assertEqual(data['transport_failure_kind'],'UPSTREAM_TIMEOUT')
+                self.assertEqual(data['transport_failure_phase'],phase)
+                self.assertNotIn(b'PRIVATE_TEST_TIMEOUT',raw)
+                self.assert_reserved(state,count=0)
+        self.configure('mimo9b');state=self.install_provider();state['mode']='count-failure'
+        code,_,raw=self.call('/v1/chat/completions',self.request())
+        self.assertEqual(code,503,raw);self.assertNotIn(b'transport_failure_phase',raw)
+        self.assertEqual(state['dispatches'],0);self.assertEqual(self.coord.orphaned,set())
+        self.configure('mimo9b');state=self.install_provider()
+        with patch('runtime.model_gate.UpstreamConnection') as connection:
+            connection.return_value.getresponse.side_effect=OSError('not a timeout')
+            code,_,raw=self.call('/v1/chat/completions',self.request())
+        self.assertEqual(code,503,raw);self.assertNotIn(b'transport_failure_phase',raw)
+        self.assert_reserved(state,count=0)
+
     def test_client_disconnect_mid_stream_is_not_verified_backend_cancel(self):
         self.configure('mimo9b');state=self.install_provider();state['mode']='client-disconnect'
         raw=json.dumps(self.request(True)).encode()
