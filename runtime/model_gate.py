@@ -117,7 +117,16 @@ def strict_provider_json(raw):
     def reject_constant(_value):
         raise ValueError("non-JSON numeric constant")
 
-    return json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
+    def finite_float(token):
+        value = float(token)
+        if not math.isfinite(value):
+            # A syntactically valid exponent can overflow Python's float and
+            # reserialize as non-JSON Infinity on the admitted native wire.
+            raise ValueError("nonfinite JSON number")
+        return value
+
+    return json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant,
+                      parse_float=finite_float)
 
 
 def native_stream_http_rejection_terminal(response):
