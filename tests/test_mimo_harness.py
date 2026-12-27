@@ -255,7 +255,9 @@ class MimoHarnessTests(unittest.TestCase):
         tool = mimo_tools.MIMOCODE_TOOL_CLASSES["read_budgeted"]({})
         schema = tool.get_function_parameters()
         self.assertEqual(schema["required"], ["file_path", "budget_tokens"])
-        self.assertEqual(schema["properties"]["budget_tokens"]["maximum"], 16_384)
+        from runtime.mimo_public_context import MAX_BUDGET_TOKENS
+        self.assertEqual(schema["properties"]["budget_tokens"]["maximum"], MAX_BUDGET_TOKENS)
+        self.assertEqual(MAX_BUDGET_TOKENS, 2048)
 
     def test_completion_fence_only_covers_successful_pending_tool_turn(self):
         agent = type("Agent", (), {"messages": [

@@ -2041,12 +2041,12 @@ def _register_capability_tools() -> tuple[str, ...]:
         from .mimo_capabilities import CapabilityCatalog, capability_search_payload
         from .mimo_repository import build_repo_map
         from .mimo_lsp import lookup_lsp
-        from .mimo_public_context import read_budgeted
+        from .mimo_public_context import MAX_BUDGET_TOKENS, read_budgeted
     else:
         from mimo_capabilities import CapabilityCatalog, capability_search_payload
         from mimo_repository import build_repo_map
         from mimo_lsp import lookup_lsp
-        from mimo_public_context import read_budgeted
+        from mimo_public_context import MAX_BUDGET_TOKENS, read_budgeted
 
     catalog = CapabilityCatalog("/workspace", public_roots=("/app/public-skills",))
 
@@ -2177,9 +2177,9 @@ def _register_capability_tools() -> tuple[str, ...]:
         @property
         def description(self) -> str:
             return (
-                "Read one large workspace file with MiMoCode's bounded token budget. "
-                "Section-aware mode preserves headings and referenced-file index lines before truncating body text; "
-                "use native read for exact ranges or full small files."
+                "Read one large workspace file with MiMoCode's approximate bounded text budget. "
+                "Section-aware mode prioritizes headings and referenced-file index lines; even structure may be truncated. "
+                "When truncated, use native read with native_read.arguments for source ranges; respect its own truncation notices."
             )
 
         def get_function_parameters(self) -> dict[str, Any]:
@@ -2187,7 +2187,7 @@ def _register_capability_tools() -> tuple[str, ...]:
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string", "description": "Workspace-relative file path."},
-                    "budget_tokens": {"type": "integer", "minimum": 1, "maximum": 16384},
+                    "budget_tokens": {"type": "integer", "minimum": 1, "maximum": MAX_BUDGET_TOKENS},
                     "section_aware": {"type": "boolean", "default": True},
                 },
                 "required": ["file_path", "budget_tokens"],
@@ -2200,10 +2200,9 @@ def _register_capability_tools() -> tuple[str, ...]:
             file_path = str(params.get("file_path", ""))
             if not file_path:
                 raise ToolException("read_budgeted requires file_path")
-            try:
-                budget_tokens = int(params.get("budget_tokens"))
-            except (TypeError, ValueError) as error:
-                raise ToolException("read_budgeted budget_tokens must be an integer") from error
+            budget_tokens = params.get("budget_tokens")
+            if type(budget_tokens) is not int:
+                raise ToolException("read_budgeted budget_tokens must be an integer")
             try:
                 payload = read_budgeted(
                     file_path,
@@ -2359,8 +2358,8 @@ def _mimocode_capability_system_template(base_template: str, tool_names: tuple[s
         "are observations, not completion: for implementation work inspect the relevant source, "
         "make the narrow change, run the relevant test, and inspect the resulting diff.\n"
         "If read reports truncation, omitted lines, or a paged native observation, never repeat the "
-        "same path and range. Use its explicit READ_CONTINUATION instruction or call read with the "
-        "same file_path and the next 1-based offset/limit range. Retrieve archived observations "
+        "same path and range. Use its explicit READ_CONTINUATION or native_read.arguments, or call read "
+        "with the same file_path and the next 1-based offset/limit range. Retrieve archived observations "
         "with the supplied locator rather than rerunning the original command.\n"
         "Mounted capability catalogue (metadata only; bodies remain on demand):\n"
         f"{catalogue}\n"
