@@ -112,6 +112,20 @@ class NativeTransportRecoveryTests(unittest.TestCase):
                     raw+=b'data: {"choices":[{"delta":{"content":"after"}}]}\n\ndata: [DONE]\n\n'
                     state['busy']=mode.endswith('-short')
                     self.send_body(raw,'text/event-stream',length=len(raw)+12 if state['busy'] else None);return
+                if mode.startswith('terminal-wire-'):
+                    marker={
+                        'metadata':b'id: 7\nevent: message\n: comment\ndata: [DONE]\n\n',
+                        'metadata-crlf':b': comment\r\ndata:[DONE]\r\nid: 7\r\n\r\n',
+                        'standalone-crlf':b'data:[DONE]\r\n\r\n',
+                        'standalone':b'data: [DONE]\n\n',
+                        'multidata':b'data: [DONE]\ndata:\n\n',
+                        'duplicate':b'id: 7\ndata: [DONE]\n\ndata: [DONE]\n\n',
+                        'short':b'id: 7\ndata: [DONE]\n\n',
+                        'error':b'event: error\ndata: [DONE]\n\n',
+                    }[mode.removeprefix('terminal-wire-')]
+                    prefix=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+                    raw=prefix+marker
+                    self.send_body(raw,'text/event-stream',length=len(raw)+12 if mode.endswith('-short') else None);return
                 if mode=='multiline-ok':
                     raw=b'data: {"choices":\r\ndata: [{"delta":{"content":"ok"}}]}\r\n\r\ndata:[DONE]\n\n'
                     self.send_body(raw,'text/event-stream');return
@@ -354,6 +368,30 @@ class NativeTransportRecoveryTests(unittest.TestCase):
         deadline=time.monotonic()+2
         while not self.coord.metric_samples and time.monotonic()<deadline:time.sleep(.005)
         self.assertTrue(self.coord.metric_samples[-1]['success'])
+
+    def test_native_terminal_wire_metadata_projected_only_after_verified_eof(self):
+        prefix=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+        for model in ('mimo9b','qwen38','deepseek4b','dasd4b'):
+            for mode in ('metadata','metadata-crlf','standalone-crlf','standalone'):
+                with self.subTest(model=model,mode=mode):
+                    self.configure(model)
+                    if model=='dasd4b':
+                        self.coord.specs[model]['native_inference_defaults']={'temperature':1.0,'top_p':1.0,'enable_thinking':True}
+                    state=self.install_provider();state['mode']='terminal-wire-'+mode
+                    status,_,raw=self.call('/v1/chat/completions',self.request(True))
+                    self.assertEqual(status,200,raw)
+                    self.assertEqual(raw,prefix+(b'data:[DONE]\r\n\r\n' if mode=='standalone-crlf' else b'data: [DONE]\n\n'))
+                    self.assertEqual(self.coord.active[model],0);self.assertEqual(self.coord.orphaned,set());self.assertEqual(state['dispatches'],1)
+        for mode in ('multidata','duplicate','short','error'):
+            with self.subTest(mode=mode):
+                self.configure('mimo9b');state=self.install_provider();state['mode']='terminal-wire-'+mode
+                status,_,raw=self.call('/v1/chat/completions',self.request(True))
+                self.assertEqual(status,200,raw);self.assertNotIn(b'[DONE]',raw)
+                self.assert_reserved(state)
+        self.configure('mimo9b');state=self.install_provider();state['mode']='terminal-wire-metadata'
+        status,_,raw=self.call('/v1/chat/completions',self.body(stream=True),**{'X-AI-Core-Client':'default'})
+        self.assertEqual(status,200,raw)
+        self.assertEqual(raw,prefix+b'id: 7\nevent: message\n: comment\ndata: [DONE]\n\n')
 
     def test_native_provider_error_without_complete_terminal_preserves_unknown(self):
         for mode,code in (('provider-error-incomplete','UPSTREAM_STREAM_INCOMPLETE'),('provider-error-short-done','UPSTREAM_STREAM_INCOMPLETE'),('provider-error-after-done','UPSTREAM_STREAM_AFTER_DONE')):

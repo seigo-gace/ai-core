@@ -3983,7 +3983,17 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                         data_payloads = [line[5:].strip() for line in data_lines]
                                     if is_done:
                                         done = True
-                                        terminal_event = event
+                                        # Native success is the Gate's terminal
+                                        # transport marker, not upstream SSE
+                                        # routing metadata. Consumer terminal
+                                        # observers require one standalone
+                                        # marker. Preserve existing standalone
+                                        # wire forms and legacy compatibility.
+                                        terminal_event = (b'data: [DONE]\n\n'
+                                            if guard_uncertain_generation and event not in (
+                                                b'data: [DONE]\n\n', b'data:[DONE]\n\n',
+                                                b'data: [DONE]\r\n\r\n', b'data:[DONE]\r\n\r\n')
+                                            else event)
                                     elif native_stream_failure:
                                         continue
                                     else:
