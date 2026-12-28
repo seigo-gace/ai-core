@@ -162,6 +162,23 @@ def native_stream_http_rejection_terminal(response):
     return isinstance(error, dict) and isinstance(error.get('message'), str) and bool(error['message'].strip())
 
 
+def validate_native_generation_framing(response):
+    """Apply the existing tokenizer framing contract to native generation.
+
+    Check before publishing an SSE header or parsing a completion. An
+    ambiguous HTTP envelope cannot prove terminal generation; the existing
+    lease/recovery path retains UNKNOWN without a retry.
+    """
+    lengths = response.headers.get_all('Content-Length', [])
+    encodings = response.headers.get_all('Transfer-Encoding', [])
+    if (len(lengths) > 1 or len(encodings) > 1
+            or (lengths and encodings)
+            or (encodings and (encodings[0].strip().lower() != 'chunked'
+                               or response.chunked is not True))
+            or (lengths and not re.fullmatch(r'[0-9]{1,10}', lengths[0].strip()))):
+        raise AdmissionError(502, 'UPSTREAM_HTTP_FRAMING_INVALID')
+
+
 def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
     """Measure the actual local chat template and tokenizer under the existing lease.
 
@@ -3955,6 +3972,12 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             raise
                         log_scout_correlation(scout_correlation,scout_attempt,'BACKEND_HEADERS_OBSERVED',metric_started,
                                               status=response.status)
+                        # The streaming non-200 path already validates its
+                        # strict explicit rejection receipt and preserves its
+                        # established error classification.
+                        if guard_uncertain_generation and (not obj.get('stream',False)
+                                                          or response.status == 200):
+                            validate_native_generation_framing(response)
                         if obj.get('stream',False):
                             if response.status != 200 or not response.getheader('Content-Type','').lower().startswith('text/event-stream'):
                                 # An explicit complete native 4xx error is

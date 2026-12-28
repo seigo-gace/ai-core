@@ -671,6 +671,9 @@ class NativeTransportRecoveryTests(unittest.TestCase):
                 with patch('runtime.model_gate.UpstreamConnection') as connection:
                     conn=connection.return_value;response=conn.getresponse.return_value
                     response.status=200
+                    # Model this fixture's existing connection-close frame
+                    # consistently through the raw message and parsed API.
+                    response.headers.get_all.side_effect=lambda key,default=None: default
                     response.getheader.side_effect=lambda key,default=None: ('text/event-stream' if stream else 'application/json') if key.lower()=='content-type' else default
                     failed=conn if method in ('request','getresponse') else response
                     getattr(failed,method).side_effect=TimeoutError('PRIVATE_TEST_TIMEOUT')
