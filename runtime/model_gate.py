@@ -1333,6 +1333,22 @@ class NativeTerminalMetrics:
             return
         if self.terminal:
             observed=observed_provider_metrics(payload)
+            # A terminal usage-only duplicate may omit the optional details
+            # while repeating the same complete positive base counts. Mere
+            # omission in that same suffix does not contradict measurements
+            # already observed. Explicit null/invalid detail, changed/missing
+            # base counts and terminal conflicts retain the old fail-closed
+            # behavior; do not assemble incomplete usage or infer new data.
+            usage=payload.get('usage')
+            if (isinstance(usage,dict) and (observed.get('prompt_tokens') or 0)>0
+                    and (observed.get('output_tokens') or 0)>0
+                    and observed['prompt_tokens']==self.values.get('prompt_tokens')
+                    and observed['output_tokens']==self.values.get('output_tokens')):
+                if 'prompt_tokens_details' not in usage:
+                    observed.pop('_provider_usage_cache_n',None)
+                    observed.pop('cached_prompt_tokens',None)
+                if 'completion_tokens_details' not in usage and 'thinking_tokens' not in usage:
+                    observed.pop('reasoning_tokens',None)
             # Native admission already measured positive input tokens.
             # A visible/reasoning/tool segment proves at least one generated
             # token, even when no final provider token count is available.

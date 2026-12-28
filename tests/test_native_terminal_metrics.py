@@ -279,6 +279,35 @@ class NativeTerminalMetricTests(unittest.TestCase):
                         self.assertEqual(self.coord.active[model],0)
                         self.assertEqual([p for p,_ in self.fixture.backend_requests],['/v1/chat/completions/input_tokens','/v1/chat/completions'])
 
+    def test_terminal_full_equal_usage_without_optional_details_preserves_same_suffix_observations(self):
+        final={'cache_n':100,'prompt_n':2900,'predicted_n':20,'prompt_ms':5,'predicted_ms':6}
+        full=usage()
+        bare={k:full[k] for k in ('prompt_tokens','completion_tokens','total_tokens')}
+        for model in ('mimo9b','deepseek4b','qwen38','dasd4b'):
+            for mode in ('omitted','explicit_unknown','not_observed','unknown_then_omitted','conflict_then_omitted','generation_reset'):
+                with self.subTest(model=model,mode=mode):
+                    self.configure(model)
+                    if model=='dasd4b':self.coord.specs[model]['native_inference_defaults']={'temperature':1.0,'top_p':1.0,'enable_thinking':True}
+                    last={**bare,'prompt_tokens_details':None,'completion_tokens_details':None} if mode=='explicit_unknown' else bare
+                    events=[PARTIAL,stop(usage=bare if mode=='not_observed' else full,timings=final)]
+                    if mode=='unknown_then_omitted':
+                        events.append({'choices':[],'usage':{**bare,'prompt_tokens_details':None,'completion_tokens_details':None}})
+                    if mode=='conflict_then_omitted':
+                        events.append({'choices':[],'usage':usage(cached=101,reasoning=8)})
+                    if mode=='generation_reset':
+                        events.extend([delta('late'),stop(usage=bare,timings=final)])
+                    events.append({'choices':[],'usage':last})
+                    self.provider(events)
+                    status,_,raw=self.call('/v1/chat/completions',dict(self.request(),cache_prompt=True))
+                    self.assertEqual(status,200,raw);self.assertIn(b'[DONE]',raw)
+                    row=self.sample();self.assertTrue(row['success'])
+                    self.assertEqual(row['prompt_tokens'],3000);self.assertEqual(row['output_tokens'],20)
+                    self.assertEqual(row['reasoning_tokens'],7 if mode=='omitted' else None)
+                    self.assertEqual(row['cached_prompt_tokens'],100 if mode=='omitted' else None)
+                    self.assertEqual(row['native_cache_observation']['status'],'CONSISTENT_REPORTED' if mode=='omitted' else 'CONTRADICTORY' if mode=='conflict_then_omitted' else 'INCOMPLETE')
+                    self.assertEqual(self.coord.active[model],0);self.assertEqual(self.coord.orphaned,set())
+                    self.assertEqual([p for p,_ in self.fixture.backend_requests],['/v1/chat/completions/input_tokens','/v1/chat/completions'])
+
     def test_explicit_reasoning_alias_conflict_cannot_be_rehabilitated_in_terminal_suffix(self):
         timings={'cache_n':100,'prompt_n':2900,'predicted_n':20,'prompt_ms':5,'predicted_ms':6}
         for model in ('mimo9b','deepseek4b','qwen38','dasd4b'):
