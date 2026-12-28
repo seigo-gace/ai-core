@@ -1538,7 +1538,10 @@ class Coordinator:
                     raw = stream.read(262145)
                 if len(raw) > 262144:
                     raise ValueError('METRIC_FILE_TOO_LARGE')
-                payload = json.loads(raw.decode('utf-8'))
+                # Saved counters have the same ambiguity boundary as live
+                # provider observations. Reject duplicate members rather
+                # than certifying the last value after a Gate restart.
+                payload = strict_provider_json(raw.decode('utf-8'))
                 samples = payload['samples']
                 if (type(payload.get('schema')) is not int or
                         payload['schema'] != 1 or
@@ -1565,7 +1568,7 @@ class Coordinator:
                             raise ValueError('METRIC_VALUES_INVALID')
                     reconcile_sample_metrics(sample)
                 self.metric_samples.extend(samples)
-            except (OSError, UnicodeError, ValueError, TypeError, KeyError):
+            except (OSError, UnicodeError, ValueError, TypeError, KeyError, RecursionError):
                 self.metric_journal_state = 'CORRUPT'
                 self.metric_samples.clear()
 

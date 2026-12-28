@@ -1953,6 +1953,67 @@ class GateHttpTests(unittest.TestCase):
             self.assertEqual(self.coord.metrics_snapshot()['persistence'], 'READY')
             self.assertEqual(self.coord.metrics_snapshot()['window_completed'], 1)
 
+    def test_ambiguous_metric_journal_cannot_certify_restarted_performance(self):
+        # The same private metric journal serves all four personal models.
+        # Duplicated fields may otherwise hide a failed observation or
+        # overwrite actual output counts after a restart.
+        for model in ('mimo9b','deepseek4b','qwen38','dasd4b'):
+            coordinator=Coordinator({model:{**specs()['coder'],'service':model}},FakeDriver(),max_loaded=1,max_active=1)
+            sample=json.dumps({'model':model,'elapsed_ms':1000,'success':True,'first_token_ms':500,'output_tokens':3},separators=(',',':'))
+            for bad in ('{"schema":0,"schema":1,"samples":['+sample+']}',
+                        '{"schema":1,"samples":[],"samples":['+sample+']}',
+                        '{"schema":1,"samples":['+sample.replace('"success":true','"success":false,"success":true')+']}',
+                        '{"schema":1,"samples":['+sample.replace('"output_tokens":3','"output_tokens":3,"output_tokens":3000')+']}',
+                        '{"schema":1,"samples":['+sample.replace('"output_tokens":3','"output_\\u0074okens":3,"output_tokens":3000')+']}',
+                        '{"schema":1,"samples":['+sample.replace('"output_tokens":3','"output_tokens":1e400,"output_tokens":3000')+']}'):
+                with self.subTest(model=model,raw=bad), tempfile.TemporaryDirectory() as folder:
+                    journal=Path(folder)/'inference-metrics-v1.json';journal.write_text(bad)
+                    original=journal.read_bytes();coordinator.configure_metrics(folder)
+                    result=coordinator.metrics_snapshot()
+                    self.assertEqual(result['persistence'],'CORRUPT')
+                    self.assertEqual(result['window_completed'],0)
+                    self.assertIsNone(result['model_metrics'][model]['effective_output_tps_p50'])
+                    self.assertEqual(journal.read_bytes(),original)
+                    coordinator.record_inference(model,1000,True,first_token_ms=500,output_tokens=3)
+                    coordinator.configure_metrics(folder)
+                    result=coordinator.metrics_snapshot()
+                    self.assertEqual(result['persistence'],'READY')
+                    self.assertEqual(result['window_completed'],1)
+                    self.assertEqual(result['model_metrics'][model]['effective_output_tps_p50'],3)
+        with tempfile.TemporaryDirectory() as folder:
+            journal=Path(folder)/'inference-metrics-v1.json'
+            journal.write_text('{"schema":1,"samples":[{"model":"coder","elapsed_ms":1000,"success":false,"success":true,"first_token_ms":500,"output_tokens":3000}]}')
+            self.coord.configure_metrics(folder)
+            status,metric=self.req('/internal/metrics/status')
+            self.assertEqual(status,200)
+            self.assertEqual(metric['persistence'],'CORRUPT')
+            self.assertEqual(metric['window_completed'],0)
+            self.assertIsNone(metric['model_metrics']['coder']['effective_output_tps_p50'])
+            self.assertEqual(self.req('/v1/chat/completions',{'model':'/models/coder.gguf','messages':[{'role':'user','content':'fresh observation'}]})[0],200)
+            self.assertEqual(self.req('/internal/metrics/status')[1]['window_completed'],1)
+
+    def test_deep_metric_journal_corruption_does_not_block_inference(self):
+        with tempfile.TemporaryDirectory() as folder:
+            journal=Path(folder)/'inference-metrics-v1.json'
+            raw='{"schema":1,"samples":'+ '['*12000 + ']'*12000 + '}'
+            self.assertLess(len(raw.encode()),262144)
+            journal.write_text(raw)
+            self.coord.configure_metrics(folder)
+            status,metrics=self.req('/internal/metrics/status')
+            self.assertEqual(status,200)
+            self.assertEqual(metrics['persistence'],'CORRUPT')
+            self.assertEqual(metrics['window_completed'],0)
+            self.assertIsNone(metrics['model_metrics']['coder']['effective_output_tps_p50'])
+            self.assertEqual(journal.read_text(),raw)
+            status,_=self.req('/v1/chat/completions',{'model':'/models/coder.gguf','messages':[{'role':'user','content':'fresh observation'}]})
+            self.assertEqual(status,200)
+            self.coord.configure_metrics(folder)
+            status,metrics=self.req('/internal/metrics/status')
+            self.assertEqual(status,200)
+            self.assertEqual(metrics['persistence'],'READY')
+            self.assertEqual(metrics['window_completed'],1)
+            self.assertEqual(metrics['model_metrics']['coder']['success'],1)
+
     def test_metric_journal_stays_bounded_at_256_and_reloads(self):
         with tempfile.TemporaryDirectory() as work:
             self.coord.configure_metrics(work)
