@@ -219,7 +219,8 @@ def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
             declared_length = None
             if (len(lengths) > 1 or len(encodings) > 1
                     or (lengths and encodings)
-                    or (encodings and encodings[0].strip().lower() != "chunked")):
+                    or (encodings and (encodings[0].strip().lower() != "chunked"
+                                       or response.chunked is not True))):
                 mark(failure_kind="invalid_response_framing")
                 raise AdmissionError(503, scope + "_TOKEN_BUDGET_INVALID")
             if lengths:
