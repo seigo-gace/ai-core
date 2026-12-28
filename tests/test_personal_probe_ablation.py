@@ -81,6 +81,30 @@ class AblationTests(unittest.TestCase):
         return {"schema":ablation.OWNER_SCHEMA,"owner":owner,"factor":factor,"parameter_receipt_sha256":"f"*64,
                 "externally_observed_factor_application":True,"effective_settings":effective,"execution_settings":runtime}
 
+    def test_ordinary_native_comparison_requires_same_gate_source_revision(self):
+        # Actual independent localhost Gate requests; only the hypothetical
+        # external owner bindings below are synthetic contract test data.
+        ca,a=self.invoke();cb,b=self.invoke()
+        self.assertEqual((ca,cb),(0,0))
+        self.assertNotEqual(same.digest(a),same.digest(b))
+        left=self.binding(a,"gate_source",gate="a"*64)
+        right=self.binding(b,"gate_source",gate="a"*64)
+        repeat=same.evaluate(a,b,left_binding=left["owner"],right_binding=right["owner"])
+        self.assertEqual(repeat["comparison"]["status"],"CONDITIONAL_OWNER_BINDINGS_MATCHED",repeat)
+        changed=self.binding(b,"gate_source",gate="b"*64)
+        ordinary=same.evaluate(a,b,left_binding=left["owner"],right_binding=changed["owner"])
+        self.assertTrue(ordinary["requested_workload_match"])
+        self.assertTrue(ordinary["left"]["quality_complete"]);self.assertTrue(ordinary["right"]["quality_complete"])
+        self.assertEqual(ordinary["comparison"]["status"],"NOT_COMPARABLE",ordinary)
+        self.assertIn("GATE_SOURCE_MISMATCH_REQUIRES_DECLARED_ABLATION",ordinary["comparison"]["reasons"])
+        self.assertIsNone(ordinary["comparison"]["jobs_per_s_ratio"])
+        self.assertIsNone(ordinary["comparison"]["output_tokens_per_s_ratio"])
+        declared=ablation.evaluate(a,b,factor="gate_source",left_values="a"*64,right_values="b"*64,
+            left_evidence=left,right_evidence=changed)
+        self.assertEqual(declared["comparison"]["status"],"CONDITIONAL_OWNER_ABLATION_BINDINGS_MATCHED",declared)
+        self.assertFalse(declared["physical_evidence_independently_verified"])
+        self.assertFalse(declared["formal_acceptance_claimed"])
+
     def test_budget_pair_exact_actual_http_reports_conditional_only(self):
         ca,a=self.invoke();cb,b=self.invoke(maximum=128,reasoning=64)
         self.assertEqual((ca,cb),(0,0))

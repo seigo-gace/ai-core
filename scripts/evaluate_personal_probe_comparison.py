@@ -429,9 +429,16 @@ def evaluate(left,right,*,left_binding=None,right_binding=None,left_report_sha=N
     if a["kind"]=="LEGACY_ORDINARY" or b["kind"]=="LEGACY_ORDINARY":reasons.append("LEGACY_ORDINARY_NOT_FORMAL_CPU800_EXCLUSIVE")
     if not owner_binding(left_binding,sha_a,a) or not owner_binding(right_binding,sha_b,b):
         reasons.append("INDEPENDENT_OWNER_BINDINGS_REQUIRED")
-    elif (left_binding["models"]!=right_binding["models"] or left_binding["resource"]!=right_binding["resource"]
-          or left_binding["initial_state_sha256"]!=right_binding["initial_state_sha256"]):
-        reasons.append("WEIGHT_BUILD_TEMPLATE_EFFECTIVE_SETTINGS_OR_INITIAL_STATE_MISMATCH")
+    else:
+        # Native single-case reports may not embed the Gate source. The
+        # independently bound owner sources must still agree for an ordinary
+        # repeat comparison; revision changes belong to the declared
+        # gate_source ablation, not an implicit same-condition ratio.
+        if a["kind"]==b["kind"]=="NATIVE_CASE" and left_binding["gate_source_sha256"]!=right_binding["gate_source_sha256"]:
+            reasons.append("GATE_SOURCE_MISMATCH_REQUIRES_DECLARED_ABLATION")
+        if (left_binding["models"]!=right_binding["models"] or left_binding["resource"]!=right_binding["resource"]
+              or left_binding["initial_state_sha256"]!=right_binding["initial_state_sha256"]):
+            reasons.append("WEIGHT_BUILD_TEMPLATE_EFFECTIVE_SETTINGS_OR_INITIAL_STATE_MISMATCH")
     if a["quality_gated_jobs_per_s"] is None or b["quality_gated_jobs_per_s"] is None:reasons.append("COMPLETE_QUALITY_WALL_TIME_REQUIRED")
     comparable=not reasons
     def ratio(key):
