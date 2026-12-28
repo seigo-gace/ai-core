@@ -165,9 +165,10 @@ def native_stream_http_rejection_terminal(response):
 def validate_native_generation_framing(response):
     """Apply the existing tokenizer framing contract to native generation.
 
-    Check before publishing an SSE header or parsing a completion. An
-    ambiguous HTTP envelope cannot prove terminal generation; the existing
-    lease/recovery path retains UNKNOWN without a retry.
+    Check before publishing an SSE header, parsing a completion or
+    accepting an idle slot observation. An ambiguous HTTP envelope cannot
+    prove terminal generation or idle capacity; existing recovery retains
+    UNKNOWN without a retry.
     """
     lengths = response.headers.get_all('Content-Length', [])
     encodings = response.headers.get_all('Transfer-Encoding', [])
@@ -873,6 +874,7 @@ class ExistingContainerDriver:
             response = connection.getresponse()
             if response.status != 200:
                 return False
+            validate_native_generation_framing(response)
             raw = response.read(65537)
             declared = response.getheader('Content-Length', None)
             if len(raw) > 65536 or (declared is not None and int(declared) != len(raw)):
@@ -883,7 +885,7 @@ class ExistingContainerDriver:
                             and type(slot.get('is_processing')) is bool
                             and not slot['is_processing']
                             for slot in slots))
-        except (OSError, ValueError, TypeError, TimeoutError,
+        except (AdmissionError, OSError, ValueError, TypeError, TimeoutError,
                 UpstreamHTTPException):
             return False
         finally:
@@ -2020,6 +2022,7 @@ class Coordinator:
                 response = connection.getresponse()
                 if response.status != 200:
                     return False
+                validate_native_generation_framing(response)
                 raw = response.read(65537)
                 declared = response.getheader('Content-Length',None)
                 # An idle-looking JSON prefix is not an independent slot
@@ -2033,7 +2036,7 @@ class Coordinator:
                             not slot['is_processing'] for slot in records))
             finally:
                 connection.close()
-        except (OSError, ValueError, TypeError, TimeoutError, UpstreamHTTPException):
+        except (AdmissionError, OSError, ValueError, TypeError, TimeoutError, UpstreamHTTPException):
             return False
 
     def recover_orphans(self):

@@ -1395,7 +1395,7 @@ class ExistingContainerTests(unittest.TestCase):
             return SimpleNamespace(returncode=0, stdout='')
         def response(processing, status=200):
             body = json.dumps([{'is_processing': processing}]).encode('utf-8')
-            return SimpleNamespace(status=status, read=lambda size: body, getheader=lambda *args: None)
+            return SimpleNamespace(status=status, read=lambda size: body, getheader=lambda *args: None, headers=SimpleNamespace(get_all=lambda key, default=None: default))
         with patch('runtime.model_gate.subprocess.run', side_effect=docker), \
                 patch('runtime.model_gate.http.client.HTTPConnection') as conn:
             conn.return_value.getresponse.return_value = response(True)
@@ -1417,10 +1417,10 @@ class ExistingContainerTests(unittest.TestCase):
         with patch('runtime.model_gate.subprocess.run', side_effect=docker), \
                 patch('runtime.model_gate.http.client.HTTPConnection') as conn:
             for bad in (
-                    SimpleNamespace(status=404, read=lambda size: b'', getheader=lambda *args: None),
-                    SimpleNamespace(status=200, read=lambda size: b'[]', getheader=lambda *args: None),
-                    SimpleNamespace(status=200, read=lambda size: b'[{}]', getheader=lambda *args: None),
-                    SimpleNamespace(status=200, read=lambda size: b'invalid-json', getheader=lambda *args: None)):
+                    SimpleNamespace(status=404, read=lambda size: b'', getheader=lambda *args: None, headers=SimpleNamespace(get_all=lambda key, default=None: default)),
+                    SimpleNamespace(status=200, read=lambda size: b'[]', getheader=lambda *args: None, headers=SimpleNamespace(get_all=lambda key, default=None: default)),
+                    SimpleNamespace(status=200, read=lambda size: b'[{}]', getheader=lambda *args: None, headers=SimpleNamespace(get_all=lambda key, default=None: default)),
+                    SimpleNamespace(status=200, read=lambda size: b'invalid-json', getheader=lambda *args: None, headers=SimpleNamespace(get_all=lambda key, default=None: default))):
                 conn.return_value.getresponse.return_value = bad
                 with self.assertRaisesRegex(AdmissionError, 'BACKEND_SLOTS_BUSY_OR_UNVERIFIED'):
                     self.driver.stop(self.spec)
