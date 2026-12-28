@@ -93,6 +93,44 @@ class DasdOnDemandGateTests(unittest.TestCase):
                 self.coord.reap();self.assertEqual(self.driver.ops,[('start','dasd4b'),('stop','dasd4b')])
                 self.coord.reap();self.assertEqual(self.driver.ops,[('start','dasd4b'),('stop','dasd4b')])
 
+    def test_cold_preflight_waits_for_the_same_docker_admission_health(self):
+        self.configure()
+        class StartingThenHealthy(basefixtures.FakeDriver):
+            admission_observations = 0
+            def running_for_admission(self, spec):
+                if not self.running(spec):
+                    return False
+                self.admission_observations += 1
+                if self.admission_observations < 3:
+                    raise AdmissionError(503, "BACKEND_HEALTH_STARTING")
+                return True
+        self.driver = self.coord.driver = StartingThenHealthy()
+        body = self.body("qualification")
+        status, _, raw = self.call("/v1/chat/completions/input_tokens", body)
+        self.assertEqual(status, 200, raw)
+        # The private HTTP health is already true during Docker's STARTING interval.
+        self.assertGreaterEqual(self.driver.admission_observations, 3)
+        status, _, raw = self.call("/v1/chat/completions", body)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(sum(p == "/v1/chat/completions" for p, _ in self.fixture.backend_requests), 1)
+        self.assertEqual(self.driver.ops, [("start", "dasd4b")])
+        self.assertEqual(self.coord.active["dasd4b"], 0)
+
+    def test_cold_unhealthy_docker_never_reaches_tokenizer_or_generation(self):
+        self.configure()
+        class Unhealthy(basefixtures.FakeDriver):
+            def running_for_admission(self, spec):
+                if not self.running(spec):
+                    return False
+                raise AdmissionError(503, "BACKEND_UNHEALTHY")
+        self.driver = self.coord.driver = Unhealthy()
+        status, _, raw = self.call("/v1/chat/completions/input_tokens", self.body("qualification"))
+        self.assertEqual(status, 503, raw)
+        self.assertEqual(json.loads(raw)["error"]["code"], "BACKEND_UNHEALTHY")
+        self.assertEqual(self.fixture.backend_requests, [])
+        self.assertEqual(self.coord.active["dasd4b"], 0)
+        self.assertFalse(self.coord.transitioning)
+
     def test_on_demand_policy_prohibits_warm_and_handoff(self):
         _,port=PERSONAL_IDENTITIES['dasd4b']
         policy={'schema':'ai-core/model-policy/v1','models':{'dasd4b':{'warm':True,'gate_port':port,'native_direct_api':True}},

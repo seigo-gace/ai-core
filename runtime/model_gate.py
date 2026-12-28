@@ -2267,7 +2267,18 @@ class Coordinator:
             deadline = self.clock() + self.start_timeout
             while self.clock() < deadline:
                 if self.driver.healthy(spec):
-                    break
+                    # A listening private HTTP endpoint does not prove Docker
+                    # has completed its configured healthcheck. A cold
+                    # token preflight must not release a lease before the
+                    # same subsequent warm-admission predicate is true.
+                    if not callable(admission_running):
+                        break
+                    try:
+                        if admission_running(spec) is True:
+                            break
+                    except AdmissionError as exc:
+                        if exc.code != 'BACKEND_HEALTH_STARTING':
+                            raise
                 time.sleep(0.4)
             else:
                 raise AdmissionError(503, 'MODEL_START_TIMEOUT')
