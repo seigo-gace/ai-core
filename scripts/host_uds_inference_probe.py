@@ -167,6 +167,32 @@ def fixed_case_visible_choice(answer):
     return choice
 
 
+def fixed_answer_observation(choice, expected):
+    """Explain a strict synthetic-oracle failure without returning any model text."""
+    finish = choice.get("finish_reason")
+    finish_label = finish if isinstance(finish, str) and finish in (
+        "stop", "length", "tool_calls", "function_call", "content_filter"
+    ) else "UNKNOWN"
+    message = choice.get("message")
+    text = message.get("content") if isinstance(message, dict) else None
+    if not choice or not isinstance(text, str):
+        status = "NO_VALID_VISIBLE_CHOICE"
+    elif finish != "stop":
+        status = "FINISH_NOT_STOP"
+    elif not text.strip():
+        status = "NO_VISIBLE_TEXT"
+    elif text.strip() == expected:
+        status = "EXACT"
+    elif expected in text:
+        # Literal containment is not a semantic correctness claim.
+        status = "EXPECTED_LITERAL_NOT_EXACT"
+    else:
+        status = "ANSWER_MISMATCH"
+    return {"schema": "ai-core.fixed-answer-observation/v1", "status": status,
+            "finish_reason": finish_label, "visible_text_chars": len(text) if isinstance(text, str) else None,
+            "semantic_equivalence_claimed": False}
+
+
 def _cove_probe_observation(headers, content, finish, expected, phase):
     # Reuse the SAME existing parser as the Gate, but check the known fixed
     # result independently of model-reported PASS or disagreement alone.
@@ -460,8 +486,8 @@ def personal_main(argv, *, call_fn=None, emit_fn=None):
             report["fixed_answer_check_pass"],report["independent_cove_observation"] = _cove_probe_observation(
                 headers,content,choice.get("finish_reason"),expected_answer,phase)
         else:
-            report["fixed_answer_check_pass"] = (choice.get("finish_reason") == "stop" and isinstance(content,str)
-                                                 and content.strip() == expected_answer)
+            report["fixed_answer_observation"] = fixed_answer_observation(choice, expected_answer)
+            report["fixed_answer_check_pass"] = report["fixed_answer_observation"]["status"] == "EXACT"
         metrics = observed_provider_metrics(answer)
         report["metrics"] = {key:metrics.get(key) for key in ("prompt_tokens","output_tokens","reasoning_tokens","cached_prompt_tokens","backend_prefill_ms","backend_decode_ms")}
         cache_observation=native_cache_observation(report["cache_prompt_requested"],numbers[1],metrics)

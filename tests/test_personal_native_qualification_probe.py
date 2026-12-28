@@ -210,6 +210,24 @@ class PersonalNativeQualificationProbeTests(unittest.TestCase):
             self.assertFalse(report['fixed_answer_check_pass'])
             self.assertEqual(report['result'],'PROBE_CASE_FAIL')
 
+    def test_fixed_answer_failure_diagnostic_is_bounded_and_does_not_relax_oracle(self):
+        cases = (
+            ("stop", "60%", "EXACT"),
+            ("stop", "Answer: 60% PRIVATE_SENTINEL", "EXPECTED_LITERAL_NOT_EXACT"),
+            ("stop", "40% PRIVATE_SENTINEL", "ANSWER_MISMATCH"),
+            ("length", "60%", "FINISH_NOT_STOP"),
+            ("stop", "", "NO_VISIBLE_TEXT"),
+        )
+        for finish, answer, expected in cases:
+            with self.subTest(finish=finish, status=expected):
+                code, report = self.invoke('mimo9b', 'stage1_measurement_locked',
+                                           answer=answer, finish=finish)
+                self.assertEqual(report['fixed_answer_observation']['status'], expected)
+                self.assertEqual(report['fixed_answer_check_pass'], expected == 'EXACT')
+                self.assertEqual(code == 0, expected == 'EXACT')
+                self.assertNotIn('PRIVATE_SENTINEL', json.dumps(report))
+                self.assertNotIn('60%', json.dumps(report))
+
     def test_native_independent_cove_fixed_oracle_and_draft_isolation(self):
         extra=('--case','fixed_independent_cove_v1','--reasoning-tokens','512')
         for answer,pass_case in (('INDEPENDENT_ANSWER: 60%\nINDEPENDENT_STATUS: PASS',True),
