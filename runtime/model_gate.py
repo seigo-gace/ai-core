@@ -856,7 +856,11 @@ class ExistingContainerDriver:
             response = connection.getresponse()
             if response.status != 200:
                 return False
-            slots = json.loads(response.read(65536).decode('utf-8'))
+            raw = response.read(65537)
+            declared = response.getheader('Content-Length', None)
+            if len(raw) > 65536 or (declared is not None and int(declared) != len(raw)):
+                return False
+            slots = strict_provider_json(raw.decode('utf-8'))
             return (isinstance(slots, list) and bool(slots)
                     and all(isinstance(slot, dict)
                             and type(slot.get('is_processing')) is bool
@@ -1987,7 +1991,7 @@ class Coordinator:
                 # observation if bounded HTTP framing is incomplete.
                 if len(raw)>65536 or (declared is not None and int(declared)!=len(raw)):
                     return False
-                records = json.loads(raw.decode('utf-8'))
+                records = strict_provider_json(raw.decode('utf-8'))
                 return (isinstance(records, list) and len(records) > 0 and
                         all(isinstance(slot, dict) and
                             type(slot.get('is_processing')) is bool and
@@ -2688,6 +2692,15 @@ class Coordinator:
                 if self.transitioning or self.handoff:
                     return
                 loaded = self.running()
+                # The personal on-demand DASD must enter the idle TTL
+                # policy even if first observed after Gate startup. Keep
+                # existing other-model/legacy lifecycle semantics unchanged.
+                if (self.personal_model_resource_profile and 'dasd4b' in self.specs
+                        and not self.active['dasd4b'] and 'dasd4b' not in self.orphaned):
+                    if 'dasd4b' not in loaded:
+                        self.used['dasd4b'] = None
+                    elif self.used['dasd4b'] is None:
+                        self.used['dasd4b'] = self.clock()
                 choice = None
                 if len(loaded) > self.max_loaded:
                     available = [m for m in loaded if not self.active[m] and m not in self.orphaned]
@@ -2723,6 +2736,10 @@ class Coordinator:
                 self.driver.stop(self.specs[model])
                 if self.driver.running(self.specs[model]):
                     raise AdmissionError(503, 'IDLE_STOP_NOT_CONFIRMED')
+                with self.lock:
+                    if self.personal_model_resource_profile and model == 'dasd4b':
+                        # A later residence must not inherit this expired TTL.
+                        self.used[model] = None
             finally:
                 with self.lock:
                     self.transitioning.discard(model)
