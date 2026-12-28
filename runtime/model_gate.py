@@ -1290,6 +1290,9 @@ class NativeTerminalMetrics:
         self.terminal=False
         self.reported={}
         self.conflicting=set()
+        # Real generated segments anywhere in this response are distinct
+        # from the resettable terminal accounting suffix.
+        self.generated_observed=False
 
     def invalidate(self):
         self.values.clear()
@@ -1297,7 +1300,12 @@ class NativeTerminalMetrics:
         self.conflicting.clear()
         self.terminal=False
 
-    def observe(self,payload):
+    def observe(self,payload,*,generated=None):
+        # Reuse the handler's existing token-kind observation when supplied.
+        # This is not a token count, only evidence that output is nonempty.
+        if generated is None:
+            generated=observed_stream_token_kinds(payload)[1]
+        self.generated_observed = self.generated_observed or generated
         # Match the admitted native SSE contract: explicit null is not an
         # error and must not clear valid terminal measurements or conflicts.
         if payload.get('error') is not None:
@@ -1306,7 +1314,7 @@ class NativeTerminalMetrics:
         choices=payload.get('choices')
         if isinstance(choices,list):
             if choices:
-                if self.terminal and observed_stream_token_kinds(payload)[1]:
+                if self.terminal and generated:
                     self.invalidate()
                 if not all(isinstance(choice,dict) and choice.get('finish_reason') in
                         ('stop','length','tool_calls','function_call','content_filter') for choice in choices):
@@ -1322,6 +1330,16 @@ class NativeTerminalMetrics:
             return
         if self.terminal:
             observed=observed_provider_metrics(payload)
+            # Native admission already measured positive input tokens.
+            # A visible/reasoning/tool segment proves at least one generated
+            # token, even when no final provider token count is available.
+            # Do not certify an impossible zero count or rate, including
+            # contradictory duplicates in the same terminal suffix. Preserve
+            # the independent valid count and existing stream/lease outcome.
+            if observed.get('prompt_tokens') == 0:
+                self.conflicting.add('prompt_tokens')
+            if self.generated_observed and observed.get('output_tokens') == 0:
+                self.conflicting.add('output_tokens')
             # A contradictory measured total cannot certify either observed
             # component even if a later report in this suffix looks coherent.
             # A subsequent actual generated choice resets the suffix normally.
@@ -4142,7 +4160,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                             if generated and 'first_generation_ms' not in provider_metrics:
                                                 provider_metrics['first_generation_ms'] = elapsed
                                             if terminal_metrics is not None:
-                                                terminal_metrics.observe(payload)
+                                                terminal_metrics.observe(payload,generated=generated)
                                             else:
                                                 provider_metrics.update(observed_provider_metrics(payload))
                                             if guard_uncertain_generation and local_budget is not None:
