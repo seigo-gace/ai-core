@@ -8,6 +8,8 @@ Personal native case (owner-approved idle window only, exact candidate):
   docker exec -i -e AI_CORE_PERSONAL_PROBE_AUTHORIZED=1 ai-core-model-gate \
     python3 - mimo9b --personal-native stage1_measurement_locked < scripts/host_uds_inference_probe.py
 This invokes one admitted inference, no automatic retries or candidate sweep.
+Use --enable-thinking only to hold the same explicit thinking intent in an
+approved comparison; a named profile's locked thinking value cannot change.
 A passing fixed case is neither physical weight/settings proof nor formal acceptance.
 """
 import argparse
@@ -305,6 +307,7 @@ def personal_main(argv, *, call_fn=None, emit_fn=None):
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--answer-reserve", type=int, default=256)
     parser.add_argument("--reasoning-tokens", type=int)
+    parser.add_argument("--enable-thinking", choices=("on", "off"))
     parser.add_argument("--cache-prompt", choices=("on", "off"))
     parser.add_argument("--case", choices=PERSONAL_PROBE_CASES, default="fixed_percentage_chain_v1")
     parser.add_argument("--resident-only",action="store_true")
@@ -357,7 +360,15 @@ def personal_main(argv, *, call_fn=None, emit_fn=None):
             "ai_core_inference": {"schema": INFERENCE_SUPPORT_SCHEMA, "purpose": purpose,
                 "budget_mode": mode, "answer_reserve_tokens": reserve}}
     body.update({key:value for key,value in profile.items() if key not in ("id", "enable_thinking")})
-    if "enable_thinking" in profile or budget is not None and budget > 0:
+    # An explicit comparison control keeps thinking intent constant when
+    # varying the reasoning budget. Never override a locked named profile.
+    thinking_override = None if args.enable_thinking is None else args.enable_thinking == "on"
+    if thinking_override is not None:
+        if "enable_thinking" in profile and profile["enable_thinking"] is not thinking_override:
+            emit_fn(model=args.model, result="INVALID_CANDIDATE")
+            return 2
+        body["chat_template_kwargs"] = {"enable_thinking": thinking_override}
+    elif "enable_thinking" in profile or budget is not None and budget > 0:
         body["chat_template_kwargs"] = {"enable_thinking": profile.get("enable_thinking", True)}
     if budget is not None:
         body["reasoning_budget_tokens"] = budget

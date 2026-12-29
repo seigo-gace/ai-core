@@ -328,3 +328,65 @@ class PersonalNativeQualificationProbeTests(unittest.TestCase):
         self.assertEqual(code,0,report)
         self.assertEqual(report['optimization_observation']['status'],'CASE_OBSERVATION_COMPARABLE_NOT_ADOPTED')
         self.assertEqual(report['optimization_observation']['reasoning_budget']['status'],'NOT_REQUESTED')
+
+
+class PersonalNativeThinkingControlTests(unittest.TestCase):
+    """Request-body comparison only: deliberately stop at preflight, no model."""
+
+    def preflight(self, model, candidate, extra=()):
+        calls = []
+        report = {}
+        model_id, _ = PERSONAL_IDENTITIES[model]
+
+        def emit(**fields):
+            report.update(fields)
+
+        def transport(base, path, **kwargs):
+            calls.append((path, kwargs.get("body")))
+            if path == "/v1/models":
+                return 200, {}, {"data": [{"id": model_id}]}
+            if path == "/internal/resources/status":
+                return 503, {}, {}
+            if path == "/v1/chat/completions/input_tokens":
+                return 422, {}, {}
+            self.fail("No generation or additional operation allowed in this request-body fixture")
+
+        with patch.dict(os.environ, {"AI_CORE_API_KEY": "EXISTING_TEST_KEY_12345",
+                                    "AI_CORE_PERSONAL_PROBE_AUTHORIZED": "1"}):
+            code = probe.personal_main([model, "--personal-native", candidate, *extra],
+                                       call_fn=transport, emit_fn=emit)
+        return code, report, [body for path, body in calls if path == "/v1/chat/completions/input_tokens"], calls
+
+    def test_deepseek_budget_pair_changes_only_requested_budget_when_thinking_is_fixed(self):
+        base = ("--case", "fixed_percentage_chain_v1", "--max-tokens", "256",
+                "--answer-reserve", "64", "--cache-prompt", "off", "--enable-thinking", "on")
+        pair = []
+        for budget in ((), ("--reasoning-tokens", "64")):
+            code, report, bodies, _ = self.preflight("deepseek4b", "design_candidate_low", base + budget)
+            self.assertNotEqual(code, 0)
+            self.assertEqual(len(bodies), 1)
+            self.assertEqual(report["generation_dispatch"], "NOT_ATTEMPTED")
+            self.assertFalse(report["formal_acceptance_claimed"])
+            self.assertEqual(bodies[0]["chat_template_kwargs"], {"enable_thinking": True})
+            self.assertIs(bodies[0]["cache_prompt"], False)
+            self.assertEqual(report["case_fixture_sha256"], "d5e470773c64b34e0c0c6fa2d49395e1b1938323791f28b1eb90ce72e2024d09")
+            pair.append(dict(bodies[0]))
+        self.assertNotIn("reasoning_budget_tokens", pair[0])
+        self.assertEqual(pair[1].pop("reasoning_budget_tokens"), 64)
+        self.assertEqual(pair[0], pair[1])
+
+    def test_legacy_implicit_thinking_behavior_stays_unchanged(self):
+        _, _, baseline, _ = self.preflight("deepseek4b", "design_candidate_low")
+        _, _, bounded, _ = self.preflight("deepseek4b", "design_candidate_low", ("--reasoning-tokens", "64"))
+        self.assertNotIn("chat_template_kwargs", baseline[0])
+        self.assertEqual(bounded[0]["chat_template_kwargs"], {"enable_thinking": True})
+
+    def test_conflicting_or_policy_invalid_thinking_control_never_contacts_gate(self):
+        for model, candidate in (("dasd4b", "official_direct"), ("deepseek4b", "design_candidate_low")):
+            with self.subTest(model=model):
+                code, report, bodies, calls = self.preflight(
+                    model, candidate, ("--reasoning-tokens", "64", "--enable-thinking", "off"))
+                self.assertNotEqual(code, 0)
+                self.assertEqual(report["result"], "INVALID_CANDIDATE")
+                self.assertEqual(bodies, [])
+                self.assertEqual(calls, [])
