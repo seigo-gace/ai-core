@@ -8,8 +8,10 @@ Normal policy: max_active=2, MiMo exclusively, three distinct registered 4B iden
 
 Source preflight only, no production activity (from repo root):
 ```
-for p in docs/candidates/contabo-personal-resource/model-policy*.yaml; do python -B runtime/model_gate.py --preflight --policy "$p" --compose docs/candidates/contabo-personal-resource/compose.runtime.contabo-8c.source-only.yml || exit; done
+for p in docs/candidates/contabo-personal-resource/model-policy.contabo-8c.*-source-only.yaml; do python -B runtime/model_gate.py --preflight --policy "$p" --compose docs/candidates/contabo-personal-resource/compose.runtime.contabo-8c.source-only.yml || exit; done
 ```
+
+The separate `model-policy.contabo-mimo8.qualification-source-only.yaml` and `model-policy.contabo-small4.qualification-source-only.yaml` examples require their own CPU/thread-adjusted fixture and are deliberately excluded from the legacy loop; see `README-full-cpu-qualification.md`. Do not test these against the historical T3 Compose template unchanged.
 
 An actual approved benchmark requires matching explicit benchmark policy and existing Gate --isolated-small-model-benchmark serve flag, same canonical mounted /run/ai-core state volume/lock/journal; no remote or training owner configured/running and no independent Cursor MiMo. Owner must independently prove sole Gate, all registered routes, source/image/weights and health/parent CPU and memory readback, private UDS and actual child quotas, no active/transition/orphan state, owner-authorized quiet physical window. Source-only preflight neither authorizes nor proves this. No production service change or arbitrary alternative state-dir is provided.
 
