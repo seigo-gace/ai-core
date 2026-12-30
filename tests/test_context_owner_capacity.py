@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from urllib import request,error
 
@@ -14,6 +15,10 @@ try:
     from runtime import model_gate_before as before
 except ImportError:
     before = None
+try:
+    from runtime import model_gate_race_before as race_before
+except ImportError:
+    race_before = None
 
 class OwnerCapacityTests(unittest.TestCase):
     def setUp(self):
@@ -169,6 +174,91 @@ class OwnerCapacityTests(unittest.TestCase):
         self.assertEqual(meta["effective_max_tokens"],0)
         self.assertFalse(meta["full_request_fits"])
         self.assertEqual(meta["input_reduction_required_tokens"],3892)
+        self.check_no_generation(coord)
+    def race_status_inspect_during_admitted_context(self,mod):
+        self.capacity=16384
+        rec,coord,body=self.setup_owner(mod=mod,loaded=14336,actual=14336)
+        driver=coord.driver
+        entered=threading.Event();resume=threading.Event();status_errors=[]
+        original_read=Path.read_bytes
+        def status_read(path):
+            if threading.current_thread() is status_thread and path==self.path:
+                entered.set()
+                if not resume.wait(3):
+                    raise AssertionError("STATUS_BARRIER_TIMEOUT")
+            return original_read(path)
+        def status_task():
+            try:self.assertTrue(driver.running(coord.specs[self.model]))
+            except BaseException as exc:status_errors.append(exc)
+        status_thread=threading.Thread(target=status_task,daemon=True)
+        reader=driver.context_owner_observation
+        def race_reader(*args):
+            # The prior implementation dropped its shared observation just
+            # before this file read; status is physically concurrent with
+            # the admitted lease, not a sequential imitation.
+            status_thread.start()
+            try:
+                self.assertTrue(entered.wait(3))
+                return reader(*args)
+            finally:
+                resume.set();status_thread.join(3)
+        driver.context_owner_observation=race_reader
+        try:
+            with patch.object(Path,"read_bytes",status_read):
+                result=self.call(body)
+        finally:
+            resume.set()
+            if status_thread.ident is not None:status_thread.join(3)
+        self.assertFalse(status_thread.is_alive())
+        self.assertEqual(status_errors,[])
+        self.check_no_generation(coord)
+        return result
+    def test_concurrent_status_inspect_cannot_erase_admitted_owner(self):
+        status,data,meta=self.race_status_inspect_during_admitted_context(gate)
+        self.assertEqual((status,data["error"]["code"]),(503,"LOCAL_CHAT_CONTEXT_OWNER_MISMATCH"))
+        self.assertEqual(meta["source_association"],"MATCH")
+        self.assertEqual(meta["capacity_status"],"OWNER_CONTEXT_MISMATCH")
+        self.assertFalse(any(p=="/v1/chat/completions/input_tokens" for p,_ in self.events))
+    @unittest.skipIf(race_before is None,"prior comparison module not present")
+    def test_previous_shared_observation_race_reproduces_unsafe_admission(self):
+        status,data,meta=self.race_status_inspect_during_admitted_context(race_before)
+        self.assertEqual(status,200,data)
+        self.assertEqual(meta["capacity_status"],"OBSERVED_PROVIDER_CONTEXT_OWNER_UNBOUND")
+        self.assertTrue(any(p=="/v1/chat/completions/input_tokens" for p,_ in self.events))
+    def test_source_changed_after_readiness_before_lease_receipt_fails(self):
+        rec,coord,body=self.setup_owner()
+        driver=coord.driver
+        reader=driver.context_owner_observation
+        original=self.path.read_bytes()
+        def changed_source(*args):
+            self.path.write_bytes(original+b"\\n")
+            return reader(*args)
+        driver.context_owner_observation=changed_source
+        self.events.clear()
+        status,data,meta=self.call(body)
+        self.assertEqual((status,data["error"]["code"]),(409,"BACKEND_CONTEXT_OWNER_SOURCE_CHANGED"))
+        self.assertEqual(self.events,[]);self.check_no_generation(coord)
+        # No stale admission capture survives the failed lease. A later
+        # independently admitted request must revalidate the restored source.
+        driver.context_owner_observation=reader
+        self.path.write_bytes(original)
+        status,data,meta=self.call(body)
+        self.assertEqual(status,200,data)
+        self.assertEqual(meta["source_association"],"MATCH")
+        self.check_no_generation(coord)
+    def test_no_readiness_capture_does_not_downgrade_to_unknown(self):
+        rec,coord,body=self.setup_owner()
+        driver=coord.driver
+        genuine=driver.running_for_admission
+        driver.running_for_admission=lambda spec: True
+        self.events.clear()
+        status,data,meta=self.call(body)
+        self.assertEqual((status,data["error"]["code"]),(503,"BACKEND_CONTEXT_OWNER_ADMISSION_UNVERIFIED"))
+        self.assertEqual(self.events,[]);self.check_no_generation(coord)
+        driver.running_for_admission=genuine
+        status,data,meta=self.call(body)
+        self.assertEqual(status,200,data)
+        self.assertEqual(meta["source_association"],"MATCH")
         self.check_no_generation(coord)
     @unittest.skipIf(before is None,"baseline comparison module not present")
     def test_baseline_accepts_associated_provider_mismatch_without_owner_receipt(self):
