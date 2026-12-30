@@ -5261,7 +5261,7 @@ def main(argv=None, *, training_owner=None, teacher_paid_owner=None):
                 or os.environ.get('AI_CORE_OPENROUTER_TOKEN_FILE')
                 or os.environ.get('AI_CORE_TRAINING_OWNER_UID')
                 or (cpu_qualification and (training_owner is not None or teacher_paid_owner is not None))):
-            parser.error('isolated qualification requires existing Gate owner volume and no remote/training owner')
+            parser.error(('isolated CPU qualification' if cpu_qualification else 'isolated benchmark') + ' requires existing Gate owner volume and no remote/training owner')
     key = os.environ.get('AI_CORE_API_KEY','')
     if len(key) < 16:
         parser.error('AI_CORE_API_KEY environment must be configured')
