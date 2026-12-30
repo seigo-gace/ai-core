@@ -1,5 +1,7 @@
 """Admission cancellation: real local Gate HTTP, fake backend/driver, no model."""
 import errno
+import hashlib
+import os
 import http.client
 import json
 import secrets
@@ -270,6 +272,35 @@ class AdmissionCancelTests(unittest.TestCase):
         self.assertEqual(body['error']['code'],'INVALID_ADMISSION_CAPABILITY')
         self.assertEqual(self.backend.calls,[])
 
+    @unittest.skipUnless(hasattr(os,'memfd_create'),'Linux isolated source-drift fixture')
+    def test_opt_in_source_file_drift_cannot_requalify_new_pin(self):
+        ticket=self.ticket()
+        self.assertEqual(self.wire(self.port,'/internal/source/status',headers={'X-AI-Core-Admission-Cancel':'v1'})[0],200)
+        fd=os.memfd_create('changed-gate-source')
+        self.addCleanup(os.close,fd)
+        changed=b'mutated file after module execution'
+        os.write(fd,changed)
+        with patch.object(gate,'__file__','/proc/self/fd/'+str(fd)):
+            status,body=self.wire(self.port,'/internal/source/status')
+            self.assertEqual((status,body['source_sha256']),(200,hashlib.sha256(changed).hexdigest()))
+            status,body=self.wire(self.port,'/internal/source/status',headers={'X-AI-Core-Admission-Cancel':'v1'})
+            self.assertEqual((status,body['error']['code']),(503,'ADMISSION_SOURCE_DRIFT'))
+            status,body=self.generate(ticket)
+            self.assertEqual((status,body['error']['code']),(503,'ADMISSION_SOURCE_DRIFT'))
+            self.assertEqual(self.backend.calls,[])
+            self.assertEqual(self.c.admission_attempts,{})
+            self.assertEqual(self.generate()[0],200) # legacy route unchanged
+        # A previously admitted attempt keeps its cancellation boundary even
+        # if the source file subsequently drifts. Do not block a safe cancel.
+        prior=self.ticket()
+        entry=self.c.register_admission('granite','client-a',*prior)
+        try:
+            with patch.object(gate,'__file__','/proc/self/fd/'+str(fd)):
+                status,body=self.cancel(prior)
+                self.assertEqual((status,body['dispatch_status']),(200,'NOT_STARTED'))
+        finally:self.c.finish_admission(entry)
+        self.assertEqual(len(self.backend.calls),1)
+        self.assert_idle()
     def raw_request(self,port,path,headers,body):
         raw=('POST '+path+' HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n'+
              ''.join(k+': '+v+'\r\n' for k,v in headers)+'\r\n').encode()+body

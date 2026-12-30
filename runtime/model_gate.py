@@ -53,6 +53,23 @@ ADMISSION_ISSUE_SECONDS = 60
 ADMISSION_FUTURE_SECONDS = 5
 ADMISSION_TRACK_LIMIT = 512
 ADMISSION_CANCEL_SCHEMA = 'gace.ai-core.admission-cancel/v1'
+# This is a startup-file fingerprint, not bytecode or image attestation.
+# Opt-in cannot advertise a new on-disk digest after code has loaded.
+try:
+    ADMISSION_SOURCE_AT_LOAD = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+except OSError:
+    ADMISSION_SOURCE_AT_LOAD = None
+
+def admission_source_unchanged(digest=None):
+    if ADMISSION_SOURCE_AT_LOAD is None:
+        return False
+    if digest is None:
+        try:
+            digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+        except OSError:
+            return False
+    return hmac.compare_digest(ADMISSION_SOURCE_AT_LOAD,digest)
+
 BACKEND_UNIX_DIRECTORY = '/run/ai-core-backend'
 PERSONAL_NATIVE_MODELS = frozenset({'deepseek4b', 'qwen38', 'dasd4b'})
 INFERENCE_SUPPORT_MODELS = PERSONAL_NATIVE_MODELS | {'mimo9b'}
@@ -3744,6 +3761,8 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
             if ids or caps:
                 if self.headers.get_all('X-AI-Core-Client', []) != [client]:
                     raise AdmissionError(422, 'INVALID_ADMISSION_HEADERS')
+                if not admission_source_unchanged():
+                    raise AdmissionError(503,'ADMISSION_SOURCE_DRIFT')
             return coordinator.register_admission(model, client, ids[0] if ids else None,
                 caps[0] if caps else None, transport_lost=lambda: confirmed_client_transport_lost(self.connection),
                 dispatch_kind=dispatch_kind)
@@ -3786,6 +3805,9 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                         'schema':'gace.ai-core.resident-only-qualification/v1',
                         **spec['resident_only_qualification']}
                 if self.headers.get('X-AI-Core-Admission-Cancel') == 'v1':
+                    if not admission_source_unchanged(digest):
+                        self._send(503,{'error':{'code':'ADMISSION_SOURCE_DRIFT'}})
+                        return
                     source['admission_cancel'] = coordinator.admission_cancel_challenge()
                 self._send(200,source)
                 return
