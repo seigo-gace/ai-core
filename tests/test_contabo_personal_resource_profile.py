@@ -56,7 +56,14 @@ class ContaboResourcePolicyTests(unittest.TestCase):
             small_model_benchmark_max_requests=n if benchmark else None)
     def test_committed_source_only_profiles_and_exact_resource_delta(self):
         candidates=Path(__file__).resolve().parents[1]/'docs/candidates/contabo-personal-resource'
-        files=sorted(candidates.glob('model-policy*.yaml'));self.assertEqual(len(files),5)
+        legacy={f'model-policy.contabo-8c.benchmark-{n}-source-only.yaml' for n in (1,2,3,4)}|{'model-policy.contabo-8c.normal-source-only.yaml'}
+        qualification={
+            'model-policy.contabo-mimo8.qualification-source-only.yaml':('contabo-mimo8-qualification-v1',{'mimo9b':8,**{m:3 for m in SMALL}}),
+            'model-policy.contabo-small4.qualification-source-only.yaml':('contabo-small4-qualification-v1',{'mimo9b':6,**{m:4 for m in SMALL}}),
+        }
+        all_files={f.name for f in candidates.glob('model-policy*.yaml')}
+        self.assertEqual(all_files,legacy|set(qualification));self.assertFalse(legacy&set(qualification))
+        files=[candidates/name for name in sorted(legacy)];self.assertEqual(len(files),5)
         cp=candidates/'compose.runtime.contabo-8c.source-only.yml'
         values=yaml.safe_load(cp.read_text())['services']
         self.assertTrue(all(v['command'][v['command'].index('-np')+1]=='1' for v in values.values()))
@@ -70,6 +77,34 @@ class ContaboResourcePolicyTests(unittest.TestCase):
             self.assertEqual(set(specs),set(PERSONAL_IDENTITIES));self.assertEqual(specs['mimo9b']['cpu_limit'],6)
             seen.add((p['max_active'],p.get('small_model_benchmark_max_requests')))
         self.assertEqual(seen,{(2,None),*((n,n) for n in (1,2,3,4))})
+        normal=load_policy(candidates/'model-policy.contabo-8c.normal-source-only.yaml')
+        original=yaml.safe_load(cp.read_text())
+        for name,(profile,limits) in qualification.items():
+            with self.subTest(profile=profile):
+                q=load_policy(candidates/name)
+                self.assertEqual(q,{**normal,'shared_parent_profile':profile})
+                # Old source-only Compose intentionally keeps historical T3;
+                # qualification requires explicit separate CPU+thread values.
+                with self.assertRaisesRegex(ValueError,'SHARED_CPU_LIMIT_MISMATCH'):
+                    model_specs_from_compose(cp,q)
+                cfg=copy.deepcopy(original)
+                for model,n in limits.items():
+                    item=cfg['services'][model];item['cpus']=n
+                    cmd=item['command'];cmd[cmd.index('-t')+1]=str(n)
+                candidate=self.root/'qualification-compose.yml'
+                candidate.write_text(yaml.safe_dump(cfg))
+                specs=model_specs_from_compose(candidate,q)
+                self.assertEqual(set(specs),set(PERSONAL_IDENTITIES))
+                self.assertEqual({m:s['cpu_limit'] for m,s in specs.items()},limits)
+                self.assertEqual(q['max_active'],2)
+                self.assertIsNone(q.get('small_model_benchmark_max_requests'))
+                self.assertFalse(specs['dasd4b']['warm'])
+                # Reverse the two scalar changes to show all other fixture
+                # settings including all memory, context, image, slots stay.
+                for model,item in cfg['services'].items():
+                    old=original['services'][model];item['cpus']=old['cpus']
+                    item['command'][item['command'].index('-t')+1]=old['command'][old['command'].index('-t')+1]
+                self.assertEqual(cfg,original)
 
     def test_contabo_exact_parent_child_and_cgroup_readback(self):
         p,s=self.build()
