@@ -78,8 +78,33 @@ INFERENCE_SUPPORT_SCHEMA = 'gace.ai-core.inference-support/v1'
 # evidence only; it is never silently selected for Contabo.
 CONTABO_SHARED_PARENT_PROFILE = 'contabo-personal-8c-v1'
 HISTORICAL_SHARED_PARENT_PROFILE = 'historical-pr12-6c-v1'
+CONTABO_MIMO8_QUALIFICATION = 'contabo-mimo8-qualification-v1'
+CONTABO_SMALL4_QUALIFICATION = 'contabo-small4-qualification-v1'
+CONTABO_CPU_QUALIFICATIONS = {
+    CONTABO_MIMO8_QUALIFICATION: {'mimo9b':8,'deepseek4b':3,'qwen38':3,'dasd4b':3},
+    CONTABO_SMALL4_QUALIFICATION: {'mimo9b':6,'deepseek4b':4,'qwen38':4,'dasd4b':4},
+}
+CONTABO_PARENT_PROFILES = frozenset({CONTABO_SHARED_PARENT_PROFILE, *CONTABO_CPU_QUALIFICATIONS})
 SHARED_PARENT_PROFILES = {CONTABO_SHARED_PARENT_PROFILE: (8, '0-7'),
-                          HISTORICAL_SHARED_PARENT_PROFILE: (6, '0-5')}
+                          HISTORICAL_SHARED_PARENT_PROFILE: (6, '0-5'),
+                          **{p:(8,'0-7') for p in CONTABO_CPU_QUALIFICATIONS}}
+
+
+def qualification_cpu_limit_matches(profile, model, value):
+    limits = CONTABO_CPU_QUALIFICATIONS.get(profile)
+    if limits is not None:
+        return model in limits and value == limits[model]
+    return profile != CONTABO_SHARED_PARENT_PROFILE or model != 'mimo9b' or value == 6
+
+
+def qualification_thread_command_matches(cmd, limit):
+    # Qualification deliberately compares one explicit -t profile. Existing
+    # actual -tb absent means batch threads follow -t; reject overrides.
+    if not isinstance(cmd,list) or not all(isinstance(x,str) for x in cmd):
+        return False
+    if any(x in ('--threads','-tb','--threads-batch') or x.startswith(('-t=','--threads=','-tb=','--threads-batch=')) for x in cmd):
+        return False
+    return cmd.count('-t') == 1 and cmd.index('-t')+1 < len(cmd) and cmd[cmd.index('-t')+1] == str(int(limit))
 
 
 def shared_resource_policy(policy):
@@ -95,6 +120,8 @@ def shared_resource_policy(policy):
             profile != CONTABO_SHARED_PARENT_PROFILE or type(benchmark) is not int
             or not 1 <= benchmark <= 4 or policy.get('max_active') != benchmark):
         raise ValueError('INVALID_SHARED_PARENT_CPU_POLICY')
+    if profile in CONTABO_CPU_QUALIFICATIONS and policy.get('max_active') != 2:
+        raise ValueError('INVALID_CPU_QUALIFICATION_PROFILE')
     if benchmark is None and (type(policy.get('max_active')) is not int or not 1 <= policy['max_active'] <= 2):
         raise ValueError('INVALID_PERSONAL_RESOURCE_PROFILE')
     return profile, benchmark
@@ -616,11 +643,14 @@ def model_specs_from_compose(path, policy):
             if parse_bytes(str(svc.get('memswap_limit') or '')) != limit_bytes:
                 raise ValueError('SHARED_CPU_SWAP_LIMIT_MISMATCH:' + model)
             cores, _ = SHARED_PARENT_PROFILES[shared_profile]
-            if (cpus > cores or (shared_profile == CONTABO_SHARED_PARENT_PROFILE
-                    and model == 'mimo9b' and cpus != 6)):
+            if cpus > cores or not qualification_cpu_limit_matches(shared_profile, model, cpus):
                 raise ValueError('SHARED_CPU_LIMIT_MISMATCH:' + model)
             specs[model]['parent_cpu_shared'] = True
             specs[model]['shared_parent_profile'] = shared_profile
+            if shared_profile in CONTABO_CPU_QUALIFICATIONS:
+                if not qualification_thread_command_matches(cmd,cpus):
+                    raise ValueError('CPU_QUALIFICATION_THREAD_COMMAND_MISMATCH:' + model)
+                specs[model]['_cpu_qualification_command'] = tuple(cmd)
         if item.get('native_direct_api') is True:
             # Default off; only a registered owner policy can activate this
             # source candidate. The client label is not a security principal.
@@ -698,14 +728,16 @@ def verify_parent_budget(specs, policy, *, cgroup_root=Path('/sys/fs/cgroup'),
         except ValueError as error:
             raise AdmissionError(409, 'SHARED_PARENT_BUDGET_INVALID') from error
         parent_cores, parent_cpuset = SHARED_PARENT_PROFILES[shared_profile]
-        contabo = shared_profile == CONTABO_SHARED_PARENT_PROFILE
+        contabo = shared_profile in CONTABO_PARENT_PROFILES
         if contabo:
             try:
                 effective_cpuset = (folder/'cpuset.cpus.effective').read_text().strip()
             except OSError as error:
                 raise AdmissionError(503, 'PARENT_BUDGET_UNAVAILABLE') from error
             if (effective_cpuset != parent_cpuset or mem_high != 34 * 1024**3
-                    or mem_max != 36 * 1024**3 or specs.get('mimo9b',{}).get('cpu_limit') != 6):
+                    or mem_max != 36 * 1024**3
+                    or 'mimo9b' not in specs
+                    or any(not qualification_cpu_limit_matches(shared_profile,m,s.get('cpu_limit')) for m,s in specs.items())):
                 raise AdmissionError(409, 'SHARED_PARENT_BUDGET_INVALID')
         if (policy.get('personal_model_resource_profile') is not True
                 or not valid_shared_personal_models(specs)
@@ -879,6 +911,25 @@ class ExistingContainerDriver:
                 or str(ports[0].get('HostPort')) != str(spec['backend_port'])):
             raise AdmissionError(409, 'BACKEND_LOOPBACK_PORT_MISMATCH')
         cmd = (container.get('Config') or {}).get('Cmd') or []
+        if spec.get('shared_parent_profile') in CONTABO_CPU_QUALIFICATIONS:
+            # Existing owner must prove the full immutable source command,
+            # not just quota or a stale embedded transition. Never downgrade
+            # CPU qualification to unassociated legacy readiness.
+            source_path=spec.get('_context_source_path')
+            source_sha=spec.get('_context_source_sha256')
+            if (source_path != self.compose_file or labels.get('com.docker.compose.project.config_files') != source_path
+                    or tuple(cmd) != spec.get('_cpu_qualification_command')
+                    or not qualification_thread_command_matches(cmd,spec['cpu_limit'])):
+                raise AdmissionError(409,'CPU_QUALIFICATION_OWNER_COMMAND_MISMATCH')
+            try:
+                current=hashlib.sha256(Path(source_path).read_bytes()).hexdigest()
+            except (OSError,TypeError) as error:
+                raise AdmissionError(503,'CPU_QUALIFICATION_OWNER_SOURCE_UNAVAILABLE') from error
+            if not isinstance(source_sha,str) or not hmac.compare_digest(current,source_sha):
+                raise AdmissionError(409,'CPU_QUALIFICATION_OWNER_SOURCE_CHANGED')
+            env=(container.get('Config') or {}).get('Env') or []
+            if not isinstance(env,list) or any(not isinstance(v,str) or v.split('=',1)[0] in ('LLAMA_ARG_THREADS','LLAMA_ARG_THREADS_BATCH') for v in env):
+                raise AdmissionError(409,'CPU_QUALIFICATION_THREAD_ENV_UNVERIFIED')
         if '-m' not in cmd or cmd.index('-m')+1 >= len(cmd) or cmd[cmd.index('-m')+1] != spec['model_id']:
             raise AdmissionError(409, 'BACKEND_MODEL_ID_MISMATCH')
         if spec.get('backend_socket'):
@@ -2499,7 +2550,7 @@ class Coordinator:
             # Docker start/eviction if the target's full startup ceiling
             # cannot fit the same live headroom contract as handoff.
             # Existing READY leases do not enter this cold path.
-            if self.parent_cpu_shared and self.shared_parent_profile == CONTABO_SHARED_PARENT_PROFILE:
+            if self.parent_cpu_shared and self.shared_parent_profile in CONTABO_PARENT_PROFILES:
                 self._verify_cold_start_budget(model)
             lifecycle_started = True
             with self.lock:
@@ -5182,6 +5233,7 @@ def main(argv=None, *, training_owner=None, teacher_paid_owner=None):
     parser.add_argument('--serve',action='store_true')
     parser.add_argument('--exclusive-traffic',action='store_true')
     parser.add_argument('--isolated-small-model-benchmark',action='store_true')
+    parser.add_argument('--isolated-full-cpu-qualification',action='store_true')
     parser.add_argument('--state-dir',default='/home/admin1/projects/ai-core/.ai-core')
     args = parser.parse_args(argv)
     if args.preflight == args.serve:
@@ -5197,15 +5249,19 @@ def main(argv=None, *, training_owner=None, teacher_paid_owner=None):
     profile, benchmark = shared_resource_policy(policy)
     if profile == HISTORICAL_SHARED_PARENT_PROFILE:
         parser.error('historical PR12 profile is preflight-only')
+    cpu_qualification = profile in CONTABO_CPU_QUALIFICATIONS
+    if args.isolated_full_cpu_qualification != cpu_qualification:
+        parser.error('isolated CPU qualification requires matching explicit policy and serve flag')
     if args.isolated_small_model_benchmark != (benchmark is not None):
         parser.error('isolated small-model benchmark requires matching explicit policy and serve flag')
-    if benchmark is not None:
+    if benchmark is not None or cpu_qualification:
         # Use the existing canonical Gate volume/lock and lease journal, never
         # a substitute state directory that could create a second owner.
         if (Path(args.state_dir) != Path('/run/ai-core') or not os.path.ismount(args.state_dir)
                 or os.environ.get('AI_CORE_OPENROUTER_TOKEN_FILE')
-                or os.environ.get('AI_CORE_TRAINING_OWNER_UID')):
-            parser.error('isolated benchmark requires existing Gate owner volume and no remote/training owner')
+                or os.environ.get('AI_CORE_TRAINING_OWNER_UID')
+                or (cpu_qualification and (training_owner is not None or teacher_paid_owner is not None))):
+            parser.error('isolated qualification requires existing Gate owner volume and no remote/training owner')
     key = os.environ.get('AI_CORE_API_KEY','')
     if len(key) < 16:
         parser.error('AI_CORE_API_KEY environment must be configured')
