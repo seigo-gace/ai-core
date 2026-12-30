@@ -807,7 +807,7 @@ class ExistingContainerDriver:
         self.adapter_boots={}
         self.adapter_folder=None
         self.lane_inspect_identities = {}
-        self.context_owner_observations = {}
+        self.context_owner_admissions = threading.local()
 
     def _run(self, *args):
         result = subprocess.run(['docker', *args], capture_output=True, text=True,
@@ -836,7 +836,7 @@ class ExistingContainerDriver:
         if running & {"ai-granite","ai-qwen3","ai-ministral"}:
             raise AdmissionError(409,"RETIRED_BACKEND_STILL_RUNNING")
 
-    def _inspect(self, spec):
+    def _inspect(self, spec, *, context_owner_out=None):
         try:
             records = json.loads(self._run('inspect', 'ai-'+spec['service']))
         except (ValueError, TypeError) as error:
@@ -886,7 +886,6 @@ class ExistingContainerDriver:
                     cmd[cmd.index('--host')+1] != spec['backend_socket']):
                 raise AdmissionError(409, 'BACKEND_UNIX_LISTENER_MISMATCH')
         if spec['service'] in INFERENCE_SUPPORT_MODELS:
-            self.context_owner_observations.pop(spec['service'],None)
             configured = spec.get('_source_context_tokens')
             source_path = spec.get('_context_source_path')
             source_digest = spec.get('_context_source_sha256')
@@ -904,20 +903,39 @@ class ExistingContainerDriver:
                 if runtime_context != configured:
                     raise AdmissionError(409,'BACKEND_CONTEXT_OWNER_COMMAND_MISMATCH')
                 associated = True
-            self.context_owner_observations[spec['service']] = {
-                'source_association':'MATCH' if associated else 'UNKNOWN',
-                'source_context_tokens':configured,
-                'runtime_context_tokens':runtime_context,
-                'source_sha256':source_digest if associated else None}
+            if context_owner_out is not None:
+                context_owner_out.update({
+                    'source_association':'MATCH' if associated else 'UNKNOWN',
+                    'source_context_tokens':configured,
+                    'runtime_context_tokens':runtime_context,
+                    'source_sha256':source_digest if associated else None})
         # Existing verified Docker inspect is already in admission. Retain
         # only immutable identity of the lane; no additional inspect per call.
         self.lane_inspect_identities[spec['service']] = lane_inspect_identity(container)
         return container
 
-    def context_owner_observation(self,spec):
-        value = self.context_owner_observations.get(spec['service'])
-        if value is None:
-            return None
+    @contextlib.contextmanager
+    def capture_context_owner_admission(self,spec):
+        """Private same-thread capture spanning this existing lease only.
+
+        Reaper/status inspections never publish a readiness observation for
+        another thread. Cold-load retries replace only this capture.
+        """
+        if getattr(self.context_owner_admissions,'current',None) is not None:
+            raise AdmissionError(503,'BACKEND_CONTEXT_OWNER_ADMISSION_NESTED')
+        capture={'spec':spec,'observation':None}
+        self.context_owner_admissions.current=capture
+        try:
+            yield capture
+        finally:
+            del self.context_owner_admissions.current
+
+    def context_owner_observation(self,spec,capture):
+        if (getattr(self.context_owner_admissions,'current',None) is not capture
+                or not isinstance(capture,dict) or capture.get('spec') is not spec
+                or not isinstance(capture.get('observation'),dict)):
+            raise AdmissionError(503,'BACKEND_CONTEXT_OWNER_ADMISSION_UNVERIFIED')
+        value = capture['observation']
         if value['source_association']=='MATCH':
             # Reject a changed exact source within the existing lease. Do not
             # silently downgrade its verified association to a fresh budget.
@@ -940,9 +958,11 @@ class ExistingContainerDriver:
         result = lane_resource_snapshot(parent,identity)
         return result if self.lane_inspect_identities.get(spec['service']) == identity else None
 
-    def _running_state(self, spec):
+    def _running_state(self, spec, *, context_owner_out=None):
         try:
-            return self._inspect(spec).get('State',{})
+            container=(self._inspect(spec) if context_owner_out is None else
+                       self._inspect(spec,context_owner_out=context_owner_out))
+            return container.get('State',{})
         except AdmissionError:
             # A crash between Compose stop/create can leave just the target
             # absent. Only a real SWITCHING marker and a positive Docker
@@ -962,7 +982,19 @@ class ExistingContainerDriver:
 
     def running_for_admission(self, spec):
         """Use the same validated Docker inspect, not a second stale cache."""
-        state = self._running_state(spec)
+        capture=getattr(self.context_owner_admissions,'current',None)
+        capturing=(capture is not None and capture.get('spec') is spec)
+        observed={} if capturing else None
+        if capturing:
+            capture['observation']=None
+        state=(self._running_state(spec,context_owner_out=observed) if capturing else
+               self._running_state(spec))
+        def ready():
+            if capturing:
+                if not observed:
+                    raise AdmissionError(503,'BACKEND_CONTEXT_OWNER_ADMISSION_UNVERIFIED')
+                capture['observation']=dict(observed)
+            return True
         if not isinstance(state, dict) or type(state.get('Running')) is not bool:
             raise AdmissionError(503, 'BACKEND_STATE_UNVERIFIED')
         if state['Running'] is False:
@@ -971,7 +1003,7 @@ class ExistingContainerDriver:
         if 'Health' in state:
             status = health.get('Status') if isinstance(health, dict) else None
             if status == 'healthy':
-                return True
+                return ready()
             if status == 'unhealthy':
                 raise AdmissionError(503, 'BACKEND_UNHEALTHY')
             if status == 'starting':
@@ -982,7 +1014,7 @@ class ExistingContainerDriver:
         # The registered shared personal profile requires Docker health.
         if spec.get('parent_cpu_shared') is True or not self.healthy(spec):
             raise AdmissionError(503, 'BACKEND_HEALTH_UNVERIFIED')
-        return True
+        return ready()
 
     def _clear_stale_private_socket(self, spec):
         """Remove only an orphan Unix listener left by a stopped backend.
@@ -2806,41 +2838,46 @@ class Coordinator:
 
     @contextlib.contextmanager
     def lease(self, model, wait_seconds=0, client='default', inference_identity=None, *, resident_only=False, admission=None):
-        opts = {'admission': admission} if admission is not None else {}
-        if resident_only:
-            self.acquire_wait(model,wait_seconds,client=client,resident_only=True,**opts)
-        else:
-            self.acquire_wait(model, wait_seconds, client=client,**opts)
-        try:
-            route = None
-            if self.resource_folder is not None and isinstance(self.driver,ExistingContainerDriver):
-                route = self.driver.verify_adapter_route(self.specs[model],self.resource_folder)
-            if inference_identity is not None and model in ('qwen35','coder'):
-                # Identity is captured from the backend verified under this
-                # inference lease, never from a separate status request.
-                inference_identity.update({'schema':'gace.ai-core.inference-weight/v1',
-                    'gate_model':model,'model_id':self.specs[model]['model_id'],
-                    'status':'NOT_VERIFIED'})
-                if route is not None:
-                    boot = self.driver.adapter_boots.get(model)
-                    if not boot or boot[-1] != route['gguf_sha256']:
-                        raise AdmissionError(503,'ADAPTER_RUNTIME_IDENTITY_UNAVAILABLE')
-                    inference_identity.update({'status':'PROMOTED_VERIFIED',
-                        'binding_digest':route['binding_digest'],
-                        'gguf_sha256':route['gguf_sha256'],
-                        'base_gguf_sha256':route['base_gguf_sha256'],
-                        'promotion_receipt_digest':route['promotion_receipt_digest'],
-                        'backend_instance_sha256':hashlib.sha256(json.dumps(boot[:2],separators=(',',':')).encode()).hexdigest()})
-            self.check_admission(admission)
-            spec = self.specs[model]
-            context_reader = getattr(self.driver,'context_owner_observation',None)
-            if model in INFERENCE_SUPPORT_MODELS and callable(context_reader):
-                # Per-lease copy: never modify the shared startup spec or
-                # borrow a capacity observation from another model.
-                spec = {**spec,'_context_owner_observation':context_reader(spec)}
-            yield spec
-        finally:
-            self.release(model)
+        capture_owner=getattr(self.driver,'capture_context_owner_admission',None)
+        manager=(capture_owner(self.specs[model]) if model in INFERENCE_SUPPORT_MODELS and model in self.specs and callable(capture_owner) else contextlib.nullcontext(None))
+        with manager as capture:
+            opts = {'admission': admission} if admission is not None else {}
+            if resident_only:
+                self.acquire_wait(model,wait_seconds,client=client,resident_only=True,**opts)
+            else:
+                self.acquire_wait(model, wait_seconds, client=client,**opts)
+            try:
+                route = None
+                if self.resource_folder is not None and isinstance(self.driver,ExistingContainerDriver):
+                    route = self.driver.verify_adapter_route(self.specs[model],self.resource_folder)
+                if inference_identity is not None and model in ('qwen35','coder'):
+                    # Identity is captured from the backend verified under this
+                    # inference lease, never from a separate status request.
+                    inference_identity.update({'schema':'gace.ai-core.inference-weight/v1',
+                        'gate_model':model,'model_id':self.specs[model]['model_id'],
+                        'status':'NOT_VERIFIED'})
+                    if route is not None:
+                        boot = self.driver.adapter_boots.get(model)
+                        if not boot or boot[-1] != route['gguf_sha256']:
+                            raise AdmissionError(503,'ADAPTER_RUNTIME_IDENTITY_UNAVAILABLE')
+                        inference_identity.update({'status':'PROMOTED_VERIFIED',
+                            'binding_digest':route['binding_digest'],
+                            'gguf_sha256':route['gguf_sha256'],
+                            'base_gguf_sha256':route['base_gguf_sha256'],
+                            'promotion_receipt_digest':route['promotion_receipt_digest'],
+                            'backend_instance_sha256':hashlib.sha256(json.dumps(boot[:2],separators=(',',':')).encode()).hexdigest()})
+                self.check_admission(admission)
+                spec = self.specs[model]
+                context_reader = getattr(self.driver,'context_owner_observation',None)
+                if capture is not None:
+                    if not callable(context_reader):
+                        raise AdmissionError(503,'BACKEND_CONTEXT_OWNER_ADMISSION_UNVERIFIED')
+                    # Per-lease copy: never modify the shared startup spec or
+                    # borrow a capacity observation from another model.
+                    spec = {**spec,'_context_owner_observation':context_reader(spec,capture)}
+                yield spec
+            finally:
+                self.release(model)
 
     def _verify_handoff_budget(self):
         # Parent CPU quota governs active inference, not the number of
