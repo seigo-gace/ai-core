@@ -2491,7 +2491,17 @@ class Coordinator:
             # Do not occupy the global inference slots during Docker startup.
             previous = self.running()
             self.transitioning.add(model)
+        lifecycle_started = False
         try:
+            # The current Contabo owner has a fixed four-model cap sum, but
+            # parent memory.current also includes non-lane usage and cache.
+            # Reserve the existing cold transition, then fail before any
+            # Docker start/eviction if the target's full startup ceiling
+            # cannot fit the same live headroom contract as handoff.
+            # Existing READY leases do not enter this cold path.
+            if self.parent_cpu_shared and self.shared_parent_profile == CONTABO_SHARED_PARENT_PROFILE:
+                self._verify_cold_start_budget(model)
+            lifecycle_started = True
             with self.lock:
                 self._make_room(model)
             self.driver.start(spec)
@@ -2529,11 +2539,14 @@ class Coordinator:
         except BaseException:
             if semaphore_acquired:
                 self.semaphore.release()
-            with self.lock:
-                try:
-                    self._restore_previous(model, previous)
-                except Exception as error:
-                    raise AdmissionError(503, 'MODEL_START_ROLLBACK_FAILED') from error
+            # Budget refusal preceded all lifecycle effects. Do not invoke
+            # compensating Docker operations for an untouched cold target.
+            if lifecycle_started:
+                with self.lock:
+                    try:
+                        self._restore_previous(model, previous)
+                    except Exception as error:
+                        raise AdmissionError(503, 'MODEL_START_ROLLBACK_FAILED') from error
             raise
         finally:
             with self.lock:
@@ -2879,10 +2892,10 @@ class Coordinator:
             finally:
                 self.release(model)
 
-    def _verify_handoff_budget(self):
+    def _read_parent_budget(self):
         # Parent CPU quota governs active inference, not the number of
         # idle-but-resident models during a short handoff.
-        budget = verify_parent_budget(
+        return verify_parent_budget(
             self.specs, {'max_resident': self.max_loaded if self.parent_cpu_shared else self.max_active,
                          **({'max_active': self.max_active,'parent_cpu_shared':True,
                              'personal_model_resource_profile':self.personal_model_resource_profile,
@@ -2890,24 +2903,45 @@ class Coordinator:
                              **({'small_model_benchmark_max_requests':self.small_model_benchmark_max_requests}
                                 if self.small_model_benchmark_max_requests is not None else {})}
                             if self.parent_cpu_shared else {})})
+
+    def _verify_handoff_budget(self):
+        budget = self._read_parent_budget()
         projected = sum(sorted(
             (item['memory_limit_bytes'] for item in self.specs.values()),
             reverse=True)[:max(3,self.max_loaded) if self.parent_cpu_shared else 3])
         if projected > budget['parent_memory_max']:
             raise AdmissionError(409, 'HANDOFF_MEMORY_CEILING_EXCEEDED')
-        # A theoretical 3-container ceiling is insufficient when other
-        # work/cache already occupies the parent. Read live usage before
-        # starting the third backend; keep 1 GiB below the established High.
+        # Preserve the established conservative largest-lane handoff check.
+        largest = max(item['memory_limit_bytes'] for item in self.specs.values())
+        live = self._verify_live_start_headroom(budget, largest, 'HANDOFF')
+        return {**budget, 'selected_memory_ceiling': projected, **live}
+
+    def _verify_cold_start_budget(self, model):
+        # An ordinary cold load knows its exact registered target. Charging the
+        # largest unrelated model would reject a lawful smaller-model start.
+        budget = self._read_parent_budget()
+        live = self._verify_live_start_headroom(
+            budget, self.specs[model]['memory_limit_bytes'], 'COLD_START')
+        return {**budget, **live}
+
+    def _verify_live_start_headroom(self, budget, starting_ceiling, purpose):
+        """Existing conservative live headroom rule, shared by cold/handoff.
+
+        This is a bounded observation, not a guarantee of future allocation
+        or an alternative to the static owner caps and parent kernel limits.
+        """
+        if purpose not in ('HANDOFF', 'COLD_START') or type(starting_ceiling) is not int or starting_ceiling <= 0:
+            raise ValueError('INVALID_LIVE_START_BUDGET')
         try:
             current = int((parent_cgroup_folder() / 'memory.current')
                           .read_text().strip())
+            if current < 0:
+                raise ValueError('INVALID_MEMORY_CURRENT')
         except (OSError, ValueError) as error:
-            raise AdmissionError(503, 'HANDOFF_MEMORY_CURRENT_UNAVAILABLE') from error
-        # A newly started backend can use its entire container ceiling
-        # while loading. Keep 1 GiB below High, without treating clean,
-        # *unmapped* cache left by stopped models as pinned RAM.
-        largest = max(item['memory_limit_bytes'] for item in self.specs.values())
-        projected_live = current + largest + 1024**3
+            raise AdmissionError(503, purpose + '_MEMORY_CURRENT_UNAVAILABLE') from error
+        # A newly started backend can use its entire registered container
+        # ceiling while loading. Keep the existing 1 GiB below High.
+        projected_live = current + starting_ceiling + 1024**3
         cache_allowance = 0
         if projected_live > budget['parent_memory_high']:
             try:
@@ -2921,20 +2955,17 @@ class Coordinator:
                 if (set(stats) != required or any(v < 0 for v in stats.values())):
                     raise ValueError('INVALID_MEMORY_STAT')
             except (OSError, ValueError) as error:
-                raise AdmissionError(503, 'HANDOFF_MEMORY_STAT_UNAVAILABLE') from error
-            # Subtract mapped pages, dirty/writeback pages and tmpfs before
-            # discounting even clean page cache. Admit only half the remaining
-            # *unmapped clean file* estimate; Linux memory.high must still
-            # reclaim it. Never lower the actual cgroup limits.
+                raise AdmissionError(503, purpose + '_MEMORY_STAT_UNAVAILABLE') from error
+            # Keep the existing rule: only half the estimated clean unmapped
+            # file cache is reclaimable; mapped/dirty/writeback/shmem is not.
             clean_unmapped = max(
                 0, stats['file'] - stats['file_mapped']
                    - stats['file_dirty'] - stats['file_writeback']
                    - stats['shmem'])
             cache_allowance = clean_unmapped // 2
             if projected_live - cache_allowance > budget['parent_memory_high']:
-                raise AdmissionError(429, 'HANDOFF_INSUFFICIENT_LIVE_HEADROOM')
-        return {**budget, 'selected_memory_ceiling': projected,
-                'parent_memory_current': current,
+                raise AdmissionError(429, purpose + '_INSUFFICIENT_LIVE_HEADROOM')
+        return {'parent_memory_current': current,
                 'estimated_clean_cache_allowance': cache_allowance}
 
     def handoff_begin(self, previous, target, owner, ttl=120):

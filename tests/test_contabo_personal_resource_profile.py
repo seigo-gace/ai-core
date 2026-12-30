@@ -42,6 +42,15 @@ class ContaboResourcePolicyTests(unittest.TestCase):
         return actual,model_specs_from_compose(self.c,actual)
     def coord(self,n=2,benchmark=False):
         p,s=self.build(policy(n,benchmark))
+        # Existing concurrency fixtures perform cold DASD admission. Supply
+        # the actual read-only parent-file contract without touching the Host.
+        folder=self.root/'coord-parent';folder.mkdir(exist_ok=True)
+        for name,value in [('cpu.max','800000 100000'),('cpuset.cpus.effective','0-7'),
+                           ('memory.high',34*GIB),('memory.max',36*GIB),
+                           ('memory.current',18*GIB)]:
+            (folder/name).write_text(str(value))
+        owner=patch('runtime.model_gate.parent_cgroup_folder',return_value=folder)
+        owner.start();self.addCleanup(owner.stop)
         return Coordinator(s,FakeDriver(WARM),max_loaded=4,max_active=n,
             personal_model_resource_profile=True,restore_warm=True,
             small_model_benchmark_max_requests=n if benchmark else None)
