@@ -202,6 +202,76 @@ def validate_native_generation_framing(response):
         raise AdmissionError(502, 'UPSTREAM_HTTP_FRAMING_INVALID')
 
 
+def explicit_context_command_tokens(command):
+    """One positive explicit llama-server context argument, not model metadata.
+
+    No default is inferred for an absent, ambiguous or invalid argument.
+    This is an observation of the existing owner command, never resize.
+    """
+    if not isinstance(command, list):
+        return None
+    values = []
+    for index, value in enumerate(command):
+        if value in ('-c', '--ctx-size'):
+            values.append(command[index+1] if index+1 < len(command) else None)
+        elif isinstance(value, str) and value.startswith(('-c=', '--ctx-size=')):
+            values.append(value.split('=', 1)[1])
+    if (len(values) != 1 or not isinstance(values[0],str)
+            or re.fullmatch(r'[1-9][0-9]{0,8}',values[0]) is None):
+        return None
+    return int(values[0])
+
+
+def observed_context_owner(spec, context, logical_context):
+    """Associate exact installed startup capacity, not a safe larger tier."""
+    observation = spec.get('_context_owner_observation')
+    if spec.get('service') not in INFERENCE_SUPPORT_MODELS:
+        return None
+    if not isinstance(observation,dict):
+        observation = {}
+    status = observation.get('source_association')
+    configured = observation.get('source_context_tokens')
+    runtime = observation.get('runtime_context_tokens')
+    digest = observation.get('source_sha256')
+    bound = (status == 'MATCH' and type(configured) is int and configured > 0
+             and type(runtime) is int and runtime == configured
+             and isinstance(digest,str) and re.fullmatch(r'[a-f0-9]{64}',digest) is not None)
+    mismatch = status == 'MATCH' and (not bound or context != configured)
+    return {
+        'schema':'gace.ai-core.context-owner-capacity/v1',
+        'gate_model':spec['service'],
+        'source_association':'MATCH' if bound else 'UNKNOWN',
+        'capacity_status':'OWNER_CONTEXT_MISMATCH' if mismatch else
+                          'SOURCE_COMMAND_PROVIDER_MATCH' if bound else
+                          'OBSERVED_PROVIDER_CONTEXT_OWNER_UNBOUND',
+        'loaded_source_context_tokens':configured if type(configured) is int and configured > 0 else None,
+        'runtime_command_context_tokens':runtime if type(runtime) is int and runtime > 0 else None,
+        'provider_allocated_context_tokens':context,
+        'logical_context_tokens':logical_context,
+        'source_bound_context_tokens':logical_context if bound and not mismatch else None,
+        'loaded_source_sha256':digest if bound else None,
+        'provider_total_slots':1,
+        'trained_context_status':'NOT_MEASURED_BY_PREFLIGHT',
+        'resize_authorized':False,
+        'larger_capacity_qualified':False,
+    }
+
+
+def context_owner_capacity_headers(diagnostic):
+    """Separate optional read-only metadata; do not change support schema."""
+    receipt = diagnostic.get('context_owner_capacity') if isinstance(diagnostic,dict) else None
+    if not isinstance(receipt,dict):
+        return ()
+    payload = dict(receipt)
+    for key in ('input_tokens','requested_max_tokens','effective_max_tokens','margin_tokens',
+                'output_tokens_available','max_input_tokens_for_full_request',
+                'full_request_fits','input_reduction_required_tokens'):
+        if key in diagnostic:
+            payload[key] = diagnostic[key]
+    wire = json.dumps(payload,separators=(',',':'),ensure_ascii=True)
+    return (('X-AI-Core-Context-Owner-Capacity',wire),) if len(wire) <= 1536 else ()
+
+
 def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
     """Measure the actual local chat template and tokenizer under the existing lease.
 
@@ -295,8 +365,15 @@ def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
         raise AdmissionError(503, scope + "_CONTEXT_UNVERIFIED")
     # Preserve the adopted 8192-token context limit even if the live backend
     # reports a larger context. Allow a small margin for BOS/template variation.
+    physical_context = context
     if practice:
         context = min(context, 8192)
+    owner_context = observed_context_owner(spec, physical_context, context)
+    if owner_context is not None:
+        mark(context_owner_capacity=owner_context)
+        if owner_context['capacity_status']=='OWNER_CONTEXT_MISMATCH':
+            mark(failure_kind='owner_context_mismatch')
+            raise AdmissionError(503,scope+"_CONTEXT_OWNER_MISMATCH")
     # Native llama.cpp counts the same chat-completion request, including its
     # template/tool/schema options. Only older builds lacking this endpoint
     # use the previously qualified apply-template + tokenize fallback.
@@ -472,7 +549,10 @@ def parse_bytes(value):
 
 def model_specs_from_compose(path, policy):
     """Derive model IDs, limits and backend ports from existing Compose source."""
-    cfg = yaml.safe_load(Path(path).read_text(encoding='utf-8'))
+    compose_path = Path(path).resolve()
+    compose_bytes = compose_path.read_bytes()
+    cfg = yaml.safe_load(compose_bytes.decode('utf-8'))
+    compose_sha256 = hashlib.sha256(compose_bytes).hexdigest()
     services = cfg.get('services') or {}
     specs = {}
     shared_profile, _ = shared_resource_policy(policy)
@@ -519,6 +599,13 @@ def model_specs_from_compose(path, policy):
         specs[model] = {'model_id':cmd[idx+1], 'gate_port':item['gate_port'],
                         'service':model, 'memory_limit_bytes':limit_bytes,
                         'cpu_limit':cpus, 'warm':item['warm']}
+        if model in INFERENCE_SUPPORT_MODELS:
+            # Loaded source is only a candidate association: an embedded
+            # transition may legitimately differ from canonical actual Docker
+            # owner source. Do not promote it merely because Gate loaded it.
+            specs[model]['_context_source_path'] = str(compose_path)
+            specs[model]['_context_source_sha256'] = compose_sha256
+            specs[model]['_source_context_tokens'] = explicit_context_command_tokens(cmd)
         if policy.get('parent_cpu_shared') is True:
             # Explicit shared-parent profile: child CPU ceilings are not
             # exclusive allocations. Keep all source/runtime identities and
@@ -720,6 +807,7 @@ class ExistingContainerDriver:
         self.adapter_boots={}
         self.adapter_folder=None
         self.lane_inspect_identities = {}
+        self.context_owner_observations = {}
 
     def _run(self, *args):
         result = subprocess.run(['docker', *args], capture_output=True, text=True,
@@ -797,10 +885,49 @@ class ExistingContainerDriver:
             if ('--host' not in cmd or cmd.index('--host')+1 >= len(cmd) or
                     cmd[cmd.index('--host')+1] != spec['backend_socket']):
                 raise AdmissionError(409, 'BACKEND_UNIX_LISTENER_MISMATCH')
+        if spec['service'] in INFERENCE_SUPPORT_MODELS:
+            self.context_owner_observations.pop(spec['service'],None)
+            configured = spec.get('_source_context_tokens')
+            source_path = spec.get('_context_source_path')
+            source_digest = spec.get('_context_source_sha256')
+            runtime_context = explicit_context_command_tokens(cmd)
+            exact_label = (isinstance(source_path,str) and source_path == self.compose_file
+                           and labels.get('com.docker.compose.project.config_files') == source_path)
+            associated = False
+            if exact_label and type(configured) is int and configured > 0:
+                try:
+                    current_digest = hashlib.sha256(Path(source_path).read_bytes()).hexdigest()
+                except OSError as error:
+                    raise AdmissionError(503,'BACKEND_CONTEXT_OWNER_SOURCE_UNAVAILABLE') from error
+                if (not isinstance(source_digest,str) or not hmac.compare_digest(source_digest,current_digest)):
+                    raise AdmissionError(409,'BACKEND_CONTEXT_OWNER_SOURCE_CHANGED')
+                if runtime_context != configured:
+                    raise AdmissionError(409,'BACKEND_CONTEXT_OWNER_COMMAND_MISMATCH')
+                associated = True
+            self.context_owner_observations[spec['service']] = {
+                'source_association':'MATCH' if associated else 'UNKNOWN',
+                'source_context_tokens':configured,
+                'runtime_context_tokens':runtime_context,
+                'source_sha256':source_digest if associated else None}
         # Existing verified Docker inspect is already in admission. Retain
         # only immutable identity of the lane; no additional inspect per call.
         self.lane_inspect_identities[spec['service']] = lane_inspect_identity(container)
         return container
+
+    def context_owner_observation(self,spec):
+        value = self.context_owner_observations.get(spec['service'])
+        if value is None:
+            return None
+        if value['source_association']=='MATCH':
+            # Reject a changed exact source within the existing lease. Do not
+            # silently downgrade its verified association to a fresh budget.
+            try:
+                current = hashlib.sha256(Path(spec['_context_source_path']).read_bytes()).hexdigest()
+            except (OSError,KeyError) as error:
+                raise AdmissionError(503,'BACKEND_CONTEXT_OWNER_SOURCE_UNAVAILABLE') from error
+            if not hmac.compare_digest(value['source_sha256'],current):
+                raise AdmissionError(409,'BACKEND_CONTEXT_OWNER_SOURCE_CHANGED')
+        return dict(value)
 
     def lane_resource_observation(self,spec):
         identity = self.lane_inspect_identities.get(spec['service'])
@@ -2705,7 +2832,13 @@ class Coordinator:
                         'promotion_receipt_digest':route['promotion_receipt_digest'],
                         'backend_instance_sha256':hashlib.sha256(json.dumps(boot[:2],separators=(',',':')).encode()).hexdigest()})
             self.check_admission(admission)
-            yield self.specs[model]
+            spec = self.specs[model]
+            context_reader = getattr(self.driver,'context_owner_observation',None)
+            if model in INFERENCE_SUPPORT_MODELS and callable(context_reader):
+                # Per-lease copy: never modify the shared startup spec or
+                # borrow a capacity observation from another model.
+                spec = {**spec,'_context_owner_observation':context_reader(spec)}
+            yield spec
         finally:
             self.release(model)
 
@@ -4059,7 +4192,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                              'question_sha256':reflection_state['question_sha256'],'draft_sha256':reflection_state['draft_sha256'],
                              'critique_sha256':reflection_state['critique_sha256'],'dispatch_status':'NOT_EXECUTED'}} if reflection_state is not None else {}),
                         **({'ai_core_continuation':continuation_state['receipt']} if continuation_state is not None else {}),
-                    })
+                    },headers=context_owner_capacity_headers(diagnostic))
                 except AdmissionError as error:
                     payload = {'error': {'code': error.code}}
                     if error.code == 'ADMISSION_CANCELLED_BEFORE_DISPATCH':
@@ -4073,6 +4206,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                             if capacity is not None:
                                 payload['context_capacity']=capacity
                                 refusal_headers=exact_context_refusal_headers(support_receipt,diagnostic)
+                    refusal_headers += context_owner_capacity_headers(diagnostic)
                     if diagnostic:
                         payload['failure'] = {key: value for key, value in diagnostic.items()
                                               if key in ('stage', 'operation', 'upstream_status',
@@ -4371,6 +4505,8 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                 self.send_header('X-AI-Core-Weight-Identity',json.dumps(inference_identity,separators=(',',':'),ensure_ascii=True))
                             if local_budget is not None:
                                 self.send_header('X-AI-Core-Local-Token-Budget',json.dumps({'context_tokens':local_budget[0],'effective_max_tokens':local_budget[1]},separators=(',',':')))
+                                for key,value in context_owner_capacity_headers(local_token_diagnostic):
+                                    self.send_header(key,value)
                             if support_receipt is not None:
                                 self.send_header('X-AI-Core-Inference-Support',json.dumps(support_receipt,separators=(',',':'),ensure_ascii=True))
                                 if model == 'mimo9b':
@@ -4691,6 +4827,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                 headers.append(('X-AI-Core-Weight-Identity',json.dumps(inference_identity,separators=(',',':'),ensure_ascii=True)))
                             if response.status == 200 and local_budget is not None:
                                 headers.append(('X-AI-Core-Local-Token-Budget',json.dumps({'context_tokens':local_budget[0],'effective_max_tokens':local_budget[1]},separators=(',',':'))))
+                                headers.extend(context_owner_capacity_headers(local_token_diagnostic))
                             if response.status == 200 and support_receipt is not None:
                                 headers.append(('X-AI-Core-Inference-Support',json.dumps(support_receipt,separators=(',',':'),ensure_ascii=True)))
                             if audit_receipt is not None:
@@ -4783,11 +4920,14 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                 payload['context_capacity']=capacity
                                 if not generation_transport_started and not generation_outcome_unknown:
                                     refusal_headers=exact_context_refusal_headers(support_receipt,local_token_diagnostic)
+                    if not generation_transport_started and not generation_outcome_unknown:
+                        refusal_headers += context_owner_capacity_headers(local_token_diagnostic)
                     if (local_token_diagnostic and error.code in ('LOCAL_CHAT_TOKEN_BUDGET_UNAVAILABLE',
                                                                    'LOCAL_CHAT_TOKEN_BUDGET_INVALID',
                                                                    'LOCAL_CHAT_TOKEN_COUNT_INVALID',
                                                                    'LOCAL_CHAT_TEMPLATE_INVALID',
-                                                                   'LOCAL_CHAT_CONTEXT_UNVERIFIED')):
+                                                                   'LOCAL_CHAT_CONTEXT_UNVERIFIED',
+                                                                   'LOCAL_CHAT_CONTEXT_OWNER_MISMATCH')):
                         payload['failure'] = {key: value for key, value in local_token_diagnostic.items()
                                               if key in ('stage', 'operation', 'upstream_status',
                                                          'failure_kind', 'exception_type', 'fallback') and value is not None}
