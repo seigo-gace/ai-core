@@ -19,6 +19,7 @@ import os
 import re
 import secrets
 import socket
+import select
 import errno
 import stat
 from pathlib import Path
@@ -48,6 +49,10 @@ except ModuleNotFoundError as error:
 DEFAULT_POLICY = Path(__file__).with_name('model-policy.yaml')
 MAX_REQUEST_BYTES = 1024 * 1024
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+ADMISSION_ISSUE_SECONDS = 60
+ADMISSION_FUTURE_SECONDS = 5
+ADMISSION_TRACK_LIMIT = 512
+ADMISSION_CANCEL_SCHEMA = 'gace.ai-core.admission-cancel/v1'
 BACKEND_UNIX_DIRECTORY = '/run/ai-core-backend'
 PERSONAL_NATIVE_MODELS = frozenset({'deepseek4b', 'qwen38', 'dasd4b'})
 INFERENCE_SUPPORT_MODELS = PERSONAL_NATIVE_MODELS | {'mimo9b'}
@@ -315,6 +320,32 @@ def local_chat_token_budget(spec, payload, *, practice=False, diagnostic=None):
 
 def student_practice_token_budget(spec, payload):
     return local_chat_token_budget(spec, payload, practice=True)
+
+def confirmed_client_transport_lost(connection):
+    """Nonblocking hard-error proof only. FIN/RDHUP/peek EOF is not cancel.
+
+    HTTP clients may half-close their write side while waiting for a response.
+    Only a local invalid descriptor or explicit fatal socket error is treated
+    as confirmed transport loss; absence/unknown is not evidence of cancellation.
+    """
+    fatal = {errno.ECONNRESET, errno.ECONNABORTED, errno.EPIPE, errno.ENOTCONN, errno.EBADF}
+    try:
+        fd = connection.fileno()
+        if fd < 0:
+            return True
+        poller = select.poll()
+        poller.register(fd, select.POLLERR | select.POLLNVAL)
+        for _, flags in poller.poll(0):
+            if flags & select.POLLNVAL:
+                return True
+            if flags & select.POLLERR and connection.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) in fatal:
+                return True
+        return False
+    except OSError as error:
+        return error.errno in fatal
+    except (AttributeError, TypeError, ValueError):
+        return False
+
 
 class AdmissionError(Exception):
     def __init__(self, status, code):
@@ -1485,6 +1516,13 @@ class Coordinator:
         self.waiters = []  # bounded waiting queue shared by all model APIs
         self.waiter_clients = {}  # opaque caller labels; not a security boundary
         self.waiter_models = {}
+        self.waiter_admissions = {}
+        # Optional, owner-scoped cancel capability; no new persistent owner.
+        # A fresh epoch rejects pre-restart IDs without replaying old work.
+        self.admission_epoch = secrets.token_hex(16)
+        self.admission_epoch_wall = time.time()
+        self.admission_epoch_clock = self.clock()
+        self.admission_attempts = {}  # bounded active + terminal tombstones
         self.waiter_inflight = set()  # cold loads must not block unrelated READY requests
         self.last_served_client = None
         self.last_served_model_client = {m:None for m in self.specs}
@@ -2348,6 +2386,131 @@ class Coordinator:
                 self.semaphore.release()
                 self.wait_condition.notify_all()
 
+    def _admission_now(self):
+        # Monotonic-anchored time cannot make an expired ID fresh after a
+        # backwards wall-clock adjustment. The epoch changes at restart.
+        return int(self.admission_epoch_wall + max(0, self.clock() - self.admission_epoch_clock))
+
+    def admission_cancel_challenge(self):
+        with self.wait_condition:
+            return {'schema': ADMISSION_CANCEL_SCHEMA, 'epoch': self.admission_epoch,
+                    'issued_at': self._admission_now(), 'issue_seconds': ADMISSION_ISSUE_SECONDS,
+                    'future_seconds': ADMISSION_FUTURE_SECONDS}
+
+    def _prune_admissions(self, now):
+        # Terminal IDs are retained until they cannot be registered again.
+        # Active requests never expire or release a lease through this map.
+        for key, attempt in list(self.admission_attempts.items()):
+            if attempt['terminal'] and now > attempt['issued_at'] + ADMISSION_ISSUE_SECONDS:
+                del self.admission_attempts[key]
+
+    def _admission_id(self, request_id):
+        if not isinstance(request_id, str):
+            raise AdmissionError(422, 'INVALID_ADMISSION_ID')
+        match = re.fullmatch(r'([a-f0-9]{32}):([0-9]{1,12}):([a-f0-9]{32})', request_id)
+        if not match or match[1] != self.admission_epoch:
+            raise AdmissionError(422, 'INVALID_ADMISSION_ID')
+        return int(match[2])
+
+    @staticmethod
+    def _admission_capability_digest(capability):
+        if not isinstance(capability, str) or not re.fullmatch(r'[a-f0-9]{64}', capability):
+            raise AdmissionError(422, 'INVALID_ADMISSION_CAPABILITY')
+        # The caller owns CSPRNG generation; length alone is not entropy proof.
+        return hashlib.sha256(capability.encode('ascii')).digest()
+
+    def register_admission(self, model, client, request_id=None, capability=None, *, transport_lost=None, dispatch_kind='GENERATION_POST'):
+        """Register exact one request before its existing admission/lease."""
+        attempt = {'cancelled': False, 'dispatch_started': False, 'terminal': False,
+                   'transport_lost': transport_lost, 'model': model, 'client': client,
+                   'dispatch_kind': dispatch_kind, 'cancel_reason': None}
+        if request_id is None and capability is None:
+            return attempt  # no public ID; still check confirmed hard errors
+        issued = self._admission_id(request_id)
+        digest = self._admission_capability_digest(capability)
+        if not isinstance(client, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,63}', client):
+            raise AdmissionError(422, 'INVALID_CLIENT_LABEL')
+        with self.wait_condition:
+            now = self._admission_now()
+            self._prune_admissions(now)
+            if not now - ADMISSION_ISSUE_SECONDS <= issued <= now + ADMISSION_FUTURE_SECONDS:
+                raise AdmissionError(422, 'ADMISSION_ID_EXPIRED')
+            if request_id in self.admission_attempts:
+                raise AdmissionError(409, 'ADMISSION_ID_ALREADY_USED')
+            if any(hmac.compare_digest(old['capability_digest'], digest)
+                   for old in self.admission_attempts.values()):
+                raise AdmissionError(409, 'ADMISSION_CAPABILITY_ALREADY_USED')
+            if len(self.admission_attempts) >= ADMISSION_TRACK_LIMIT:
+                raise AdmissionError(429, 'ADMISSION_TRACKING_FULL')
+            attempt.update(issued_at=issued, capability_digest=digest)
+            self.admission_attempts[request_id] = attempt
+        return attempt
+
+    def cancel_admission(self, model, client, request_id, capability):
+        # Existing Gate bearer authentication precedes this method. The label
+        # alone is never authority: an independent secret capability and exact
+        # model/client/request binding are required. Do not expose IDs or hashes.
+        self._admission_id(request_id)
+        digest = self._admission_capability_digest(capability)
+        with self.wait_condition:
+            self._prune_admissions(self._admission_now())
+            attempt = self.admission_attempts.get(request_id)
+            if (attempt is None or attempt['model'] != model or attempt['client'] != client
+                    or not hmac.compare_digest(attempt['capability_digest'], digest)):
+                raise AdmissionError(404, 'ADMISSION_REQUEST_NOT_FOUND')
+            if attempt['dispatch_started']:
+                # Never assert cancel, lease release or backend idleness after
+                # dispatch intent crossed the atomic point of no return.
+                raise AdmissionError(409, 'ADMISSION_DISPATCH_STARTED')
+            if attempt['terminal']:
+                if attempt['cancelled']:
+                    # A lost cancel receipt can be queried with the same
+                    # capability, without replaying generation or asserting
+                    # physical idleness/lease release.
+                    return {'schema': ADMISSION_CANCEL_SCHEMA, 'status': 'CANCELLATION_CONFIRMED_NOT_STARTED',
+                            'dispatch_kind': attempt['dispatch_kind'], 'dispatch_status': 'NOT_STARTED',
+                            'lease_release': 'NOT_ATTESTED'}
+                raise AdmissionError(409, 'ADMISSION_REQUEST_TERMINAL')
+            attempt['cancelled'] = True
+            if attempt['cancel_reason'] is None:
+                attempt['cancel_reason'] = 'EXPLICIT_CANCEL'
+            self.wait_condition.notify_all()
+            return {'schema': ADMISSION_CANCEL_SCHEMA, 'status': 'CANCELLATION_ADMITTED',
+                    'dispatch_kind': attempt['dispatch_kind'], 'dispatch_status': 'NOT_STARTED',
+                    'lease_release': 'PENDING'}
+
+    def _check_admission_locked(self, attempt):
+        if attempt is None or attempt['dispatch_started']:
+            return
+        lost = attempt.get('transport_lost')
+        if callable(lost) and lost():
+            attempt['cancelled'] = True
+            if attempt['cancel_reason'] is None:
+                attempt['cancel_reason'] = 'CONFIRMED_TRANSPORT_LOST'
+        if attempt['cancelled']:
+            raise AdmissionError(409, 'ADMISSION_CANCELLED_BEFORE_DISPATCH')
+
+    def check_admission(self, attempt):
+        with self.wait_condition:
+            self._check_admission_locked(attempt)
+
+    def begin_admission_dispatch(self, attempt):
+        # Same lock as cancel_admission. A cancellation accepted before this
+        # mark guarantees zero backend dispatch. After the mark, outcome may
+        # be unknown; existing transport/lease recovery remains authoritative.
+        with self.wait_condition:
+            self._check_admission_locked(attempt)
+            if attempt is not None:
+                attempt['dispatch_started'] = True
+
+    def finish_admission(self, attempt):
+        if attempt is not None:
+            with self.wait_condition:
+                attempt['terminal'] = True
+                attempt['transport_lost'] = None
+                self._prune_admissions(self._admission_now())
+                self.wait_condition.notify_all()
+
     def _next_waiter(self, model=None):
         # Preserve arrival order within a client while preventing a single
         # busy client from always winning the next shared inference slot.
@@ -2357,6 +2520,7 @@ class Coordinator:
         scoped = self.scoped_training and model in self.specs
         available = [ticket for ticket in self.waiters
                      if ticket not in self.waiter_inflight and
+                     not (self.waiter_admissions.get(ticket) or {}).get('cancelled', False) and
                      (not scoped or self.waiter_models.get(ticket)==model)]
         # Rotate over DISTINCT active callers, not merely "different from the
         # last caller". The latter alternates A/B forever while C waits
@@ -2374,7 +2538,7 @@ class Coordinator:
         turn = (order.index(last) + 1 if last in first_ticket else 0)
         return first_ticket[order[turn % len(order)]]
 
-    def acquire_wait(self, model, wait_seconds=0, client='default', *, resident_only=False):
+    def acquire_wait(self, model, wait_seconds=0, client='default', *, resident_only=False, admission=None):
         # Explicit opt-in, bounded FIFO within each client; no active slot is reserved while
         # requests wait, and slow Docker transitions run outside the queue lock.
         if type(wait_seconds) not in (int, float) or not 0 <= wait_seconds <= 30:
@@ -2383,6 +2547,7 @@ class Coordinator:
             raise AdmissionError(422, 'INVALID_CLIENT_LABEL')
         if resident_only and wait_seconds:
             raise AdmissionError(422,'RESIDENT_ONLY_WAIT_FORBIDDEN')
+        self.check_admission(admission)
         if not wait_seconds:
             # Fail-fast traffic cannot jump ahead of clients that elected to
             # wait. Keep admission FIFO across both request classes.
@@ -2392,7 +2557,13 @@ class Coordinator:
                 # by it, while undispatched waiting callers retain priority.
                 if self._next_waiter(model) is not None:
                     raise AdmissionError(429, 'ADMISSION_QUEUE_BUSY')
-            return self.acquire(model,resident_only=True) if resident_only else self.acquire(model)
+            acquired = self.acquire(model,resident_only=True) if resident_only else self.acquire(model)
+            try:
+                self.check_admission(admission)
+            except AdmissionError:
+                self.release(model)
+                raise
+            return acquired
         if model not in self.specs:
             raise AdmissionError(404, 'UNKNOWN_MODEL')
         deadline = self.clock() + wait_seconds
@@ -2410,12 +2581,15 @@ class Coordinator:
             with self.wait_condition:
                 if len(self.waiters) >= 64:
                     raise AdmissionError(429, 'ADMISSION_QUEUE_FULL')
+                self._check_admission_locked(admission)
                 self.waiters.append(ticket)
                 self.waiter_clients[ticket] = client
                 self.waiter_models[ticket] = model
+                self.waiter_admissions[ticket] = admission
         try:
             while True:
                 with self.wait_condition:
+                    self._check_admission_locked(admission)
                     remaining = deadline - self.clock()
                     if remaining <= 0:
                         raise AdmissionError(429, 'ADMISSION_DEADLINE_EXPIRED')
@@ -2430,6 +2604,13 @@ class Coordinator:
                 # releasable throughout cold start, eviction and readiness.
                 try:
                     acquired = self.acquire(model)
+                    try:
+                        self.check_admission(admission)
+                    except AdmissionError:
+                        # Do not stop a newly warm model or another owner's
+                        # lease: release only this request's acquired slot.
+                        self.release(model)
+                        raise
                     # A cold Docker load may complete after the caller's
                     # deadline. Never return an already-expired inference
                     # lease, and always release the reserved global slot.
@@ -2459,14 +2640,16 @@ class Coordinator:
                 self.waiters.remove(ticket)
                 self.waiter_clients.pop(ticket, None)
                 self.waiter_models.pop(ticket, None)
+                self.waiter_admissions.pop(ticket, None)
                 self.wait_condition.notify_all()
 
     @contextlib.contextmanager
-    def lease(self, model, wait_seconds=0, client='default', inference_identity=None, *, resident_only=False):
+    def lease(self, model, wait_seconds=0, client='default', inference_identity=None, *, resident_only=False, admission=None):
+        opts = {'admission': admission} if admission is not None else {}
         if resident_only:
-            self.acquire_wait(model,wait_seconds,client=client,resident_only=True)
+            self.acquire_wait(model,wait_seconds,client=client,resident_only=True,**opts)
         else:
-            self.acquire_wait(model, wait_seconds, client=client)
+            self.acquire_wait(model, wait_seconds, client=client,**opts)
         try:
             route = None
             if self.resource_folder is not None and isinstance(self.driver,ExistingContainerDriver):
@@ -2487,6 +2670,7 @@ class Coordinator:
                         'base_gguf_sha256':route['base_gguf_sha256'],
                         'promotion_receipt_digest':route['promotion_receipt_digest'],
                         'backend_instance_sha256':hashlib.sha256(json.dumps(boot[:2],separators=(',',':')).encode()).hexdigest()})
+            self.check_admission(admission)
             yield self.specs[model]
         finally:
             self.release(model)
@@ -3520,6 +3704,50 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
             return
         def _auth(self):
             return hmac.compare_digest(self.headers.get('Authorization',''),'Bearer '+api_key)
+        def _admission_enabled(self):
+            return bool(self.headers.get_all('X-AI-Core-Admission-ID') or
+                        self.headers.get_all('X-AI-Core-Cancel-Capability'))
+        def _admission_request_length(self, limit):
+            # Opt-in and cancel endpoints must not admit ambiguous HTTP framing.
+            # Legacy routes with no admission headers preserve their contracts.
+            lengths = self.headers.get_all('Content-Length', [])
+            if (len(lengths) != 1 or self.headers.get_all('Transfer-Encoding') is not None
+                    or not re.fullmatch(r'[0-9]{1,9}', lengths[0])
+                    or not 1 <= int(lengths[0]) <= limit):
+                self.close_connection = True
+                raise AdmissionError(413,'INVALID_REQUEST_SIZE')
+            sensitive = ('Authorization','Content-Type','X-AI-Core-Client','X-AI-Core-Wait-Ms',
+                         'X-AI-Core-Admission-ID','X-AI-Core-Cancel-Capability',
+                         'X-AI-Core-Resident-Only','X-AI-Core-Answer-Reserve-Tokens')
+            if any(len(self.headers.get_all(name, [])) > 1 for name in sensitive):
+                self.close_connection = True
+                raise AdmissionError(422,'INVALID_ADMISSION_HEADERS')
+            return int(lengths[0])
+        def _admission_read_body(self, length):
+            previous_timeout = self.connection.gettimeout()
+            try:
+                self.connection.settimeout(10)
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    raise ValueError('SHORT_BODY')
+                return raw
+            except (ValueError,OSError) as error:
+                self.close_connection = True
+                raise ValueError('INVALID_BODY') from error
+            finally:
+                self.connection.settimeout(previous_timeout)
+        def _request_admission(self, client, dispatch_kind):
+            ids = self.headers.get_all('X-AI-Core-Admission-ID', [])
+            caps = self.headers.get_all('X-AI-Core-Cancel-Capability', [])
+            if len(ids) > 1 or len(caps) > 1:
+                raise AdmissionError(422, 'INVALID_ADMISSION_HEADERS')
+            if ids or caps:
+                if self.headers.get_all('X-AI-Core-Client', []) != [client]:
+                    raise AdmissionError(422, 'INVALID_ADMISSION_HEADERS')
+            return coordinator.register_admission(model, client, ids[0] if ids else None,
+                caps[0] if caps else None, transport_lost=lambda: confirmed_client_transport_lost(self.connection),
+                dispatch_kind=dispatch_kind)
+
         def _send(self, status, payload, *, headers=()):
             raw = json.dumps(payload,ensure_ascii=False).encode('utf-8')
             self.send_response(status)
@@ -3557,6 +3785,8 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                     source['resident_only_qualification']={
                         'schema':'gace.ai-core.resident-only-qualification/v1',
                         **spec['resident_only_qualification']}
+                if self.headers.get('X-AI-Core-Admission-Cancel') == 'v1':
+                    source['admission_cancel'] = coordinator.admission_cancel_challenge()
                 self._send(200,source)
                 return
             if self.path == '/internal/adapter/status':
@@ -3670,6 +3900,23 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
             if not self._auth():
                 self._send(401,{'error':{'code':'UNAUTHORIZED'}})
                 return
+            if self.path == '/internal/admission/cancel':
+                try:
+                    length = self._admission_request_length(512)
+                    if self._admission_enabled():
+                        raise AdmissionError(422,'INVALID_ADMISSION_HEADERS')
+                    raw = self._admission_read_body(length)
+                    body = strict_provider_json(raw.decode('utf-8'))
+                    clients = self.headers.get_all('X-AI-Core-Client', [])
+                    if (not isinstance(body,dict) or set(body) != {'admission_id','cancel_capability'}
+                            or len(clients) != 1 or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,63}',clients[0])):
+                        raise AdmissionError(422,'INVALID_ADMISSION_CANCEL_REQUEST')
+                    self._send(200,coordinator.cancel_admission(model,clients[0],body['admission_id'],body['cancel_capability']))
+                except AdmissionError as error:
+                    self._send(error.status,{'error':{'code':error.code}})
+                except (ValueError,UnicodeError,TypeError,TimeoutError):
+                    self._send(400,{'error':{'code':'BAD_REQUEST'}})
+                return
             if self.path == '/v1/chat/completions/input_tokens':
                 # Read-only preflight for the local MiMo harness. The
                 # measurement is performed under the same model lease and by
@@ -3690,14 +3937,18 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                 # structured error rather than accessing an unbound diagnostic.
                 diagnostic = {}
                 support_receipt = None
+                admission = None
                 try:
-                    length = int(self.headers.get('Content-Length', '-1'))
+                    opted_in = self._admission_enabled()
+                    length = (self._admission_request_length(MAX_REQUEST_BYTES) if opted_in
+                              else int(self.headers.get('Content-Length', '-1')))
                     if not 1 <= length <= MAX_REQUEST_BYTES:
                         raise AdmissionError(413, 'INVALID_REQUEST_SIZE')
                     # This endpoint is already restricted to admitted native
                     # callers. Never allow duplicate caller fields to silently
                     # choose a different budget, phase, or original binding.
-                    obj = strict_provider_json(self.rfile.read(length).decode('utf-8'))
+                    raw = self._admission_read_body(length) if opted_in else self.rfile.read(length)
+                    obj = strict_provider_json(raw.decode('utf-8'))
                     if not isinstance(obj, dict) or obj.get('stream', False) is not False:
                         raise AdmissionError(422, 'MIMO_HARNESS_PREFLIGHT_INVALID')
                     target_id = coordinator.specs[model]['model_id']
@@ -3735,8 +3986,10 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                     correlation_id = self.headers.get('X-AI-Core-Correlation-ID')
                     if isinstance(correlation_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', correlation_id):
                         diagnostic['correlation_id'] = correlation_id
+                    admission = self._request_admission(client,'TOKEN_PREFLIGHT')
                     with coordinator.lease(model, wait_seconds=int(wait_raw) / 1000,
-                                           client=client,**({'resident_only':True} if resident_receipt is not None else {})) as spec:
+                                           client=client,admission=admission,**({'resident_only':True} if resident_receipt is not None else {})) as spec:
+                        coordinator.begin_admission_dispatch(admission)
                         if continuation_state is not None:
                             context,effective=model_local_continuation_budget(spec,obj,continuation_state,diagnostic)
                         else:
@@ -3770,6 +4023,9 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                     })
                 except AdmissionError as error:
                     payload = {'error': {'code': error.code}}
+                    if error.code == 'ADMISSION_CANCELLED_BEFORE_DISPATCH':
+                        payload['admission_cancel']={'schema': ADMISSION_CANCEL_SCHEMA, 'dispatch_kind':'TOKEN_PREFLIGHT',
+                                                     'dispatch_status':'NOT_STARTED'}
                     refusal_headers = ()
                     if diagnostic and error.code == 'LOCAL_CHAT_CONTEXT_INSUFFICIENT':
                         payload['token_budget'] = {key:diagnostic[key] for key in ('context_tokens','input_tokens','requested_max_tokens','effective_max_tokens') if key in diagnostic}
@@ -3783,9 +4039,20 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                               if key in ('stage', 'operation', 'upstream_status',
                                                          'failure_kind', 'exception_type', 'correlation_id',
                                                          'fallback') and value is not None}
-                    self._send(error.status, payload, headers=refusal_headers)
+                    if error.code == 'ADMISSION_CANCELLED_BEFORE_DISPATCH':
+                        if admission is not None and admission['cancel_reason'] == 'CONFIRMED_TRANSPORT_LOST':
+                            self.close_connection = True
+                        else:
+                            try:
+                                self._send(error.status,payload,headers=refusal_headers)
+                            except OSError:
+                                self.close_connection = True
+                    else:
+                        self._send(error.status, payload, headers=refusal_headers)
                 except (ValueError, UnicodeDecodeError, TypeError, KeyError):
                     self._send(400, {'error': {'code': 'BAD_REQUEST'}})
+                finally:
+                    coordinator.finish_admission(admission)
                 return
             if self.path == '/internal/decision/qualify':
                 callback=getattr(training_owner,'decision_qualify',None)
@@ -3884,6 +4151,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
             nonstream_headers_started = False
             stream_terminal = None
             terminal_native_failure_code = None
+            admission = None
             generation_transport_started = False
             generation_terminal_observed = False
             generation_outcome_unknown = False
@@ -3899,7 +4167,9 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
             # routes. Legacy compatibility callers retain their old behavior.
             guard_uncertain_generation = False
             try:
-                length = int(self.headers.get('Content-Length','-1'))
+                opted_in = self._admission_enabled()
+                length = (self._admission_request_length(MAX_REQUEST_BYTES) if opted_in
+                          else int(self.headers.get('Content-Length','-1')))
                 if length < 1 or length > MAX_REQUEST_BYTES:
                     raise AdmissionError(413,'INVALID_REQUEST_SIZE')
                 client = self.headers.get('X-AI-Core-Client', 'default')
@@ -3909,8 +4179,9 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                 native_request = ((model == 'mimo9b' and client == 'mimo-harness')
                     or (client == 'debug-ai' and model in INFERENCE_SUPPORT_MODELS
                         and coordinator.specs[model].get('native_direct_api') is True))
-                parse_request = strict_provider_json if native_request else json.loads
-                obj = parse_request(self.rfile.read(length).decode('utf-8'))
+                parse_request = strict_provider_json if native_request or opted_in else json.loads
+                raw_request = self._admission_read_body(length) if opted_in else self.rfile.read(length)
+                obj = parse_request(raw_request.decode('utf-8'))
                 if not isinstance(obj,dict) or not isinstance(obj.get('stream',False),bool):
                     raise AdmissionError(422,'INVALID_STREAM_FLAG')
                 target_id = coordinator.specs[model]['model_id']
@@ -3965,10 +4236,12 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                     except Exception:
                         scout_correlation = None
                 log_scout_correlation(scout_correlation,scout_attempt,'REQUEST_VALIDATED',metric_started,stream=obj.get('stream',False))
-                with coordinator.lease(model, wait_seconds=wait_ms / 1000, client=client, inference_identity=inference_identity,**({'resident_only':True} if resident_receipt is not None else {})) as spec:
+                admission = self._request_admission(client,'GENERATION_POST')
+                with coordinator.lease(model, wait_seconds=wait_ms / 1000, client=client, inference_identity=inference_identity,admission=admission,**({'resident_only':True} if resident_receipt is not None else {})) as spec:
                     log_scout_correlation(scout_correlation,scout_attempt,'LEASE_ENTERED',metric_started)
                     if expected_binding is not None and inference_identity.get('binding_digest') != expected_binding:
                         raise AdmissionError(409,'INFERENCE_WEIGHT_BINDING_MISMATCH')
+                    coordinator.check_admission(admission)
                     practice_budget = None
                     local_budget = None
                     if client == 'student-practice' and model in ('qwen35','coder') and obj.get('max_tokens') == 8192:
@@ -4004,6 +4277,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                     try:
                         # After beginning this write, a transport exception
                         # cannot prove that the backend did not receive it.
+                        coordinator.begin_admission_dispatch(admission)
                         generation_transport_started = True
                         log_scout_correlation(scout_correlation,scout_attempt,'BACKEND_DISPATCH_ATTEMPTED',metric_started)
                         try:
@@ -4451,6 +4725,11 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                 scout_terminal_error = 'ADMISSION_ERROR'
                 if not locals().get('stream_headers_sent', False) and not nonstream_headers_started:
                     payload = {'error': {'code': error.code}}
+                    if error.code == 'ADMISSION_CANCELLED_BEFORE_DISPATCH' and not generation_transport_started:
+                        payload['admission_cancel']={'schema': ADMISSION_CANCEL_SCHEMA,'dispatch_kind':'GENERATION_POST',
+                                                     'dispatch_status':'NOT_STARTED'}
+                        payload['generation_outcome']='NOT_EXECUTED'
+                        payload['generation_outcome_scope']='GENERATION_POST_ONLY'
                     refusal_headers = ()
                     if generation_outcome_unknown:
                         payload.update(generation_outcome='UNKNOWN',backend_slot_status='RECOVERY_PENDING')
@@ -4474,8 +4753,18 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                                               if key in ('stage', 'operation', 'upstream_status',
                                                          'failure_kind', 'exception_type', 'fallback') and value is not None}
                     scout_http_status = error.status
-                    self._send(error.status,payload,headers=refusal_headers)
-                    scout_response_write_completed = True
+                    if error.code == 'ADMISSION_CANCELLED_BEFORE_DISPATCH':
+                        if admission is not None and admission['cancel_reason'] == 'CONFIRMED_TRANSPORT_LOST':
+                            self.close_connection = True
+                        else:
+                            try:
+                                self._send(error.status,payload,headers=refusal_headers)
+                                scout_response_write_completed = True
+                            except OSError:
+                                self.close_connection = True
+                    else:
+                        self._send(error.status,payload,headers=refusal_headers)
+                        scout_response_write_completed = True
                 else:
                     self.close_connection = True
             except (ValueError,UnicodeDecodeError):
@@ -4513,6 +4802,7 @@ def make_handler(coordinator, model, api_key, *, training_owner=None):
                 else:
                     self.close_connection = True
             finally:
+                coordinator.finish_admission(admission)
                 log_scout_correlation(scout_correlation,scout_attempt,'FINAL',metric_started,
                     backend_transport=('TERMINAL_OBSERVED' if generation_terminal_observed else
                         'OUTCOME_UNKNOWN' if generation_transport_started else 'NOT_ATTEMPTED'),
