@@ -78,6 +78,23 @@ class Tests(unittest.TestCase):
             if field=="label":record["Config"]["Labels"]["com.docker.compose.project.config_files"]="/stale.yml"
             if field=="env":record["Config"]["Env"]=["LLAMA_ARG_THREADS_BATCH=6"]
             with patch.object(d,"_run",return_value=json.dumps([record])),self.assertRaises(g.AdmissionError):d._inspect(s)
+    def test_inherited_cold_headroom_both_profiles(self):
+        class Driver:
+            def __init__(self):self.loaded={"deepseek4b","qwen38","mimo9b"};self.ops=[]
+            def running(self,s):return s["service"] in self.loaded
+            def healthy(self,s):return self.running(s)
+            def start(self,s):self.ops.append(("start",s["service"]));self.loaded.add(s["service"])
+            def stop(self,s):self.ops.append(("stop",s["service"]));self.loaded.remove(s["service"])
+        (self.parent/"memory.current").write_text(str(29*2**30))
+        (self.parent/"memory.stat").write_text("file 0\nfile_mapped 0\nfile_dirty 0\nfile_writeback 0\nshmem 0\n")
+        for profile in g.CONTABO_CPU_QUALIFICATIONS:
+            specs=self.prepare(profile);d=Driver()
+            c=g.Coordinator(specs,d,max_loaded=4,max_active=2,restore_warm=True,personal_model_resource_profile=True)
+            with patch.object(g,"parent_cgroup_folder",return_value=self.parent):
+                with self.assertRaisesRegex(g.AdmissionError,"COLD_START_INSUFFICIENT_LIVE_HEADROOM"):c.acquire("dasd4b")
+                self.assertEqual(d.ops,[]);self.assertFalse(c.transitioning);self.assertEqual(sum(c.active.values()),0)
+                with c.lease("qwen38"):self.assertEqual(c.active["qwen38"],1)
+                self.assertEqual(d.ops,[])
     def test_changed_source_denied(self):
         s=self.prepare(g.CONTABO_SMALL4_QUALIFICATION)["qwen38"];d=g.ExistingContainerDriver(self.c);r=self.container(s)
         self.c.write_text(self.c.read_text()+"\n")
