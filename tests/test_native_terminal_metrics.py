@@ -36,7 +36,7 @@ class NativeTerminalMetricTests(unittest.TestCase):
     support=fixture.InferenceSupportGateTests.support
     call=fixture.InferenceSupportGateTests.call
 
-    def provider(self,events,nonstream=None):
+    def provider(self,events,nonstream=None,simulate_timing=True):
         observed=self.fixture.backend_requests
         class Backend(BaseHTTPRequestHandler):
             def log_message(self,*_):pass
@@ -50,6 +50,14 @@ class NativeTerminalMetricTests(unittest.TestCase):
                 elif body.get('stream'):
                     raw=b''.join(b'data: '+json.dumps(x).encode()+b'\n\n' for x in events)+b'data: [DONE]\n\n';ctype='text/event-stream'
                 else:raw=json.dumps(nonstream).encode()
+                # Synthetic positive timings must fit the fixture wall time.
+                # Intentionally contradictory measurements opt out.
+                if simulate_timing and self.path!='/v1/chat/completions/input_tokens':
+                    rows=events if body.get('stream') else [nonstream]
+                    timings=[x.get('timings',{}) for x in rows if isinstance(x,dict) and isinstance(x.get('timings'),dict)]
+                    def bounded_max(k):
+                        return max((v for row in timings for v in [row.get(k)] if type(v) in (int,float) and 0<=v<=1000),default=0)
+                    time.sleep((bounded_max('prompt_ms')+bounded_max('predicted_ms'))/1000)
                 self.send_response(200);self.send_header('Content-Type',ctype);self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
         self.fixture.backend.RequestHandlerClass=Backend
 
@@ -471,3 +479,41 @@ class NativeTerminalMetricTests(unittest.TestCase):
             for k in ('first_generation_ms','first_token_ms','reasoning_tokens','cached_prompt_tokens'):
                 self.assertIsNone(last[k],k)
             self.assertEqual(last['output_tokens'],10);self.assertEqual(last['prompt_tokens'],100)
+
+    def test_native_backend_timings_must_fit_observed_request_wall(self):
+        import tempfile
+        from pathlib import Path
+        for model in ('mimo9b','deepseek4b','qwen38','dasd4b'):
+            with self.subTest(model=model), tempfile.TemporaryDirectory() as folder:
+                self.configure(model)
+                self.coord.configure_metrics(folder)
+                cases=((90,20,None,None),(102,20,None,20),(50,50.9,50,50.9),(99,None,99,None))
+                for p,d,ep,ed in cases:
+                    self.coord.record_inference(model,100,True,output_tokens=20,provider_metrics={'prompt_tokens':100,'backend_prefill_ms':p,'backend_decode_ms':d})
+                    row=self.coord.metric_samples[-1]
+                    self.assertEqual((row['backend_prefill_ms'],row['backend_decode_ms']),(ep,ed))
+                    self.assertEqual((row['prompt_tokens'],row['output_tokens']),(100,20))
+                journal=Path(folder)/'inference-metrics-v1.json'
+                payload=json.loads(journal.read_text())
+                payload['samples'][0].update(backend_prefill_ms=90,backend_decode_ms=20)
+                journal.write_text(json.dumps(payload)); original=journal.read_bytes()
+                self.coord.configure_metrics(folder)
+                row=self.coord.metric_samples[0]
+                self.assertEqual((row['backend_prefill_ms'],row['backend_decode_ms']),(None,None))
+                self.assertEqual(journal.read_bytes(),original)
+
+    def test_native_impossible_backend_timing_wire_preserved_but_sample_unknown(self):
+        for model in ('mimo9b','deepseek4b','qwen38','dasd4b'):
+            with self.subTest(model=model):
+                self.configure(model)
+                if model=='dasd4b':self.coord.specs[model]['native_inference_defaults']={'temperature':1.0,'top_p':1.0,'enable_thinking':True}
+                self.provider([stop(usage=usage(),timings={'cache_n':100,'prompt_ms':9000,'predicted_ms':9000})],simulate_timing=False)
+                status,_,raw=self.call('/v1/chat/completions',self.request())
+                self.assertEqual(status,200,raw)
+                self.assertIn(b'9000',raw)
+                row=self.sample()
+                self.assertLess(row['elapsed_ms'],9000)
+                self.assertEqual((row['backend_prefill_ms'],row['backend_decode_ms']),(None,None))
+                self.assertEqual((row['prompt_tokens'],row['output_tokens']),(3000,20))
+                self.assertTrue(row['success'])
+                self.assertEqual(self.coord.active[model],0)

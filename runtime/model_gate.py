@@ -1188,6 +1188,23 @@ def reconcile_sample_metrics(sample):
             sample['first_token_ms'] = None
         if generation is not None and generation > elapsed:
             sample['first_generation_ms'] = None
+    # The four native llama.cpp providers report sequential prompt and
+    # generation durations from one request's timestamps. Gate elapsed_ms
+    # includes both and is floored to integer milliseconds; the backend
+    # clamps its smallest decode interval to 1 microsecond. Do not impose
+    # this provider-specific contract on historical compatibility routes.
+    if sample.get('model') in INFERENCE_SUPPORT_MODELS:
+        timing_limit = elapsed + 1.001
+        prefill = sample.get('backend_prefill_ms')
+        decode = sample.get('backend_decode_ms')
+        if prefill is not None and prefill > timing_limit:
+            sample['backend_prefill_ms'] = None
+        if decode is not None and decode > timing_limit:
+            sample['backend_decode_ms'] = None
+        prefill = sample.get('backend_prefill_ms')
+        decode = sample.get('backend_decode_ms')
+        if prefill is not None and decode is not None and prefill + decode > timing_limit:
+            sample['backend_prefill_ms'] = sample['backend_decode_ms'] = None
     for detail, total in (('reasoning_tokens','output_tokens'),('cached_prompt_tokens','prompt_tokens')):
         value, limit = sample.get(detail), sample.get(total)
         if value is not None and (limit is None or value > limit):
