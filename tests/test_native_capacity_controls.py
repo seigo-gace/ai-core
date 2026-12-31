@@ -53,6 +53,37 @@ class NativeCapacityControlTests(unittest.TestCase):
         for key,value,code in cases:
             with self.subTest(key=key):self.assert_blocked_before_backend(dict(base,**{key:value}),code)
 
+    def test_forced_reasoning_message_cannot_consume_reserved_answer_budget(self):
+        # Actual installed llama.cpp bd4f514db tokenizes this string and emits
+        # its token sequence *after* exhausting the reasoning ceiling. Native
+        # common-support and bare routes must reject it before any backend I/O.
+        # The backend is an existing local HTTP fixture; no physical inference.
+        message='forced extra token ' * 512
+        for model in ('mimo9b','deepseek4b','qwen38','dasd4b'):
+            base=self.configured_support(model)
+            if model=='deepseek4b':base['ai_core_inference']={**base['ai_core_inference'],'purpose':'command'}
+            for value in (message,None,False,[]):
+                with self.subTest(model=model,mode='common',value_type=type(value).__name__):
+                    self.assert_blocked_before_backend(dict(base,reasoning_budget_message=value),
+                        'NATIVE_DIRECT_REASONING_MESSAGE_OVERRIDE_FORBIDDEN')
+            bare=self.body(max_tokens=512,reasoning_budget_tokens=128,reasoning_budget_message=message)
+            hdr={'X-AI-Core-Client':'mimo-harness'} if model=='mimo9b' else {'X-AI-Core-Answer-Reserve-Tokens':'256'}
+            with self.subTest(model=model,mode='bare'):
+                self.assert_blocked_before_backend(bare,'NATIVE_DIRECT_REASONING_MESSAGE_OVERRIDE_FORBIDDEN',**hdr)
+            # Empty means no caller-injected tokens. Existing explicit/native
+            # thinking and reserve agreement remain unchanged.
+            valid=dict(base,reasoning_budget_message='')
+            self.fixture.backend_requests.clear()
+            status,_,raw=self.call('/v1/chat/completions/input_tokens',valid)
+            self.assertEqual(status,200,raw)
+            self.assertEqual(json.loads(raw)['ai_core_inference']['answer_reserve_tokens'],256)
+            status,headers,raw=self.call('/v1/chat/completions',valid)
+            self.assertEqual(status,200,raw)
+            self.assertEqual(json.loads(headers['X-AI-Core-Inference-Support'])['answer_reserve_tokens'],256)
+            self.assertEqual(sum(p=='/v1/chat/completions' for p,_ in self.fixture.backend_requests),1)
+            self.assertEqual(self.fixture.backend_requests[-1][1]['reasoning_budget_message'],'')
+            self.assertEqual(self.coord.active[model],0)
+
     def test_clean_preflight_cannot_authorize_different_native_bound_at_generation(self):
         for model in ('mimo9b','deepseek4b','qwen38','dasd4b'):
             with self.subTest(model=model):

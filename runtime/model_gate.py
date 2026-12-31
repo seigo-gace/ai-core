@@ -3331,6 +3331,14 @@ def validate_native_owner_controls(payload):
         raise AdmissionError(422,'ADAPTER_OVERRIDE_NOT_AUTHORIZED')
     if any(key in payload for key in ('reasoning_budget_start_tag','reasoning_budget_end_tag','reasoning_budget_end_tags')):
         raise AdmissionError(422,'NATIVE_DIRECT_REASONING_TAG_OVERRIDE_FORBIDDEN')
+    # Installed llama.cpp bd4f514db server-schema.cpp (reasoning_budget_message)
+    # tokenizes this caller string and prepends it to the forced end sequence.
+    # Its sampler emits that sequence after the reasoning ceiling is exhausted;
+    # it is not covered by our reasoning + answer-reserve admission arithmetic.
+    # Keep the existing native owner/template default and allow an explicit
+    # empty no-addition value, but do not admit caller-specified extra tokens.
+    if 'reasoning_budget_message' in payload and payload['reasoning_budget_message'] != '':
+        raise AdmissionError(422,'NATIVE_DIRECT_REASONING_MESSAGE_OVERRIDE_FORBIDDEN')
 
 
 def validate_native_direct_payload(model, payload, reserve_header, *, harness_owned_reserve=False):
